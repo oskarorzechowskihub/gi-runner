@@ -1,7 +1,7 @@
 name: GI — cykl źródeł
 on:
   schedule:
-    - cron: '*/15 * * * *'   # GitHub może opóźnić start o kilka–kilkadziesiąt minut; grupa concurrency chroni przed nakładaniem
+    - cron: '4,19,34,49 * * * *'   # co 15 min poza pełnymi kwadransami (GitHub przy obciążeniu pomija zadania z :00/:15/:30/:45)
     - cron: '17 3 * * 1'     # raz w tygodniu: podtrzymanie harmonogramu (keepalive)
   workflow_dispatch: {}
 concurrency:
