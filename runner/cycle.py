@@ -10,12 +10,13 @@ Kroki i zabezpieczenia:
 - po 19:45 UTC (20:45 czasu polskiego zimą) raz dziennie pakiet `gi_sources brief` od końca poprzedniego pakietu → gi/brief/<data>.json/.md.
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
 """
-import gzip, hashlib, json, os, sqlite3, subprocess, sys, time
+import gzip, hashlib, json, os, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 
 from .kv import KV, Conflict
 
-DATA = Path(os.environ.get('GI_DATA_DIR', 'data'))
+# gi_sources odmawia katalogu danych wewnątrz swojego kodu — domyślnie katalog tymczasowy poza repozytorium
+DATA = Path(os.environ.get('GI_DATA_DIR') or Path(tempfile.gettempdir()) / 'gi-runner-data').resolve()
 DB = DATA / 'gi_sources.sqlite3'
 KEY_DB, KEY_PREV, KEY_META = 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/meta.json'
 BRIEF_AFTER = os.environ.get('GI_BRIEF_AFTER_UTC', '19:45')
@@ -42,6 +43,8 @@ def main() -> int:
     t0 = time.time()
     r = gi(*os.environ.get('GI_RUN_ARGS', 'run --due').split())
     summary = {'exit': r.returncode, 'seconds': round(time.time() - t0, 1)}
+    if r.returncode:  # komunikat błędu (bez danych rekordów) do diagnozy
+        summary['stderr_tail'] = r.stderr.strip()[-300:]
     try:
         out = json.loads(r.stdout)
         runs = [x for x in (out if isinstance(out, list) else out.get('runs', [out])) if isinstance(x, dict)]
@@ -72,6 +75,8 @@ def main() -> int:
     if check != 'ok':
         print(json.dumps({**summary, 'error': 'integrity_check: ' + str(check)[:80] + ' — nie zapisuję'})); return 5
     raw = DB.read_bytes()
+    if r.returncode and hashlib.sha256(raw).hexdigest() == meta.get('sha256') and 'brief' not in summary:
+        print(json.dumps({**summary, 'note': 'błąd cyklu bez zmian w bazie — nic nie zapisuję'})); return 1
     if int(json.loads(kv.get(KEY_META) or b'{}').get('generation', 0)) != gen:
         print(json.dumps({**summary, 'error': 'ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'})); return 4
     if blob is not None:
