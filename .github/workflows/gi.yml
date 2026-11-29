@@ -1,7 +1,8 @@
 name: GI — cykl źródeł
 on:
   schedule:
-    - cron: '*/15 * * * *'   # GitHub może opóźnić start o kilka–kilkadziesiąt minut; dzierżawa w gi_sources chroni przed nakładaniem
+    - cron: '*/15 * * * *'   # GitHub może opóźnić start o kilka–kilkadziesiąt minut; grupa concurrency chroni przed nakładaniem
+    - cron: '17 3 * * 1'     # raz w tygodniu: podtrzymanie harmonogramu (keepalive)
   workflow_dispatch: {}
 concurrency:
   group: gi-cycle
@@ -25,7 +26,7 @@ jobs:
         run: python -m runner.cycle
   keepalive:
     # GitHub wyłącza harmonogram po 60 dniach bez zmian w repozytorium — raz w tygodniu pusty commit stanu
-    if: github.event.schedule == '*/15 * * * *' && github.run_number % 672 == 0
+    if: github.event.schedule == '17 3 * * 1'
     runs-on: ubuntu-latest
     permissions:
       contents: write
