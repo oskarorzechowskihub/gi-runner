@@ -1,0 +1,14 @@
+name: Próba harmonogramu (bez danych)
+# Sprawdza wyłącznie, czy GitHub uruchamia zdarzenia "schedule" w tym repozytorium. Bez sekretów, bez zapisu danych GI.
+on:
+  schedule:
+    - cron: "3,18,33,48 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "schedule probe ${{ github.event_name }} $(date -u +%FT%TZ)"
