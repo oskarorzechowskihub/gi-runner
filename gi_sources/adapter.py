@@ -1,0 +1,391 @@
+"""Common contract for source adapters and the context a run executes in.
+
+Every source is an independent unit: its own identifier, allowlist, limits,
+schedule, checkpoints, state and tests. An adapter only talks to the outside
+world through RunContext, which enforces the limits and records provenance.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from html.parser import HTMLParser
+from typing import Any, Callable, Iterable, Mapping
+from zoneinfo import ZoneInfo
+
+from .store import Link, Observation, Record, Series, SourceStore, utc_text
+from .transport import HttpClient, RequestBudget, Response, TransportError
+
+WARSAW = ZoneInfo("Europe/Warsaw")
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LOCAL_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$")
+
+
+class SchemaError(ValueError):
+    """The source returned a shape the parser does not accept."""
+
+    def __init__(self, code: str, where: str = "") -> None:
+        super().__init__(code + (":" + where if where else ""))
+        self.code = code
+        self.where = where
+
+
+@dataclass(frozen=True)
+class Rights:
+    """Reuse conditions recorded with every record of a source."""
+
+    ref: str                       # pointer to the reviewed decision or the observed notice
+    attribution: str
+    terms_url: str
+    public_projection: str         # ALLOW, LINK_ONLY, DENY_PENDING_REVIEW
+    note: str = ""
+    raw_body_storage: bool = False
+
+
+@dataclass(frozen=True)
+class Limits:
+    minimum_interval_seconds: float = 1.0
+    timeout_seconds: float = 20.0
+    max_response_bytes: int = 2_000_000
+    max_requests_per_run: int = 60
+    max_bytes_per_run: int = 30_000_000
+    max_attempts: int = 3
+    max_run_seconds: int = 900
+    window_seconds: int = 0        # optional rolling request ceiling across runs
+    window_max_requests: int = 0
+    # further rolling ceilings across runs, e.g. ((43200, 900), (604800, 9000)) for documented 12 h / 7 day quotas
+    extra_windows: tuple[tuple[int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class SchedulePolicy:
+    interval_seconds: int          # default cadence; the owner can change it per source
+    freshness_seconds: int         # older than this without success => STALE
+    partial_retry_seconds: int = 300
+
+
+class SourceAdapter:
+    """Base class. Subclasses set the descriptors and implement run()."""
+
+    source_id = ""
+    title = ""
+    publisher = ""
+    homepage = ""
+    documentation_url = ""
+    allowed_hosts: tuple[str, ...] = ()
+    parser_version = "1"
+    rights: Rights
+    limits = Limits()
+    schedule: SchedulePolicy
+    domain = ""                    # grouping in the UI: poland-parliament, poland-law, economy...
+
+    def run(self, ctx: "RunContext") -> None:
+        raise NotImplementedError
+
+    def descriptor(self) -> dict[str, Any]:
+        return {
+            "source_id": self.source_id, "title": self.title, "publisher": self.publisher,
+            "homepage": self.homepage, "documentation_url": self.documentation_url,
+            "allowed_hosts": list(self.allowed_hosts), "parser_version": self.parser_version,
+            "domain": self.domain,
+            "rights": {"ref": self.rights.ref, "attribution": self.rights.attribution,
+                       "terms_url": self.rights.terms_url, "public_projection": self.rights.public_projection,
+                       "note": self.rights.note, "raw_body_storage": self.rights.raw_body_storage},
+            "limits": {"minimum_interval_seconds": self.limits.minimum_interval_seconds,
+                       "max_requests_per_run": self.limits.max_requests_per_run,
+                       "max_response_bytes": self.limits.max_response_bytes},
+            "schedule": {"default_interval_seconds": self.schedule.interval_seconds,
+                         "freshness_seconds": self.schedule.freshness_seconds},
+        }
+
+
+@dataclass
+class Counters:
+    records_seen: int = 0
+    records_new: int = 0
+    records_revised: int = 0
+    records_unchanged: int = 0
+    observations_new: int = 0
+    observations_revised: int = 0
+    rejected: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        return dict(self.__dict__)
+
+
+class RunContext:
+    """Everything an adapter may do during one run."""
+
+    def __init__(self, *, store: SourceStore, adapter: SourceAdapter, run_id: str, client: HttpClient,
+                 budget: RequestBudget, now: Callable[[], datetime]) -> None:
+        self.store = store
+        self.adapter = adapter
+        self.run_id = run_id
+        self.client = client
+        self.budget = budget
+        self._now = now
+        self.counters = Counters()
+        self.notes: dict[str, Any] = {}
+        self.rejections: list[dict[str, str]] = []
+        self.partial_reason: str | None = None
+        self._series_updates: dict[str, tuple[str, str]] = {}
+
+    # ---------------------------------------------------------------- clock
+
+    def now(self) -> datetime:
+        return self._now()
+
+    def now_text(self) -> str:
+        return utc_text(self._now())
+
+    def today_warsaw(self) -> date:
+        return self._now().astimezone(WARSAW).date()
+
+    # ---------------------------------------------------------------- fetch
+
+    def get_json(self, url: str, *, max_response_bytes: int | None = None,
+                 ok_statuses: Iterable[int] = (200,)) -> tuple[Any, Response]:
+        return self.client.get_json(url, max_response_bytes=max_response_bytes, ok_statuses=ok_statuses)
+
+    def get_bytes(self, url: str, *, accept: str, max_response_bytes: int | None = None,
+                  conditional: Mapping[str, str | None] | None = None) -> Response:
+        return self.client.get(url, accept=accept, max_response_bytes=max_response_bytes, conditional=conditional,
+                               encoding=getattr(self.adapter, "accept_encoding", "gzip"))
+
+    def can_fetch(self, reserve: int = 0) -> bool:
+        return self.budget.remaining > reserve
+
+    # ---------------------------------------------------------------- writes
+
+    def unit(self):
+        return self.store.unit()
+
+    def put_record(self, record: Record) -> str:
+        outcome = self.store.put_record(record, run_id=self.run_id, now=self.now_text(),
+                                        parser_version=self.adapter.parser_version, rights_ref=self.adapter.rights.ref)
+        self.counters.records_seen += 1
+        if outcome == "NEW":
+            self.counters.records_new += 1
+        elif outcome == "REVISED":
+            self.counters.records_revised += 1
+        else:
+            self.counters.records_unchanged += 1
+        return outcome
+
+    def put_link(self, link: Link) -> None:
+        self.store.put_link(link, source_id=self.adapter.source_id, now=self.now_text())
+
+    def put_series(self, series: Series) -> None:
+        self.store.put_series(series, now=self.now_text(), parser_version=self.adapter.parser_version,
+                              rights_ref=self.adapter.rights.ref)
+
+    def put_observation(self, observation: Observation) -> str:
+        outcome = self.store.put_observation(observation, run_id=self.run_id, now=self.now_text())
+        if outcome == "NEW":
+            self.counters.observations_new += 1
+            previous = self._series_updates.get(observation.series_id)
+            if previous is None or observation.period_start > previous[0]:
+                self._series_updates[observation.series_id] = (observation.period_start, observation.value_text)
+        elif outcome == "REVISED":
+            self.counters.observations_revised += 1
+        return outcome
+
+    def reject(self, where: str, code: str) -> None:
+        """A single malformed record: counted and reported, never stored, never fatal."""
+        self.counters.rejected += 1
+        if len(self.rejections) < 25:
+            self.rejections.append({"where": where[:120], "code": code[:60]})
+
+    def mark_partial(self, reason: str) -> None:
+        """More work is pending (limits reached); checkpoints already hold the position."""
+        self.partial_reason = reason
+
+    def checkpoint(self, name: str, default: Any = None) -> Any:
+        return self.store.checkpoint(self.adapter.source_id, name, default)
+
+    def set_checkpoint(self, name: str, value: Any) -> None:
+        self.store.set_checkpoint(self.adapter.source_id, name, value, self.now_text())
+
+    def flush_series_changes(self) -> None:
+        """One change-feed entry per series that received new observations in this run."""
+        if not self._series_updates:
+            return
+        now = self.now_text()
+        with self.store.unit():
+            for series_id, (period_start, value_text) in sorted(self._series_updates.items()):
+                self.store.add_change(now=now, run_id=self.run_id, source_id=self.adapter.source_id,
+                                      kind="OBSERVATION_NEW", entity_kind="series", entity_id=series_id,
+                                      record_type=None, title=None,
+                                      detail={"period_start": period_start, "value": value_text})
+        self._series_updates.clear()
+
+
+# ------------------------------------------------------------------ parsing helpers
+
+def require(mapping: Any, key: str, kind: type | tuple[type, ...], where: str) -> Any:
+    if not isinstance(mapping, Mapping) or key not in mapping:
+        raise SchemaError("FIELD_MISSING", where + "." + key)
+    value = mapping[key]
+    if isinstance(value, bool) and kind is not bool and bool not in (kind if isinstance(kind, tuple) else (kind,)):
+        raise SchemaError("FIELD_TYPE", where + "." + key)
+    if not isinstance(value, kind):
+        raise SchemaError("FIELD_TYPE", where + "." + key)
+    return value
+
+
+def optional(mapping: Mapping[str, Any], key: str, kind: type | tuple[type, ...], where: str) -> Any:
+    value = mapping.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) and kind is not bool and bool not in (kind if isinstance(kind, tuple) else (kind,)):
+        raise SchemaError("FIELD_TYPE", where + "." + key)
+    if not isinstance(value, kind):
+        raise SchemaError("FIELD_TYPE", where + "." + key)
+    return value
+
+
+def clean_text(value: Any, limit: int = 600) -> str | None:
+    """Plain text from an external string: control characters removed, length bounded."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise SchemaError("FIELD_TYPE", "text")
+    text = "".join(ch if ch >= " " or ch in "\n\t" else " " for ch in value)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text).strip()
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text or None
+
+
+def date_text(value: Any, where: str) -> str | None:
+    """Accepts YYYY-MM-DD only. A date stays a date; no time is invented."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not _DATE.match(value):
+        raise SchemaError("DATE_FORMAT", where)
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise SchemaError("DATE_FORMAT", where) from exc
+    return value
+
+
+def warsaw_local_to_utc(value: Any, where: str) -> str | None:
+    """Sejm/ELI publish local Warsaw wall time without an offset."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not _LOCAL_DATETIME.match(value):
+        raise SchemaError("DATETIME_FORMAT", where)
+    try:
+        local = datetime.fromisoformat(value.split(".", 1)[0]).replace(tzinfo=WARSAW)
+    except ValueError as exc:
+        raise SchemaError("DATETIME_FORMAT", where) from exc
+    return utc_text(local.astimezone(timezone.utc))
+
+
+def https_url(value: Any, allowed_hosts: Iterable[str], where: str) -> str | None:
+    """A link taken from source data is only kept when it points at an expected official host."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or len(value) > 1000:
+        raise SchemaError("URL_FORMAT", where)
+    match = re.match(r"^https?://([A-Za-z0-9.-]+)(?::\d+)?(/[^\s<>\"']*)?$", value)
+    if not match:
+        return None
+    host = match.group(1).lower()
+    if not any(host == allowed or host.endswith("." + allowed) for allowed in allowed_hosts):
+        return None
+    return "https://" + value.split("://", 1)[1]
+
+
+def days_ago(day: date, count: int) -> date:
+    return day - timedelta(days=count)
+
+
+class _TextExtractor(HTMLParser):
+    """Collects visible text only. Markup, scripts and attributes are discarded, never executed."""
+
+    BLOCKS = frozenset({"li", "p", "div", "br", "tr", "h1", "h2", "h3", "h4", "ol", "ul", "table", "center"})
+    SKIPPED = frozenset({"script", "style", "noscript", "template"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.lines: list[str] = []
+        self.in_list: list[bool] = []      # parallel to lines: was the line inside a list item
+        self._buffer: list[str] = []
+        self._skip = 0
+        self._items = 0
+
+    def _flush(self) -> None:
+        text = re.sub(r"\s+", " ", "".join(self._buffer)).strip()
+        self._buffer = []
+        if text:
+            self.lines.append(text)
+            self.in_list.append(self._items > 0)
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag in self.SKIPPED:
+            self._skip += 1
+        elif tag in self.BLOCKS:
+            self._flush()
+            if tag == "li":
+                self._items += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.SKIPPED and self._skip:
+            self._skip -= 1
+        elif tag in self.BLOCKS:
+            self._flush()
+            if tag == "li" and self._items:
+                self._items -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            self._buffer.append(data)
+
+
+def _extract(value: Any) -> _TextExtractor:
+    if not isinstance(value, str):
+        raise SchemaError("FIELD_TYPE", "html")
+    parser = _TextExtractor()
+    try:
+        parser.feed(value[:400_000])
+        parser.close()
+    except Exception as exc:  # noqa: BLE001 - malformed markup is a data problem, not a crash
+        raise SchemaError("HTML_FORMAT", "html") from exc
+    parser._flush()
+    return parser
+
+
+def html_to_lines(value: Any, *, max_lines: int = 80, max_length: int = 400) -> list[str]:
+    """Plain-text lines from an HTML fragment supplied by a source."""
+    if value is None or value == "":
+        return []
+    lines = []
+    for line in _extract(value).lines:
+        text = clean_text(line, max_length)
+        if text:
+            lines.append(text)
+        if len(lines) >= max_lines:
+            break
+    return lines
+
+
+def html_agenda(value: Any, *, max_items: int = 140, max_length: int = 600) -> tuple[list[str], list[str]]:
+    """(heading lines, list items) of an agenda. Without list markup everything is an item."""
+    if value is None or value == "":
+        return [], []
+    parser = _extract(value)
+    intro: list[str] = []
+    items: list[str] = []
+    listed = any(parser.in_list)
+    for line, inside in zip(parser.lines, parser.in_list):
+        text = clean_text(line, max_length)
+        if not text:
+            continue
+        if listed and not inside and not items:
+            if len(intro) < 10:
+                intro.append(text)
+        elif len(items) < max_items:
+            items.append(text)
+    return intro, items

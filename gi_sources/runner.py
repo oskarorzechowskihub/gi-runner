@@ -1,0 +1,256 @@
+"""Runs one source at a time: lease, journal, limits, failure handling, schedule.
+
+Scheduling semantics follow durable_schedule.Schedule in this repository
+(register, due time, lease, backoff on failure) but live in the sources store,
+because the root scheduler is bound to the gated GEOFON runtime.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+import traceback
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Mapping
+
+from . import APP_VERSION
+from .adapter import RunContext, SchemaError, SourceAdapter
+from .store import SourceStore, StoreError, parse_utc, utc_text
+from .transport import Attempt, HttpClient, RequestBudget, Sender, TransportError, https_sender
+
+COMPONENT = "gi.sources"
+MAX_FAILURE_BACKOFF_SECONDS = 6 * 3600
+DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 900
+SUCCESS_STATUSES = frozenset({"OK", "OK_NO_CHANGE", "PARTIAL"})
+FORMAT_ERRORS = frozenset({"MALFORMED_RESPONSE", "CONTENT_ENCODING_REJECTED", "INVALID_CONTENT_LENGTH", "RESPONSE_TOO_LARGE"})
+
+
+@dataclass(frozen=True)
+class RunResult:
+    source_id: str
+    status: str
+    run_id: str | None = None
+    error_code: str | None = None
+    counters: Mapping[str, int] | None = None
+    duration_ms: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.status in SUCCESS_STATUSES
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _failure_detail(error: BaseException) -> str:
+    """Exception class and code location only: no payload, URL parameters or source text."""
+    frames = traceback.extract_tb(error.__traceback__)[-3:]
+    places = ["%s:%d" % (os.path.basename(frame.filename), frame.lineno) for frame in frames]
+    return "%s@%s" % (type(error).__name__, ">".join(places))
+
+
+def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
+               sender: Sender = https_sender, now: Callable[[], datetime] = utc_now,
+               sleeper: Callable[[float], None] = time.sleep,
+               monotonic: Callable[[], float] = time.monotonic,
+               correlation_id: str | None = None, holder: str | None = None) -> RunResult:
+    """Execute one adapter run. Safe to call again after any interruption."""
+    source_id = adapter.source_id
+    store.ensure_source(source_id, adapter.schedule.interval_seconds)
+    state = store.source_state(source_id) or {}
+    started = now()
+    stamp = utc_text(started)
+    if trigger == "schedule" and not state.get("enabled", 1):
+        return RunResult(source_id, "SKIPPED_DISABLED")
+    backoff_until = state.get("backoff_until")
+    if backoff_until and backoff_until > stamp and (trigger == "schedule" or state.get("last_status") == "FAILED_RATE_LIMITED"):
+        return RunResult(source_id, "SKIPPED_BACKOFF")
+    limits = adapter.limits
+    # Every rolling quota of the provider is checked; the run gets what is left in the tightest one.
+    windows = ([(limits.window_seconds, limits.window_max_requests)] if limits.window_seconds and limits.window_max_requests else [])
+    windows += [w for w in limits.extra_windows if w[0] > 0 and w[1] > 0]
+    window_left = limits.max_requests_per_run
+    for seconds, ceiling in windows:
+        used = store.requests_since(source_id, utc_text(started - timedelta(seconds=seconds)))
+        if used >= ceiling:
+            return RunResult(source_id, "SKIPPED_REQUEST_WINDOW")
+        window_left = min(window_left, ceiling - used)
+    holder = holder or "%d-%s" % (os.getpid(), uuid.uuid4().hex[:12])
+    lease_name = "source:" + source_id
+    if not store.acquire_lease(lease_name, holder, started, limits.max_run_seconds):
+        return RunResult(source_id, "SKIPPED_ALREADY_RUNNING")
+    run_id = uuid.uuid4().hex
+    correlation = correlation_id or run_id
+    budget = RequestBudget(min(limits.max_requests_per_run, window_left), limits.max_bytes_per_run)
+
+    def observe(attempt: Attempt) -> None:
+        store.record_fetch(run_id=run_id, source_id=source_id, url=attempt.url,
+                           requested_at=utc_text(datetime.fromtimestamp(attempt.requested_at, timezone.utc)),
+                           attempt=attempt.attempt, status=attempt.status, outcome=attempt.outcome,
+                           byte_length=attempt.byte_length, elapsed_ms=attempt.elapsed_ms,
+                           response_sha256=attempt.sha256, etag=attempt.etag, last_modified=attempt.last_modified)
+
+    client = HttpClient(allowed_hosts=adapter.allowed_hosts, sender=sender, sleeper=sleeper, monotonic=monotonic,
+                        clock=lambda: now().timestamp(), timeout_seconds=limits.timeout_seconds,
+                        max_response_bytes=limits.max_response_bytes, max_attempts=limits.max_attempts,
+                        minimum_interval_seconds=limits.minimum_interval_seconds, observer=observe, budget=budget)
+    ctx = RunContext(store=store, adapter=adapter, run_id=run_id, client=client, budget=budget, now=now)
+    clock_started = monotonic()
+    status = "OK"
+    error_code: str | None = None
+    error_detail: str | None = None
+    retry_after: float | None = None
+    try:
+        store.start_run(run_id=run_id, source_id=source_id, trigger=trigger, correlation_id=correlation, now=stamp,
+                        app_version=APP_VERSION, parser_version=adapter.parser_version)
+        store.log_event(now=stamp, log_class="operational", component=COMPONENT, action="source.run.started",
+                        status="STARTED", correlation_id=correlation, subject=source_id, app_version=APP_VERSION,
+                        detail={"run_id": run_id, "trigger": trigger})
+        try:
+            adapter.run(ctx)
+            ctx.flush_series_changes()
+        except TransportError as error:
+            ctx.flush_series_changes()
+            error_code = error.code
+            retry_after = error.retry_after
+            if error.code in ("REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED"):
+                status = "PARTIAL"
+                ctx.mark_partial(error.code)
+            elif error.code == "RATE_LIMITED":
+                status = "FAILED_RATE_LIMITED"
+            elif error.code in FORMAT_ERRORS:
+                status = "FAILED_SOURCE_FORMAT"
+            elif error.code in ("URL_NOT_ALLOWED", "URL_PORT_NOT_ALLOWED", "ADDRESS_NOT_PUBLIC", "TOO_MANY_REDIRECTS",
+                                "REDIRECT_WITHOUT_LOCATION", "TLS_VERIFICATION_FAILED"):
+                status = "FAILED_BLOCKED_BY_POLICY"
+            else:
+                status = "FAILED_SOURCE_UNAVAILABLE"
+            if error.status is not None:
+                error_detail = "http_status=%d attempts=%d" % (error.status, error.attempts)
+            else:
+                error_detail = "attempts=%d" % error.attempts
+        except SchemaError as error:
+            ctx.flush_series_changes()
+            status, error_code, error_detail = "FAILED_SOURCE_FORMAT", error.code, error.where[:160]
+        except (StoreError, sqlite3.Error) as error:
+            status, error_code, error_detail = "FAILED_INTERNAL", getattr(error, "code", "STORE_ERROR"), _failure_detail(error)
+        except Exception as error:  # noqa: BLE001 - the journal must record every outcome
+            status, error_code, error_detail = "FAILED_INTERNAL", "INTERNAL_ERROR", _failure_detail(error)
+        counters = ctx.counters.as_dict()
+        counters["requests"] = budget.requests
+        counters["bytes_fetched"] = budget.bytes
+        changed = bool(counters["records_new"] or counters["records_revised"] or
+                       counters["observations_new"] or counters["observations_revised"])
+        if status == "OK":
+            if ctx.partial_reason:
+                status = "PARTIAL"
+            elif not changed:
+                status = "OK_NO_CHANGE"
+        finished = now()
+        finished_text = utc_text(finished)
+        duration_ms = int((monotonic() - clock_started) * 1000)
+        notes = dict(ctx.notes)
+        if ctx.partial_reason:
+            notes["partial_reason"] = ctx.partial_reason
+        if ctx.rejections:
+            notes["rejections"] = ctx.rejections
+        success = status in SUCCESS_STATUSES
+        current = store.source_state(source_id) or {}
+        interval = int(current.get("interval_seconds") or adapter.schedule.interval_seconds)
+        next_backoff: str | None = None
+        if success:
+            delay = adapter.schedule.partial_retry_seconds if status == "PARTIAL" else interval
+        else:
+            failures = int(current.get("consecutive_failures") or 0) + 1
+            delay = min(interval * (2 ** min(failures - 1, 6)), MAX_FAILURE_BACKOFF_SECONDS)
+            if status == "FAILED_RATE_LIMITED":
+                delay = max(delay, int(retry_after or DEFAULT_RATE_LIMIT_BACKOFF_SECONDS))
+            elif retry_after:
+                delay = max(delay, int(retry_after))
+            next_backoff = utc_text(finished + timedelta(seconds=delay))
+        store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
+                         error_code=error_code, error_detail=error_detail, notes=notes)
+        store.update_state_after_run(source_id, status=status, now=finished_text, success=success, changed=changed,
+                                     next_due_at=utc_text(finished + timedelta(seconds=delay)), backoff_until=next_backoff)
+        store.log_event(now=finished_text, log_class="operational", component=COMPONENT, action="source.run.finished",
+                        status=status, correlation_id=correlation, subject=source_id, duration_ms=duration_ms,
+                        error_code=error_code, app_version=APP_VERSION,
+                        detail={"run_id": run_id, "trigger": trigger, **counters})
+        return RunResult(source_id, status, run_id, error_code, counters, duration_ms)
+    finally:
+        try:
+            store.release_lease(lease_name, holder)
+        except sqlite3.Error:
+            pass
+
+
+def freshness(state: Mapping[str, Any] | None, adapter: SourceAdapter, now: datetime) -> str:
+    """FRESH, STALE, UNAVAILABLE or NEVER_FETCHED. Absence of new data is never implied by a failure."""
+    if not state or not state.get("last_success_at"):
+        if state and state.get("last_status", "") and str(state["last_status"]).startswith("FAILED"):
+            return "UNAVAILABLE"
+        return "NEVER_FETCHED"
+    age = (now - parse_utc(state["last_success_at"])).total_seconds()
+    failing = str(state.get("last_status") or "").startswith("FAILED")
+    if age > adapter.schedule.freshness_seconds:
+        return "UNAVAILABLE" if failing else "STALE"
+    return "FRESH"
+
+
+class Scheduler:
+    """Sequential scheduler: at most one source runs at a time, one scheduler per store."""
+
+    LEASE = "scheduler"
+
+    def __init__(self, store_path: Any, adapters: Mapping[str, SourceAdapter], *, sender: Sender = https_sender,
+                 now: Callable[[], datetime] = utc_now, sleeper: Callable[[float], None] = time.sleep,
+                 monotonic: Callable[[], float] = time.monotonic, lease_seconds: int = 1800) -> None:
+        self.store_path = store_path
+        self.adapters = dict(adapters)
+        self.sender = sender
+        self.now = now
+        self.sleeper = sleeper
+        self.monotonic = monotonic
+        self.lease_seconds = lease_seconds
+        self.holder = "%d-%s" % (os.getpid(), uuid.uuid4().hex[:12])
+
+    def register(self, store: SourceStore) -> None:
+        for adapter in self.adapters.values():
+            store.ensure_source(adapter.source_id, adapter.schedule.interval_seconds)
+
+    def due(self, store: SourceStore) -> list[str]:
+        stamp = utc_text(self.now())
+        result = []
+        for state in store.source_states():
+            if state["source_id"] not in self.adapters or not state["enabled"]:
+                continue
+            if state["backoff_until"] and state["backoff_until"] > stamp:
+                continue
+            if state["next_due_at"] is None or state["next_due_at"] <= stamp:
+                result.append((state["next_due_at"] or "", state["source_id"]))
+        return [source_id for _due, source_id in sorted(result)]
+
+    def acquire(self, store: SourceStore) -> bool:
+        return store.acquire_lease(self.LEASE, self.holder, self.now(), self.lease_seconds)
+
+    def release(self, store: SourceStore) -> None:
+        store.release_lease(self.LEASE, self.holder)
+
+    def run_one(self, store: SourceStore, source_id: str, trigger: str, correlation_id: str | None = None) -> RunResult:
+        adapter = self.adapters.get(source_id)
+        if adapter is None:
+            return RunResult(source_id, "UNKNOWN_SOURCE")
+        return run_source(store, adapter, trigger=trigger, sender=self.sender, now=self.now, sleeper=self.sleeper,
+                          monotonic=self.monotonic, correlation_id=correlation_id)
+
+    def tick(self, store: SourceStore, *, max_runs: int = 1) -> list[RunResult]:
+        """Run up to max_runs due sources, sequentially. Returns [] when another scheduler holds the lease."""
+        if not self.acquire(store):
+            return []
+        results = []
+        for source_id in self.due(store)[:max_runs]:
+            results.append(self.run_one(store, source_id, "schedule"))
+        return results

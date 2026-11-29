@@ -1,0 +1,126 @@
+"""Command line: python -B -m gi_sources <command>.
+
+  status                      state of every source
+  run --source ID             one manual run of one source
+  run --due [--max N]         run sources that are due, sequentially (N defaults to all)
+  schedule [--tick S]         stay in the foreground and run due sources until stopped
+  serve [--port P]            local application (API + UI); add --no-auto for manual refresh only
+  brief --since T --out DIR   private source package for the newsroom (changes since the previous cutoff)
+  audit-export --out FILE     source runs as sd-audit/1 events (JSON Lines) for the central journal
+
+Nothing here installs a service or an autostart entry.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+
+from .registry import build_adapters, store_path
+from .runner import Scheduler, freshness, utc_now
+from .store import SourceStore
+
+
+def _print(value) -> None:
+    sys.stdout.write(json.dumps(value, ensure_ascii=False, indent=1) + "\n")
+    sys.stdout.flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(prog="gi_sources")
+    parser.add_argument("--data-dir")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status")
+    run = commands.add_parser("run")
+    run.add_argument("--source")
+    run.add_argument("--due", action="store_true")
+    run.add_argument("--max", type=int, default=0)
+    schedule = commands.add_parser("schedule")
+    schedule.add_argument("--tick", type=float, default=30.0)
+    brief = commands.add_parser("brief")
+    brief.add_argument("--since", required=True, help="cutoff of the previous edition, UTC, e.g. 2026-11-24T16:15:00Z")
+    brief.add_argument("--out", required=True, help="private directory outside the checkout")
+    audit = commands.add_parser("audit-export")
+    audit.add_argument("--since", help="UTC, e.g. 2026-11-24T00:00:00Z")
+    audit.add_argument("--out", required=True, help="JSONL file outside the checkout")
+    serve = commands.add_parser("serve")
+    serve.add_argument("--port", type=int, default=8911)
+    serve.add_argument("--no-auto", action="store_true")
+    args = parser.parse_args(argv)
+    adapters = build_adapters()
+    path = store_path(args.data_dir)
+
+    if args.command == "serve":
+        from .server import serve as serve_app
+        return serve_app(path, adapters, port=args.port, auto=not args.no_auto)
+
+    if args.command == "brief":
+        from pathlib import Path
+
+        from .briefing import build_brief, write_brief
+        with SourceStore(path, readonly=True) as store:
+            package = build_brief(store, adapters, since=args.since, now=utc_now())
+        json_path, markdown_path = write_brief(package, Path(args.out))
+        _print({"json": str(json_path), "markdown": str(markdown_path), "counts": package["counts"],
+                "needs_verification": len(package["needs_verification"])})
+        return 0
+
+    if args.command == "audit-export":
+        from pathlib import Path
+
+        from .audit_export import audit_events, write_jsonl
+        with SourceStore(path, readonly=True) as store:
+            events = audit_events(store, since=args.since)
+        _print({"contract": "sd-audit/1", "events": write_jsonl(events, Path(args.out)), "file": str(Path(args.out).resolve())})
+        return 0
+
+    scheduler = Scheduler(path, adapters)
+    with SourceStore(path) as store:
+        scheduler.register(store)
+        if args.command == "status":
+            now = utc_now()
+            _print({"store": str(path), "counts": store.counts(), "sources": [
+                {**state, "freshness": freshness(state, adapters[state["source_id"]], now)}
+                for state in store.source_states() if state["source_id"] in adapters]})
+            return 0
+        if args.command == "run":
+            if bool(args.source) == bool(args.due):
+                parser.error("use exactly one of --source or --due")
+            if args.source:
+                if args.source not in adapters:
+                    parser.error("unknown source; known: " + ", ".join(sorted(adapters)))
+                result = scheduler.run_one(store, args.source, "manual")
+                _print(result.__dict__)
+                return 0 if result.ok else 1
+            if not scheduler.acquire(store):
+                _print({"status": "SCHEDULER_ALREADY_RUNNING"})
+                return 1
+            try:
+                due = scheduler.due(store)
+                results = [scheduler.run_one(store, source_id, "schedule").__dict__
+                           for source_id in (due[: args.max] if args.max else due)]
+            finally:
+                scheduler.release(store)
+            _print(results)
+            return 0 if all(item["status"] in ("OK", "OK_NO_CHANGE", "PARTIAL") for item in results) else 1
+        if args.command == "schedule":
+            if not scheduler.acquire(store):
+                _print({"status": "SCHEDULER_ALREADY_RUNNING"})
+                return 1
+            try:
+                while True:
+                    for result in scheduler.tick(store):
+                        _print(result.__dict__)
+                    time.sleep(max(args.tick, 5.0))
+            except KeyboardInterrupt:
+                return 0
+            finally:
+                scheduler.release(store)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

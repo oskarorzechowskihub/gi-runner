@@ -1,0 +1,1098 @@
+{
+  "schema": "gi-source-rights-supplement/1",
+  "purpose": "Rights entries for gi_sources adapters whose source has no entry in the frozen reference/identity/source_policy/SOURCE_INGESTION_CATALOG_V4.json. V4 is not modified: GEOFON owner authorisations are bound to it. Same field shape as V4 entries.",
+  "entries": [
+    {
+      "adapter": "gi_sources.adapters.gus_dbw.GusDbwIndicators",
+      "allowedDomains": [
+        "api-dbw.stat.gov.pl"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/legalcode.pl",
+        "required": true,
+        "text": "Źródło: Główny Urząd Statystyczny, Dziedzinowe Bazy Wiedzy (DBW), licencja CC BY 4.0"
+      },
+      "checkedAt": "2026-11-25T08:25:00+01:00",
+      "coverageDomains": [
+        "statistics",
+        "poland",
+        "economy",
+        "labour"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "The landing page of the official DBW API (https://api-dbw.stat.gov.pl/) states that the data may be reused under \"Creative Commons by 4.0 – Uznanie autorstwa\" and links the Polish legal code. The API documentation page (https://api.stat.gov.pl/Home/DBWApi) documents anonymous limits (5/s, 100/15 min, 1000/12 h, 10000/7 days) and gives no further restriction. Same publisher and licence as the reviewed gus-bdl-statistics entry of catalog V4.",
+      "evidence": [
+        {
+          "url": "https://api-dbw.stat.gov.pl/",
+          "readAt": "2026-11-25T08:25:00+01:00",
+          "statement": "Creative Commons by 4.0 – Uznanie autorstwa (link: https://creativecommons.org/licenses/by/4.0/legalcode.pl)"
+        },
+        {
+          "url": "https://api.stat.gov.pl/Home/DBWApi",
+          "readAt": "2026-11-25T08:26:00+01:00",
+          "statement": "Anonymous limits 5/s, 100/15 min, 1000/12 h, 10000/7 days; registered users need an API key. No licence text on this page."
+        }
+      ],
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/legalcode.pl",
+      "permissionMatrix": {
+        "automatedDiscovery": true,
+        "automatedFetch": true,
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "Główny Urząd Statystyczny (GUS)",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "scopeRestrictions": [
+        "Only structured DBW values and their metadata (variable, section, presentation, period) are in scope.",
+        "Attribution with the licence is required on every public display of the values.",
+        "Respect the anonymous API limits; the adapter keeps a rolling window of 80 requests per 15 minutes.",
+        "Raw responses are not stored; only SHA-256 receipts and normalised facts."
+      ],
+      "sourceId": "gus-dbw-indicators",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://api.stat.gov.pl/Home/DBWApi",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://api-dbw.stat.gov.pl/"
+    },
+    {
+      "adapter": "gi_sources.adapters.worldbank.WorldBankCoreIndicators",
+      "allowedDomains": [
+        "api.worldbank.org"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "required": true,
+        "text": "Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Bank Światowy nie popiera tego zastosowania."
+      },
+      "checkedAt": "2026-11-25T12:40:00+01:00",
+      "coverageDomains": [
+        "economy",
+        "demography",
+        "world"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "World Bank Terms of Use for Datasets: unless specifically labelled otherwise, datasets are provided under CC BY 4.0 with the additional term that users must not claim or imply that the World Bank endorses the use or use its name/logo. Scope limited to World Bank national accounts and population indicators (SP.POP.TOTL, NY.GDP.MKTP.CD, NY.GDP.MKTP.KD.ZG, NY.GDP.PCAP.CD; added 2026-11-25: NY.GNP.PCAP.CD, NE.TRD.GNFS.ZS, EG.ELC.ACCS.ZS (WB SDG7 electrification), SI.POV.DDAY (WB Poverty and Inequality Platform)); third-party indicators excluded.",
+      "evidence": [
+        {
+          "url": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://data.worldbank.org/summary-terms-of-use",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://datacatalog.worldbank.org/public-licenses",
+          "checked": "2026-11-25"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "World Bank",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "scopeRestrictions": [
+        "Only the eight listed WB-produced indicators; aggregates excluded.",
+        "Attribution with licence on every public display; no implied endorsement, no World Bank logo.",
+        "Raw responses are not stored; only SHA-256 receipts and normalised facts."
+      ],
+      "sourceId": "worldbank-wdi-core",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets"
+    },
+    {
+      "adapter": "gi_sources.adapters.gus_bdl.GusBdlRegional",
+      "allowedDomains": [
+        "bdl.stat.gov.pl"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "required": true,
+        "text": "Źródło: GUS, Bank Danych Lokalnych (CC BY 4.0)."
+      },
+      "checkedAt": "2026-11-25T13:20:00+01:00",
+      "coverageDomains": [
+        "statistics",
+        "poland",
+        "regions",
+        "economy",
+        "labour",
+        "demography"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "Re-checked live 2026-11-25: the official BDL API page states 'The use of data is possible on the basis of Attribution 4.0 International licence (CC BY 4.0.)' and publishes anonymous limits (5/1 s, 100/15 min, 1000/12 h, 10000/7 days). Matches catalog V4 and rights review V3 (ALLOW, 2026-08-21). bdl.stat.gov.pl serves no robots.txt (302 to the application). Scope: 4 variables (72305, 60270, 64428, 458271) at unit levels 0 (Poland) and 2 (voivodeships).",
+      "evidence": [
+        {
+          "url": "https://api.stat.gov.pl/Home/BdlApi?lang=en",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://bdl.stat.gov.pl/api/v1/attributes?format=json&lang=pl",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "reference/identity/source_policy/SOURCE_RIGHTS_REVIEW_V3.json#gus-bdl-statistics",
+          "checked": "2026-11-25"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "Statistics Poland (GUS)",
+      "rateLimit": "Anonymous: 5/1 s, 100/15 min, 1000/12 h, 10000/7 days; adapter: ≤ 9 requests per daily run, ≥ 1 s apart.",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "scopeRestrictions": [
+        "Only structured BDL facts and metadata; no narrative pages.",
+        "Attribution with licence on every public display.",
+        "Raw responses are not stored; only SHA-256 receipts and normalised facts."
+      ],
+      "sourceId": "gus-bdl-statistics",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://api.stat.gov.pl/Home/BdlApi?lang=en",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://api.stat.gov.pl/Home/BdlApi?lang=en"
+    },
+    {
+      "adapter": "gi_sources.adapters.europe.EurostatEuCore",
+      "allowedDomains": [
+        "ec.europa.eu"
+      ],
+      "attribution": {
+        "licenseUrl": "https://ec.europa.eu/eurostat/help/copyright-notice",
+        "required": true,
+        "text": "Źródło: Eurostat (zbiory prc_hicp_minr, une_rt_m, namq_10_gdp, demo_pjan); data pobrania zapisana przy wartości"
+      },
+      "checkedAt": "2026-11-25T14:20:00+01:00",
+      "coverageDomains": [
+        "economy",
+        "inflation",
+        "labour",
+        "demography",
+        "eu"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "Eurostat copyright notice (checked live 2026-11-25): 'Reuse of statistical data, metadata, publications, and other dissemination tools published on this website for commercial or non-commercial purposes is authorised provided the source is acknowledged.' Listed exceptions (third-party material; detailed trade declarations) are outside this scope. Extends the catalog V4 ALLOW for EA20 HICP to four core datasets for the 27 EU members and the EU aggregate.",
+      "evidence": [
+        {
+          "url": "https://ec.europa.eu/eurostat/help/copyright-notice",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/une_rt_m?s_adj=SA&age=TOTAL&sex=T&unit=PC_ACT",
+          "checked": "2026-11-25"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "Eurostat",
+      "rateLimit": "No numeric limit published for the dissemination API; adapter: 4 requests per run, >= 1 s apart, every 12 h.",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "scopeRestrictions": [
+        "Only prc_hicp_minr (TOTAL, RCH_A), une_rt_m (SA, TOTAL, T, PC_ACT), namq_10_gdp (CLV_PCH_PRE, SCA, B1GQ), demo_pjan (TOTAL, T).",
+        "EU-27 members and EU27_2020 only; changes to data (e.g. code mapping EL→GR) are stated in series metadata.",
+        "Raw responses are not stored; only SHA-256 receipts and normalised facts."
+      ],
+      "sourceId": "eurostat-eu-core",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://ec.europa.eu/eurostat/web/user-guides/data-browser/api-data-access/api-getting-started/api",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://ec.europa.eu/eurostat/help/copyright-notice"
+    },
+    {
+      "adapter": "gi_sources.adapters.hazards.EmscFeltEarthquakes",
+      "allowedDomains": [
+        "www.emsc-csem.org"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "required": true,
+        "text": "Źródło: EMSC-CSEM, https://www.emsc-csem.org (CC BY 4.0)"
+      },
+      "checkedAt": "2026-11-25T14:40:00+01:00",
+      "coverageDomains": [
+        "hazards",
+        "earthquakes",
+        "world"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "EMSC terms (checked live 2026-11-25): datasets and products from EMSC data services are CC BY 4.0, commercial use allowed with attribution; mirroring or bulk-copying the databases requires prior written permission. www.seismicportal.eu/robots.txt disallows /fdsnws/event/1/query for all agents, so the FDSN API is NOT used. The felt-earthquakes GeoJSON (last 72 h) is linked from the EMSC home page, allowed by www.emsc-csem.org/robots.txt and cached for 300 s; one request per 15 minutes is a small current feed, not a bulk copy.",
+      "evidence": [
+        {
+          "url": "https://www.seismicportal.eu/terms.html",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://www.seismicportal.eu/robots.txt",
+          "checked": "2026-11-25",
+          "note": "Disallow: /fdsnws/event/1/query*"
+        },
+        {
+          "url": "https://www.emsc-csem.org/robots.txt",
+          "checked": "2026-11-25",
+          "note": "/Tools/ not disallowed"
+        },
+        {
+          "url": "https://www.emsc-csem.org/Tools/api/felt/felt_quakes.geojson.php",
+          "checked": "2026-11-25",
+          "note": "User-Agent 'GlobalIntelligenceSources/0.1 (local reader of official open data)' → 302 https://m.emsc.eu/?urif=… (text/html). Not scheduled; no browser disguise."
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "Euro-Mediterranean Seismological Centre (EMSC-CSEM)",
+      "rateLimit": "No numeric limit published; feed cache max-age 300 s; adapter: 1 request per run every 15 minutes.",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "scopeRestrictions": [
+        "Only the felt-earthquakes feed (last 72 h); no FDSN query API (robots.txt), no historical bulk download.",
+        "EMSC images and site text are not stored; only event parameters, place name and counts.",
+        "Attribution with licence on every public display."
+      ],
+      "sourceId": "emsc-felt-earthquakes",
+      "sourceType": "OFFICIAL_STRUCTURED_FEED",
+      "technicalDocumentationUrl": "https://www.emsc-csem.org/",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://www.seismicportal.eu/terms.html",
+      "accessStatus": "BLOCKED_FOR_IDENTIFIED_AUTOMATED_CLIENTS"
+    },
+    {
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "rawBodyStorageDecision": "DENY",
+      "decision": "ALLOW",
+      "termsStatus": "CURRENT",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "adapter": "gi_sources.adapters.press.FedPressReleases",
+      "allowedDomains": [
+        "www.federalreserve.gov"
+      ],
+      "attribution": {
+        "licenseUrl": "https://www.federalreserve.gov/disclaimer.htm",
+        "required": true,
+        "text": "Źródło: Board of Governors of the Federal Reserve System (domena publiczna)"
+      },
+      "checkedAt": "2026-11-25T15:00:00+01:00",
+      "coverageDomains": [
+        "finance",
+        "central-banks",
+        "usa",
+        "events"
+      ],
+      "decisionReason": "Board website notice (checked live 2026-11-25): 'Unless otherwise indicated, information on Board's website is in the public domain and may be copied and distributed without permission. Please cite to the Board as the source.' Seal/insignia and the name may not be used to suggest endorsement. No robots.txt (404). Only title, category, link and time of each press release are stored.",
+      "evidence": [
+        {
+          "url": "https://www.federalreserve.gov/disclaimer.htm",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://www.federalreserve.gov/robots.txt",
+          "checked": "2026-11-25",
+          "note": "404 — no robots rules"
+        }
+      ],
+      "publisher": "Board of Governors of the Federal Reserve System",
+      "rateLimit": "No numeric limit published; adapter: 1 request per 30 minutes.",
+      "scopeRestrictions": [
+        "RSS press_all.xml metadata only (no page bodies).",
+        "No Fed seal/insignia; no implied endorsement."
+      ],
+      "sourceId": "fed-press-releases",
+      "sourceType": "OFFICIAL_STRUCTURED_FEED",
+      "technicalDocumentationUrl": "https://www.federalreserve.gov/feeds/feeds.htm",
+      "termsUrl": "https://www.federalreserve.gov/disclaimer.htm"
+    },
+    {
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "rawBodyStorageDecision": "DENY",
+      "decision": "ALLOW",
+      "termsStatus": "CURRENT",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "adapter": "gi_sources.adapters.usa.UsTreasuryDebtToPenny",
+      "allowedDomains": [
+        "api.fiscaldata.treasury.gov"
+      ],
+      "attribution": {
+        "licenseUrl": "https://fiscaldata.treasury.gov/api-documentation/",
+        "required": true,
+        "text": "Źródło: U.S. Treasury, Fiscal Data — Debt to the Penny"
+      },
+      "checkedAt": "2026-11-25T15:00:00+01:00",
+      "coverageDomains": [
+        "public-finance",
+        "usa"
+      ],
+      "decisionReason": "Fiscal Data API documentation, section 'License and Authorization' (checked live 2026-11-25): 'The data is offered free, without restriction, and available to copy, adapt, redistribute, or otherwise use for non-commercial or commercial purposes.' No API key. api.fiscaldata.treasury.gov has no robots.txt (404); fiscaldata.treasury.gov/robots.txt: Allow: /.",
+      "evidence": [
+        {
+          "url": "https://fiscaldata.treasury.gov/api-documentation/",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://fiscaldata.treasury.gov/robots.txt",
+          "checked": "2026-11-25"
+        }
+      ],
+      "publisher": "U.S. Department of the Treasury, Bureau of the Fiscal Service",
+      "rateLimit": "No numeric limit published; adapter: 1 request per 12 hours.",
+      "scopeRestrictions": [
+        "debt_to_penny only: total, held by the public, intragovernmental."
+      ],
+      "sourceId": "us-treasury-debt-to-penny",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://fiscaldata.treasury.gov/api-documentation/",
+      "termsUrl": "https://fiscaldata.treasury.gov/api-documentation/"
+    },
+    {
+      "adapter": "gi_sources.adapters.press.EcPressCorner",
+      "allowedDomains": [
+        "ec.europa.eu"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "required": true,
+        "text": "Źródło: Komisja Europejska, Press Corner (© Unia Europejska, CC BY 4.0)"
+      },
+      "checkedAt": "2026-11-25T15:45:00+01:00",
+      "coverageDomains": [
+        "eu-institutions",
+        "politics",
+        "events"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "Commission legal notice (checked live 2026-11-25): reuse policy per Commission Decision of 12 December 2011; unless otherwise indicated, EU-owned content on the website is CC BY 4.0 — reuse allowed with credit and indication of changes; logos, trade marks and third-party works excluded. ec.europa.eu/robots.txt does not disallow /commission/presscorner.",
+      "evidence": [
+        {
+          "url": "https://commission.europa.eu/legal-notice_en",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://ec.europa.eu/robots.txt",
+          "checked": "2026-11-25"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "European Commission, DG COMM",
+      "rateLimit": "No numeric limit published; adapter: 1 request per 15 minutes (feed holds 10 newest items).",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "scopeRestrictions": [
+        "RSS metadata + 400-character description excerpt; no full texts, no logos/photos.",
+        "Attribution with licence; changes indicated."
+      ],
+      "sourceId": "ec-press-corner",
+      "sourceType": "OFFICIAL_STRUCTURED_FEED",
+      "technicalDocumentationUrl": "https://ec.europa.eu/commission/presscorner/api/rss?language=en",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://commission.europa.eu/legal-notice_en"
+    },
+    {
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "rawBodyStorageDecision": "DENY",
+      "decision": "ALLOW",
+      "termsStatus": "CURRENT",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "checkedAt": "2026-11-25T16:50:00+01:00",
+      "adapter": "gi_sources.adapters.governments.GovUkPressReleases",
+      "allowedDomains": [
+        "www.gov.uk"
+      ],
+      "sourceId": "govuk-press-releases",
+      "attribution": {
+        "licenseUrl": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+        "required": true,
+        "text": "Źródło: GOV.UK, Crown copyright, Open Government Licence v3.0"
+      },
+      "coverageDomains": [
+        "governments",
+        "politics",
+        "events",
+        "gb"
+      ],
+      "decisionReason": "GOV.UK terms (checked live 2026-11-25): content is Crown copyright published under the Open Government Licence, which sets out exempt content; OGL allows reuse incl. commercial with attribution. robots.txt disallows only /*/print and /search/all*; /api/search.json used.",
+      "evidence": [
+        {
+          "url": "https://www.gov.uk/help/terms-conditions",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://www.gov.uk/robots.txt",
+          "checked": "2026-11-25"
+        }
+      ],
+      "publisher": "UK Government (GOV.UK)",
+      "rateLimit": "No numeric limit published; adapter: 1 request per 30 minutes.",
+      "scopeRestrictions": [
+        "Press releases metadata + ≤400-character description; no full texts, images or logos."
+      ],
+      "technicalDocumentationUrl": "https://www.gov.uk/api/search.json",
+      "termsUrl": "https://www.gov.uk/help/terms-conditions"
+    },
+    {
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "rawBodyStorageDecision": "DENY",
+      "decision": "ALLOW",
+      "termsStatus": "CURRENT",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "checkedAt": "2026-11-25T16:50:00+01:00",
+      "adapter": "gi_sources.adapters.governments.FederalRegisterDocuments",
+      "allowedDomains": [
+        "www.federalregister.gov"
+      ],
+      "sourceId": "us-federal-register",
+      "attribution": {
+        "licenseUrl": "https://www.law.cornell.edu/uscode/text/17/105",
+        "required": true,
+        "text": "Źródło: Federal Register (USA), domena publiczna (17 U.S.C. §105)"
+      },
+      "coverageDomains": [
+        "governments",
+        "law",
+        "events",
+        "us"
+      ],
+      "decisionReason": "Federal Register documents are works of the US government, not subject to copyright (17 U.S.C. §105); public API v1 needs no key. robots.txt (checked live 2026-11-25) disallows HTML search pages (/documents/search etc.), not /api/v1. The official legal edition is the PDF/GPO version — links point to federalregister.gov.",
+      "evidence": [
+        {
+          "url": "https://www.federalregister.gov/robots.txt",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://www.federalregister.gov/api/v1/documents.json",
+          "checked": "2026-11-25"
+        }
+      ],
+      "publisher": "Office of the Federal Register (NARA) / GPO",
+      "rateLimit": "No numeric limit published; adapter: ≤5 requests per run every 2 hours.",
+      "scopeRestrictions": [
+        "Title, type, agencies, date, link and ≤400-character abstract; no full texts."
+      ],
+      "technicalDocumentationUrl": "https://www.federalregister.gov/developers/documentation/api/v1",
+      "termsUrl": "https://www.federalregister.gov/reader-aids/using-federalregister-gov/understanding-the-federal-register"
+    },
+    {
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "rawBodyStorageDecision": "DENY",
+      "decision": "ALLOW",
+      "termsStatus": "CURRENT",
+      "sourceType": "OFFICIAL_RSS",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "checkedAt": "2026-11-25T18:45:00+01:00",
+      "adapter": "gi_sources.adapters.governments.AustraliaPmMedia",
+      "allowedDomains": [
+        "www.pm.gov.au"
+      ],
+      "sourceId": "au-pm-media",
+      "accessStatus": "BLOCKED_FOR_AUTOMATED_CLIENTS",
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "required": true,
+        "text": "Źródło: Prime Minister of Australia (pm.gov.au), © Commonwealth of Australia, CC BY 4.0"
+      },
+      "coverageDomains": [
+        "governments",
+        "politics",
+        "events",
+        "au"
+      ],
+      "decisionReason": "pm.gov.au/copyright (checked live 2026-11-25 with GI's honest User-Agent): with the exception of the Coat of Arms and all photos and graphics, the website is licensed under Creative Commons Attribution 4.0 International. robots.txt disallows /core/, /profiles/, /admin/, /search/ and similar, not /rss.xml or /media/. Feed: 50 newest items, Cache-Control max-age=86400. Access: the first requests returned the feed, but after a few requests on 2026-11-25 the site answered every non-browser client (GI's honest User-Agent included) with an Imperva bot challenge (HTML). Rights ALLOW, adapter kept and tested, NOT scheduled; GI does not get around bot protection. Re-test with a single request after a cooldown.",
+      "evidence": [
+        {
+          "url": "https://www.pm.gov.au/copyright",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://www.pm.gov.au/robots.txt",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://www.pm.gov.au/rss.xml",
+          "checked": "2026-11-25"
+        }
+      ],
+      "publisher": "Prime Minister of Australia (Department of the Prime Minister and Cabinet)",
+      "rateLimit": "No numeric limit published; adapter: 1 request per hour.",
+      "scopeRestrictions": [
+        "Title, kind, day, link and ≤400-character description excerpt; no full transcripts, no Coat of Arms, photos or graphics."
+      ],
+      "technicalDocumentationUrl": "https://www.pm.gov.au/rss.xml",
+      "termsUrl": "https://www.pm.gov.au/copyright"
+    },
+    {
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "rawBodyStorageDecision": "DENY",
+      "decision": "ALLOW",
+      "termsStatus": "CURRENT",
+      "sourceType": "OFFICIAL_RSS",
+      "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
+      "checkedAt": "2026-11-25T19:40:00+01:00",
+      "adapter": "gi_sources.adapters.governments.JapanPmNews",
+      "allowedDomains": [
+        "japan.kantei.go.jp"
+      ],
+      "sourceId": "jp-pm-news",
+      "attribution": {
+        "licenseUrl": "https://www.digital.go.jp/resources/open_data/public_data_license_v1.0",
+        "required": true,
+        "text": "Źródło: Official Website of the Prime Minister's Office of Japan (japan.kantei.go.jp), Public Data License 1.0"
+      },
+      "coverageDomains": [
+        "governments",
+        "politics",
+        "diplomacy",
+        "events",
+        "jp",
+        "asia"
+      ],
+      "decisionReason": "japan.kantei.go.jp/policies/terms_e.html (checked live 2026-11-25 with GI's honest User-Agent): unless otherwise specified, the Public Data License (Version 1.0) applies; users must cite the source (site name + page URL) and indicate edits; symbols, logos and character designs are excluded. No robots.txt (404). Feed index-e2.rdf (RSS 2.0, 25 items) answered the honest client. Older archive pages marked 'All Rights Reserved' are not used.",
+      "evidence": [
+        {
+          "url": "https://japan.kantei.go.jp/policies/terms_e.html",
+          "checked": "2026-11-25"
+        },
+        {
+          "url": "https://japan.kantei.go.jp/index-e2.rdf",
+          "checked": "2026-11-25"
+        }
+      ],
+      "publisher": "Prime Minister's Office of Japan (Cabinet Public Affairs Office)",
+      "rateLimit": "No numeric limit published; adapter: 1 request per hour.",
+      "scopeRestrictions": [
+        "Title, kind, time and page link of current-cabinet items; no page bodies, symbols or logos."
+      ],
+      "technicalDocumentationUrl": "https://japan.kantei.go.jp/index-e2.rdf",
+      "termsUrl": "https://japan.kantei.go.jp/policies/terms_e.html"
+    },
+    {
+      "adapter": "gi_sources.adapters.worldbank_projects.WorldBankProjects",
+      "allowedDomains": [
+        "search.worldbank.org"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "required": true,
+        "text": "Źródło: Bank Światowy, Projects & Operations (CC BY 4.0). Wybór i opis GI."
+      },
+      "checkedAt": "2026-11-26T14:24:00+01:00",
+      "coverageDomains": [
+        "development-projects",
+        "global",
+        "economy"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "The publisher's data catalog explicitly licenses Projects & Operations under CC BY 4.0 and links the v3 Projects API. Public, unauthenticated endpoint checked with recent projects across regions.",
+      "evidence": [
+        {
+          "url": "https://datacatalog.worldbank.org/search/dataset/0037800/world-bank-projects-operations",
+          "checked": "2026-11-26",
+          "statement": "Dataset-specific Creative Commons Attribution 4.0 license; catalog links Projects API v3."
+        },
+        {
+          "url": "https://datacatalog.worldbank.org/public-licenses",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://search.worldbank.org/api/v3/projects",
+          "checked": "2026-11-26"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "World Bank",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Codex, 2026-11-26",
+      "scopeRestrictions": [
+        "Project identifier, project title, calendar date of board approval, single economy ISO code, region and current lifecycle status only.",
+        "No abstracts, personal fields, graphics, linked documents or raw response bodies. Store response SHA-256 for provenance.",
+        "Publish attribution, licence and official project link. Indicate selection and processing by GI. No implied endorsement.",
+        "Public content excludes Pipeline and Dropped projects. An approval does not indicate disbursement, execution or completion of the project."
+      ],
+      "sourceId": "worldbank-projects",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://search.worldbank.org/api/v3/projects",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://datacatalog.worldbank.org/search/dataset/0037800/world-bank-projects-operations"
+    },
+    {
+      "adapter": "gi_sources.adapters.noaa_space_weather.NoaaSpaceWeather",
+      "allowedDomains": [
+        "services.swpc.noaa.gov"
+      ],
+      "attribution": {
+        "licenseUrl": "https://www.weather.gov/index.php/disclaimer",
+        "required": true,
+        "text": "Źródło: NOAA / NWS Space Weather Prediction Center. Opracowanie GI."
+      },
+      "checkedAt": "2026-11-26T15:12:00+01:00",
+      "coverageDomains": [
+        "SCIENCE",
+        "SPACE_WEATHER"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "The NOAA/NWS disclaimer permits reuse of federal weather data with attribution and without implying endorsement. Only operational metadata are retained.",
+      "evidence": [
+        {
+          "url": "https://www.weather.gov/index.php/disclaimer",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://services.swpc.noaa.gov/products/alerts.json",
+          "checked": "2026-11-26"
+        }
+      ],
+      "name": "NOAA SWPC geomagnetic storm watches and observed alerts",
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "NOAA / NWS Space Weather Prediction Center",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Codex, 2026-11-26",
+      "scopeRestrictions": [
+        "Only bulletin code, serial, original issue time UTC, G-scale and forecast or observation distinction. No complete message text or logo.",
+        "Attribute NOAA / NWS SWPC and link the official products page. No implied endorsement. No local country projection without direct authoritative geography.",
+        "One request per half-hour at most. The documented JSON endpoint returned HTTP 200 and its host returned 404 for robots.txt."
+      ],
+      "sourceId": "noaa-swpc-geomagnetic",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://services.swpc.noaa.gov/products/alerts.json",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://www.weather.gov/index.php/disclaimer"
+    },
+    {
+      "adapter": "gi_sources.adapters.who_hale.WhoHealthyLifeExpectancy",
+      "allowedDomains": [
+        "ghoapi.azureedge.net",
+        "api.worldbank.org"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "required": true,
+        "text": "World Health Organization, Healthy life expectancy at birth (years) [Indicator], data.who.int, CC BY 4.0. Wybór danych: GI."
+      },
+      "checkedAt": "2026-11-26",
+      "coverageDomains": [
+        "health",
+        "demography"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "Indicator C64284D/WHOSIS_000002 is an official national estimate and its metadata permits reuse under CC BY 4.0 with the WHO dataset terms. World Bank country metadata is only used for mapping ISO codes.",
+      "evidence": [
+        {
+          "url": "https://data.who.int/about/data/terms-and-conditions",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://data.who.int/indicators/i/48D9B0C/C64284D",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://www.who.int/data/gho/info/gho-odata-api",
+          "checked": "2026-11-26"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "World Health Organization",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Codex, 2026-11-26",
+      "scopeRestrictions": [
+        "Published country-level total point estimates of HALE at birth; no individual data, logo, or implied endorsement.",
+        "Display the reporting period and the official indicator citation. Point estimates are modelled; the linked WHO source supplies intervals.",
+        "Retain normalised values and SHA-256 receipts. The economy lookup supplies ISO codes only."
+      ],
+      "sourceId": "who-hale",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://www.who.int/data/gho/info/gho-odata-api",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://data.who.int/about/data/terms-and-conditions"
+    },
+    {
+      "adapter": "gi_sources.adapters.worldbank_sector_indicators.WorldBankRenewableEnergy",
+      "allowedDomains": [
+        "api.worldbank.org"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "required": true,
+        "text": "Bank Światowy, World Development Indicators, EG.FEC.RNEW.ZS. Źródło danych: IEA Energy Statistics. CC BY 4.0. Wybór: GI."
+      },
+      "checkedAt": "2026-11-26",
+      "coverageDomains": [
+        "energy"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "The World Bank series page labels this specific numeric series CC BY 4.0 and identifies IEA as its data provider.",
+      "evidence": [
+        {
+          "url": "https://data.worldbank.org/indicator/EG.FEC.RNEW.ZS",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
+          "checked": "2026-11-26"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "World Bank",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Codex, 2026-11-26",
+      "scopeRestrictions": [
+        "Country-level annual final energy consumption share. Attribute World Bank and IEA.",
+        "No IEA text or data pulled from the IEA website. Preserve year and unit; no endorsement."
+      ],
+      "sourceId": "worldbank-renewable-energy",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets"
+    },
+    {
+      "adapter": "gi_sources.adapters.worldbank_sector_indicators.WorldBankResearchActivity",
+      "allowedDomains": [
+        "api.worldbank.org"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "required": true,
+        "text": "Bank Światowy, World Development Indicators. Źródło danych: UNESCO Institute for Statistics. CC BY 4.0. Wybór: GI."
+      },
+      "checkedAt": "2026-11-26",
+      "coverageDomains": [
+        "science"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "Both published indicator pages explicitly license the numeric series CC BY 4.0 and identify UNESCO UIS as the data provider.",
+      "evidence": [
+        {
+          "url": "https://data.worldbank.org/indicator/SP.POP.SCIE.RD.P6",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://data.worldbank.org/indicator/GB.XPD.RSDV.GD.ZS",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets",
+          "checked": "2026-11-26"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "World Bank",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Codex, 2026-11-26",
+      "scopeRestrictions": [
+        "Country-level yearly values for researchers per million people and expenditure as a share of GDP.",
+        "Preserve the reported year. No imputation, personal data, or implied endorsement."
+      ],
+      "sourceId": "worldbank-science-rd",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets"
+    },
+    {
+      "adapter": "gi_sources.adapters.fcdo.FcdoAdviceUpdates",
+      "allowedDomains": [
+        "www.gov.uk"
+      ],
+      "attribution": {
+        "licenseUrl": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+        "required": true,
+        "text": "Źródło: Foreign, Commonwealth & Development Office, GOV.UK. Open Government Licence v3.0."
+      },
+      "checkedAt": "2026-11-26",
+      "coverageDomains": [
+        "governments",
+        "transport"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "GOV.UK documents reuse of public search metadata under the Open Government Licence. Only destination, update time and official link are reused.",
+      "evidence": [
+        {
+          "url": "https://www.gov.uk/help/reuse-govuk-content",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://content-api.publishing.service.gov.uk/reference.html",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+          "checked": "2026-11-26"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "Foreign, Commonwealth & Development Office",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Codex, 2026-11-26",
+      "scopeRestrictions": [
+        "Explicit list of 27 destinations. Store the date of the government advisory update, not contents or safety assertions.",
+        "No third-party materials, maps, images, official insignia or copied descriptions. No travel advice generated."
+      ],
+      "sourceId": "fcdo-advice-updates",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://www.gov.uk/help/reuse-govuk-content",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/"
+    },
+    {
+      "adapter": "gi_sources.adapters.worldbank_sector_indicators.WorldBankHistoricalLogistics",
+      "allowedDomains": [
+        "api.worldbank.org"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "required": true,
+        "text": "Bank Światowy, Connecting to Compete — Logistics Performance Index, LP.LPI.OVRL.XQ (2007–2022). CC BY 4.0. Wybór: GI."
+      },
+      "checkedAt": "2026-11-26",
+      "coverageDomains": [
+        "transport"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "The separate World Bank historical indicator page explicitly labels the historical index CC BY 4.0.",
+      "evidence": [
+        {
+          "url": "https://data.worldbank.org/indicator/LP.LPI.OVRL.XQ",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
+          "checked": "2026-11-26"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "World Bank",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Codex, 2026-11-26",
+      "scopeRestrictions": [
+        "Country-level reported historical index, on a 1–5 scale, through 2022.",
+        "Exclude LPI 2.0, partner datasets, missing values and imputed estimates. Preserve the year; no endorsement."
+      ],
+      "sourceId": "worldbank-historical-logistics",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets"
+    },
+    {
+      "adapter": "gi_sources.adapters.gleif.GleifIssuedLeiCounts",
+      "allowedDomains": [
+        "api.gleif.org"
+      ],
+      "attribution": {
+        "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "required": false,
+        "text": "Źródło: Global LEI Index, GLEIF (CC0 1.0). Agregacja GI."
+      },
+      "checkedAt": "2026-11-26",
+      "coverageDomains": [
+        "companies"
+      ],
+      "decision": "ALLOW",
+      "decisionReason": "Public GLEIF Access Service provides structured LEI data under CC0 1.0; only the total of filtered records is retained.",
+      "evidence": [
+        {
+          "url": "https://www.gleif.org/en/meta/lei-data-terms-of-use",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://www.gleif.org/en/lei-data/gleif-api/",
+          "checked": "2026-11-26"
+        },
+        {
+          "url": "https://api.gleif.org/robots.txt",
+          "checked": "2026-11-26"
+        }
+      ],
+      "permissions": {
+        "commercialDisplay": true,
+        "derivedSummary": true,
+        "factualExtraction": true,
+        "fullTextReuse": false
+      },
+      "publisher": "Global Legal Entity Identifier Foundation",
+      "rawBodyStorageDecision": "DENY",
+      "reviewedBy": "Codex, 2026-11-26",
+      "scopeRestrictions": [
+        "Only the counts for requested legal-address jurisdictions, filtered to ACTIVE general-category entities with ISSUED LEIs.",
+        "Do not store entity names, individual records, addresses or ownership from the result set. Counts are not company counts or representative of a full business registry.",
+        "Use the official API, one small query per selected economy per daily run."
+      ],
+      "sourceId": "gleif-issued-lei-counts",
+      "sourceType": "OFFICIAL_STRUCTURED_API",
+      "technicalDocumentationUrl": "https://www.gleif.org/en/lei-data/gleif-api/",
+      "termsStatus": "CURRENT",
+      "termsUrl": "https://www.gleif.org/en/meta/lei-data-terms-of-use"
+    }
+  ],
+  "unchanged": [
+    {
+      "sourceId": "nbp-exchange-rates",
+      "decision": "REVIEW_REQUIRED",
+      "ref": "system/source_policy/NBP_RIGHTS_DECISION_V1.json",
+      "note": "Not decided here. NBP values stay out of public and commercial projections until the existing REVIEW_REQUIRED decision is closed with documented terms."
+    },
+    {
+      "sourceId": "rcl-legislation",
+      "decision": "NOT_FETCHED",
+      "note": "legislacja.rcl.gov.pl/robots.txt disallows unknown clients; no adapter."
+    },
+    {
+      "sourceId": "imf-datamapper",
+      "decision": "REVIEW_REQUIRED",
+      "note": "IMF Copyright and Usage (checked 2026-11-25): any commercial reuse of IMF data requires prior permission (copyright@imf.org). No adapter until the owner obtains or declines that permission."
+    },
+    {
+      "sourceId": "nasa-gistemp",
+      "decision": "NOT_FETCHED",
+      "note": "data.giss.nasa.gov/robots.txt (checked 2026-11-25) disallows /gistemp/tabledata_v4/; no adapter."
+    },
+    {
+      "sourceId": "gdacs-events",
+      "decision": "PENDING_REVIEW",
+      "note": "www.gdacs.org/robots.txt (2026-11-25): Request-rate 1/60, Visit-time 0400-0645 UT. Terms check and first fetch only inside that window; one header request was made at ~13:25 UT before the directive was read."
+    },
+    {
+      "sourceId": "canada-news-centre",
+      "decision": "REVIEW_REQUIRED",
+      "note": "api.io.canada.ca news feed works (no robots.txt), but canada.ca terms (checked 2026-11-25) allow reproduction only for non-commercial purposes; commercial redistribution needs prior written permission. Not integrated until the owner obtains permission or accepts link-only internal use."
+    },
+    {
+      "sourceId": "france-info-gouv",
+      "decision": "NOT_FETCHED",
+      "note": "www.info.gouv.fr answers 403 (Incapsula bot protection) to GI's honest User-Agent (checked 2026-11-25); GI does not disguise itself. No adapter."
+    },
+    {
+      "sourceId": "nz-beehive-releases",
+      "decision": "REVIEW_REQUIRED",
+      "note": "www.beehive.govt.nz/rss.xml answers GI's honest User-Agent (30 items, robots.txt allows), but /copyright is behind Imperva/Incapsula: 'Request unsuccessful' for automated clients and a CAPTCHA in a browser (not solved). Licence not confirmed at the source (checked 2026-11-25); owner may verify manually."
+    },
+    {
+      "sourceId": "reliefweb",
+      "decision": "REVIEW_REQUIRED",
+      "note": "reliefweb.int/terms-conditions (checked 2026-11-25): materials may be downloaded only for personal, non-commercial use, without redistribution or compilation; API v2 answers 403 to an unregistered appname. Not integrated; an owner decision (registered appname + permission) would be needed."
+    },
+    {
+      "sourceId": "ar-gob-noticias",
+      "decision": "NOT_INTEGRATED",
+      "note": "argentina.gob.ar: CC BY 4.0 (site footer, checked 2026-11-25), robots Crawl-delay 10; but no news feed — /rss.xml lists wanted persons (personal data, excluded), /noticias/rss is HTML. HTML scraping would need an owner decision."
+    },
+    {
+      "sourceId": "eu-council-press",
+      "decision": "PENDING_REVIEW",
+      "note": "consilium.europa.eu press-release RSS answers (20 items), but robots.txt and the copyright page answer 403 to GI's honest client (2026-11-25): rules and licence not confirmable at the source."
+    },
+    {
+      "sourceId": "eu-parliament-press",
+      "decision": "NOT_FETCHED",
+      "note": "europarl.europa.eu answers 403 to non-browser clients for robots.txt, the press RSS and the legal notice (2026-11-25); GI does not disguise itself."
+    },
+    {
+      "sourceId": "in-pib-releases",
+      "decision": "PENDING_REVIEW",
+      "note": "pib.gov.in RSS answers (20 items) but redirects the English request to the Hindi feed; only 'Copyright 2009-2020' is visible — reuse terms not found (2026-11-25)."
+    },
+    {
+      "sourceId": "br-planalto-noticias",
+      "decision": "NOT_CURRENT",
+      "note": "gov.br content is CC BY-ND 3.0 (verbatim title + link with attribution only) and robots allows /planalto, but the Planalto news RSS (RSS 1.0) newest item is 2026-09-27 — not a current-events feed (checked 2026-11-25)."
+    }
+  ]
+}

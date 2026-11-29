@@ -1,0 +1,792 @@
+"""Sejm RP: sittings, votings (with individual votes), legislative processes, prints,
+members, clubs, committees and interpellations.
+
+Official API: https://api.sejm.gov.pl/sejm.html (OpenAPI at /sejm/openapi/).
+Only the API host is ever contacted. Document bodies and attachments are not
+fetched; records keep identifiers, dates, counts and link-outs.
+
+No assessment of persons is derived here: a vote is stored exactly as published.
+A voting's arithmetic result is not turned into "bill passed/rejected"; the fate of
+a bill comes from the legislative process record published by the Sejm.
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta
+from typing import Any, Mapping
+from urllib.parse import quote
+
+from ..adapter import (WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text,
+                       date_text, html_agenda, html_to_lines, https_url, optional, require, warsaw_local_to_utc)
+from ..store import Link, Record
+
+API = "https://api.sejm.gov.pl/sejm"
+LINK_HOSTS = ("sejm.gov.pl", "eli.gov.pl", "rcl.gov.pl", "gov.pl")
+VOTE_VALUES = frozenset({"YES", "NO", "ABSTAIN", "NO_VOTE", "ABSENT", "VOTE_VALID", "VOTE_INVALID", "PRESENT"})
+_NUMBER = re.compile(r"^[0-9A-Za-z][0-9A-Za-z-]{0,15}$")
+_ELI = re.compile(r"^(DU|MP)/\d{4}/\d{1,5}$")
+_CODE = re.compile(r"^[A-Za-z0-9ĄĆĘŁŃÓŚŹŻąćęłńóśźż_.-]{1,24}$")
+
+_CATALOG = "reference/pinned/system/source_policy/SOURCE_INGESTION_CATALOG_V4.json#sejm-legislative-processes:ALLOW"
+PROCESS_RIGHTS = Rights(
+    ref=_CATALOG, attribution="Źródło: Kancelaria Sejmu, API Sejmu RP", terms_url="https://api.sejm.gov.pl/",
+    public_projection="ALLOW",
+    note="Official material and public-sector information. Metadata, dates, identifiers and link-outs only.")
+EXTENDED_RIGHTS = Rights(
+    ref=_CATALOG + "+scope-extension:owner-order-2026-11-25",
+    attribution="Źródło: Kancelaria Sejmu, API Sejmu RP", terms_url="https://api.sejm.gov.pl/",
+    public_projection="ALLOW",
+    note=("Same legal basis as the reviewed catalog entry (official material, public-sector information). "
+          "The pinned entry lists process metadata only; votings, sittings, members, committees and "
+          "interpellations were added by owner order of 2026-11-25 and belong in the next catalog revision."))
+
+
+def tid(term: int, kind: str, *parts: Any) -> str:
+    """Canonical identifier, in the scheme of the portal contract sd-official-sources/1
+    (sejm:{term}:{proceeding|print|voting}:...), extended with the kinds only GI stores."""
+    return "sejm:%d:%s:%s" % (term, kind, ":".join(str(part) for part in parts))
+
+
+def local_stamp(moment: datetime) -> str:
+    """Warsaw wall time in the form the API expects for modifiedSince."""
+    return moment.astimezone(WARSAW).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def current_term(ctx: RunContext) -> int:
+    """The current term is read from the API, never hard-coded; cached for a day per source."""
+    cached = ctx.checkpoint("term")
+    today = ctx.today_warsaw().isoformat()
+    if isinstance(cached, dict) and cached.get("checked") == today and isinstance(cached.get("num"), int):
+        return cached["num"]
+    data, _response = ctx.get_json(API + "/term")
+    if not isinstance(data, list):
+        raise SchemaError("ROOT_TYPE", "term")
+    current = [item for item in data if isinstance(item, dict) and item.get("current") is True]
+    if len(current) != 1:
+        raise SchemaError("CURRENT_TERM_AMBIGUOUS", "term")
+    number = require(current[0], "num", int, "term")
+    if not 1 <= number <= 99:
+        raise SchemaError("VALUE_RANGE", "term.num")
+    prints = current[0].get("prints") if isinstance(current[0].get("prints"), dict) else {}
+    ctx.set_checkpoint("term", {"num": number, "checked": today, "from": current[0].get("from"),
+                                "prints_last_changed": prints.get("lastChanged")})
+    return number
+
+
+def non_negative(mapping: Mapping[str, Any], key: str, where: str, default: int | None = None) -> int:
+    value = mapping.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise SchemaError("FIELD_TYPE", where + "." + key)
+    return value
+
+
+def links_by_rel(item: Mapping[str, Any]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for link in item.get("links") or []:
+        if isinstance(link, dict) and isinstance(link.get("rel"), str):
+            url = https_url(link.get("href"), LINK_HOSTS, "links")
+            if url:
+                result[link["rel"][:40]] = url
+    return result
+
+
+class _SejmBase(SourceAdapter):
+    publisher = "Kancelaria Sejmu"
+    homepage = "https://www.sejm.gov.pl/"
+    documentation_url = "https://api.sejm.gov.pl/sejm.html"
+    allowed_hosts = ("api.sejm.gov.pl",)
+    rights = EXTENDED_RIGHTS
+    domain = "poland-parliament"
+    limits = Limits(minimum_interval_seconds=1.0, max_requests_per_run=60, max_response_bytes=3_000_000,
+                    max_bytes_per_run=20_000_000)
+
+
+# --------------------------------------------------------------------------- votings
+
+def voting_record(term: int, item: Any, response_sha256: str, where: str) -> Record:
+    sitting = non_negative(item, "sitting", where)
+    number = non_negative(item, "votingNumber", where)
+    if sitting < 1 or number < 1:
+        raise SchemaError("VALUE_RANGE", where)
+    local = require(item, "date", str, where)
+    kind = require(item, "kind", str, where)
+    payload: dict[str, Any] = {
+        "term": term, "sitting": sitting, "sitting_day": non_negative(item, "sittingDay", where, 0),
+        "voting_number": number, "date_local": local, "kind": kind[:30],
+        "title": clean_text(item.get("title"), 500), "topic": clean_text(item.get("topic"), 500),
+        "description": clean_text(item.get("description"), 300),
+        "yes": non_negative(item, "yes", where, 0), "no": non_negative(item, "no", where, 0),
+        "abstain": non_negative(item, "abstain", where, 0), "present": non_negative(item, "present", where, 0),
+        "not_participating": non_negative(item, "notParticipating", where, 0),
+        "total_voted": non_negative(item, "totalVoted", where, 0),
+        "majority_type": clean_text(item.get("majorityType"), 40),
+        "majority_votes": non_negative(item, "majorityVotes", where, 0),
+    }
+    if "againstAll" in item and item["againstAll"] is not None:
+        payload["against_all"] = non_negative(item, "againstAll", where)
+    options = []
+    for option in item.get("votingOptions") or []:
+        if isinstance(option, dict):
+            options.append({"index": option.get("optionIndex") if isinstance(option.get("optionIndex"), int) else None,
+                            "option": clean_text(option.get("option"), 200),
+                            "votes": option.get("votes") if isinstance(option.get("votes"), int) else None})
+    if options:
+        payload["options"] = options[:60]
+    # Arithmetic only, as published: whether the motion put to the vote reached the stated majority.
+    if kind == "ELECTRONIC" and payload["majority_votes"] > 0:
+        payload["motion_majority_reached"] = payload["yes"] >= payload["majority_votes"]
+    rel = links_by_rel(item)
+    api_url = "%s/term%d/votings/%d/%d" % (API, term, sitting, number)
+    # Agenda item first, then what exactly was put to the vote: "poprawka 8" alone says nothing.
+    title = " — ".join(part for part in (payload["title"], payload["topic"]) if part) or "Głosowanie nr %d" % number
+    title = clean_text(title, 420)
+    return Record(
+        canonical_id=tid(term, "voting", sitting, number), record_type="sejm_voting",
+        source_id="sejm-votings", source_record_id="%d/%d/%d" % (term, sitting, number), payload=payload,
+        response_sha256=response_sha256, title=title, document_url=rel.get("pdf") or api_url, api_url=api_url,
+        occurred_at=warsaw_local_to_utc(local, where + ".date"), status=kind[:30])
+
+
+class SejmVotings(_SejmBase):
+    source_id = "sejm-votings"
+    title = "Sejm RP — głosowania i głosy posłów"
+    parser_version = "sejm-votings/1"
+    schedule = SchedulePolicy(interval_seconds=1800, freshness_seconds=3 * 86400, partial_retry_seconds=300)
+    initial_sittings = 2
+    max_details_per_run = 40
+    max_pending = 600
+
+    def run(self, ctx: RunContext) -> None:
+        term = current_term(ctx)
+        index, _response = ctx.get_json("%s/term%d/votings" % (API, term))
+        if not isinstance(index, list):
+            raise SchemaError("ROOT_TYPE", "votings")
+        days: dict[int, dict[str, int]] = {}
+        for position, item in enumerate(index):
+            where = "votings[%d]" % position
+            sitting = non_negative(item, "proceeding", where)
+            day = date_text(require(item, "date", str, where), where + ".date")
+            days.setdefault(sitting, {})[day] = non_negative(item, "votingsNum", where)
+        known = ctx.checkpoint("day_counts") or {}
+        if not known:
+            targets = sorted(days)[-self.initial_sittings:]
+            # Older sittings are deliberately out of the initial import; remember them as seen.
+            baseline = {"%d|%s" % (sitting, day): count for sitting, per_day in days.items()
+                        if sitting not in targets for day, count in per_day.items()}
+            ctx.set_checkpoint("day_counts", baseline)
+            known = baseline
+        else:
+            targets = sorted(sitting for sitting, per_day in days.items()
+                             if any(known.get("%d|%s" % (sitting, day)) != count for day, count in per_day.items()))
+        ctx.notes["sittings_refreshed"] = targets
+        for sitting in targets:
+            if not ctx.can_fetch(reserve=1):
+                ctx.mark_partial("REQUEST_BUDGET")
+                break
+            data, response = ctx.get_json("%s/term%d/votings/%d" % (API, term, sitting))
+            if not isinstance(data, list):
+                raise SchemaError("ROOT_TYPE", "votings/%d" % sitting)
+            with ctx.unit():
+                pending = ctx.checkpoint("pending_details") or []
+                queued = {tuple(entry) for entry in pending}
+                fresh: list[list[int]] = []
+                for position, item in enumerate(data):
+                    where = "votings/%d[%d]" % (sitting, position)
+                    try:
+                        record = voting_record(term, item, response.sha256, where)
+                    except SchemaError as error:
+                        ctx.reject(where, error.code)
+                        continue
+                    ctx.put_record(record)
+                    key = (record.payload["sitting"], record.payload["voting_number"])
+                    if key not in queued and ctx.store.record(tid(term, "voting-votes", *key)) is None:
+                        whole = "całoś" in (record.payload.get("topic") or "").lower()
+                        fresh.append([key[0], key[1], 0 if whole else 1])
+                        queued.add(key)
+                # Final votes on whole bills first, then newest first.
+                fresh.sort(key=lambda entry: (entry[2], -entry[1]))
+                merged = [entry[:2] for entry in fresh] + [list(entry[:2]) for entry in pending]
+                ctx.set_checkpoint("pending_details", merged[: self.max_pending])
+                known = ctx.checkpoint("day_counts") or {}
+                for day, count in days[sitting].items():
+                    known["%d|%s" % (sitting, day)] = count
+                ctx.set_checkpoint("day_counts", known)
+        self._details(ctx, term)
+
+    def _details(self, ctx: RunContext, term: int) -> None:
+        done = 0
+        while done < self.max_details_per_run:
+            priority = ctx.checkpoint("priority_details") or []
+            pending = ctx.checkpoint("pending_details") or []
+            if not priority and not pending:
+                return
+            if not ctx.can_fetch():
+                ctx.mark_partial("REQUEST_BUDGET")
+                return
+            from_priority = bool(priority)
+            sitting, number = (priority if from_priority else pending)[0][:2]
+            url = "%s/term%d/votings/%d/%d" % (API, term, int(sitting), int(number))
+            data, response = ctx.get_json(url, ok_statuses=(200, 404))
+            with ctx.unit():
+                if response.status == 200:
+                    try:
+                        self._store_details(ctx, term, data, response.sha256)
+                    except SchemaError as error:
+                        ctx.reject("votings/%s/%s" % (sitting, number), error.code)
+                else:
+                    ctx.reject("votings/%s/%s" % (sitting, number), "NOT_FOUND")
+                key = [int(sitting), int(number)]
+                ctx.set_checkpoint("priority_details", [entry for entry in priority if entry[:2] != key])
+                ctx.set_checkpoint("pending_details", [entry for entry in pending if entry[:2] != key])
+            done += 1
+        if (ctx.checkpoint("pending_details") or []) or (ctx.checkpoint("priority_details") or []):
+            ctx.mark_partial("VOTE_DETAILS_PENDING")
+
+    @staticmethod
+    def _store_details(ctx: RunContext, term: int, data: Any, response_sha256: str) -> None:
+        where = "voting"
+        summary = voting_record(term, data, response_sha256, where)
+        sitting, number = summary.payload["sitting"], summary.payload["voting_number"]
+        votes = require(data, "votes", list, where)
+        rows: list[tuple[int, str, str | None, str]] = []
+        clubs: dict[str, dict[str, int]] = {}
+        for position, vote in enumerate(votes):
+            spot = "%s.votes[%d]" % (where, position)
+            try:
+                mp_id = require(vote, "MP", int, spot)
+                value = require(vote, "vote", str, spot)
+                if value not in VOTE_VALUES:
+                    raise SchemaError("VOTE_VALUE", spot)
+                name = clean_text("%s %s" % (vote.get("firstName") or "", vote.get("lastName") or ""), 120)
+                if not name:
+                    raise SchemaError("FIELD_MISSING", spot + ".name")
+                club = clean_text(vote.get("club"), 40)
+            except SchemaError as error:
+                ctx.reject(spot, error.code)
+                continue
+            rows.append((mp_id, name, club, value))
+            bucket = clubs.setdefault(club or "niezrzeszeni", {})
+            bucket[value] = bucket.get(value, 0) + 1
+        if len({row[0] for row in rows}) != len(rows):
+            raise SchemaError("DUPLICATE_MP", where)
+        ctx.put_record(summary)
+        canonical_id = tid(term, "voting-votes", sitting, number)
+        ctx.put_record(Record(
+            canonical_id=canonical_id, record_type="sejm_voting_votes", source_id="sejm-votings",
+            source_record_id="%d/%d/%d/votes" % (term, sitting, number),
+            payload={"voting_id": summary.canonical_id, "term": term, "sitting": sitting, "voting_number": number,
+                     "votes_count": len(rows), "clubs": clubs},
+            response_sha256=response_sha256, title=summary.title, document_url=summary.document_url,
+            api_url=summary.api_url, occurred_at=summary.occurred_at, status="COMPLETE"))
+        ctx.store.replace_votes(canonical_id, rows)
+        ctx.put_link(Link(summary.canonical_id, "HAS_INDIVIDUAL_VOTES", canonical_id,
+                          {"basis": "same sitting and voting number", "api": summary.api_url}))
+
+
+# ------------------------------------------------------------------- sittings, committees
+
+class SejmProceedings(_SejmBase):
+    source_id = "sejm-proceedings"
+    title = "Sejm RP — posiedzenia, porządek obrad, komisje"
+    parser_version = "sejm-proceedings/1"
+    schedule = SchedulePolicy(interval_seconds=3 * 3600, freshness_seconds=2 * 86400)
+    keep_past_days = 45
+    committee_days_ahead = 7
+
+    def run(self, ctx: RunContext) -> None:
+        term = current_term(ctx)
+        today = ctx.today_warsaw()
+        data, response = ctx.get_json("%s/term%d/proceedings" % (API, term))
+        if not isinstance(data, list):
+            raise SchemaError("ROOT_TYPE", "proceedings")
+        cutoff = (today - timedelta(days=self.keep_past_days)).isoformat()
+        with ctx.unit():
+            for position, item in enumerate(data):
+                where = "proceedings[%d]" % position
+                try:
+                    record = self._sitting(term, item, response.sha256, where)
+                except SchemaError as error:
+                    ctx.reject(where, error.code)
+                    continue
+                if record.effective_to >= cutoff or record.status == "CURRENT":
+                    ctx.put_record(record)
+        self._committees(ctx, term)
+        for offset in range(self.committee_days_ahead):
+            if not ctx.can_fetch():
+                ctx.mark_partial("REQUEST_BUDGET")
+                return
+            day = (today + timedelta(days=offset)).isoformat()
+            data, response = ctx.get_json("%s/term%d/committees/sittings/%s" % (API, term, day), ok_statuses=(200, 404))
+            if response.status != 200 or not isinstance(data, list):
+                continue
+            with ctx.unit():
+                for position, item in enumerate(data):
+                    where = "committees/sittings/%s[%d]" % (day, position)
+                    try:
+                        ctx.put_record(self._committee_sitting(term, item, response.sha256, where))
+                    except SchemaError as error:
+                        ctx.reject(where, error.code)
+
+    @staticmethod
+    def _sitting(term: int, item: Any, response_sha256: str, where: str) -> Record:
+        number = non_negative(item, "number", where, 0)
+        dates = [date_text(value, where + ".dates") for value in require(item, "dates", list, where)]
+        dates = sorted(value for value in dates if value)
+        if not dates:
+            raise SchemaError("FIELD_MISSING", where + ".dates")
+        title = clean_text(require(item, "title", str, where), 300)
+        current = item.get("current") is True
+        status = "CURRENT" if current else ("PLANNED" if number == 0 else "NUMBERED")
+        canonical = tid(term, "proceeding", number) if number else tid(term, "proceeding", "PLANNED-" + dates[0])
+        intro, agenda = html_agenda(item.get("agenda"))
+        payload = {"term": term, "number": number or None, "dates": dates, "current": current,
+                   "agenda_intro": intro, "agenda": agenda}
+        return Record(
+            canonical_id=canonical, record_type="sejm_sitting", source_id="sejm-proceedings",
+            source_record_id="%d/%s" % (term, number or "planned-" + dates[0]), payload=payload,
+            response_sha256=response_sha256, title=title,
+            document_url=("%s/term%d/proceedings/%d" % (API, term, number)) if number else "%s/term%d/proceedings" % (API, term),
+            api_url="%s/term%d/proceedings" % (API, term), occurred_at=dates[0], effective_from=dates[0],
+            effective_to=dates[-1], status=status)
+
+    def _committees(self, ctx: RunContext, term: int) -> None:
+        today = ctx.today_warsaw().isoformat()
+        if ctx.checkpoint("committees_checked") == today or not ctx.can_fetch(reserve=self.committee_days_ahead):
+            return
+        data, response = ctx.get_json("%s/term%d/committees" % (API, term))
+        if not isinstance(data, list):
+            raise SchemaError("ROOT_TYPE", "committees")
+        with ctx.unit():
+            for position, item in enumerate(data):
+                where = "committees[%d]" % position
+                try:
+                    code = require(item, "code", str, where)
+                    if not _CODE.match(code):
+                        raise SchemaError("COMMITTEE_CODE", where)
+                    name = clean_text(require(item, "name", str, where), 300)
+                    payload = {"term": term, "code": code, "name": name, "type": clean_text(item.get("type"), 40),
+                               "appointment_date": date_text(item.get("appointmentDate"), where),
+                               "scope": clean_text(item.get("scope"), 800)}
+                except SchemaError as error:
+                    ctx.reject(where, error.code)
+                    continue
+                api_url = "%s/term%d/committees/%s" % (API, term, quote(code, safe=""))
+                ctx.put_record(Record(
+                    canonical_id=tid(term, "committee", code), record_type="sejm_committee",
+                    source_id=self.source_id, source_record_id="%d/%s" % (term, code), payload=payload,
+                    response_sha256=response.sha256, title=name, document_url=api_url, api_url=api_url,
+                    effective_from=payload["appointment_date"], status=payload["type"]))
+            ctx.set_checkpoint("committees_checked", today)
+
+    @staticmethod
+    def _committee_sitting(term: int, item: Any, response_sha256: str, where: str) -> Record:
+        code = require(item, "code", str, where)
+        if not _CODE.match(code):
+            raise SchemaError("COMMITTEE_CODE", where)
+        number = non_negative(item, "num", where)
+        day = date_text(require(item, "date", str, where), where + ".date")
+        start = optional(item, "startDateTime", str, where)
+        agenda = html_to_lines(item.get("agenda"), max_lines=30, max_length=500)
+        joint = [entry.get("code") for entry in item.get("jointWith") or []
+                 if isinstance(entry, dict) and isinstance(entry.get("code"), str) and _CODE.match(entry["code"])]
+        payload = {"term": term, "committee_code": code, "number": number, "date": day, "start_local": start,
+                   "end_local": optional(item, "endDateTime", str, where), "room": clean_text(item.get("room"), 120),
+                   "city": clean_text(item.get("city"), 80), "closed": item.get("closed") is True,
+                   "remote": item.get("remote") is True, "source_status": clean_text(item.get("status"), 40),
+                   "joint_with": joint[:10], "agenda": agenda}
+        api_url = "%s/term%d/committees/%s/sittings/%d" % (API, term, quote(code, safe=""), number)
+        return Record(
+            canonical_id=tid(term, "committee-sitting", code, number), record_type="sejm_committee_sitting",
+            source_id="sejm-proceedings", source_record_id="%d/%s/%d" % (term, code, number), payload=payload,
+            response_sha256=response_sha256, title=(agenda[0] if agenda else "Posiedzenie komisji %s" % code),
+            document_url=api_url, api_url=api_url,
+            occurred_at=warsaw_local_to_utc(start, where + ".startDateTime") if start else day,
+            effective_from=day, effective_to=day, status=payload["source_status"])
+
+
+# -------------------------------------------------------------------------- legislation
+
+def flatten_stages(term: int, stages: Any, where: str, depth: int = 0, out: list | None = None) -> list[dict[str, Any]]:
+    out = [] if out is None else out
+    if stages is None:
+        return out
+    if not isinstance(stages, list):
+        raise SchemaError("FIELD_TYPE", where)
+    for position, stage in enumerate(stages):
+        spot = "%s[%d]" % (where, position)
+        if not isinstance(stage, dict):
+            raise SchemaError("FIELD_TYPE", spot)
+        if len(out) >= 160 or depth > 4:
+            return out
+        entry: dict[str, Any] = {"depth": depth, "name": clean_text(require(stage, "stageName", str, spot), 240),
+                                 "date": date_text(stage.get("date"), spot + ".date"),
+                                 "type": clean_text(stage.get("stageType"), 60)}
+        for source_key, key, limit in (("decision", "decision", 300), ("comment", "comment", 300),
+                                       ("position", "position", 200), ("organ", "organ", 200),
+                                       ("proposal", "proposal", 300), ("committeeCode", "committee_code", 24),
+                                       ("printNumber", "print_number", 16), ("rapporteurName", "rapporteur", 120)):
+            value = stage.get(source_key)
+            if isinstance(value, str) and value.strip():
+                entry[key] = clean_text(value, limit)
+        if isinstance(stage.get("sittingNum"), int) and not isinstance(stage.get("sittingNum"), bool):
+            entry["sitting"] = stage["sittingNum"]
+        for source_key, key in (("reportFile", "report_url"), ("textAfter3", "text_after_third_reading_url")):
+            url = https_url(stage.get(source_key), LINK_HOSTS, spot)
+            if url:
+                entry[key] = url
+        voting = stage.get("voting")
+        if isinstance(voting, dict):
+            try:
+                sitting = non_negative(voting, "sitting", spot)
+                number = non_negative(voting, "votingNumber", spot)
+                entry["voting"] = {
+                    "canonical_id": tid(term, "voting", sitting, number), "sitting": sitting, "voting_number": number,
+                    "date_local": voting.get("date") if isinstance(voting.get("date"), str) else None,
+                    "topic": clean_text(voting.get("topic"), 300),
+                    "yes": non_negative(voting, "yes", spot, 0), "no": non_negative(voting, "no", spot, 0),
+                    "abstain": non_negative(voting, "abstain", spot, 0),
+                    "majority_votes": non_negative(voting, "majorityVotes", spot, 0)}
+            except SchemaError:
+                entry["voting"] = None
+        out.append(entry)
+        flatten_stages(term, stage.get("children"), spot + ".children", depth + 1, out)
+    return out
+
+
+def process_record(term: int, item: Any, response_sha256: str, where: str, *,
+                   header_mark: str | None = None) -> tuple[Record, list[Link]]:
+    number = require(item, "number", str, where)
+    if not _NUMBER.match(number):
+        raise SchemaError("PROCESS_NUMBER", where)
+    title = clean_text(require(item, "title", str, where), 600)
+    passed = item.get("passed") if isinstance(item.get("passed"), bool) else None
+    closure = date_text(item.get("closureDate"), where + ".closureDate")
+    status = "PASSED" if passed else ("CLOSED_WITHOUT_ADOPTION" if closure else "IN_PROGRESS")
+    eli = item.get("ELI") if isinstance(item.get("ELI"), str) and _ELI.match(item["ELI"]) else None
+    stages = flatten_stages(term, item.get("stages"), where + ".stages")
+    rcl_number = clean_text(item.get("rclNum"), 40)
+    rcl_url = https_url(item.get("rclLink"), LINK_HOSTS, where + ".rclLink")
+    change_local = header_mark or optional(item, "changeDate", str, where)
+    dated = [stage for stage in stages if stage.get("date")]
+    payload: dict[str, Any] = {
+        "term": term, "number": number, "document_type": clean_text(item.get("documentType"), 80),
+        "document_type_code": clean_text(item.get("documentTypeEnum"), 40),
+        "title_final": clean_text(item.get("titleFinal"), 400), "description": clean_text(item.get("description"), 900),
+        "comments": clean_text(item.get("comments"), 400), "eu_related": clean_text(item.get("UE"), 20),
+        "urgency_status": clean_text(item.get("urgencyStatus"), 30),
+        "shorten_procedure": item.get("shortenProcedure") is True, "passed": passed, "closure_date": closure,
+        "process_start_date": date_text(item.get("processStartDate"), where + ".processStartDate"),
+        "document_date": date_text(item.get("documentDate"), where + ".documentDate"),
+        "eli": eli, "display_address": clean_text(item.get("displayAddress"), 60),
+        "rcl_number": rcl_number, "rcl_url": rcl_url,
+        "prints_considered_jointly": [value for value in item.get("printsConsideredJointly") or []
+                                      if isinstance(value, str) and _NUMBER.match(value)][:30],
+        "links": links_by_rel(item), "stages": stages, "stage_count": len(stages),
+        "last_stage": max(dated, key=lambda stage: stage["date"]) if dated else None,
+        "source_change_local": change_local,
+    }
+    canonical = tid(term, "process", number)
+    page = "https://www.sejm.gov.pl/Sejm%d.nsf/PrzebiegProc.xsp?nr=%s" % (term, quote(number, safe=""))
+    record = Record(
+        canonical_id=canonical, record_type="sejm_process", source_id="sejm-legislative-processes",
+        source_record_id="%d/%s" % (term, number), payload=payload, response_sha256=response_sha256, title=title,
+        document_url=page, api_url="%s/term%d/processes/%s" % (API, term, quote(number, safe="")),
+        occurred_at=payload["process_start_date"], published_at=payload["document_date"],
+        source_updated_at=warsaw_local_to_utc(change_local, where + ".changeDate") if change_local else None,
+        effective_to=closure, status=status)
+    links = [Link(canonical, "INITIATED_BY_PRINT", tid(term, "print", number),
+                  {"basis": "process number equals the number of the initiating print"})]
+    if eli:
+        links.append(Link(canonical, "PUBLISHED_AS", "eli:" + eli,
+                          {"basis": "ELI identifier in the Sejm process record", "field": "ELI", "value": eli}))
+    if rcl_number:
+        links.append(Link(canonical, "HAS_GOVERNMENT_STAGE", "rcl:project:" + rcl_number,
+                          {"basis": "RCL number in the Sejm process record", "field": "rclNum", "value": rcl_number,
+                           "url": rcl_url}))
+    for stage in stages:
+        voting = stage.get("voting")
+        if voting:
+            links.append(Link(canonical, "DECIDED_IN_VOTING", voting["canonical_id"],
+                              {"basis": "voting embedded in a process stage", "stage": stage["name"], "date": stage["date"]}))
+    return record, links
+
+
+class SejmLegislation(_SejmBase):
+    source_id = "sejm-legislative-processes"
+    title = "Sejm RP — procesy legislacyjne i druki"
+    parser_version = "sejm-legislation/1"
+    rights = PROCESS_RIGHTS
+    domain = "poland-legislation"
+    schedule = SchedulePolicy(interval_seconds=3600, freshness_seconds=2 * 86400, partial_retry_seconds=300)
+    limits = Limits(minimum_interval_seconds=1.0, max_requests_per_run=60, max_response_bytes=4_000_000,
+                    max_bytes_per_run=20_000_000)
+    initial_days = 21
+    page_size = 200
+    prints_every_hours = 6
+    prints_keep_days = 45
+
+    def run(self, ctx: RunContext) -> None:
+        term = current_term(ctx)
+        since = ctx.checkpoint("modified_since") or local_stamp(ctx.now() - timedelta(days=self.initial_days))
+        # The list is ordered by print number whatever sort is requested (checked against the
+        # live API), so the cursor is the start time of a complete pass, not a position in it.
+        pass_started = local_stamp(ctx.now() - timedelta(minutes=10))
+        pending: list[tuple[str, str]] = []
+        listed = 0
+        offset = 0
+        while True:
+            if not ctx.can_fetch(reserve=1):
+                ctx.mark_partial("REQUEST_BUDGET")
+                return
+            url = "%s/term%d/processes?modifiedSince=%s&limit=%d&offset=%d" % (API, term, since, self.page_size, offset)
+            page, _response = ctx.get_json(url)
+            if not isinstance(page, list):
+                raise SchemaError("ROOT_TYPE", "processes")
+            for position, header in enumerate(page):
+                where = "processes[%d]" % (offset + position)
+                try:
+                    mark = require(header, "changeDate", str, where)
+                    number = require(header, "number", str, where)
+                    if not _NUMBER.match(number):
+                        raise SchemaError("PROCESS_NUMBER", where)
+                except SchemaError as error:
+                    ctx.reject(where, error.code)
+                    continue
+                stored = ctx.store.record(tid(term, "process", number))
+                if not stored or stored["payload"].get("source_change_local") != mark:
+                    pending.append((mark, number))
+            listed += len(page)
+            offset += len(page)
+            if len(page) < self.page_size:
+                break
+        pending.sort(reverse=True)   # newest change first: what the reader most likely wants to see
+        ctx.notes["changed_listed"] = listed
+        ctx.notes["details_needed"] = len(pending)
+        complete = True
+        for mark, number in pending:
+            if not ctx.can_fetch(reserve=1):
+                ctx.mark_partial("PROCESS_DETAILS_PENDING")
+                complete = False
+                break
+            detail, response = ctx.get_json("%s/term%d/processes/%s" % (API, term, quote(number, safe="")),
+                                            ok_statuses=(200, 404))
+            if response.status != 200:
+                ctx.reject("process/" + number, "NOT_FOUND")
+                continue
+            try:
+                record, links = process_record(term, detail, response.sha256, "process", header_mark=mark)
+            except SchemaError as error:
+                ctx.reject("process/" + number, error.code)
+                continue
+            with ctx.unit():
+                ctx.put_record(record)
+                for link in links:
+                    ctx.put_link(link)
+        if complete:
+            ctx.set_checkpoint("modified_since", pass_started)
+        self._prints(ctx, term)
+
+    def _prints(self, ctx: RunContext, term: int) -> None:
+        now = ctx.now()
+        last = ctx.checkpoint("prints_fetched_at")
+        if last and (now - datetime.fromisoformat(last)).total_seconds() < self.prints_every_hours * 3600:
+            return
+        if not ctx.can_fetch():
+            ctx.mark_partial("REQUEST_BUDGET")
+            return
+        data, response = ctx.get_json("%s/term%d/prints" % (API, term))
+        if not isinstance(data, list):
+            raise SchemaError("ROOT_TYPE", "prints")
+        cutoff = (ctx.today_warsaw() - timedelta(days=self.prints_keep_days)).isoformat()
+        with ctx.unit():
+            for position, item in enumerate(data):
+                where = "prints[%d]" % position
+                try:
+                    number = require(item, "number", str, where)
+                    if not _NUMBER.match(number):
+                        raise SchemaError("PRINT_NUMBER", where)
+                    change_local = optional(item, "changeDate", str, where)
+                    delivery = date_text(item.get("deliveryDate"), where + ".deliveryDate")
+                    if max(change_local or "", delivery or "")[:10] < cutoff:
+                        continue
+                    record, links = self._print(term, number, item, change_local, delivery, response.sha256, where)
+                except SchemaError as error:
+                    ctx.reject(where, error.code)
+                    continue
+                ctx.put_record(record)
+                for link in links:
+                    ctx.put_link(link)
+            ctx.set_checkpoint("prints_fetched_at", now.isoformat())
+
+    @staticmethod
+    def _print(term: int, number: str, item: Any, change_local: str | None, delivery: str | None,
+               response_sha256: str, where: str) -> tuple[Record, list[Link]]:
+        title = clean_text(require(item, "title", str, where), 600)
+        base = "%s/term%d/prints/%s" % (API, term, quote(number, safe=""))
+        attachments = [{"name": name, "url": base + "/" + quote(name, safe="")}
+                       for name in item.get("attachments") or []
+                       if isinstance(name, str) and re.match(r"^[0-9A-Za-z._-]{1,80}$", name)][:20]
+        process_prints = [value for value in item.get("processPrint") or [] if isinstance(value, str) and _NUMBER.match(value)][:10]
+        payload = {"term": term, "number": number, "document_date": date_text(item.get("documentDate"), where),
+                   "delivery_date": delivery, "attachments": attachments, "process_prints": process_prints,
+                   "additional_prints": [entry.get("number") for entry in item.get("additionalPrints") or []
+                                         if isinstance(entry, dict) and isinstance(entry.get("number"), str)][:20]}
+        canonical = tid(term, "print", number)
+        record = Record(
+            canonical_id=canonical, record_type="sejm_print", source_id="sejm-legislative-processes",
+            source_record_id="%d/print/%s" % (term, number), payload=payload, response_sha256=response_sha256,
+            title=title, document_url=attachments[0]["url"] if attachments else base, api_url=base,
+            occurred_at=payload["document_date"], published_at=delivery,
+            source_updated_at=warsaw_local_to_utc(change_local, where + ".changeDate") if change_local else None)
+        links = [Link(canonical, "PART_OF_PROCESS", tid(term, "process", value),
+                      {"basis": "processPrint field of the print record", "value": value}) for value in process_prints]
+        return record, links
+
+
+# ------------------------------------------------------------------------------ members
+
+class SejmMembers(_SejmBase):
+    source_id = "sejm-members"
+    title = "Sejm RP — posłowie i kluby"
+    parser_version = "sejm-members/1"
+    schedule = SchedulePolicy(interval_seconds=86400, freshness_seconds=7 * 86400)
+
+    def run(self, ctx: RunContext) -> None:
+        term = current_term(ctx)
+        data, response = ctx.get_json("%s/term%d/MP" % (API, term))
+        if not isinstance(data, list):
+            raise SchemaError("ROOT_TYPE", "MP")
+        with ctx.unit():
+            for position, item in enumerate(data):
+                where = "MP[%d]" % position
+                try:
+                    mp_id = require(item, "id", int, where)
+                    name = clean_text(require(item, "firstLastName", str, where), 120)
+                    # Data minimisation: public mandate facts only (no birth data, e-mail, profession).
+                    payload = {"term": term, "id": mp_id, "name": name,
+                               "last_first_name": clean_text(item.get("lastFirstName"), 120),
+                               "club": clean_text(item.get("club"), 40), "active": item.get("active") is True,
+                               "district_number": item.get("districtNum") if isinstance(item.get("districtNum"), int) else None,
+                               "district_name": clean_text(item.get("districtName"), 80),
+                               "voivodeship": clean_text(item.get("voivodeship"), 60),
+                               "mandate_expiry_date": date_text(item.get("mandateExpiryDate"), where)}
+                except SchemaError as error:
+                    ctx.reject(where, error.code)
+                    continue
+                api_url = "%s/term%d/MP/%d" % (API, term, mp_id)
+                ctx.put_record(Record(
+                    canonical_id=tid(term, "mp", mp_id), record_type="sejm_mp", source_id=self.source_id,
+                    source_record_id="%d/%d" % (term, mp_id), payload=payload, response_sha256=response.sha256,
+                    title=name, document_url=api_url, api_url=api_url,
+                    status="ACTIVE" if payload["active"] else "INACTIVE"))
+                if payload["club"]:
+                    ctx.put_link(Link(tid(term, "mp", mp_id), "MEMBER_OF_CLUB", tid(term, "club", payload["club"]),
+                                      {"basis": "club field of the MP record", "value": payload["club"]}))
+        data, response = ctx.get_json("%s/term%d/clubs" % (API, term))
+        if not isinstance(data, list):
+            raise SchemaError("ROOT_TYPE", "clubs")
+        with ctx.unit():
+            for position, item in enumerate(data):
+                where = "clubs[%d]" % position
+                try:
+                    club_id = require(item, "id", str, where)
+                    if not _CODE.match(club_id):
+                        raise SchemaError("CLUB_ID", where)
+                    name = clean_text(require(item, "name", str, where), 200)
+                    members = item.get("membersCount") if isinstance(item.get("membersCount"), int) else None
+                except SchemaError as error:
+                    ctx.reject(where, error.code)
+                    continue
+                api_url = "%s/term%d/clubs/%s" % (API, term, quote(club_id, safe=""))
+                ctx.put_record(Record(
+                    canonical_id=tid(term, "club", club_id), record_type="sejm_club", source_id=self.source_id,
+                    source_record_id="%d/club/%s" % (term, club_id),
+                    payload={"term": term, "id": club_id, "name": name, "members_count": members},
+                    response_sha256=response.sha256, title=name, document_url=api_url, api_url=api_url))
+
+
+# ------------------------------------------------------------------------ interpellations
+
+class SejmInterpellations(_SejmBase):
+    source_id = "sejm-interpellations"
+    title = "Sejm RP — interpelacje i odpowiedzi"
+    parser_version = "sejm-interpellations/1"
+    schedule = SchedulePolicy(interval_seconds=6 * 3600, freshness_seconds=3 * 86400, partial_retry_seconds=600)
+    limits = Limits(minimum_interval_seconds=1.0, max_requests_per_run=8, max_response_bytes=3_000_000,
+                    max_bytes_per_run=12_000_000)
+    initial_days = 5
+    page_size = 50
+
+    def run(self, ctx: RunContext) -> None:
+        term = current_term(ctx)
+        since = ctx.checkpoint("modified_since") or local_stamp(ctx.now() - timedelta(days=self.initial_days))
+        offset = int(ctx.checkpoint("modified_offset") or 0)
+        while True:
+            if not ctx.can_fetch():
+                ctx.mark_partial("REQUEST_BUDGET")
+                return
+            url = "%s/term%d/interpellations?modifiedSince=%s&limit=%d&offset=%d&sort_by=lastModified" % (
+                API, term, since, self.page_size, offset)
+            page, response = ctx.get_json(url)
+            if not isinstance(page, list):
+                raise SchemaError("ROOT_TYPE", "interpellations")
+            marks = []
+            with ctx.unit():
+                for position, item in enumerate(page):
+                    where = "interpellations[%d]" % position
+                    mark = require(item, "lastModified", str, where)
+                    if marks and mark < marks[-1]:
+                        raise SchemaError("SORT_ORDER", where)
+                    marks.append(mark)
+                    try:
+                        ctx.put_record(self._record(term, item, response.sha256, where))
+                    except SchemaError as error:
+                        ctx.reject(where, error.code)
+                # Anything other than exactly one full page means the listing is exhausted
+                # (a server that ignores the limit has, by definition, returned everything).
+                last_page = len(page) != self.page_size
+                if last_page:
+                    if marks:
+                        ctx.set_checkpoint("modified_since", marks[-1])
+                    ctx.set_checkpoint("modified_offset", 0)
+                elif marks[-1] > since:
+                    since, offset = marks[-1], 0
+                    ctx.set_checkpoint("modified_since", since)
+                    ctx.set_checkpoint("modified_offset", 0)
+                else:
+                    offset += self.page_size
+                    ctx.set_checkpoint("modified_offset", offset)
+            if last_page:
+                return
+
+    @staticmethod
+    def _record(term: int, item: Any, response_sha256: str, where: str) -> Record:
+        number = non_negative(item, "num", where)
+        title = clean_text(require(item, "title", str, where), 600)
+        replies = []
+        for reply in item.get("replies") or []:
+            if not isinstance(reply, dict):
+                continue
+            replies.append({"key": clean_text(reply.get("key"), 40),
+                            "receipt_date": date_text(reply.get("receiptDate"), where + ".replies"),
+                            "from": clean_text(reply.get("from"), 200),
+                            "prolongation": reply.get("prolongation") is True,
+                            "only_attachment": reply.get("onlyAttachment") is True,
+                            "url": links_by_rel(reply).get("web-body") or links_by_rel(reply).get("body")})
+        answered = [reply for reply in replies if not reply["prolongation"]]
+        status = "ANSWERED" if answered else ("PROLONGED" if replies else "AWAITING_REPLY")
+        modified = require(item, "lastModified", str, where)
+        rel = links_by_rel(item)
+        api_url = "%s/term%d/interpellations/%d" % (API, term, number)
+        payload = {"term": term, "number": number, "receipt_date": date_text(item.get("receiptDate"), where),
+                   "sent_date": date_text(item.get("sentDate"), where),
+                   "from_mp_ids": [value for value in item.get("from") or [] if isinstance(value, str) and value.isdigit()][:40],
+                   "to": [clean_text(value, 200) for value in item.get("to") or [] if isinstance(value, str)][:12],
+                   "replies": replies[:20],
+                   "answer_delayed_days": item.get("answerDelayedDays") if isinstance(item.get("answerDelayedDays"), int) else None}
+        return Record(
+            canonical_id=tid(term, "interpellation", number), record_type="sejm_interpellation",
+            source_id="sejm-interpellations", source_record_id="%d/%d" % (term, number), payload=payload,
+            response_sha256=response_sha256, title=title, document_url=rel.get("web-description") or api_url,
+            api_url=api_url, occurred_at=payload["receipt_date"], published_at=payload["sent_date"],
+            source_updated_at=warsaw_local_to_utc(modified, where + ".lastModified"), status=status)

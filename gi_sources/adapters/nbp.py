@@ -1,0 +1,235 @@
+"""Narodowy Bank Polski: exchange-rate tables A/B/C and the NBP gold price.
+
+Official API: https://api.nbp.pl/ (documented limit: one query may span at most 93 days;
+HTTP 404 means "no table in this range", HTTP 400 means the limit was exceeded).
+
+Mid rates (tables A, B) and bid/ask rates (table C) are separate series. These are
+reference rates published once per business day, not real-time market quotes.
+"""
+from __future__ import annotations
+
+import re
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text,
+                       date_text, require)
+from ..store import Observation, Series
+
+API = "https://api.nbp.pl/api"
+WINDOW_DAYS = 90            # documented ceiling is 93 days per query
+_CODE = re.compile(r"^[A-Z]{3}$")
+_TABLE_NO = re.compile(r"^\d{1,3}/[ABC]/NBP/\d{4}$")
+
+NBP_RIGHTS = Rights(
+    ref="system/source_policy/NBP_RIGHTS_DECISION_V1.json#API:REVIEW_REQUIRED",
+    attribution="Źródło: Narodowy Bank Polski (api.nbp.pl)",
+    terms_url="https://api.nbp.pl/",
+    public_projection="DENY_PENDING_REVIEW",
+    note=("Reviewed decision of 2026-08-21 leaves commercial storage and redistribution unresolved. "
+          "Values are read for the owner's private use (owner order of 2026-11-25) and are excluded "
+          "from public projections until the rights question is closed."),
+)
+
+
+def decimal_text(value: Any, where: str) -> str:
+    """Exact decimal text of a positive JSON number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SchemaError("FIELD_TYPE", where)
+    try:
+        number = Decimal(repr(value))
+    except InvalidOperation as exc:
+        raise SchemaError("FIELD_TYPE", where) from exc
+    if not number.is_finite() or number <= 0:
+        raise SchemaError("VALUE_RANGE", where)
+    return format(number.normalize(), "f")
+
+
+def windows(start: date, end: date) -> list[tuple[date, date]]:
+    """Split an inclusive date range into query windows within the documented limit."""
+    result = []
+    cursor = start
+    while cursor <= end:
+        stop = min(cursor + timedelta(days=WINDOW_DAYS - 1), end)
+        result.append((cursor, stop))
+        cursor = stop + timedelta(days=1)
+    return result
+
+
+class _NbpBase(SourceAdapter):
+    publisher = "Narodowy Bank Polski"
+    homepage = "https://nbp.pl/"
+    documentation_url = "https://api.nbp.pl/"
+    allowed_hosts = ("api.nbp.pl",)
+    rights = NBP_RIGHTS
+    domain = "economy"
+    limits = Limits(minimum_interval_seconds=0.5, max_requests_per_run=24, max_response_bytes=1_500_000,
+                    max_bytes_per_run=12_000_000)
+    initial_days = 90
+    history_days = 730
+    max_backfill_windows_per_run = 3
+
+    def _ranges(self, ctx: RunContext, key: str) -> list[tuple[str, date, date]]:
+        """Forward (new data) range first, then bounded backward history windows."""
+        today = ctx.today_warsaw()
+        last = ctx.checkpoint(key + ".last_date")
+        earliest = ctx.checkpoint(key + ".earliest_date")
+        plan: list[tuple[str, date, date]] = []
+        if last is None:
+            start = today - timedelta(days=self.initial_days - 1)
+            plan.append(("initial", start, today))
+            earliest_day = start
+        else:
+            first = date.fromisoformat(last) + timedelta(days=1)
+            if first <= today:
+                for begin, stop in windows(first, today):
+                    plan.append(("forward", begin, stop))
+            earliest_day = date.fromisoformat(earliest) if earliest else date.fromisoformat(last)
+        target = today - timedelta(days=self.history_days)
+        added = 0
+        cursor = earliest_day - timedelta(days=1)
+        while cursor >= target and added < self.max_backfill_windows_per_run:
+            begin = max(cursor - timedelta(days=WINDOW_DAYS - 1), target)
+            plan.append(("backfill", begin, cursor))
+            cursor = begin - timedelta(days=1)
+            added += 1
+        return plan
+
+    def _advance(self, ctx: RunContext, key: str, kind: str, begin: date, stop: date, newest: str | None) -> None:
+        if kind in ("initial", "forward") and newest:
+            previous = ctx.checkpoint(key + ".last_date")
+            if previous is None or newest > previous:
+                ctx.set_checkpoint(key + ".last_date", newest)
+        if kind in ("initial", "backfill"):
+            previous = ctx.checkpoint(key + ".earliest_date")
+            if previous is None or begin.isoformat() < previous:
+                ctx.set_checkpoint(key + ".earliest_date", begin.isoformat())
+
+
+class NbpExchangeRates(_NbpBase):
+    source_id = "nbp-exchange-rates"
+    title = "NBP — kursy walut (tabele A, B, C)"
+    parser_version = "nbp-fx/1"
+    schedule = SchedulePolicy(interval_seconds=3600, freshness_seconds=5 * 86400)
+    tables = ("A", "C", "B")
+
+    def run(self, ctx: RunContext) -> None:
+        known: set[str] = set()
+        for table in self.tables:
+            key = "table_" + table
+            for kind, begin, stop in self._ranges(ctx, key):
+                if not ctx.can_fetch():
+                    ctx.mark_partial("REQUEST_BUDGET")
+                    return
+                url = "%s/exchangerates/tables/%s/%s/%s/?format=json" % (API, table, begin.isoformat(), stop.isoformat())
+                data, response = ctx.get_json(url, ok_statuses=(200, 404))
+                newest: str | None = None
+                if response.status == 200:
+                    with ctx.unit():
+                        newest = self._store_tables(ctx, table, data, response.sha256, known)
+                        self._advance(ctx, key, kind, begin, stop, newest)
+                else:
+                    ctx.notes.setdefault("no_table_ranges", []).append("%s:%s..%s" % (table, begin, stop))
+                    with ctx.unit():
+                        self._advance(ctx, key, kind, begin, stop, None)
+
+    def _store_tables(self, ctx: RunContext, table: str, data: Any, response_sha256: str, known: set[str]) -> str | None:
+        if not isinstance(data, list):
+            raise SchemaError("ROOT_TYPE", "tables")
+        newest: str | None = None
+        for index, item in enumerate(data):
+            where = "tables[%d]" % index
+            if require(item, "table", str, where) != table:
+                raise SchemaError("TABLE_MISMATCH", where)
+            number = require(item, "no", str, where)
+            if not _TABLE_NO.match(number):
+                raise SchemaError("TABLE_NUMBER", where)
+            effective = date_text(require(item, "effectiveDate", str, where), where + ".effectiveDate")
+            trading = date_text(item.get("tradingDate"), where + ".tradingDate") if table == "C" else None
+            rates = require(item, "rates", list, where)
+            for position, rate in enumerate(rates):
+                spot = "%s.rates[%d]" % (where, position)
+                try:
+                    code = require(rate, "code", str, spot)
+                    if not _CODE.match(code):
+                        raise SchemaError("CURRENCY_CODE", spot)
+                    name = clean_text(require(rate, "currency", str, spot), 120) or code
+                    if table == "C":
+                        values = {"bid": decimal_text(require(rate, "bid", (int, float), spot), spot + ".bid"),
+                                  "ask": decimal_text(require(rate, "ask", (int, float), spot), spot + ".ask")}
+                    else:
+                        values = {"mid": decimal_text(require(rate, "mid", (int, float), spot), spot + ".mid")}
+                except SchemaError as error:
+                    ctx.reject(spot, error.code)
+                    continue
+                for kind, value_text in values.items():
+                    # nbp:A:USD (mid), nbp:C:USD:bid / :ask. A single observation is then nbp:A:{date}:USD,
+                    # the identifier used by the portal contract sd-official-sources/1.
+                    series_id = "nbp:%s:%s" % (table, code) if kind == "mid" else "nbp:%s:%s:%s" % (table, code, kind)
+                    if series_id not in known:
+                        ctx.put_series(self._series(series_id, table, code, name, kind))
+                        known.add(series_id)
+                    ctx.put_observation(Observation(
+                        series_id=series_id, period=effective, period_start=effective, period_end=effective,
+                        value_text=value_text, response_sha256=response_sha256, published_at=effective,
+                        source_ref=number, status_flag=("trading_date=" + trading) if trading else None))
+            if newest is None or effective > newest:
+                newest = effective
+        return newest
+
+    @staticmethod
+    def _series(series_id: str, table: str, code: str, name: str, kind: str) -> Series:
+        labels = {"mid": "kurs średni", "bid": "kurs kupna", "ask": "kurs sprzedaży"}
+        measures = {"mid": "REFERENCE_RATE_MID", "bid": "REFERENCE_RATE_BID", "ask": "REFERENCE_RATE_ASK"}
+        return Series(
+            series_id=series_id, source_id="nbp-exchange-rates", source_series_key="%s/%s/%s" % (table, code, kind),
+            name="NBP %s: %s (%s/PLN)" % (labels[kind], name, code),
+            definition=("%s waluty z tabeli %s Narodowego Banku Polskiego, w złotych za 1 jednostkę waluty. "
+                        "Kurs referencyjny ogłaszany raz na dzień roboczy; nie jest notowaniem rynkowym "
+                        "w czasie rzeczywistym." % (labels[kind].capitalize(), table)),
+            unit="PLN za 1 %s" % code, frequency="W" if table == "B" else "D", geo="PL", measure=measures[kind],
+            source_url="%s/exchangerates/rates/%s/%s/?format=json" % (API, table.lower(), code.lower()),
+            metadata={"table": table, "currency_code": code, "currency_name": name,
+                      "human_url": "https://nbp.pl/statystyka-i-sprawozdawczosc/kursy/tabela-%s/" % table.lower()})
+
+
+class NbpGoldPrice(_NbpBase):
+    source_id = "nbp-gold-price"
+    title = "NBP — cena złota"
+    parser_version = "nbp-gold/1"
+    schedule = SchedulePolicy(interval_seconds=6 * 3600, freshness_seconds=5 * 86400)
+    SERIES_ID = "nbp:gold"
+
+    def run(self, ctx: RunContext) -> None:
+        ctx.put_series(Series(
+            series_id=self.SERIES_ID, source_id=self.source_id, source_series_key="cenyzlota",
+            name="NBP: cena 1 g złota", unit="PLN za 1 g", frequency="D", geo="PL", measure="REFERENCE_PRICE",
+            definition="Cena 1 g złota (w próbie 1000) wyliczona w Narodowym Banku Polskim. Dane od 2 stycznia 2013 r.",
+            source_url=API + "/cenyzlota/?format=json",
+            metadata={"human_url": "https://nbp.pl/statystyka-i-sprawozdawczosc/kursy/cena-zlota/"}))
+        for kind, begin, stop in self._ranges(ctx, "gold"):
+            if not ctx.can_fetch():
+                ctx.mark_partial("REQUEST_BUDGET")
+                return
+            url = "%s/cenyzlota/%s/%s/?format=json" % (API, begin.isoformat(), stop.isoformat())
+            data, response = ctx.get_json(url, ok_statuses=(200, 404))
+            newest: str | None = None
+            with ctx.unit():
+                if response.status == 200:
+                    if not isinstance(data, list):
+                        raise SchemaError("ROOT_TYPE", "cenyzlota")
+                    for index, item in enumerate(data):
+                        where = "cenyzlota[%d]" % index
+                        try:
+                            day = date_text(require(item, "data", str, where), where + ".data")
+                            value_text = decimal_text(require(item, "cena", (int, float), where), where + ".cena")
+                        except SchemaError as error:
+                            ctx.reject(where, error.code)
+                            continue
+                        ctx.put_observation(Observation(
+                            series_id=self.SERIES_ID, period=day, period_start=day, period_end=day,
+                            value_text=value_text, response_sha256=response.sha256, published_at=day))
+                        if newest is None or day > newest:
+                            newest = day
+                self._advance(ctx, "gold", kind, begin, stop, newest)

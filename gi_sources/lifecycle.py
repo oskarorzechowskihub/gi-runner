@@ -1,0 +1,144 @@
+"""Legislative lifecycle (contract gi-legislative-lifecycle/1): one ordered list of phases for a Sejm process.
+
+The phases keep apart what the sources keep apart: a government announcement (wykaz prac RM), a project adopted by the
+Council of Ministers, the Sejm print, the work in the Sejm, the vote, the Senate, the President's signature or veto,
+the publication in Dziennik Ustaw and the entry into force. Every phase says where its status comes from (source id,
+stage name or identifier) and never infers a later phase from an earlier one: a law "passed" by the Sejm is not "signed",
+a signed law is not "published" until ELI says so. Nothing here fetches data; it reads the normalized store.
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping, Sequence
+
+CONTRACT = "gi-legislative-lifecycle/1"
+
+PHASES = (
+    ("ANNOUNCED", "Zapowiedź w wykazie prac Rady Ministrów"),
+    ("GOVERNMENT_ADOPTED", "Projekt przyjęty przez Radę Ministrów"),
+    ("SUBMITTED", "Projekt wpłynął do Sejmu"),
+    ("PRINT", "Druk sejmowy"),
+    ("SEJM_WORK", "Przebieg prac w Sejmie (czytania, komisje)"),
+    ("SEJM_VOTE", "Głosowanie końcowe w Sejmie"),
+    ("SENATE", "Senat"),
+    ("TO_PRESIDENT", "Ustawa przekazana Prezydentowi"),
+    ("PRESIDENT_DECISION", "Podpis albo weto Prezydenta"),
+    ("PUBLICATION", "Ogłoszenie w Dzienniku Ustaw (ELI)"),
+    ("IN_FORCE", "Wejście w życie"),
+)
+LABELS = dict(PHASES)
+WORK_TYPES = {"ReadingReferral", "Reading", "SejmReading", "CommitteeWork", "Opinion", "GovermentPosition",
+              "GovernmentPosition", "SenatePositionConsideration", None, ""}
+SEJM_SOURCE = "sejm-legislative-processes"
+GOV_SOURCE = "gov-rm-legislative-agenda"
+ELI_SOURCE = "sejm-eli-legal-acts"
+VOTE_SOURCE = "sejm-votings"
+
+
+def _phase(code: str, state: str, *, date: str | None = None, source_id: str | None = None, **evidence: Any) -> dict[str, Any]:
+    return {"phase": code, "label": LABELS[code], "state": state, "date": date, "source_id": source_id,
+            "evidence": {k: v for k, v in evidence.items() if v not in (None, "", [], {})}}
+
+
+def build_lifecycle(process: Mapping[str, Any], *, government: Sequence[Mapping[str, Any]] = (),
+                    government_ids: Sequence[str] = (), acts: Sequence[Mapping[str, Any]] = (),
+                    votings: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    """process: store record of a sejm_process (payload parsed); government: linked RM agenda records;
+    government_ids: identifiers named by the Sejm without a fetched RM record; acts: ELI records linked by PUBLISHED_AS;
+    votings: [{"canonical_id", "stage", "date"}] linked by DECIDED_IN_VOTING."""
+    payload = process["payload"]
+    top = [s for s in payload.get("stages") or [] if s.get("depth") == 0]
+    by_type: dict[str, list[Mapping[str, Any]]] = {}
+    for stage in top:
+        by_type.setdefault(stage.get("type") or "", []).append(stage)
+    doc_type = (payload.get("document_type") or "").casefold()
+    governmental = "rządow" in doc_type or bool(government) or bool(government_ids)
+    phases: list[dict[str, Any]] = []
+
+    # 1–2: government agenda (only for government projects; others are NOT_APPLICABLE, not "missing")
+    if government:
+        rm = sorted(government, key=lambda r: r.get("published_at") or "")[0]
+        phases.append(_phase("ANNOUNCED", "CONFIRMED", date=(rm.get("published_at") or "")[:10] or None, source_id=GOV_SOURCE,
+                             identifier=rm.get("canonical_id"), url=rm.get("document_url")))
+        state = {"ADOPTED": "CONFIRMED", "ACTIVE": "PENDING", "WITHDRAWN": "WITHDRAWN"}.get(rm.get("status") or "", "NOT_IN_SOURCE")
+        phases.append(_phase("GOVERNMENT_ADOPTED", state, date=rm.get("occurred_at") if state == "CONFIRMED" else None,
+                             source_id=GOV_SOURCE, identifier=rm.get("canonical_id"), rm_status=rm.get("status")))
+    elif government_ids:
+        note = ("Sejm podaje numer projektu rządowego (RM-0610-…), a wykaz prac RM numeruje pozycje inaczej (UD…, ID…). "
+                "Wiarygodne powiązanie wymaga RCL, którego robots.txt zabrania automatom — GI nie łączy po podobieństwie tytułów. "
+                "Odsyłacz RCL otwiera czytelnik.")
+        phases.append(_phase("ANNOUNCED", "IDENTIFIER_ONLY", source_id=SEJM_SOURCE, identifier=list(government_ids),
+                             url=payload.get("rcl_url"), note=note))
+        phases.append(_phase("GOVERNMENT_ADOPTED", "IDENTIFIER_ONLY", source_id=SEJM_SOURCE, identifier=list(government_ids),
+                             url=payload.get("rcl_url"), note="Projekt rządowy wniesiony do Sejmu — data przyjęcia przez RM nie jest "
+                             "podana w danych Sejmu."))
+    else:
+        state = "NOT_IN_SOURCE" if governmental else "NOT_APPLICABLE"
+        phases.append(_phase("ANNOUNCED", state, note="Projekt spoza wykazu RM (poselski, senacki, obywatelski, prezydencki)."
+                             if state == "NOT_APPLICABLE" else "Brak identyfikatora RM w danych Sejmu."))
+        phases.append(_phase("GOVERNMENT_ADOPTED", state))
+
+    start = (by_type.get("Start") or [None])[0]
+    phases.append(_phase("SUBMITTED", "CONFIRMED" if start else "NOT_IN_SOURCE", date=start.get("date") if start else
+                         payload.get("process_start_date"), source_id=SEJM_SOURCE, stage=start.get("name") if start else None))
+    phases.append(_phase("PRINT", "CONFIRMED", date=payload.get("document_date"), source_id=SEJM_SOURCE,
+                         identifier="druk " + str(payload.get("number")), url=process.get("document_url")))
+
+    work = [s for s in top if (s.get("type") or "") in WORK_TYPES and (s.get("type") or "") != "SenatePositionConsideration"]
+    end = (by_type.get("End") or [None])[-1]
+    work_state = "CONFIRMED" if end else ("IN_PROGRESS" if work else "NOT_REACHED")
+    phases.append(_phase("SEJM_WORK", work_state, date=max((s["date"] for s in work if s.get("date")), default=None),
+                         source_id=SEJM_SOURCE, stages=len(work), last_stage=work[-1]["name"] if work else None))
+
+    if end:
+        decision = (end.get("decision") or end.get("name") or "")
+        rejected = "odrzuc" in decision.casefold()
+        # The "Uchwalono" stage often has no date; the third-reading stage that precedes it carries the vote date.
+        third = [s for s in top if s.get("date") and (s.get("type") == "SejmReading") and "III czytanie" in (s.get("name") or "")]
+        vote_date, basis = end.get("date"), "data etapu „Uchwalono”"
+        if not vote_date and third:
+            vote_date, basis = third[-1]["date"], "data etapu „III czytanie na posiedzeniu Sejmu” (etap „Uchwalono” bez daty)"
+        phases.append(_phase("SEJM_VOTE", "REJECTED" if rejected else "CONFIRMED", date=vote_date, source_id=SEJM_SOURCE,
+                             stage=end.get("name"), decision=end.get("decision"), date_basis=basis if vote_date else None,
+                             votings=[v["canonical_id"] for v in votings], votings_source=VOTE_SOURCE if votings else None))
+    else:
+        closed = payload.get("closure_date") and payload.get("passed") is False
+        phases.append(_phase("SEJM_VOTE", "CLOSED_WITHOUT_ADOPTION" if closed else "NOT_REACHED", date=payload.get("closure_date"),
+                             source_id=SEJM_SOURCE, votings=[v["canonical_id"] for v in votings]))
+
+    senate = by_type.get("SenatePosition") or []
+    phases.append(_phase("SENATE", "CONFIRMED" if senate else "NOT_REACHED", date=senate[-1].get("date") if senate else None,
+                         source_id=SEJM_SOURCE, stage=senate[-1].get("name") if senate else None,
+                         decision=senate[-1].get("decision") if senate else None))
+    to_president = by_type.get("ToPresident") or []
+    phases.append(_phase("TO_PRESIDENT", "CONFIRMED" if to_president else "NOT_REACHED",
+                         date=to_president[-1].get("date") if to_president else None, source_id=SEJM_SOURCE))
+    signed, veto = by_type.get("PresidentSignature") or [], by_type.get("Veto") or []
+    if veto:
+        phases.append(_phase("PRESIDENT_DECISION", "VETOED", date=veto[-1].get("date"), source_id=SEJM_SOURCE, stage=veto[-1].get("name")))
+    elif signed:
+        phases.append(_phase("PRESIDENT_DECISION", "SIGNED", date=signed[-1].get("date"), source_id=SEJM_SOURCE, stage=signed[-1].get("name")))
+    else:
+        phases.append(_phase("PRESIDENT_DECISION", "PENDING" if to_president else "NOT_REACHED", source_id=SEJM_SOURCE))
+
+    if acts:
+        act = sorted(acts, key=lambda a: a.get("published_at") or "")[0]
+        phases.append(_phase("PUBLICATION", "CONFIRMED", date=act.get("published_at"), source_id=ELI_SOURCE,
+                             identifier=act.get("canonical_id"), url=act.get("document_url")))
+        phases.append(_phase("IN_FORCE", "CONFIRMED" if act.get("effective_from") else "NOT_STATED_IN_SOURCE",
+                             date=act.get("effective_from"), source_id=ELI_SOURCE, identifier=act.get("canonical_id")))
+    else:
+        eli = payload.get("eli")
+        reached = bool(signed) and not veto
+        phases.append(_phase("PUBLICATION", "IDENTIFIER_ONLY" if eli else ("PENDING" if reached else "NOT_REACHED"),
+                             source_id=SEJM_SOURCE if eli else ELI_SOURCE, identifier=("eli:" + eli) if eli else None))
+        phases.append(_phase("IN_FORCE", "NOT_REACHED" if not eli else "NOT_STATED_IN_SOURCE", source_id=ELI_SOURCE))
+
+    done = [p for p in phases if p["state"] in ("CONFIRMED", "SIGNED", "VETOED", "REJECTED", "WITHDRAWN", "CLOSED_WITHOUT_ADOPTION")]
+    current = done[-1] if done else None
+    return {"contract": CONTRACT, "process_id": process["canonical_id"], "governmental": governmental,
+            "current_phase": current["phase"] if current else None,
+            "current_label": current["label"] if current else None,
+            "current_state": current["state"] if current else None,
+            "current_date": current["date"] if current else None,
+            "phases": phases,
+            "rule": "Każdy etap ma własne źródło; późniejszy etap nigdy nie jest wnioskowany z wcześniejszego."}

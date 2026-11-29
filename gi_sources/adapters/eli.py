@@ -1,0 +1,225 @@
+"""ELI: acts published in Dziennik Ustaw and Monitor Polski.
+
+Official API: https://api.sejm.gov.pl/eli_pl.html (OpenAPI at /eli/openapi/).
+
+Two bounded streams:
+* new publications - acts/search by promulgation date for DU and MP,
+* changes          - changes/acts since the last run, applied only to acts already tracked
+                     or published inside the tracking window (the feed also reports
+                     decades-old acts whose metadata changed).
+
+Dates keep their roles: act date, promulgation (publication), entry into force, repeal.
+Act texts are linked, never downloaded. Relations between acts and to Sejm processes
+come only from identifiers present in the source record.
+"""
+from __future__ import annotations
+
+import re
+from datetime import date, timedelta
+from typing import Any
+from urllib.parse import quote
+
+from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text,
+                       optional, require, warsaw_local_to_utc)
+from ..store import Link, Record
+from .sejm import local_stamp, tid
+
+API = "https://api.sejm.gov.pl/eli"
+PUBLISHERS = ("DU", "MP")
+_ELI = re.compile(r"^(DU|MP)/\d{4}/\d{1,5}$")
+_ADDRESS = re.compile(r"^W(DU|MP)\d{11}$")
+_FILE = re.compile(r"^[0-9A-Za-z._-]{1,60}$")
+IN_FORCE = frozenset({"IN_FORCE", "NOT_IN_FORCE", "UNKNOWN"})
+RELATIONS = {"Akty zmienione": "AMENDS", "Akty uchylone": "REPEALS", "Akty zmieniające": "AMENDED_BY",
+             "Akty uchylające": "REPEALED_BY", "Podstawa prawna": "HAS_LEGAL_BASIS",
+             "Akty wykonawcze": "HAS_EXECUTIVE_ACT", "Tekst jednolity dla aktu": "CONSOLIDATES"}
+TEXT_KINDS = {"O": "tekst ogłoszony", "T": "tekst aktu", "U": "tekst ujednolicony", "I": "tekst jednolity", "H": "HTML"}
+
+ELI_RIGHTS = Rights(
+    ref="reference/pinned/system/source_policy/SOURCE_INGESTION_CATALOG_V4.json#sejm-eli-legal-acts:ALLOW",
+    attribution="Źródło: Kancelaria Sejmu, ELI", terms_url="https://api.sejm.gov.pl/eli_pl.html",
+    public_projection="ALLOW",
+    note="Official act metadata and identifiers only; texts are linked, not copied.")
+
+
+def act_record(item: Any, response_sha256: str, where: str) -> tuple[Record, list[Link]]:
+    eli = require(item, "ELI", str, where)
+    if not _ELI.match(eli):
+        raise SchemaError("ELI_FORMAT", where)
+    publisher, year_text, position_text = eli.split("/")
+    address = require(item, "address", str, where)
+    if not _ADDRESS.match(address):
+        raise SchemaError("ADDRESS_FORMAT", where)
+    title = clean_text(require(item, "title", str, where), 700)
+    in_force = item.get("inForce") if item.get("inForce") in IN_FORCE else "UNKNOWN"
+    change_local = optional(item, "changeDate", str, where)
+    base = "%s/acts/%s/%s/%s" % (API, publisher, year_text, position_text)
+    texts = []
+    for text in item.get("texts") or []:
+        if isinstance(text, dict) and isinstance(text.get("fileName"), str) and _FILE.match(text["fileName"]):
+            kind = text.get("type")
+            if kind not in TEXT_KINDS:
+                continue
+            texts.append({"kind": kind, "label": TEXT_KINDS[kind], "file": text["fileName"],
+                          "url": "%s/text/%s/%s" % (base, kind, quote(text["fileName"], safe=""))})
+    references: dict[str, Any] = {}
+    links: list[Link] = []
+    canonical = "eli:" + eli
+    raw_references = item.get("references") if isinstance(item.get("references"), dict) else {}
+    for group in sorted(raw_references):
+        entries = raw_references[group]
+        if not isinstance(entries, list):
+            continue
+        ids = []
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and _ELI.match(entry["id"]):
+                ids.append({"eli": entry["id"], "date": date_text(entry.get("date"), where + ".references") if entry.get("date") else None,
+                            "article": clean_text(entry.get("art"), 80)})
+        references[clean_text(group, 80) or "?"] = {"count": len(entries), "items": ids[:40]}
+        relation = RELATIONS.get(group)
+        if relation:
+            for entry in ids[:40]:
+                links.append(Link(canonical, relation, "eli:" + entry["eli"],
+                                  {"basis": "reference group in the ELI act record", "group": group,
+                                   "date": entry["date"], "article": entry["article"]}))
+    prints = []
+    for entry in item.get("prints") or []:
+        if not isinstance(entry, dict):
+            continue
+        term, number = entry.get("term"), entry.get("number")
+        if isinstance(term, int) and not isinstance(term, bool) and isinstance(number, str) and re.match(r"^[0-9A-Za-z-]{1,16}$", number):
+            prints.append({"term": term, "number": number, "process_id": tid(term, "process", number)})
+            links.append(Link(tid(term, "process", number), "PUBLISHED_AS", canonical,
+                              {"basis": "print reference in the ELI act record", "term": term, "print": number}))
+    directives = []
+    for entry in item.get("directives") or []:
+        if isinstance(entry, dict):
+            directives.append({"address": clean_text(entry.get("address"), 40), "title": clean_text(entry.get("title"), 300),
+                               "date": entry.get("date") if isinstance(entry.get("date"), str) else None})
+    payload: dict[str, Any] = {
+        "eli": eli, "address": address, "publisher": publisher, "year": int(year_text), "position": int(position_text),
+        "display_address": clean_text(item.get("displayAddress"), 60), "type": clean_text(item.get("type"), 80),
+        "source_status": clean_text(item.get("status"), 120), "in_force": in_force,
+        "act_date": date_text(item.get("announcementDate"), where + ".announcementDate"),
+        "promulgation_date": date_text(item.get("promulgation"), where + ".promulgation"),
+        "entry_into_force": date_text(item.get("entryIntoForce"), where + ".entryIntoForce"),
+        "valid_from": date_text(item.get("validFrom"), where + ".validFrom"),
+        "repeal_date": date_text(item.get("repealDate"), where + ".repealDate"),
+        "expiration_date": date_text(item.get("expirationDate"), where + ".expirationDate"),
+        "legal_status_date": date_text(item.get("legalStatusDate"), where + ".legalStatusDate"),
+        "released_by": [clean_text(value, 120) for value in item.get("releasedBy") or [] if isinstance(value, str)][:8],
+        "keywords": [clean_text(value, 80) for value in item.get("keywords") or [] if isinstance(value, str)][:30],
+        "comments": clean_text(item.get("comments"), 700), "texts": texts[:8],
+        "has_pdf": item.get("textPDF") is True, "has_html": item.get("textHTML") is True,
+        "pdf_url": base + "/text.pdf" if item.get("textPDF") is True else None,
+        "prints": prints[:10], "references": references, "directives": directives[:20],
+    }
+    record = Record(
+        canonical_id=canonical, record_type="legal_act", source_id="sejm-eli-legal-acts", source_record_id=eli,
+        payload=payload, response_sha256=response_sha256, title=title,
+        document_url="https://isap.sejm.gov.pl/isap.nsf/DocDetails.xsp?id=" + address, api_url=base,
+        occurred_at=payload["act_date"], published_at=payload["promulgation_date"],
+        source_updated_at=warsaw_local_to_utc(change_local, where + ".changeDate") if change_local else None,
+        effective_from=payload["entry_into_force"], effective_to=payload["repeal_date"] or payload["expiration_date"],
+        status=in_force)
+    return record, links
+
+
+class EliLegalActs(SourceAdapter):
+    source_id = "sejm-eli-legal-acts"
+    title = "ELI — Dziennik Ustaw i Monitor Polski"
+    publisher = "Kancelaria Sejmu"
+    homepage = "https://eli.gov.pl/"
+    documentation_url = "https://api.sejm.gov.pl/eli_pl.html"
+    allowed_hosts = ("api.sejm.gov.pl",)
+    parser_version = "eli-acts/1"
+    rights = ELI_RIGHTS
+    domain = "poland-law"
+    schedule = SchedulePolicy(interval_seconds=2 * 3600, freshness_seconds=3 * 86400, partial_retry_seconds=600)
+    limits = Limits(minimum_interval_seconds=1.0, max_requests_per_run=30, max_response_bytes=8_000_000,
+                    max_bytes_per_run=40_000_000)
+    initial_days = 30
+    overlap_days = 5
+    tracking_days = 180
+    page_size = 50
+    change_page_size = 25
+    max_change_lookback_days = 3
+
+    def run(self, ctx: RunContext) -> None:
+        today = ctx.today_warsaw()
+        for publisher in PUBLISHERS:
+            key = "published_until." + publisher
+            last = ctx.checkpoint(key)
+            start = (today - timedelta(days=self.initial_days)) if last is None else \
+                max(today - timedelta(days=self.tracking_days), _date(last) - timedelta(days=self.overlap_days))
+            offset = 0
+            while True:
+                if not ctx.can_fetch():
+                    ctx.mark_partial("REQUEST_BUDGET")
+                    return
+                url = "%s/acts/search?publisher=%s&pubDateFrom=%s&pubDateTo=%s&limit=%d&offset=%d&sortBy=position&sortDir=asc" % (
+                    API, publisher, start.isoformat(), today.isoformat(), self.page_size, offset)
+                data, response = ctx.get_json(url)
+                items = self._items(data, "search")
+                with ctx.unit():
+                    self._store(ctx, items, response.sha256, "search", track_all=True)
+                offset += len(items)
+                total = data.get("totalCount") if isinstance(data.get("totalCount"), int) else offset
+                if not items or offset >= total:
+                    break
+            ctx.set_checkpoint(key, today.isoformat())
+        self._changes(ctx)
+
+    def _changes(self, ctx: RunContext) -> None:
+        floor = local_stamp(ctx.now() - timedelta(days=self.max_change_lookback_days))
+        since = max(ctx.checkpoint("changes_since") or floor, floor)
+        started = local_stamp(ctx.now())
+        offset = 0
+        skipped = 0
+        while True:
+            if not ctx.can_fetch():
+                ctx.mark_partial("REQUEST_BUDGET")
+                ctx.notes["changes_out_of_scope"] = skipped
+                return
+            url = "%s/changes/acts?since=%s&limit=%d&offset=%d" % (API, since, self.change_page_size, offset)
+            data, response = ctx.get_json(url)
+            items = self._items(data, "changes")
+            with ctx.unit():
+                skipped += self._store(ctx, items, response.sha256, "changes", track_all=False)
+            offset += len(items)
+            total = data.get("totalCount") if isinstance(data.get("totalCount"), int) else offset
+            if not items or offset >= total:
+                break
+        ctx.notes["changes_out_of_scope"] = skipped
+        ctx.set_checkpoint("changes_since", started)
+
+    @staticmethod
+    def _items(data: Any, where: str) -> list[Any]:
+        if not isinstance(data, dict):
+            raise SchemaError("ROOT_TYPE", where)
+        return require(data, "items", list, where)
+
+    def _store(self, ctx: RunContext, items: list[Any], response_sha256: str, where: str, *, track_all: bool) -> int:
+        cutoff = (ctx.today_warsaw() - timedelta(days=self.tracking_days)).isoformat()
+        skipped = 0
+        for position, item in enumerate(items):
+            spot = "%s[%d]" % (where, position)
+            try:
+                record, links = act_record(item, response_sha256, spot)
+            except SchemaError as error:
+                ctx.reject(spot, error.code)
+                continue
+            if not track_all:
+                tracked = ctx.store.record(record.canonical_id) is not None
+                recent = (record.published_at or "") >= cutoff
+                if not (tracked or recent):
+                    skipped += 1
+                    continue
+            ctx.put_record(record)
+            for link in links:
+                ctx.put_link(link)
+        return skipped
+
+
+def _date(text: str) -> date:
+    return date.fromisoformat(text)

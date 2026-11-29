@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sd:module-status.v1:1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "sd-module-status/1"
+    },
+    "domain": {
+      "enum": [
+        "SERGIO",
+        "GITHUB",
+        "GI",
+        "PORTAL"
+      ]
+    },
+    "environment": {
+      "enum": [
+        "PRODUCTION",
+        "STAGING",
+        "LOCAL",
+        "CI"
+      ]
+    },
+    "scope": {
+      "enum": [
+        "OWNER",
+        "EDITORIAL",
+        "GI_OPERATOR",
+        "PUBLIC"
+      ]
+    },
+    "status": {
+      "enum": [
+        "CONNECTED",
+        "STALE",
+        "OFFLINE",
+        "BLOCKED",
+        "NOT_CONFIGURED",
+        "DENIED",
+        "UNKNOWN",
+        "STAGING_UNVERIFIED"
+      ]
+    },
+    "execution": {
+      "enum": [
+        "REAL",
+        "SYNTHETIC",
+        "MOCK",
+        "UNKNOWN"
+      ]
+    },
+    "sync_mode": {
+      "enum": [
+        "MANUAL",
+        "SCHEDULED",
+        "LIVE",
+        "DISABLED"
+      ]
+    },
+    "last_attempt": {
+      "oneOf": [
+        {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "last_success": {
+      "oneOf": [
+        {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "source_as_of": {
+      "oneOf": [
+        {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "domain": {
+          "enum": [
+            "SERGIO",
+            "GITHUB",
+            "GI",
+            "PORTAL"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "repository": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_.-]{1,39}/[a-zA-Z0-9_.-]{1,100}$"
+        },
+        "commit_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      },
+      "required": [
+        "domain",
+        "id",
+        "revision",
+        "sha256"
+      ]
+    },
+    "blocker": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+    },
+    "next_action": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+    }
+  },
+  "required": [
+    "schema",
+    "domain",
+    "environment",
+    "scope",
+    "status",
+    "execution",
+    "sync_mode",
+    "last_attempt",
+    "last_success",
+    "source_as_of"
+  ]
+}

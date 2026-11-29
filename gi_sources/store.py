@@ -1,0 +1,689 @@
+"""SQLite store for real public-source data.
+
+Layers are kept apart on purpose:
+
+* fetch receipts  - what was requested, when, with which SHA-256 (no response bodies:
+                    the reviewed rights decisions for these sources deny raw body storage),
+* normalized data - records with full revision history, time series with revisions, links,
+* journal         - runs, checkpoints, per-source state, leases, change feed, event log.
+
+Public projections are computed by gi_sources.api from the normalized layer and
+are never written back here.
+
+Conventions follow the existing stores in this repository (STRICT tables, append-only
+history guarded by triggers, synchronous=FULL, BEGIN IMMEDIATE for writers).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Sequence
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+
+CREATE TABLE fetch_receipts(
+ fetch_id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, source_id TEXT NOT NULL, url TEXT NOT NULL,
+ requested_at TEXT NOT NULL, attempt INTEGER NOT NULL, status INTEGER, outcome TEXT NOT NULL,
+ byte_length INTEGER NOT NULL, elapsed_ms INTEGER NOT NULL, response_sha256 TEXT,
+ etag TEXT, last_modified TEXT
+) STRICT;
+CREATE INDEX fetch_receipts_source ON fetch_receipts(source_id, requested_at);
+CREATE TRIGGER fetch_receipts_no_update BEFORE UPDATE ON fetch_receipts BEGIN SELECT RAISE(ABORT,'APPEND_ONLY'); END;
+
+CREATE TABLE records(
+ canonical_id TEXT PRIMARY KEY, record_type TEXT NOT NULL, source_id TEXT NOT NULL,
+ source_record_id TEXT NOT NULL, title TEXT, document_url TEXT, api_url TEXT,
+ occurred_at TEXT, published_at TEXT, source_updated_at TEXT, effective_from TEXT, effective_to TEXT,
+ status TEXT, validation_status TEXT NOT NULL, revision INTEGER NOT NULL,
+ content_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL, response_sha256 TEXT NOT NULL,
+ parser_version TEXT NOT NULL, rights_ref TEXT NOT NULL,
+ first_fetched_at TEXT NOT NULL, last_fetched_at TEXT NOT NULL, last_changed_at TEXT NOT NULL,
+ UNIQUE(source_id, record_type, source_record_id)
+) STRICT;
+CREATE INDEX records_type_time ON records(record_type, occurred_at);
+CREATE INDEX records_type_published ON records(record_type, published_at);
+CREATE INDEX records_changed ON records(last_changed_at);
+
+CREATE TABLE record_revisions(
+ canonical_id TEXT NOT NULL, revision INTEGER NOT NULL, content_sha256 TEXT NOT NULL,
+ title TEXT, status TEXT, occurred_at TEXT, published_at TEXT, source_updated_at TEXT,
+ effective_from TEXT, effective_to TEXT, payload_json TEXT NOT NULL, response_sha256 TEXT NOT NULL,
+ parser_version TEXT NOT NULL, recorded_at TEXT NOT NULL, run_id TEXT NOT NULL,
+ changed_fields_json TEXT NOT NULL,
+ PRIMARY KEY(canonical_id, revision)
+) STRICT;
+CREATE TRIGGER record_revisions_no_update BEFORE UPDATE ON record_revisions BEGIN SELECT RAISE(ABORT,'APPEND_ONLY'); END;
+CREATE TRIGGER record_revisions_no_delete BEFORE DELETE ON record_revisions BEGIN SELECT RAISE(ABORT,'APPEND_ONLY'); END;
+
+CREATE TABLE voting_votes(
+ canonical_id TEXT NOT NULL, mp_id INTEGER NOT NULL, mp_name TEXT NOT NULL, club TEXT, vote TEXT NOT NULL,
+ PRIMARY KEY(canonical_id, mp_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE links(
+ from_id TEXT NOT NULL, relation TEXT NOT NULL, to_id TEXT NOT NULL, status TEXT NOT NULL,
+ evidence_json TEXT NOT NULL, source_id TEXT NOT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+ PRIMARY KEY(from_id, relation, to_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX links_to ON links(to_id, relation);
+
+CREATE TABLE series(
+ series_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, source_series_key TEXT NOT NULL,
+ name TEXT NOT NULL, definition TEXT, unit TEXT NOT NULL, frequency TEXT NOT NULL, geo TEXT NOT NULL,
+ seasonal_adjustment TEXT NOT NULL, measure TEXT NOT NULL, price_basis TEXT NOT NULL,
+ source_url TEXT NOT NULL, rights_ref TEXT NOT NULL, metadata_json TEXT NOT NULL, parser_version TEXT NOT NULL,
+ first_fetched_at TEXT NOT NULL, last_fetched_at TEXT NOT NULL,
+ UNIQUE(source_id, source_series_key)
+) STRICT;
+
+CREATE TABLE observations(
+ series_id TEXT NOT NULL REFERENCES series(series_id), period TEXT NOT NULL, revision INTEGER NOT NULL,
+ period_start TEXT NOT NULL, period_end TEXT NOT NULL, value REAL, value_text TEXT NOT NULL,
+ status_flag TEXT, published_at TEXT, source_ref TEXT, response_sha256 TEXT NOT NULL,
+ recorded_at TEXT NOT NULL, run_id TEXT NOT NULL, is_current INTEGER NOT NULL CHECK(is_current IN (0,1)),
+ PRIMARY KEY(series_id, period, revision)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX observations_current ON observations(series_id, is_current, period_start);
+
+CREATE TABLE changes(
+ change_id INTEGER PRIMARY KEY, detected_at TEXT NOT NULL, run_id TEXT NOT NULL, source_id TEXT NOT NULL,
+ kind TEXT NOT NULL, entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL, record_type TEXT,
+ title TEXT, detail_json TEXT NOT NULL
+) STRICT;
+CREATE INDEX changes_time ON changes(detected_at);
+CREATE TRIGGER changes_no_update BEFORE UPDATE ON changes BEGIN SELECT RAISE(ABORT,'APPEND_ONLY'); END;
+
+CREATE TABLE runs(
+ run_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, trigger TEXT NOT NULL, correlation_id TEXT NOT NULL,
+ started_at TEXT NOT NULL, finished_at TEXT, status TEXT NOT NULL, duration_ms INTEGER,
+ requests INTEGER NOT NULL DEFAULT 0, bytes_fetched INTEGER NOT NULL DEFAULT 0,
+ records_seen INTEGER NOT NULL DEFAULT 0, records_new INTEGER NOT NULL DEFAULT 0,
+ records_revised INTEGER NOT NULL DEFAULT 0, records_unchanged INTEGER NOT NULL DEFAULT 0,
+ observations_new INTEGER NOT NULL DEFAULT 0, observations_revised INTEGER NOT NULL DEFAULT 0,
+ rejected INTEGER NOT NULL DEFAULT 0, error_code TEXT, error_detail TEXT,
+ app_version TEXT NOT NULL, parser_version TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+CREATE INDEX runs_source ON runs(source_id, started_at);
+
+CREATE TABLE checkpoints(
+ source_id TEXT NOT NULL, name TEXT NOT NULL, value_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+ PRIMARY KEY(source_id, name)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE source_state(
+ source_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+ interval_seconds INTEGER NOT NULL CHECK(interval_seconds>=60),
+ last_attempt_at TEXT, last_success_at TEXT, last_status TEXT, last_run_id TEXT,
+ consecutive_failures INTEGER NOT NULL DEFAULT 0, backoff_until TEXT, next_due_at TEXT,
+ last_change_at TEXT
+) STRICT;
+
+CREATE TABLE leases(
+ name TEXT PRIMARY KEY, holder TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE event_log(
+ event_id TEXT PRIMARY KEY, occurred_at TEXT NOT NULL, log_class TEXT NOT NULL
+   CHECK(log_class IN ('operational','audit','security')),
+ component TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, correlation_id TEXT NOT NULL,
+ subject TEXT, duration_ms INTEGER, error_code TEXT, app_version TEXT NOT NULL, detail_json TEXT NOT NULL
+) STRICT;
+CREATE INDEX event_log_time ON event_log(occurred_at);
+CREATE TRIGGER event_log_no_update BEFORE UPDATE ON event_log BEGIN SELECT RAISE(ABORT,'APPEND_ONLY'); END;
+"""
+
+RUN_COUNTERS = ("requests", "bytes_fetched", "records_seen", "records_new", "records_revised",
+                "records_unchanged", "observations_new", "observations_revised", "rejected")
+
+
+def utc_text(moment: datetime) -> str:
+    """Canonical UTC timestamp with second precision."""
+    if moment.tzinfo is None:
+        raise ValueError("aware datetime required")
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_utc(text: str) -> datetime:
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Record:
+    """A normalized fact with provenance. Time roles are separate on purpose."""
+
+    canonical_id: str
+    record_type: str
+    source_id: str
+    source_record_id: str
+    payload: Mapping[str, Any]
+    response_sha256: str
+    title: str | None = None
+    document_url: str | None = None
+    api_url: str | None = None
+    occurred_at: str | None = None        # when the thing happened (e.g. a vote)
+    published_at: str | None = None       # when the institution published it
+    source_updated_at: str | None = None  # the source's own last-change marker
+    effective_from: str | None = None     # start of legal/reference validity
+    effective_to: str | None = None       # end of validity
+    status: str | None = None
+    validation_status: str = "VALID"
+
+
+@dataclass(frozen=True)
+class Series:
+    series_id: str
+    source_id: str
+    source_series_key: str
+    name: str
+    unit: str
+    frequency: str            # D, W, M, Q, A
+    geo: str
+    measure: str              # e.g. REFERENCE_RATE_MID, LEVEL, YOY_CHANGE_PCT, MOM_CHANGE_PCT, INDEX
+    source_url: str
+    definition: str | None = None
+    seasonal_adjustment: str = "NOT_APPLICABLE"   # NSA, SA, SCA, NOT_APPLICABLE, UNKNOWN
+    price_basis: str = "NOT_APPLICABLE"           # NOMINAL, REAL, NOT_APPLICABLE, UNKNOWN
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Observation:
+    series_id: str
+    period: str               # 2026-11-24, 2026-10, 2026-Q3, 2026
+    period_start: str
+    period_end: str
+    value_text: str           # exact decimal text from the source; value is derived
+    response_sha256: str
+    published_at: str | None = None
+    source_ref: str | None = None
+    status_flag: str | None = None
+
+
+@dataclass(frozen=True)
+class Link:
+    from_id: str
+    relation: str
+    to_id: str
+    evidence: Mapping[str, Any]
+    status: str = "CONFIRMED_BY_IDENTIFIER"
+
+
+class StoreError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class SourceStore:
+    def __init__(self, path: str | Path, *, readonly: bool = False, data_nature: str = "REAL_PUBLIC_SOURCES") -> None:
+        self.path = Path(path)
+        self.readonly = readonly
+        self._depth = 0
+        self._owner = threading.get_ident()
+        if readonly:
+            if not self.path.is_file():
+                raise StoreError("STORE_MISSING")
+            self.db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys=ON")
+        if not readonly:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=FULL")
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                if data_nature not in ("REAL_PUBLIC_SOURCES", "TEST_FIXTURE"):
+                    raise StoreError("DATA_NATURE_INVALID")
+                # The nature of a store is fixed at creation: fixture data can never pass for real data.
+                self.db.executescript(
+                    "BEGIN IMMEDIATE;" + SCHEMA + "INSERT INTO meta VALUES('data_nature','%s');" % data_nature +
+                    "PRAGMA user_version=%d;COMMIT;" % SCHEMA_VERSION)
+            elif version != SCHEMA_VERSION:
+                raise StoreError("STORE_SCHEMA_UNSUPPORTED")
+        elif self.db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            raise StoreError("STORE_SCHEMA_UNSUPPORTED")
+
+    def close(self) -> None:
+        self.db.close()
+
+    def __enter__(self) -> "SourceStore":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @contextmanager
+    def unit(self) -> Iterator[None]:
+        """One atomic unit of work. Nested units join the outer transaction."""
+        if self._depth:
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        self._depth = 1
+        try:
+            yield
+        except BaseException:
+            self._depth = 0
+            self.db.execute("ROLLBACK")
+            raise
+        self._depth = 0
+        self.db.execute("COMMIT")
+
+    # ------------------------------------------------------------------ journal
+
+    def log_event(self, *, now: str, log_class: str, component: str, action: str, status: str,
+                  correlation_id: str, subject: str | None = None, duration_ms: int | None = None,
+                  error_code: str | None = None, app_version: str, detail: Mapping[str, Any] | None = None) -> str:
+        event_id = uuid.uuid4().hex
+        with self.unit():
+            self.db.execute("INSERT INTO event_log VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (event_id, now, log_class, component, action, status, correlation_id, subject,
+                             duration_ms, error_code, app_version, canonical_json(detail or {})))
+        return event_id
+
+    def ensure_source(self, source_id: str, interval_seconds: int, *, enabled: bool = True) -> None:
+        with self.unit():
+            self.db.execute("INSERT OR IGNORE INTO source_state(source_id,enabled,interval_seconds) VALUES(?,?,?)",
+                            (source_id, int(enabled), interval_seconds))
+
+    def source_state(self, source_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM source_state WHERE source_id=?", (source_id,)).fetchone()
+        return dict(row) if row else None
+
+    def source_states(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.db.execute("SELECT * FROM source_state ORDER BY source_id")]
+
+    def configure_source(self, source_id: str, *, enabled: bool | None = None, interval_seconds: int | None = None) -> None:
+        with self.unit():
+            if enabled is not None:
+                self.db.execute("UPDATE source_state SET enabled=? WHERE source_id=?", (int(enabled), source_id))
+            if interval_seconds is not None:
+                if interval_seconds < 60:
+                    raise StoreError("INTERVAL_TOO_SHORT")
+                self.db.execute("UPDATE source_state SET interval_seconds=? WHERE source_id=?", (interval_seconds, source_id))
+
+    def acquire_lease(self, name: str, holder: str, now: datetime, ttl_seconds: int) -> bool:
+        """Single-activation guard. An expired lease may be taken over."""
+        stamp = utc_text(now)
+        with self.unit():
+            row = self.db.execute("SELECT holder,expires_at FROM leases WHERE name=?", (name,)).fetchone()
+            if row and row["holder"] != holder and row["expires_at"] > stamp:
+                return False
+            self.db.execute("INSERT OR REPLACE INTO leases VALUES(?,?,?,?)",
+                            (name, holder, stamp, utc_text(now + timedelta(seconds=ttl_seconds))))
+        return True
+
+    def release_lease(self, name: str, holder: str) -> None:
+        with self.unit():
+            self.db.execute("DELETE FROM leases WHERE name=? AND holder=?", (name, holder))
+
+    def lease(self, name: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM leases WHERE name=?", (name,)).fetchone()
+        return dict(row) if row else None
+
+    def start_run(self, *, run_id: str, source_id: str, trigger: str, correlation_id: str, now: str,
+                  app_version: str, parser_version: str) -> None:
+        with self.unit():
+            self.db.execute("UPDATE runs SET status='INTERRUPTED',finished_at=?,error_code='INTERRUPTED' "
+                            "WHERE source_id=? AND status='RUNNING'", (now, source_id))
+            self.db.execute("INSERT INTO runs(run_id,source_id,trigger,correlation_id,started_at,status,app_version,parser_version) "
+                            "VALUES(?,?,?,?,?,'RUNNING',?,?)",
+                            (run_id, source_id, trigger, correlation_id, now, app_version, parser_version))
+            self.db.execute("UPDATE source_state SET last_attempt_at=?,last_run_id=? WHERE source_id=?", (now, run_id, source_id))
+
+    def finish_run(self, run_id: str, *, now: str, status: str, duration_ms: int, counters: Mapping[str, int],
+                   error_code: str | None, error_detail: str | None, notes: Mapping[str, Any]) -> None:
+        values = [counters.get(name, 0) for name in RUN_COUNTERS]
+        with self.unit():
+            self.db.execute(
+                "UPDATE runs SET finished_at=?,status=?,duration_ms=?," + ",".join(name + "=?" for name in RUN_COUNTERS) +
+                ",error_code=?,error_detail=?,notes_json=? WHERE run_id=?",
+                (now, status, duration_ms, *values, error_code, error_detail, canonical_json(notes), run_id))
+
+    def update_state_after_run(self, source_id: str, *, status: str, now: str, success: bool, changed: bool,
+                               next_due_at: str, backoff_until: str | None) -> None:
+        with self.unit():
+            if success:
+                self.db.execute(
+                    "UPDATE source_state SET last_status=?,last_success_at=?,consecutive_failures=0,backoff_until=NULL,"
+                    "next_due_at=?,last_change_at=CASE WHEN ? THEN ? ELSE last_change_at END WHERE source_id=?",
+                    (status, now, next_due_at, int(changed), now, source_id))
+            else:
+                self.db.execute(
+                    "UPDATE source_state SET last_status=?,consecutive_failures=consecutive_failures+1,backoff_until=?,"
+                    "next_due_at=? WHERE source_id=?", (status, backoff_until, next_due_at, source_id))
+
+    def runs(self, source_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        if source_id:
+            rows = self.db.execute("SELECT * FROM runs WHERE source_id=? ORDER BY started_at DESC,rowid DESC LIMIT ?", (source_id, limit))
+        else:
+            rows = self.db.execute("SELECT * FROM runs ORDER BY started_at DESC,rowid DESC LIMIT ?", (limit,))
+        return [dict(row) for row in rows]
+
+    def checkpoint(self, source_id: str, name: str, default: Any = None) -> Any:
+        row = self.db.execute("SELECT value_json FROM checkpoints WHERE source_id=? AND name=?", (source_id, name)).fetchone()
+        return json.loads(row["value_json"]) if row else default
+
+    def set_checkpoint(self, source_id: str, name: str, value: Any, now: str) -> None:
+        with self.unit():
+            self.db.execute("INSERT OR REPLACE INTO checkpoints VALUES(?,?,?,?)", (source_id, name, canonical_json(value), now))
+
+    def record_fetch(self, *, run_id: str, source_id: str, url: str, requested_at: str, attempt: int,
+                     status: int | None, outcome: str, byte_length: int, elapsed_ms: int,
+                     response_sha256: str | None, etag: str | None, last_modified: str | None) -> None:
+        with self.unit():
+            self.db.execute(
+                "INSERT INTO fetch_receipts(run_id,source_id,url,requested_at,attempt,status,outcome,byte_length,"
+                "elapsed_ms,response_sha256,etag,last_modified) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id, source_id, url, requested_at, attempt, status, outcome, byte_length, elapsed_ms,
+                 response_sha256, etag, last_modified))
+
+    def requests_since(self, source_id: str, since: str) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM fetch_receipts WHERE source_id=? AND requested_at>=?",
+                               (source_id, since)).fetchone()[0]
+
+    def add_change(self, *, now: str, run_id: str, source_id: str, kind: str, entity_kind: str, entity_id: str,
+                   record_type: str | None, title: str | None, detail: Mapping[str, Any]) -> None:
+        self.db.execute(
+            "INSERT INTO changes(detected_at,run_id,source_id,kind,entity_kind,entity_id,record_type,title,detail_json) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (now, run_id, source_id, kind, entity_kind, entity_id, record_type, title, canonical_json(detail)))
+
+    # --------------------------------------------------------------- normalized
+
+    @staticmethod
+    def _content(record: Record) -> tuple[str, str]:
+        payload = canonical_json(record.payload)
+        content = canonical_json({
+            "title": record.title, "status": record.status, "document_url": record.document_url,
+            "occurred_at": record.occurred_at, "published_at": record.published_at,
+            "effective_from": record.effective_from, "effective_to": record.effective_to,
+            "validation_status": record.validation_status, "payload": json.loads(payload)})
+        return payload, sha256_text(content)
+
+    @staticmethod
+    def _changed_fields(before: sqlite3.Row, record: Record, payload: str) -> list[dict[str, Any]]:
+        changed: list[dict[str, Any]] = []
+
+        def clip(value: Any) -> Any:
+            if isinstance(value, str) and len(value) > 200:
+                return value[:197] + "..."
+            if isinstance(value, (list, dict)):
+                text = canonical_json(value)
+                return text if len(text) <= 200 else text[:197] + "..."
+            return value
+
+        for name in ("title", "status", "document_url", "occurred_at", "published_at", "effective_from",
+                     "effective_to", "validation_status"):
+            if before[name] != getattr(record, name):
+                changed.append({"field": name, "before": clip(before[name]), "after": clip(getattr(record, name))})
+        old = json.loads(before["payload_json"])
+        new = json.loads(payload)
+        for key in sorted(set(old) | set(new)):
+            if old.get(key) != new.get(key):
+                changed.append({"field": "payload." + key, "before": clip(old.get(key)), "after": clip(new.get(key))})
+        return changed
+
+    def put_record(self, record: Record, *, run_id: str, now: str, parser_version: str, rights_ref: str) -> str:
+        """Idempotent upsert. Returns NEW, REVISED or UNCHANGED; earlier revisions are preserved."""
+        payload, content_sha = self._content(record)
+        with self.unit():
+            before = self.db.execute("SELECT * FROM records WHERE canonical_id=?", (record.canonical_id,)).fetchone()
+            if before is None:
+                clash = self.db.execute(
+                    "SELECT canonical_id FROM records WHERE source_id=? AND record_type=? AND source_record_id=?",
+                    (record.source_id, record.record_type, record.source_record_id)).fetchone()
+                if clash:
+                    raise StoreError("CANONICAL_ID_CONFLICT")
+                self.db.execute(
+                    "INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?)",
+                    (record.canonical_id, record.record_type, record.source_id, record.source_record_id, record.title,
+                     record.document_url, record.api_url, record.occurred_at, record.published_at,
+                     record.source_updated_at, record.effective_from, record.effective_to, record.status,
+                     record.validation_status, content_sha, payload, record.response_sha256, parser_version,
+                     rights_ref, now, now, now))
+                self._revision(record, 1, content_sha, payload, parser_version, now, run_id, [])
+                self.add_change(now=now, run_id=run_id, source_id=record.source_id, kind="NEW", entity_kind="record",
+                                entity_id=record.canonical_id, record_type=record.record_type, title=record.title,
+                                detail={"status": record.status})
+                return "NEW"
+            if before["source_id"] != record.source_id or before["record_type"] != record.record_type:
+                raise StoreError("CANONICAL_ID_CONFLICT")
+            if before["content_sha256"] == content_sha:
+                self.db.execute(
+                    "UPDATE records SET last_fetched_at=?,source_updated_at=COALESCE(?,source_updated_at),api_url=? "
+                    "WHERE canonical_id=?", (now, record.source_updated_at, record.api_url, record.canonical_id))
+                return "UNCHANGED"
+            changed = self._changed_fields(before, record, payload)
+            revision = before["revision"] + 1
+            self.db.execute(
+                "UPDATE records SET title=?,document_url=?,api_url=?,occurred_at=?,published_at=?,source_updated_at=?,"
+                "effective_from=?,effective_to=?,status=?,validation_status=?,revision=?,content_sha256=?,payload_json=?,"
+                "response_sha256=?,parser_version=?,rights_ref=?,last_fetched_at=?,last_changed_at=? WHERE canonical_id=?",
+                (record.title, record.document_url, record.api_url, record.occurred_at, record.published_at,
+                 record.source_updated_at, record.effective_from, record.effective_to, record.status,
+                 record.validation_status, revision, content_sha, payload, record.response_sha256, parser_version,
+                 rights_ref, now, now, record.canonical_id))
+            self._revision(record, revision, content_sha, payload, parser_version, now, run_id, changed)
+            self.add_change(now=now, run_id=run_id, source_id=record.source_id, kind="REVISED", entity_kind="record",
+                            entity_id=record.canonical_id, record_type=record.record_type, title=record.title,
+                            detail={"revision": revision, "changed": changed[:12]})
+            return "REVISED"
+
+    def _revision(self, record: Record, revision: int, content_sha: str, payload: str, parser_version: str,
+                  now: str, run_id: str, changed: Sequence[Mapping[str, Any]]) -> None:
+        self.db.execute(
+            "INSERT INTO record_revisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (record.canonical_id, revision, content_sha, record.title, record.status, record.occurred_at,
+             record.published_at, record.source_updated_at, record.effective_from, record.effective_to, payload,
+             record.response_sha256, parser_version, now, run_id, canonical_json(list(changed))))
+
+    def replace_votes(self, canonical_id: str, votes: Sequence[tuple[int, str, str | None, str]]) -> None:
+        with self.unit():
+            self.db.execute("DELETE FROM voting_votes WHERE canonical_id=?", (canonical_id,))
+            self.db.executemany("INSERT INTO voting_votes VALUES(?,?,?,?,?)",
+                                [(canonical_id, mp_id, name, club, vote) for mp_id, name, club, vote in votes])
+
+    def put_link(self, link: Link, *, source_id: str, now: str) -> None:
+        with self.unit():
+            self.db.execute(
+                "INSERT INTO links VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(from_id,relation,to_id) DO UPDATE SET "
+                "status=excluded.status,evidence_json=excluded.evidence_json,last_seen_at=excluded.last_seen_at",
+                (link.from_id, link.relation, link.to_id, link.status, canonical_json(link.evidence), source_id, now, now))
+
+    def put_series(self, series: Series, *, now: str, parser_version: str, rights_ref: str) -> None:
+        with self.unit():
+            self.db.execute(
+                "INSERT INTO series VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(series_id) DO UPDATE SET "
+                "name=excluded.name,definition=excluded.definition,unit=excluded.unit,frequency=excluded.frequency,"
+                "geo=excluded.geo,seasonal_adjustment=excluded.seasonal_adjustment,measure=excluded.measure,"
+                "price_basis=excluded.price_basis,source_url=excluded.source_url,rights_ref=excluded.rights_ref,"
+                "metadata_json=excluded.metadata_json,parser_version=excluded.parser_version,"
+                "last_fetched_at=excluded.last_fetched_at",
+                (series.series_id, series.source_id, series.source_series_key, series.name, series.definition,
+                 series.unit, series.frequency, series.geo, series.seasonal_adjustment, series.measure,
+                 series.price_basis, series.source_url, rights_ref, canonical_json(series.metadata), parser_version,
+                 now, now))
+
+    def put_observation(self, observation: Observation, *, run_id: str, now: str) -> str:
+        """Idempotent. A changed value for a known period becomes a new revision; the old one stays."""
+        try:
+            value: float | None = float(observation.value_text)
+        except ValueError:
+            value = None
+        with self.unit():
+            current = self.db.execute(
+                "SELECT revision,value_text,status_flag,source_ref FROM observations WHERE series_id=? AND period=? AND is_current=1",
+                (observation.series_id, observation.period)).fetchone()
+            if current and current["value_text"] == observation.value_text and current["status_flag"] == observation.status_flag:
+                return "UNCHANGED"
+            revision = (current["revision"] + 1) if current else 1
+            if current:
+                self.db.execute("UPDATE observations SET is_current=0 WHERE series_id=? AND period=? AND revision=?",
+                                (observation.series_id, observation.period, current["revision"]))
+            self.db.execute(
+                "INSERT INTO observations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
+                (observation.series_id, observation.period, revision, observation.period_start, observation.period_end,
+                 value, observation.value_text, observation.status_flag, observation.published_at,
+                 observation.source_ref, observation.response_sha256, now, run_id))
+            if current:
+                source_id = self.db.execute("SELECT source_id FROM series WHERE series_id=?", (observation.series_id,)).fetchone()[0]
+                self.add_change(now=now, run_id=run_id, source_id=source_id, kind="OBSERVATION_REVISED",
+                                entity_kind="series", entity_id=observation.series_id, record_type=None,
+                                title=None, detail={"period": observation.period, "before": current["value_text"],
+                                                    "after": observation.value_text, "revision": revision})
+                return "REVISED"
+            return "NEW"
+
+    # -------------------------------------------------------------------- reads
+
+    @staticmethod
+    def _record(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["payload"] = json.loads(item.pop("payload_json"))
+        return item
+
+    def record(self, canonical_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM records WHERE canonical_id=?", (canonical_id,)).fetchone()
+        return self._record(row) if row else None
+
+    def record_history(self, canonical_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute("SELECT * FROM record_revisions WHERE canonical_id=? ORDER BY revision", (canonical_id,))
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item.pop("payload_json"))
+            item["changed_fields"] = json.loads(item.pop("changed_fields_json"))
+            result.append(item)
+        return result
+
+    def records(self, record_type: str, *, where: str = "", params: Sequence[Any] = (), order: str = "occurred_at DESC",
+                limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM records WHERE record_type=?" + (" AND " + where if where else "") + " ORDER BY " + order + " LIMIT ? OFFSET ?"
+        return [self._record(row) for row in self.db.execute(sql, (record_type, *params, limit, offset))]
+
+    def count_records(self, record_type: str, *, where: str = "", params: Sequence[Any] = ()) -> int:
+        sql = "SELECT COUNT(*) FROM records WHERE record_type=?" + (" AND " + where if where else "")
+        return self.db.execute(sql, (record_type, *params)).fetchone()[0]
+
+    def votes(self, canonical_id: str) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.db.execute(
+            "SELECT mp_id,mp_name,club,vote FROM voting_votes WHERE canonical_id=? ORDER BY club,mp_name", (canonical_id,))]
+
+    def links_from(self, canonical_id: str) -> list[dict[str, Any]]:
+        return self._links("SELECT * FROM links WHERE from_id=? ORDER BY relation,to_id", canonical_id)
+
+    def links_to(self, canonical_id: str) -> list[dict[str, Any]]:
+        return self._links("SELECT * FROM links WHERE to_id=? ORDER BY relation,from_id", canonical_id)
+
+    def _links(self, sql: str, canonical_id: str) -> list[dict[str, Any]]:
+        result = []
+        for row in self.db.execute(sql, (canonical_id,)):
+            item = dict(row)
+            item["evidence"] = json.loads(item.pop("evidence_json"))
+            result.append(item)
+        return result
+
+    def series_list(self, source_id: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM series" + (" WHERE source_id=?" if source_id else "") + " ORDER BY series_id"
+        result = []
+        for row in self.db.execute(sql, (source_id,) if source_id else ()):
+            item = dict(row)
+            item["metadata"] = json.loads(item.pop("metadata_json"))
+            result.append(item)
+        return result
+
+    def series(self, series_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM series WHERE series_id=?", (series_id,)).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["metadata"] = json.loads(item.pop("metadata_json"))
+        return item
+
+    def observations(self, series_id: str, *, since: str | None = None, limit: int = 800,
+                     include_superseded: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM observations WHERE series_id=?"
+        params: list[Any] = [series_id]
+        if not include_superseded:
+            sql += " AND is_current=1"
+        if since:
+            sql += " AND period_start>=?"
+            params.append(since)
+        sql += " ORDER BY period_start DESC,revision DESC LIMIT ?"
+        params.append(limit)
+        return [dict(row) for row in self.db.execute(sql, params)][::-1]
+
+    def latest_observations(self, series_id: str, count: int = 2) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM observations WHERE series_id=? AND is_current=1 ORDER BY period_start DESC LIMIT ?",
+            (series_id, count))]
+
+    def changes(self, *, since: str | None = None, source_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM changes WHERE 1=1"
+        params: list[Any] = []
+        if since:
+            sql += " AND detected_at>=?"
+            params.append(since)
+        if source_id:
+            sql += " AND source_id=?"
+            params.append(source_id)
+        sql += " ORDER BY change_id DESC LIMIT ?"
+        params.append(limit)
+        result = []
+        for row in self.db.execute(sql, params):
+            item = dict(row)
+            item["detail"] = json.loads(item.pop("detail_json"))
+            result.append(item)
+        return result
+
+    def events(self, *, since: str | None = None, log_class: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM event_log WHERE 1=1"
+        params: list[Any] = []
+        if since:
+            sql += " AND occurred_at>=?"
+            params.append(since)
+        if log_class:
+            sql += " AND log_class=?"
+            params.append(log_class)
+        sql += " ORDER BY occurred_at DESC,rowid DESC LIMIT ?"
+        params.append(limit)
+        result = []
+        for row in self.db.execute(sql, params):
+            item = dict(row)
+            item["detail"] = json.loads(item.pop("detail_json"))
+            result.append(item)
+        return result
+
+    def counts(self) -> dict[str, int]:
+        result = {}
+        for table in ("records", "record_revisions", "series", "observations", "links", "runs", "fetch_receipts", "changes"):
+            result[table] = self.db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
+        return result
+
+    def integrity(self) -> bool:
+        return self.db.execute("PRAGMA quick_check").fetchone()[0] == "ok"

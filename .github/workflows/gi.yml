@@ -1,0 +1,37 @@
+name: GI — cykl źródeł
+on:
+  schedule:
+    - cron: '*/15 * * * *'   # GitHub może opóźnić start o kilka–kilkadziesiąt minut; dzierżawa w gi_sources chroni przed nakładaniem
+  workflow_dispatch: {}
+concurrency:
+  group: gi-cycle
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install --disable-pip-version-check -q -r requirements.txt
+      - name: Jeden cykl (baza w KV właściciela przez pośrednika gi-store — bez tokenu Cloudflare)
+        env:
+          GI_STORE_URL: ${{ secrets.GI_STORE_URL }}
+          GI_STORE_TOKEN: ${{ secrets.GI_STORE_TOKEN }}
+        run: python -m runner.cycle
+  keepalive:
+    # GitHub wyłącza harmonogram po 60 dniach bez zmian w repozytorium — raz w tygodniu pusty commit stanu
+    if: github.event.schedule == '*/15 * * * *' && github.run_number % 672 == 0
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          date -u +%FT%TZ > .keepalive
+          git config user.name gi-runner && git config user.email gi-runner@users.noreply.github.com
+          git add .keepalive && git commit -m "keepalive" && git push

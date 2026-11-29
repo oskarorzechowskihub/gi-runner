@@ -1,0 +1,153 @@
+"""Official press releases of financial institutions (events, not statistics).
+
+Federal Reserve Board — https://www.federalreserve.gov/feeds/press_all.xml (RSS 2.0, all recent press releases).
+Rights (checked live 2026-11-25, https://www.federalreserve.gov/disclaimer.htm): "Unless otherwise indicated, information on
+Board's website is in the public domain and may be copied and distributed without permission. Please cite to the Board as the
+source"; the seal/insignia and the name may not be used to suggest endorsement. www.federalreserve.gov serves no robots.txt (404).
+Only the title, category, link and publication time are stored (no page bodies). One request per run, every 30 minutes.
+
+Each release is a record of type press_release; a changed title/category becomes a revision. The link must stay on the
+official host; items without a stable link or with an unparseable date are rejected, never guessed.
+"""
+from __future__ import annotations
+
+import xml.etree.ElementTree as ElementTree
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
+
+from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text
+from ..store import Record
+
+SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
+
+
+def rss_items(body: bytes, where: str) -> list[dict[str, str | None]]:
+    if b"<!DOCTYPE" in body[:2000] or b"<!ENTITY" in body:
+        raise SchemaError("XML_DTD_REFUSED", where)                 # no entity expansion from a feed
+    try:
+        root = ElementTree.fromstring(body)
+    except ElementTree.ParseError as exc:
+        raise SchemaError("XML_PARSE", where) from exc
+    channel = root.find("channel")
+    if root.tag != "rss" or channel is None:
+        raise SchemaError("ROOT_TYPE", where)
+    return [{tag: (item.findtext(tag) or "").strip() or None for tag in ("title", "link", "guid", "category", "pubDate", "description")}
+            for item in channel.findall("item")]
+
+
+def rfc822_utc(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        moment = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if moment is None or moment.tzinfo is None:
+        return None
+    return (moment - moment.utcoffset()).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+
+
+class FedPressReleases(SourceAdapter):
+    source_id = "fed-press-releases"
+    title = "Rezerwa Federalna (USA) — komunikaty prasowe"
+    publisher = "Board of Governors of the Federal Reserve System"
+    homepage = "https://www.federalreserve.gov/newsevents/pressreleases.htm"
+    documentation_url = "https://www.federalreserve.gov/feeds/feeds.htm"
+    allowed_hosts = ("www.federalreserve.gov",)
+    parser_version = "fed-press/1"
+    domain = "finance-institutions"
+    rights = Rights(ref=SUPPLEMENT + "fed-press-releases", attribution="Źródło: Board of Governors of the Federal Reserve System (domena publiczna)",
+                    terms_url="https://www.federalreserve.gov/disclaimer.htm", public_projection="ALLOW",
+                    note="Public domain (Board website notice); cite the Board; no seal/insignia, no implied endorsement.")
+    schedule = SchedulePolicy(interval_seconds=30 * 60, freshness_seconds=3 * 86400)
+    limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=30.0, max_requests_per_run=1, max_response_bytes=1_000_000)
+    FEED = "https://www.federalreserve.gov/feeds/press_all.xml"
+
+    def run(self, ctx: RunContext) -> None:
+        response = ctx.get_bytes(self.FEED, accept="application/rss+xml, application/xml, text/xml")
+        items = rss_items(response.body, "fed")
+        if not items:
+            raise SchemaError("EMPTY_FEED", "fed")                   # the Board always lists recent releases
+        now = ctx.now_text()
+        with ctx.unit():
+            for index, item in enumerate(items):
+                where = "fed[%d]" % index
+                link = item["link"] or item["guid"]
+                parts = urlsplit(link or "")
+                if parts.scheme != "https" or parts.hostname not in self.allowed_hosts or not parts.path.startswith("/newsevents/"):
+                    ctx.reject(where, "LINK")
+                    continue
+                published = rfc822_utc(item["pubDate"])
+                if published is None or published > now:
+                    ctx.reject(where, "DATE")
+                    continue
+                slug = parts.path.rsplit("/", 1)[-1].removesuffix(".htm")
+                title = clean_text(item["title"], 300)
+                if not slug or not title:
+                    ctx.reject(where, "IDENTITY")
+                    continue
+                ctx.put_record(Record(canonical_id="fed:press:" + slug, record_type="press_release", source_id=self.source_id,
+                                      source_record_id=slug, payload={"category": clean_text(item["category"], 80), "geo": "US",
+                                                                      "institution": "Federal Reserve Board"},
+                                      response_sha256=response.sha256, title=title, document_url=link, api_url=self.FEED,
+                                      published_at=published, occurred_at=published, status=clean_text(item["category"], 80)))
+
+
+EC_KINDS = {"ip": "komunikat prasowy", "speech": "wystąpienie", "statement": "oświadczenie", "qanda": "pytania i odpowiedzi",
+            "mex": "notatka dzienna", "ac": "zapowiedź", "read": "odczyt", "daily": "notatka dzienna", "inf": "informacja"}
+
+
+class EcPressCorner(SourceAdapter):
+    """European Commission Press Corner (RSS, latest 10 items).
+
+    Rights (checked live 2026-11-25, https://commission.europa.eu/legal-notice_en): Commission reuse policy (Decision 2011/833/EU);
+    content owned by the EU is CC BY 4.0 unless otherwise indicated — attribution and indication of changes required; logos and
+    third-party works excluded. ec.europa.eu/robots.txt does not disallow /commission/presscorner. The feed returns only the 10
+    newest items, so it is polled every 15 minutes; title, type, policy area, link, time and a description excerpt are stored.
+    """
+    source_id = "ec-press-corner"
+    title = "Komisja Europejska — komunikaty, wystąpienia, oświadczenia"
+    publisher = "European Commission, DG COMM"
+    homepage = "https://ec.europa.eu/commission/presscorner/home/en"
+    documentation_url = "https://ec.europa.eu/commission/presscorner/api/rss?language=en"
+    allowed_hosts = ("ec.europa.eu",)
+    parser_version = "ec-press/1"
+    domain = "eu-institutions"
+    rights = Rights(ref=SUPPLEMENT + "ec-press-corner", attribution="Źródło: Komisja Europejska, Press Corner (© Unia Europejska, CC BY 4.0)",
+                    terms_url="https://commission.europa.eu/legal-notice_en", public_projection="ALLOW",
+                    note="CC BY 4.0 (Commission reuse policy); attribution + indicate changes; no logos.")
+    schedule = SchedulePolicy(interval_seconds=15 * 60, freshness_seconds=2 * 86400)
+    limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=30.0, max_requests_per_run=1, max_response_bytes=1_000_000)
+    FEED = "https://ec.europa.eu/commission/presscorner/api/rss?language=en"
+    accept_encoding = "identity"           # the gzip+chunked answer of this endpoint breaks off without a clean TLS close
+
+    def run(self, ctx: RunContext) -> None:
+        response = ctx.get_bytes(self.FEED, accept="application/rss+xml, application/xml, text/xml")
+        items = rss_items(response.body, "ec")
+        if not items:
+            raise SchemaError("EMPTY_FEED", "ec")
+        now = ctx.now_text()
+        with ctx.unit():
+            for index, item in enumerate(items):
+                where = "ec[%d]" % index
+                link = item["link"] or item["guid"]
+                parts = urlsplit(link or "")
+                if parts.scheme != "https" or parts.hostname != "ec.europa.eu" or "/presscorner/detail/" not in parts.path:
+                    ctx.reject(where, "LINK")
+                    continue
+                published = rfc822_utc(item["pubDate"])
+                if published is None or published > now:
+                    ctx.reject(where, "DATE")
+                    continue
+                slug = parts.path.rstrip("/").rsplit("/", 1)[-1]
+                title = clean_text(item["title"], 300)
+                if not slug or not title:
+                    ctx.reject(where, "IDENTITY")
+                    continue
+                kind = slug.split("_", 1)[0].lower()
+                areas = [a for a in (item["category"] or "").replace("POLICY_AREA=", "").split(",") if a]
+                ctx.put_record(Record(canonical_id="ec:press:" + slug, record_type="eu_press_release", source_id=self.source_id,
+                                      source_record_id=slug, payload={"institution": "Komisja Europejska", "geo": "EU", "kind": EC_KINDS.get(kind, kind),
+                                                                      "policy_areas": areas[:8], "excerpt": clean_text(item["description"], 400)},
+                                      response_sha256=response.sha256, title=title, document_url=link, api_url=self.FEED,
+                                      published_at=published, occurred_at=published, status=EC_KINDS.get(kind, kind)))

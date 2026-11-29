@@ -1,0 +1,52 @@
+"""How two published values of one series may be compared (contract gi-series-comparison/1).
+
+Percent-type series (rates, shares, changes in %) differ in percentage points, never in percent of percent; GUS
+indices with base 100 differ in index points and the index itself already says the change against its base period
+(102.4 = +2.4% against the same period a year earlier); levels, prices and exchange rates differ absolutely and in percent.
+A publication date the source does not give is reported as missing, never filled in with the fetch time.
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+CONTRACT = "gi-series-comparison/1"
+PCT_MEASURES = {"RATE_PCT", "SHARE_OF_POPULATION_PCT", "SHARE_OF_GDP_PCT", "YOY_CHANGE_PCT", "QOQ_CHANGE_PCT", "MOM_CHANGE_PCT"}
+BASE100 = {"INDEX_PREVIOUS_PERIOD_100": "poprzedni okres = 100",
+           "INDEX_SAME_PERIOD_PREVIOUS_YEAR_100": "analogiczny okres roku poprzedniego = 100"}
+
+
+def rule(measure: str | None, unit: str | None) -> dict[str, Any]:
+    measure, unit = measure or "", unit or ""
+    if measure in BASE100:
+        return {"contract": CONTRACT, "rule": "INDEX_BASE100_POINTS", "change_unit": "pkt",
+                "reading": "Wartość minus 100 to zmiana w procentach względem okresu bazowego (%s)." % BASE100[measure],
+                "between_releases": "różnica w punktach indeksu, nie w %"}
+    if measure.startswith("INDEX"):
+        return {"contract": CONTRACT, "rule": "INDEX_LEVEL", "change_unit": "pkt i %", "reading": "Indeks o stałej bazie (%s)." % unit,
+                "between_releases": "różnica w punktach i względna zmiana w %"}
+    if measure in PCT_MEASURES or measure == "RATIO" and "%" in unit or measure == "LEVEL" and unit.startswith("%"):
+        return {"contract": CONTRACT, "rule": "PERCENTAGE_POINTS", "change_unit": "p.p.",
+                "reading": "Wartość jest już w procentach (%s)." % unit,
+                "between_releases": "różnica w punktach procentowych (p.p.), nie w %"}
+    return {"contract": CONTRACT, "rule": "ABSOLUTE_AND_RELATIVE", "change_unit": unit or "jednostka szeregu",
+            "reading": "Poziom w jednostce: %s." % (unit or "nieopisana"),
+            "between_releases": "różnica bezwzględna i względna zmiana w %"}
+
+
+def change(series_rule: Mapping[str, Any], latest: float | None, previous: float | None) -> dict[str, Any] | None:
+    if latest is None or previous is None:
+        return None
+    diff = round(latest - previous, 6)
+    kind = series_rule["rule"]
+    if kind == "PERCENTAGE_POINTS":
+        return {"absolute": diff, "absolute_unit": "p.p.", "percent": None}
+    if kind == "INDEX_BASE100_POINTS":
+        return {"absolute": diff, "absolute_unit": "pkt", "percent": None}
+    percent = round((latest / previous - 1) * 100, 3) if previous else None
+    return {"absolute": diff, "absolute_unit": series_rule["change_unit"], "percent": percent}
+
+
+def publication(row: Mapping[str, Any]) -> dict[str, Any]:
+    if row.get("published_at"):
+        return {"published_at": row["published_at"], "published_at_status": "FROM_SOURCE"}
+    return {"published_at": None, "published_at_status": "NOT_PROVIDED_BY_SOURCE", "first_seen_by_gi_at": row.get("recorded_at")}

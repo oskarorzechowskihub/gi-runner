@@ -1,0 +1,430 @@
+"""GI → newsroom: event detection → verification → case (sprawa) → editorial draft → edition plan → portal projection.
+
+Contract gi-newsroom-feed/1. Private editorial support: it PUBLISHES NOTHING, approves nothing and writes only where the caller
+says. Every item keeps its official link, the SHA-256 of the response it came from and the reason for its classification.
+
+Rules that keep statistics from becoming false news:
+* A record NEW to the store is an EVENT only when the source itself dates it inside the edition window; a first import of an
+  older register is BACKFILL ("new to the store" is not "new at the source").
+* A series update is a STAT_RELEASE only when it brings a period later than anything stored before the window; older periods are
+  STAT_BACKFILL and corrections of published periods are STAT_REVISION — revisions never become news of the day.
+* A STAT_RELEASE is a news candidate only for headline series (or an actual change of a policy-rate level); all others go to
+  the data appendix of the edition.
+* Window = the REAL cutoff of the previous edition (`since`, supplied by the editorial tooling from the edition register —
+  it may be days earlier, the same day, or a non-standard hour) → this edition's cutoff (20:45 Europe/Warsaw; GI package
+  hand-off 20:46, editing afterwards). Without `since` the window falls back to 24 h and says so (since_source
+  ASSUMED_24H). Anything detected later belongs to the next edition. Before the cutoff the plan is OPEN and must not be closed.
+* Draft sentences are assembled from stored fields only (numbers, dates, titles, sources) — no generated claims.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+
+from .adapter import WARSAW, SourceAdapter
+from .runner import freshness
+from .store import SourceStore, parse_utc, utc_text
+
+CONTRACT = "gi-newsroom-feed/1"
+# Editorial information cutoff 20:45 Europe/Warsaw (GI package hand-off 20:46, editing afterwards — owner's rule 26.11.2026).
+CUTOFF = time(20, 45)
+OFFICIAL_SUFFIXES = (".gov.pl", ".europa.eu", ".worldbank.org", ".federalreserve.gov", ".treasury.gov", ".emsc-csem.org", ".nbp.pl",
+                     ".gov.uk", "www.federalregister.gov", "www.pm.gov.au", "japan.kantei.go.jp", ".noaa.gov")
+# record type → (topic, what kind of event, base importance)
+EVENT_TYPES = {
+    "sejm_voting": ("polityka-polska", "Głosowanie w Sejmie", 1), "sejm_process": ("prawo-polska", "Proces legislacyjny", 2),
+    "sejm_print": ("prawo-polska", "Druk sejmowy", 1), "legal_act": ("prawo-polska", "Akt prawny opublikowany", 3),
+    "government_project": ("rzad-polska", "Wykaz prac legislacyjnych rządu", 1), "sejm_interpellation": ("polityka-polska", "Interpelacja", 0),
+    "press_release": ("instytucje-finansowe", "Komunikat instytucji finansowej", 1), "eu_press_release": ("instytucje-ue", "Komisja Europejska", 1),
+    "gov_press_release": ("rzady-swiat", "Komunikat rządu", 1), "us_federal_register": ("prawo-usa", "Federal Register", 0),
+    "earthquake": ("zagrozenia-naturalne", "Trzęsienie ziemi", 1),
+    "noaa_geomagnetic_bulletin": ("pogoda-kosmiczna", "Komunikat pogodowy NOAA SWPC", 1),
+    "worldbank_project_approval": ("projekty-rozwojowe", "Zatwierdzenie finansowania przez Bank Światowy", 1),
+    "fcdo_advice_update": ("komunikaty-konsularne", "Aktualizacja komunikatu FCDO", 0),
+}
+AHEAD_TYPES = {"sejm_sitting", "sejm_committee_sitting"}
+REFERENCE_TYPES = {"sejm_mp", "sejm_club", "sejm_committee", "sejm_voting_votes"}
+HEADLINE_SERIES = {"eurostat-eu:hicp:PL", "eurostat-eu:hicp:EU", "eurostat-eu:unemployment:PL", "eurostat-eu:gdp:PL",
+                   "eurostat:prc_hicp_minr:EA20:TOTAL:RCH_A", "nbp:A:EUR", "nbp:A:USD", "ecb:KR:DFR", "ecb:KR:MRR_FR"}
+POLICY_RATES = {"ecb:KR:DFR", "ecb:KR:MRR_FR", "ecb:KR:MLFR"}
+EKSPRES_MIN, KONESER_MIN = 2, 1          # importance thresholds; below KONESER_MIN = application/portal only
+CASE_RELATIONS = ("DECIDED_IN_VOTING", "INITIATED_BY_PRINT", "PART_OF_PROCESS", "PUBLISHED_AS", "HAS_GOVERNMENT_STAGE", "SAME_EVENT_AS")
+
+
+def edition_window(edition: date, cutoff: time = CUTOFF, since: datetime | None = None) -> tuple[str, str]:
+    """(since, until) in UTC. `since` = the real cutoff of the previous edition; None → 24 h before this cutoff."""
+    end = datetime.combine(edition, cutoff, WARSAW).astimezone(timezone.utc)
+    if since is not None:
+        if since.tzinfo is None:
+            raise ValueError("since must carry a time zone")
+        if since.astimezone(timezone.utc) >= end:
+            raise ValueError("since must be earlier than this edition's cutoff")
+        return utc_text(since.astimezone(timezone.utc)), utc_text(end)
+    return utc_text(datetime.combine(edition - timedelta(days=1), cutoff, WARSAW).astimezone(timezone.utc)), utc_text(end)
+
+
+def official(url: Any) -> bool:
+    parts = urlsplit(url) if isinstance(url, str) else None
+    return bool(parts and parts.scheme == "https" and parts.hostname and parts.hostname.endswith(OFFICIAL_SUFFIXES))
+
+
+def event_time(record: Mapping[str, Any]) -> str | None:
+    """For a legal act the news is its publication (occurred_at may hold another legal date); otherwise when it happened."""
+    if record.get("record_type") == "legal_act":
+        return record.get("published_at") or record.get("occurred_at")
+    return record.get("occurred_at") or record.get("published_at")
+
+
+def at_least_window(value: str | None, since: str) -> bool:
+    """Date-only source times ('2026-11-24') count by calendar day in Warsaw."""
+    if not value:
+        return False
+    if len(value) == 10:
+        return value >= parse_utc(since).astimezone(WARSAW).date().isoformat()
+    return value >= since
+
+
+class _Cases:
+    def __init__(self) -> None:
+        self.parent: dict[str, str] = {}
+
+    def find(self, key: str) -> str:
+        self.parent.setdefault(key, key)
+        while self.parent[key] != key:
+            self.parent[key] = self.parent[self.parent[key]]
+            key = self.parent[key]
+        return key
+
+    @staticmethod
+    def rank(key: str) -> tuple[int, str]:
+        # A legislative process anchors its case (prints, votings and the published act hang on it).
+        return (0 if ":process:" in key else 1, key)
+
+    def join(self, a: str, b: str) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            keep, drop = sorted((ra, rb), key=self.rank)
+            self.parent[drop] = keep
+
+
+def verify(item: dict[str, Any], adapter: SourceAdapter | None, state: Mapping[str, Any] | None, now: datetime, until: str,
+           confirmations: int) -> dict[str, Any]:
+    checks = {
+        "rights_public": bool(adapter and adapter.rights.public_projection == "ALLOW"),
+        "official_link": official(item.get("official_url")),
+        "source_fresh": bool(adapter and freshness(state or {}, adapter, now) == "FRESH"),
+        "evidence_sha256": bool(item.get("evidence", {}).get("response_sha256")),
+        "before_cutoff": (item.get("detected_at") or "") <= until,
+    }
+    if not checks["rights_public"]:
+        status = "BLOCKED_RIGHTS"
+    elif all(checks.values()):
+        status = "VERIFIED_OFFICIAL_SOURCE" if confirmations == 0 else "VERIFIED_CROSS_SOURCE"
+    else:
+        status = "NEEDS_CHECK"
+    return {"status": status, "checks": checks, "confirmations": confirmations,
+            "missing": [name for name, ok in checks.items() if not ok]}
+
+
+def _num(text: Any) -> float | None:
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since: str, until: str, now: datetime) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k in ("EVENT", "EVENT_UPDATE", "AHEAD", "BACKFILL", "STAT_RELEASE",
+                                                             "STAT_BACKFILL", "STAT_REVISION", "AFTER_CUTOFF")}
+    # Okno półotwarte (since, until]: zmiana wykryta dokładnie o `since` należy do poprzedniego zamknięcia (tam until jest włącznie),
+    # więc sąsiednie pakiety nie dzielą ani jednej sekundy i nie zostawiają luki (znaczniki mają dokładność 1 s).
+    rows = store.db.execute("SELECT * FROM changes WHERE detected_at>? ORDER BY change_id", (since,)).fetchall()
+    seen: set[tuple[str, str]] = set()
+    for change in rows:
+        kind, entity = change["kind"], change["entity_id"]
+        if (kind, entity) in seen:
+            continue
+        seen.add((kind, entity))
+        detail = json.loads(change["detail_json"] or "{}")
+        base = {"change_kind": kind, "detected_at": change["detected_at"], "source_id": change["source_id"]}
+        if change["detected_at"] > until:
+            out["AFTER_CUTOFF"].append({**base, "entity_id": entity})
+            continue
+        if change["entity_kind"] == "record":
+            record = store.record(entity)
+            if not record or record["record_type"] in REFERENCE_TYPES:
+                continue
+            item = {**base, "canonical_id": entity, "record_type": record["record_type"], "title": record["title"],
+                    "status": record["status"], "occurred_at": record["occurred_at"], "published_at": record["published_at"],
+                    "official_url": record["document_url"], "payload": record["payload"],
+                    "evidence": {"response_sha256": record["response_sha256"], "revision": record["revision"]}}
+            if record["record_type"] in AHEAD_TYPES:
+                out["AHEAD" if (record["effective_from"] or record["occurred_at"] or "") >= since[:10] else "BACKFILL"].append(item)
+            elif record["record_type"] not in EVENT_TYPES:
+                out["BACKFILL"].append({**item, "reason": "typ rekordu poza katalogiem wydarzeń"})
+            elif kind == "REVISED":
+                item["changed"] = [c.get("field") for c in detail.get("changed", [])][:8]
+                out["EVENT_UPDATE" if at_least_window(event_time(record), utc_text(parse_utc(since) - timedelta(days=7))) else "BACKFILL"].append(item)
+            elif at_least_window(event_time(record), since):
+                out["EVENT"].append(item)
+            else:
+                out["BACKFILL"].append({**item, "reason": "pierwszy import starszej pozycji (źródło datuje ją przed oknem)"})
+        elif change["entity_kind"] == "series":
+            series = store.series(entity)
+            if not series:
+                continue
+            item = {**base, "series_id": entity, "name": series["name"], "unit": series["unit"], "geo": series["geo"],
+                    "frequency": series["frequency"], "measure": series["measure"], "official_url": series["source_url"],
+                    "human_url": series["metadata"].get("human_url")}
+            if kind == "OBSERVATION_REVISED":
+                out["STAT_REVISION"].append({**item, "period": detail.get("period"), "before": detail.get("before"), "after": detail.get("after")})
+                continue
+            before = store.db.execute("SELECT MAX(period_start) FROM observations WHERE series_id=? AND recorded_at<=?", (entity, since)).fetchone()[0]
+            latest = store.latest_observations(entity, 2)
+            if not latest:
+                continue
+            item.update({"period": latest[0]["period"], "value": latest[0]["value_text"], "status_flag": latest[0]["status_flag"],
+                         "previous_period": latest[1]["period"] if len(latest) > 1 else None,
+                         "previous_value": latest[1]["value_text"] if len(latest) > 1 else None,
+                         "evidence": {"response_sha256": latest[0]["response_sha256"]}})
+            if before is None or series["first_fetched_at"] > since:
+                out["BACKFILL"].append({**item, "reason": "pierwszy import serii — to nie jest nowy odczyt"})
+            elif (detail.get("period_start") or "") > before:
+                changed = _num(item["value"]) != _num(item["previous_value"])
+                item["headline"] = entity in HEADLINE_SERIES and (entity not in POLICY_RATES or changed)
+                out["STAT_RELEASE"].append(item)
+            else:
+                out["STAT_BACKFILL"].append(item)
+    return out
+
+
+def _sentence(item: Mapping[str, Any]) -> str:
+    rt, p = item.get("record_type"), item.get("payload") or {}
+    if rt == "sejm_voting":
+        return "Sejm głosował: %s — za %s, przeciw %s, wstrzymało się %s." % (item["title"], p.get("yes"), p.get("no"), p.get("abstain"))
+    if rt == "legal_act":
+        return "Opublikowano: %s (%s), wejście w życie: %s." % (item["title"], p.get("display_address") or "adres publikacyjny w źródle",
+                                                               p.get("entry_into_force") or "według aktu")
+    if rt == "earthquake":
+        return "Trzęsienie ziemi o magnitudzie %s: %s, %s UTC; zgłoszeń odczucia: %s." % (p.get("mag"), item["title"], (item.get("occurred_at") or "")[:16].replace("T", " "),
+                                                                                            p.get("felt_reports"))
+    if rt == "press_release":
+        return "%s (%s): „%s”." % (p.get("institution") or "Instytucja", item.get("status") or "komunikat", item["title"])
+    if rt == "noaa_geomagnetic_bulletin":
+        return "%s. NOAA SWPC, biuletyn %s nr %s, %s UTC." % (
+            item["title"], p["code"], p["serial"], item["occurred_at"][:16].replace("T", " "))
+    if rt == "worldbank_project_approval":
+        return "Bank Światowy podaje %s jako datę zatwierdzenia projektu %s: %s." % (
+            item["occurred_at"], p["project_id"], item["title"])
+    if rt == "fcdo_advice_update":
+        return "FCDO zmieniło publiczny komunikat podróżny. Zakres zmian podaje oficjalna strona GOV.UK."
+    return "%s: %s." % (EVENT_TYPES.get(rt, ("", "Zdarzenie", 0))[1], item.get("title"))
+
+
+def _stat_sentence(item: Mapping[str, Any]) -> str:
+    prev = " (poprzednio %s za %s)" % (item["previous_value"], item["previous_period"]) if item.get("previous_value") is not None else ""
+    flag = " — dane wstępne" if item.get("status_flag") == "p" else ""
+    return "%s: %s %s za %s%s%s." % (item["name"], item["value"], item["unit"], item["period"], prev, flag)
+
+
+def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edition: date, now: datetime, top: int = 8,
+               cutoff: time = CUTOFF, since_at: datetime | None = None) -> dict[str, Any]:
+    since, until = edition_window(edition, cutoff, since_at)
+    now_text = utc_text(now)
+    open_plan = now_text < until
+    effective_until = min(until, now_text)
+    found = classify(store, adapters, since=since, until=effective_until, now=now)
+    cases = _Cases()
+    events = found["EVENT"] + found["EVENT_UPDATE"]
+    by_id = {e["canonical_id"]: e for e in events}
+    confirmations: dict[str, int] = {}
+    for event in events:
+        cases.find(event["canonical_id"])
+        for row in store.db.execute("SELECT from_id, relation, to_id FROM links WHERE (from_id=? OR to_id=?) AND relation IN (%s)"
+                                    % ",".join("?" * len(CASE_RELATIONS)), (event["canonical_id"], event["canonical_id"], *CASE_RELATIONS)):
+            cases.join(row["from_id"], row["to_id"])
+            if row["relation"] == "SAME_EVENT_AS":
+                confirmations[event["canonical_id"]] = confirmations.get(event["canonical_id"], 0) + 1
+    for event in events:
+        adapter = adapters.get(event["source_id"])
+        event["verification"] = verify(event, adapter, store.source_state(event["source_id"]), now, effective_until,
+                                       confirmations.get(event["canonical_id"], 0))
+        event["source"] = adapter.rights.attribution if adapter else event["source_id"]
+        event["topic"], event["event_kind"], base = EVENT_TYPES[event["record_type"]]
+        mag = (event.get("payload") or {}).get("mag")
+        # Every point of the score carries its reason, so the editor sees WHY an item ranks where it does (no hidden weights).
+        reasons = [(base, "rodzaj: %s" % event["event_kind"])]
+        if isinstance(mag, (int, float)) and mag >= 5:
+            reasons.append((2, "magnituda %.1f ≥ 5" % mag))
+        if isinstance(mag, (int, float)) and mag >= 6:
+            reasons.append((2, "magnituda %.1f ≥ 6" % mag))
+        if event["record_type"] == "noaa_geomagnetic_bulletin" and (event.get("payload") or {}).get("scale") in {"G3", "G4", "G5"}:
+            reasons.append((2, "silna lub wyższa kategoria NOAA"))
+        if event["record_type"] == "sejm_voting" and "całoś" in str((event.get("payload") or {}).get("topic") or "").lower():
+            reasons.append((2, "głosowanie nad całością ustawy"))
+        if event["record_type"] == "press_release" and "monetary" in str(event.get("status") or "").lower():
+            reasons.append((2, "decyzja polityki pieniężnej"))
+        if event["record_type"] == "us_federal_register" and str(event.get("status")) in ("dokument prezydenta", "przepis"):
+            reasons.append(({"dokument prezydenta": 3, "przepis": 1}[str(event.get("status"))], str(event.get("status"))))
+        if confirmations.get(event["canonical_id"]):
+            reasons.append((1, "potwierdzone przez %d inne źródło/źródła" % confirmations[event["canonical_id"]]))
+        if event["change_kind"] == "REVISED":
+            reasons.append((-1, "korekta wcześniejszej informacji"))
+        event["importance"] = sum(points for points, _ in reasons)
+        event["importance_reasons"] = ["%+d %s" % (points, text) for points, text in reasons if points]
+        event["draft_sentence"] = _sentence(event)
+        event["geo"] = (event.get("payload") or {}).get("geo") or ("PL" if event["source_id"].startswith(("sejm-", "eli-", "gov-", "rm-")) else None)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        grouped.setdefault(cases.find(event["canonical_id"]), []).append(event)
+    case_list = []
+    for key, members in grouped.items():
+        members.sort(key=lambda e: (-e["importance"], e.get("occurred_at") or ""))
+        lead = members[0]
+        statuses = {m["verification"]["status"] for m in members}
+        status = ("BLOCKED_RIGHTS" if statuses == {"BLOCKED_RIGHTS"} else "NEEDS_CHECK" if "NEEDS_CHECK" in statuses or "BLOCKED_RIGHTS" in statuses
+                  else "VERIFIED")
+        linked = [row[0] for row in store.db.execute("SELECT to_id FROM links WHERE from_id=? AND relation IN ('PUBLISHED_AS','INITIATED_BY_PRINT')", (key,))]
+        # Earlier information of this case = records linked to the case anchor in the store that are not part of today's window
+        # (e.g. the print that started a law, an earlier stage). Only stored links are used — nothing is inferred.
+        in_window = {m["canonical_id"] for m in members}
+        earlier = []
+        for row in store.db.execute("SELECT DISTINCT CASE WHEN from_id=? THEN to_id ELSE from_id END AS other, relation FROM links "
+                                    "WHERE (from_id=? OR to_id=?) AND relation IN (%s)" % ",".join("?" * len(CASE_RELATIONS)),
+                                    (key, key, key, *CASE_RELATIONS)):
+            rec = store.record(row[0]) if row[0] not in in_window else None
+            if rec:
+                earlier.append({"id": row[0], "relation": row[1], "title": rec.get("title"), "date": rec.get("published_at") or rec.get("occurred_at")})
+        earlier.sort(key=lambda r: r.get("date") or "")
+        case_list.append({
+            "case_id": "gi-case:" + key, "anchor": key, "title": (store.record(key) or {}).get("title") or lead["title"],
+            "topic": lead["topic"], "geo": sorted({m["geo"] for m in members if m.get("geo")}), "importance": sum(m["importance"] for m in members),
+            "why": {"lead": lead["title"], "reasons": lead["importance_reasons"], "concerns": {"topic": lead["topic"], "kind": lead["event_kind"],
+                    "geo": sorted({m["geo"] for m in members if m.get("geo")}), "sources": sorted({m["source"] for m in members})},
+                    "items_in_window": len(members)},
+            "related_earlier": earlier[:12],
+            "verification": status, "items": [m["canonical_id"] for m in members], "linked_records": linked,
+            "draft": {"status": "DRAFT_FOR_EDITOR", "headline_suggestion": lead["title"],
+                      "facts": [m["draft_sentence"] for m in members][:6],
+                      "sources": sorted({m["source"] for m in members}), "links": [m["official_url"] for m in members if m.get("official_url")][:6],
+                      "format_hint": ("Ekspres + Koneser" if sum(m["importance"] for m in members) >= EKSPRES_MIN else
+                                      "Koneser" if sum(m["importance"] for m in members) >= KONESER_MIN else "aplikacja/portal")}})
+    for item in found["STAT_RELEASE"]:
+        adapter = adapters.get(item["source_id"])
+        item["verification"] = verify(item, adapter, store.source_state(item["source_id"]), now, effective_until, 0)
+        item["source"] = adapter.rights.attribution if adapter else item["source_id"]
+        item["draft_sentence"] = _stat_sentence(item)
+    headline_stats = [s for s in found["STAT_RELEASE"] if s.get("headline")]
+    families: dict[str, list[dict[str, Any]]] = {}
+    for item in headline_stats:
+        families.setdefault(item["series_id"].rsplit(":", 1)[0] if item["series_id"].startswith("eurostat-eu:") else item["series_id"], []).append(item)
+    for family, members in families.items():
+        status = "VERIFIED" if all(m["verification"]["status"].startswith("VERIFIED") for m in members) else \
+            "BLOCKED_RIGHTS" if any(m["verification"]["status"] == "BLOCKED_RIGHTS" for m in members) else "NEEDS_CHECK"
+        case_list.append({"case_id": "gi-case:stat:" + family, "anchor": family, "title": "Nowy odczyt: " + members[0]["name"],
+                          "topic": "dane-gospodarcze", "geo": sorted({m["geo"] for m in members}), "importance": 2, "verification": status,
+                          "items": [m["series_id"] for m in members], "linked_records": [],
+                          "draft": {"status": "DRAFT_FOR_EDITOR", "headline_suggestion": "Nowy odczyt: " + members[0]["name"],
+                                    "facts": [m["draft_sentence"] for m in members][:6], "sources": sorted({m["source"] for m in members}),
+                                    "links": [m.get("human_url") or m["official_url"] for m in members][:3], "format_hint": "Ekspres + Koneser"}})
+    case_list.sort(key=lambda c: (-c["importance"], c["case_id"]))
+    verified = [c for c in case_list if c["verification"] == "VERIFIED"]
+    held = [c for c in case_list if c["verification"] != "VERIFIED"]
+    return {
+        "contract": CONTRACT, "generated_at": now_text, "edition_date": edition.isoformat(),
+        "window": {"since": since, "until": until, "cutoff_local": cutoff.strftime("%H:%M") + " Europe/Warsaw", "effective_until": effective_until,
+                   "since_source": "PREVIOUS_EDITION_CUTOFF" if since_at is not None else "ASSUMED_24H"},
+        "plan_status": "OPEN_BEFORE_CUTOFF" if open_plan else "CUTOFF_REACHED",
+        "approval": {"required": True, "by": "redakcja/właściciel", "publishes_nothing": True,
+                     "note": "Plan i szkice wymagają zatwierdzenia redakcji. Niezatwierdzone wydanie pozostaje prywatne (HOLD)."},
+        "edition_plan": {"ekspres_candidates": [c["case_id"] for c in verified if c["importance"] >= EKSPRES_MIN][:top],
+                         "koneser_candidates": [c["case_id"] for c in verified if c["importance"] >= KONESER_MIN],
+                         "app_only": [c["case_id"] for c in verified if c["importance"] < KONESER_MIN],
+                         "held_for_check": [{"case_id": c["case_id"], "verification": c["verification"]} for c in held]},
+        "cases": case_list,
+        "events": events,
+        "statistics": {"releases": found["STAT_RELEASE"], "releases_for_data_appendix": [s for s in found["STAT_RELEASE"] if not s.get("headline")],
+                       "revisions_not_news": found["STAT_REVISION"], "older_periods_backfilled": len(found["STAT_BACKFILL"])},
+        "dates_ahead": found["AHEAD"][:60],
+        "excluded": {"backfill_first_import": len(found["BACKFILL"]), "after_cutoff_next_edition": len(found["AFTER_CUTOFF"])},
+        "portal_projection": portal_projection(case_list, events, found["STAT_RELEASE"]),
+    }
+
+
+def portal_projection(cases: list[dict[str, Any]], events: list[dict[str, Any]], releases: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the portal may show as current information — only VERIFIED items with public rights."""
+    ok_events = [e for e in events if e["verification"]["status"].startswith("VERIFIED")]
+    by_country: dict[str, list[str]] = {}
+    for e in ok_events:
+        if e.get("geo"):
+            by_country.setdefault(e["geo"], []).append(e["canonical_id"])
+    for s in releases:
+        if s["verification"]["status"].startswith("VERIFIED"):
+            by_country.setdefault(s["geo"], []).append(s["series_id"])
+    by_topic: dict[str, list[str]] = {}
+    for c in cases:
+        if c["verification"] == "VERIFIED":
+            by_topic.setdefault(c["topic"], []).append(c["case_id"])
+    return {"overview": [{"case_id": c["case_id"], "title": c["title"], "topic": c["topic"], "geo": c["geo"], "facts": c["draft"]["facts"][:3],
+                          "links": c["draft"]["links"][:3], "sources": c["draft"]["sources"]} for c in cases if c["verification"] == "VERIFIED"][:40],
+            "countries": {k: sorted(set(v))[:50] for k, v in sorted(by_country.items())},
+            "topics": {k: v for k, v in sorted(by_topic.items())},
+            "companies": [], "companies_note": "Brak źródła komunikatów spółek z prawami do automatycznego pobierania (ESPI/EBI bez API; SEC EDGAR wymaga deklarowanego kontaktu)."}
+
+
+def render_markdown(feed: Mapping[str, Any]) -> str:
+    lines = ["# GI → redakcja: plan wydania %s (prywatny, wymaga zatwierdzenia)" % feed["edition_date"], "",
+             "Okno: %s → %s (UTC), cutoff %s. Stan planu: **%s**. Nic nie zostało opublikowane." % (
+                 feed["window"]["since"], feed["window"]["until"], feed["window"]["cutoff_local"], feed["plan_status"]), "",
+             "## Kandydaci do Ekspresu", ""]
+    cases = {c["case_id"]: c for c in feed["cases"]}
+    for case_id in feed["edition_plan"]["ekspres_candidates"]:
+        c = cases[case_id]
+        lines.append("### %s  \n*%s · ważność %d · %s*" % (c["title"], c["topic"], c["importance"], ", ".join(c["geo"]) or "—"))
+        if c.get("why"):
+            lines.append("- *Dlaczego:* " + "; ".join(c["why"]["reasons"]))
+        if c.get("related_earlier"):
+            lines.append("- *Wcześniej w tej sprawie:* " + "; ".join("%s (%s)" % (r.get("title") or r["id"], r.get("date") or "?") for r in c["related_earlier"][:4]))
+        lines += ["- " + fact for fact in c["draft"]["facts"]]
+        lines += ["- Źródła: " + "; ".join(c["draft"]["sources"])] + ["- [odsyłacz](%s)" % url for url in c["draft"]["links"][:3]] + [""]
+    lines += ["## Wstrzymane do sprawdzenia", ""] + ["- %s — %s" % (h["case_id"], h["verification"]) for h in feed["edition_plan"]["held_for_check"]] + [""]
+    stats = feed["statistics"]
+    lines += ["## Dane (aneks — nie są wiadomościami dnia)", ""] + ["- " + s["draft_sentence"] for s in stats["releases_for_data_appendix"][:40]]
+    lines += ["", "Korekty danych historycznych (nie są wiadomościami): %d. Pierwsze importy pominięte: %d. Po cutoffie (następne wydanie): %d." % (
+        len(stats["revisions_not_news"]), feed["excluded"]["backfill_first_import"], feed["excluded"]["after_cutoff_next_edition"])]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    from .registry import build_adapters, store_path
+    parser = argparse.ArgumentParser(prog="gi_sources.newsroom")
+    parser.add_argument("--data-dir")
+    parser.add_argument("--date", help="edition date YYYY-MM-DD (default: today in Warsaw)")
+    parser.add_argument("--out", required=True, help="directory for newsroom_<date>.json and .md")
+    parser.add_argument("--cutoff", default=CUTOFF.strftime("%H:%M"), help="editorial cutoff HH:MM Europe/Warsaw (default 20:45)")
+    parser.add_argument("--since", help="ISO time WITH zone of the previous edition's real cutoff (window start); default 24 h before the cutoff")
+    args = parser.parse_args(argv)
+    since_at = datetime.fromisoformat(args.since.replace("Z", "+00:00")) if args.since else None
+    now = datetime.now(timezone.utc)
+    edition = date.fromisoformat(args.date) if args.date else now.astimezone(WARSAW).date()
+    store = SourceStore(store_path(args.data_dir))
+    try:
+        feed = build_feed(store, build_adapters(), edition=edition, now=now, cutoff=time.fromisoformat(args.cutoff), since_at=since_at)
+    finally:
+        store.close()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / ("newsroom_%s.json" % edition.isoformat())).write_text(json.dumps(feed, ensure_ascii=False, indent=1), encoding="utf-8")
+    (out / ("newsroom_%s.md" % edition.isoformat())).write_text(render_markdown(feed), encoding="utf-8")
+    print(json.dumps({"plan_status": feed["plan_status"], "cases": len(feed["cases"]), "ekspres": len(feed["edition_plan"]["ekspres_candidates"]),
+                      "held": len(feed["edition_plan"]["held_for_check"]), "stat_releases": len(feed["statistics"]["releases"]),
+                      "excluded": feed["excluded"]}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

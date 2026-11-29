@@ -1,0 +1,306 @@
+"""Private source package for the newsroom (contract gi-editorial-brief/1).
+
+Collects what the official sources published or changed since the previous edition's
+cutoff: sittings and votings, steps in legislative processes, new acts, government
+plans, new indicator values, corrections, dates ahead and everything that still needs
+checking. Every item carries its official link, the fetch time and the SHA-256 of the
+source response it came from.
+
+The package supports the editorial process; it does not replace independent
+fact-checking and nothing here is published by the application. It is written only
+to a directory the caller names and holds data from public sources exclusively.
+"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Mapping
+
+from . import APP_VERSION
+from .adapter import WARSAW, SourceAdapter
+from .runner import freshness
+from .store import SourceStore, parse_utc, utc_text
+
+CONTRACT = "gi-editorial-brief/1"
+HEADLINE_SERIES = frozenset({"nbp:A:EUR", "nbp:A:USD", "nbp:A:CHF", "nbp:A:GBP", "nbp:gold"})
+_STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+REUSE = {"ALLOW": "można wykorzystać z podaniem źródła",
+         "LINK_ONLY": "tylko tytuł, data i odsyłacz",
+         "DENY_PENDING_REVIEW": "przed publikacją potrzebna decyzja o prawach do danych"}
+
+
+def _item(record: Mapping[str, Any], adapters: Mapping[str, SourceAdapter], **extra: Any) -> dict[str, Any]:
+    adapter = adapters.get(record["source_id"])
+    return {"canonical_id": record["canonical_id"], "title": record["title"], "status": record["status"],
+            "occurred_at": record["occurred_at"], "published_at": record["published_at"],
+            "official_url": record["document_url"], "api_url": record["api_url"],
+            "evidence": {"response_sha256": record["response_sha256"], "fetched_at": record["last_fetched_at"],
+                         "revision": record["revision"], "parser_version": record["parser_version"]},
+            "source": adapter.rights.attribution if adapter else record["source_id"],
+            "reuse": REUSE.get(adapter.rights.public_projection, "nieokreślone") if adapter else "nieokreślone",
+            "validation_status": record["validation_status"], **extra}
+
+
+def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since: str, now: datetime,
+                days_ahead: int = 14) -> dict[str, Any]:
+    if not _STAMP.match(since):
+        raise ValueError("since must look like 2026-11-24T16:15:00Z")
+    until = utc_text(now)
+    if since >= until:
+        raise ValueError("since must be earlier than now")
+    since_day = parse_utc(since).astimezone(WARSAW).date().isoformat()
+    today = now.astimezone(WARSAW).date()
+    horizon = (today + timedelta(days=days_ahead)).isoformat()
+
+    def records(record_type: str, where: str, params: tuple, order: str, limit: int = 200) -> list[dict[str, Any]]:
+        return store.records(record_type, where=where, params=params, order=order, limit=limit)
+
+    sources = []
+    unavailable = []
+    for source_id, adapter in adapters.items():
+        state = store.source_state(source_id) or {}
+        fresh = freshness(state, adapter, now)
+        sources.append({"source_id": source_id, "title": adapter.title, "freshness": fresh,
+                        "last_success_at": state.get("last_success_at"), "last_status": state.get("last_status"),
+                        "attribution": adapter.rights.attribution, "reuse": REUSE.get(adapter.rights.public_projection)})
+        if fresh != "FRESH":
+            unavailable.append(source_id)
+
+    votings = records("sejm_voting", "occurred_at>=? AND occurred_at<?", (since, until), "occurred_at")
+    whole = [voting for voting in votings if "całoś" in (voting["payload"].get("topic") or "").lower()]
+    sittings = records("sejm_sitting", "effective_to>=? AND effective_from<=? AND status!='PLANNED'",
+                       (since_day, today.isoformat()), "effective_from")
+
+    steps = []
+    for row in store.db.execute(
+            "SELECT r.canonical_id, json_extract(s.value,'$.name') AS stage, json_extract(s.value,'$.date') AS day,"
+            "json_extract(s.value,'$.decision') AS decision FROM records r, json_each(r.payload_json,'$.stages') s "
+            "WHERE r.record_type='sejm_process' AND json_extract(s.value,'$.date')>=? AND json_extract(s.value,'$.date')<=? "
+            "AND json_extract(s.value,'$.depth')=0 ORDER BY day, r.canonical_id LIMIT 300", (since_day, today.isoformat())):
+        record = store.record(row["canonical_id"])
+        steps.append(_item(record, adapters, stage=row["stage"], stage_date=row["day"], decision=row["decision"],
+                           eli=record["payload"].get("eli")))
+
+    acts_new = records("legal_act", "published_at>=? AND published_at<=?", (since_day, today.isoformat()),
+                       "published_at, json_extract(payload_json,'$.position')")
+    acts_ahead = records("legal_act", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from")
+
+    changes = store.changes(since=since, limit=3000)
+    by_kind: dict[str, list[dict[str, Any]]] = {}
+    for change in changes:
+        by_kind.setdefault(change["kind"], []).append(change)
+
+    government = []
+    for change in changes:
+        if change["record_type"] == "government_project" and change["entity_kind"] == "record":
+            record = store.record(change["entity_id"])
+            # "New to this store" is not "new at the source": a first import brings in the whole register.
+            # A new entry counts only when the register itself dates it inside the window.
+            if record and (change["kind"] == "REVISED" or (record["published_at"] or "") >= since):
+                government.append(_item(record, adapters, change=change["kind"],
+                                        changed_fields=[entry["field"] for entry in change["detail"].get("changed", [])],
+                                        planned_adoption=record["payload"].get("planned_adoption"),
+                                        responsible=record["payload"].get("responsible"),
+                                        statement_nature="INSTITUTION_DECLARATION"))
+
+    indicators = []
+    seen_series: set[str] = set()
+    other_series = 0
+    corrected_ids = {item["entity_id"] for item in changes if item["kind"] == "OBSERVATION_REVISED"}
+    for change in changes:
+        if change["entity_kind"] != "series" or change["entity_id"] in seen_series:
+            continue
+        seen_series.add(change["entity_id"])
+        series = store.series(change["entity_id"])
+        latest = store.latest_observations(change["entity_id"], 2)
+        if not series or not latest:
+            continue
+        # The package lists the headline series and every corrected one; the rest are counted.
+        headline = series["series_id"] in HEADLINE_SERIES or "dashboard" in series["metadata"]
+        if not headline and series["series_id"] not in corrected_ids:
+            other_series += 1
+            continue
+        adapter = adapters.get(series["source_id"])
+        indicators.append({
+            "series_id": series["series_id"], "name": series["name"], "unit": series["unit"], "measure": series["measure"],
+            "frequency": series["frequency"], "seasonal_adjustment": series["seasonal_adjustment"],
+            "price_basis": series["price_basis"], "latest_period": latest[0]["period"], "latest_value": latest[0]["value_text"],
+            "previous_period": latest[1]["period"] if len(latest) > 1 else None,
+            "previous_value": latest[1]["value_text"] if len(latest) > 1 else None,
+            "official_url": series["source_url"], "source_document": latest[0]["source_ref"],
+            "evidence": {"response_sha256": latest[0]["response_sha256"], "fetched_at": latest[0]["recorded_at"]},
+            "source": adapter.rights.attribution if adapter else series["source_id"],
+            "reuse": REUSE.get(adapter.rights.public_projection) if adapter else "nieokreślone",
+            "corrected_in_window": any(item["kind"] == "OBSERVATION_REVISED" and item["entity_id"] == series["series_id"]
+                                       for item in changes)})
+
+    corrections = []
+    for change in by_kind.get("REVISED", []):
+        if change["record_type"] in ("sejm_voting_votes", "sejm_mp", "sejm_club", "sejm_committee"):
+            continue
+        record = store.record(change["entity_id"])
+        if record:
+            corrections.append(_item(record, adapters, changed=change["detail"].get("changed", [])[:8],
+                                     detected_at=change["detected_at"]))
+    for change in by_kind.get("OBSERVATION_REVISED", []):
+        series = store.series(change["entity_id"])
+        corrections.append({"canonical_id": change["entity_id"], "title": series["name"] if series else change["entity_id"],
+                            "official_url": series["source_url"] if series else None, "detected_at": change["detected_at"],
+                            "changed": [{"field": change["detail"].get("period"), "before": change["detail"].get("before"),
+                                         "after": change["detail"].get("after")}]})
+
+    ahead = []
+    for record in records("sejm_sitting", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from"):
+        ahead.append({"date": record["effective_from"], "date_to": record["effective_to"], "kind": "Posiedzenie Sejmu",
+                      "title": record["title"], "certainty": "termin planowany" if record["status"] == "PLANNED" else "w harmonogramie",
+                      "official_url": record["document_url"]})
+    for record in records("sejm_committee_sitting", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "occurred_at"):
+        ahead.append({"date": record["effective_from"], "kind": "Posiedzenie komisji " + str(record["payload"].get("committee_code")),
+                      "title": record["title"], "certainty": "w harmonogramie", "official_url": record["document_url"]})
+    for record in acts_ahead:
+        ahead.append({"date": record["effective_from"], "kind": "Wejście aktu w życie", "title": record["title"],
+                      "certainty": "data ze źródła ELI", "official_url": record["document_url"]})
+    for series in store.series_list():
+        upcoming = series["metadata"].get("next_update")
+        if upcoming and today.isoformat() <= upcoming <= horizon:
+            ahead.append({"date": upcoming, "kind": "Publikacja danych GUS", "title": series["name"],
+                          "certainty": "termin zapowiedziany przez GUS", "official_url": series["source_url"]})
+    unique = {(entry["date"], entry["kind"], entry["title"]): entry for entry in ahead}
+    ahead = sorted(unique.values(), key=lambda entry: (entry["date"], entry["kind"]))
+
+    to_verify: list[dict[str, Any]] = []
+    for source_id in unavailable:
+        to_verify.append({"what": "Źródło nie jest aktualne: " + adapters[source_id].title,
+                          "why": "Brak pozycji z tego źródła nie oznacza, że nic się nie wydarzyło. Sprawdź u instytucji.",
+                          "official_url": adapters[source_id].homepage})
+    for run in store.runs(None, 60):
+        if run["started_at"] >= since and (run["status"] == "PARTIAL" or run["rejected"]):
+            to_verify.append({"what": "Niepełny przebieg źródła " + run["source_id"],
+                              "why": "status %s, odrzuconych rekordów: %d — dane mogą być niekompletne" % (run["status"], run["rejected"]),
+                              "official_url": adapters[run["source_id"]].homepage if run["source_id"] in adapters else None})
+    partial = store.db.execute("SELECT canonical_id FROM records WHERE validation_status!='VALID' AND last_changed_at>=? LIMIT 50", (since,))
+    for row in partial:
+        record = store.record(row[0])
+        to_verify.append({"what": "Rekord z niepełną walidacją: " + str(record["title"]), "why": record["validation_status"],
+                          "official_url": record["document_url"]})
+    for step in steps:
+        if step["decision"] and "uchwal" in step["decision"].lower() and not step["eli"]:
+            to_verify.append({"what": "Uchwalono, ale brak identyfikatora ogłoszenia: " + str(step["title"]),
+                              "why": "Sejm nie podał jeszcze ELI; ustawa może czekać na Senat, Prezydenta albo ogłoszenie.",
+                              "official_url": step["official_url"]})
+    if government:
+        to_verify.append({"what": "Pozycje z wykazu Rady Ministrów to zapowiedzi",
+                          "why": "Wpis w wykazie nie oznacza uchwalenia ani wejścia przepisów w życie.",
+                          "official_url": "https://www.gov.pl/web/premier/wplip-rm"})
+
+    to_verify = list({entry["what"]: entry for entry in to_verify}.values())      # one line per issue
+
+    return {
+        "contract": CONTRACT, "app_version": APP_VERSION, "generated_at": until, "window": {"since": since, "until": until},
+        "nature": "PRIVATE_EDITORIAL_SUPPORT", "publishes_nothing": True,
+        "notice": ("Pakiet wspiera redakcję i nie zastępuje niezależnej weryfikacji faktów. Zawiera wyłącznie dane z publicznych, "
+                   "oficjalnych źródeł. Zdarzenia po cutoffie wydania trafiają do następnego wydania albo osobnej aktualizacji."),
+        "sources": sources,
+        "sejm": {"sittings": [_item(record, adapters, dates=record["payload"]["dates"]) for record in sittings],
+                 "votings_total": len(votings),
+                 "votings_on_whole_bills": [_item(v, adapters, yes=v["payload"]["yes"], no=v["payload"]["no"],
+                                                  abstain=v["payload"]["abstain"],
+                                                  motion_majority_reached=v["payload"].get("motion_majority_reached")) for v in whole]},
+        "legislation": {"process_steps": steps,
+                        "acts_published": [_item(a, adapters, display_address=a["payload"].get("display_address"),
+                                                 entry_into_force=a["effective_from"], act_type=a["payload"].get("type")) for a in acts_new]},
+        "government": government, "indicators": indicators, "corrections_since_previous_edition": corrections,
+        "dates_ahead": ahead, "needs_verification": to_verify,
+        "counts": {"changes_in_window": len(changes), "new_records": len(by_kind.get("NEW", [])),
+                   "revised_records": len(by_kind.get("REVISED", [])), "other_series_updated": other_series},
+    }
+
+
+def render_markdown(brief: Mapping[str, Any]) -> str:
+    def day(value: str | None) -> str:
+        return value[:10] if value else "brak daty"
+
+    def link(entry: Mapping[str, Any]) -> str:
+        url = entry.get("official_url")
+        return " — [źródło](%s)" % url if isinstance(url, str) and url.startswith("https://") else ""
+
+    def proof(entry: Mapping[str, Any]) -> str:
+        evidence = entry.get("evidence") or {}
+        sha = evidence.get("response_sha256")
+        return " `sha256:%s… pobrano %s`" % (sha[:12], evidence.get("fetched_at")) if sha else ""
+
+    lines = ["# Pakiet źródłowy dla redakcji (prywatny)", "",
+             "Okno: **%s → %s** (UTC). %s" % (brief["window"]["since"], brief["window"]["until"], brief["notice"]), "",
+             "## Stan źródeł", ""]
+    for source in brief["sources"]:
+        lines.append("- %s — **%s**, ostatnie udane pobranie: %s; %s" % (
+            source["title"], source["freshness"], source["last_success_at"] or "nigdy", source["reuse"] or ""))
+    sejm = brief["sejm"]
+    lines += ["", "## Sejm", ""]
+    for sitting in sejm["sittings"]:
+        lines.append("- Posiedzenie: %s (%s)%s%s" % (sitting["title"], ", ".join(sitting["dates"]), link(sitting), proof(sitting)))
+    lines.append("- Głosowań w oknie: **%d**, w tym nad całością projektów: **%d**" % (sejm["votings_total"], len(sejm["votings_on_whole_bills"])))
+    for voting in sejm["votings_on_whole_bills"]:
+        lines.append("  - %s — za %s, przeciw %s, wstrzymało się %s%s%s" % (
+            voting["title"], voting["yes"], voting["no"], voting["abstain"], link(voting), proof(voting)))
+    lines += ["", "## Zmiany ustawodawcze", ""]
+    for step in brief["legislation"]["process_steps"]:
+        lines.append("- %s — **%s**%s: %s%s%s" % (day(step["stage_date"]), step["stage"], " (%s)" % step["decision"] if step["decision"] else "",
+                                                  step["title"], link(step), proof(step)))
+    if not brief["legislation"]["process_steps"]:
+        lines.append("- Brak etapów procesów z datą w oknie w pobranych danych.")
+    lines += ["", "### Akty ogłoszone w oknie", ""]
+    for act in brief["legislation"]["acts_published"]:
+        lines.append("- %s — %s; wejście w życie: %s%s%s" % (act["display_address"], act["title"], act["entry_into_force"] or "brak w źródle",
+                                                           link(act), proof(act)))
+    if not brief["legislation"]["acts_published"]:
+        lines.append("- Brak nowych aktów w pobranych danych.")
+    lines += ["", "## Rząd — zapowiedzi i plany (nie obowiązujące prawo)", ""]
+    for project in brief["government"]:
+        lines.append("- %s — %s (%s; organ: %s; plan: %s)%s%s" % (
+            project["canonical_id"].rsplit(":", 1)[1], project["title"], "nowy wpis" if project["change"] == "NEW" else "zmiana wpisu",
+            project["responsible"] or "?", project["planned_adoption"] or "?", link(project), proof(project)))
+    if not brief["government"]:
+        lines.append("- Brak zmian w wykazie prac Rady Ministrów w oknie.")
+    lines += ["", "## Nowe wartości wskaźników", ""]
+    for indicator in brief["indicators"]:
+        lines.append("- %s: **%s** %s za %s (poprzednio %s za %s)%s — %s%s%s" % (
+            indicator["name"], indicator["latest_value"], indicator["unit"], indicator["latest_period"],
+            indicator["previous_value"] or "—", indicator["previous_period"] or "—",
+            " — KOREKTA w oknie" if indicator["corrected_in_window"] else "", indicator["reuse"], link(indicator), proof(indicator)))
+    if not brief["indicators"]:
+        lines.append("- Brak nowych wartości w oknie.")
+    if brief["counts"].get("other_series_updated"):
+        lines.append("- Pozostałe zaktualizowane szeregi (bez listy): %d — do wglądu w aplikacji GI." % brief["counts"]["other_series_updated"])
+    lines += ["", "## Zmiany względem poprzedniego wydania (korekty u źródła)", ""]
+    for correction in brief["corrections_since_previous_edition"]:
+        fields = "; ".join("%s: %s → %s" % (item.get("field"), item.get("before"), item.get("after")) for item in correction["changed"][:4])
+        lines.append("- %s — %s%s" % (correction["title"], fields, link(correction)))
+    if not brief["corrections_since_previous_edition"]:
+        lines.append("- Źródła nie zmieniły wcześniej pobranych rekordów.")
+    lines += ["", "## Ważne terminy przed nami", ""]
+    for entry in brief["dates_ahead"]:
+        lines.append("- %s — %s: %s (%s)%s" % (entry["date"], entry["kind"], entry["title"], entry["certainty"], link(entry)))
+    lines += ["", "## Do dalszej weryfikacji", ""]
+    for entry in brief["needs_verification"]:
+        lines.append("- **%s** — %s%s" % (entry["what"], entry["why"], link(entry)))
+    if not brief["needs_verification"]:
+        lines.append("- Brak pozycji oznaczonych do weryfikacji. Niezależny fact-check nadal obowiązuje.")
+    return "\n".join(lines) + "\n"
+
+
+def write_brief(brief: Mapping[str, Any], directory: Path) -> tuple[Path, Path]:
+    """Write the JSON and Markdown forms to a private directory outside the checkout."""
+    directory = directory.resolve()
+    package_root = Path(__file__).resolve().parent.parent
+    if directory == package_root or package_root in directory.parents:
+        raise ValueError("BRIEF_DIR_INSIDE_CHECKOUT")
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = brief["window"]["until"].replace(":", "").replace("-", "")
+    json_path = directory / ("pakiet_zrodlowy_%s.json" % stamp)
+    markdown_path = directory / ("pakiet_zrodlowy_%s.md" % stamp)
+    json_path.write_text(json.dumps(brief, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    markdown_path.write_text(render_markdown(brief), encoding="utf-8")
+    return json_path, markdown_path

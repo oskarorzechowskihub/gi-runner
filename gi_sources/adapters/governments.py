@@ -1,0 +1,271 @@
+"""Government announcements outside Poland (current events, not statistics).
+
+* GOV.UK search API — press releases of UK government departments (https://www.gov.uk/api/search.json).
+  Rights (checked live 2026-11-25, https://www.gov.uk/help/terms-conditions): Crown copyright content published under the Open
+  Government Licence (OGL) — reuse incl. commercial with attribution. robots.txt disallows only /search/all*, /*/print.
+* Federal Register API v1 (https://www.federalregister.gov/api/v1/documents.json) — Presidential documents, rules, proposed rules
+  and notices of US federal agencies, no API key. Works of the US government are not subject to copyright (17 U.S.C. §105);
+  robots.txt disallows the HTML search pages, not /api/v1.
+* Prime Minister of Australia — media (https://www.pm.gov.au/rss.xml, RSS 2.0, 50 newest items: media releases, press
+  conferences, interviews, speeches). Rights (checked live 2026-11-25, https://www.pm.gov.au/copyright): website licensed under
+  Creative Commons Attribution 4.0 International, except the Coat of Arms and all photos and graphics (never fetched).
+  robots.txt disallows only /core/, /profiles/, /admin/, /search/ and similar; /rss.xml is allowed. pubDate is a calendar day in
+  Australian time, so the item is stored as a day (no invented clock time) and "future" is judged against the Sydney date.
+  NOT SCHEDULED (registry): after a few requests on 2026-11-25 the site served an Imperva bot challenge instead of the feed.
+Only titles, types, agencies/departments, links, dates and a ≤400-character description/abstract are stored.
+"""
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, timedelta
+from urllib.parse import urlencode, urlsplit
+from zoneinfo import ZoneInfo
+
+from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text
+from ..store import Record
+from .press import rss_items
+
+SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
+
+
+class GovUkPressReleases(SourceAdapter):
+    source_id = "govuk-press-releases"
+    title = "GOV.UK — komunikaty prasowe rządu Wielkiej Brytanii"
+    publisher = "UK Government (GOV.UK)"
+    homepage = "https://www.gov.uk/search/news-and-communications"
+    documentation_url = "https://www.gov.uk/api/search.json"
+    allowed_hosts = ("www.gov.uk",)
+    parser_version = "govuk-press/1"
+    domain = "governments"
+    rights = Rights(ref=SUPPLEMENT + "govuk-press-releases", attribution="Źródło: GOV.UK, Crown copyright, Open Government Licence v3.0",
+                    terms_url="https://www.gov.uk/help/terms-conditions", public_projection="ALLOW",
+                    note="OGL: reuse incl. commercial with attribution; content not under OGL is excluded by GOV.UK itself.")
+    schedule = SchedulePolicy(interval_seconds=30 * 60, freshness_seconds=2 * 86400)
+    limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=30.0, max_requests_per_run=1, max_response_bytes=3_000_000)
+    API = "https://www.gov.uk/api/search.json"
+
+    def run(self, ctx: RunContext) -> None:
+        query = urlencode({"filter_format": "press_release", "order": "-public_timestamp", "count": 50,
+                           "fields": "title,link,public_timestamp,organisations,description"})
+        data, response = ctx.get_json(self.API + "?" + query)
+        rows = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or not rows:
+            raise SchemaError("ROOT_TYPE", "govuk")
+        now = ctx.now_text()
+        with ctx.unit():
+            for index, row in enumerate(rows):
+                where = "govuk[%d]" % index
+                link, when = row.get("link") if isinstance(row, dict) else None, row.get("public_timestamp") if isinstance(row, dict) else None
+                if not (isinstance(link, str) and link.startswith("/government/news/")):
+                    ctx.reject(where, "LINK")
+                    continue
+                if not (isinstance(when, str) and len(when) >= 20 and when.endswith("Z")) or when[:19] + "Z" > now:
+                    ctx.reject(where, "DATE")
+                    continue
+                title = clean_text(row.get("title"), 300)
+                if not title:
+                    ctx.reject(where, "IDENTITY")
+                    continue
+                slug = link.rsplit("/", 1)[-1]
+                orgs = [clean_text(o.get("acronym") or o.get("title"), 60) for o in row.get("organisations") or [] if isinstance(o, dict)]
+                published = when[:19] + "Z"
+                ctx.put_record(Record(canonical_id="govuk:news:" + slug, record_type="gov_press_release", source_id=self.source_id,
+                                      source_record_id=slug, payload={"institution": "Rząd Wielkiej Brytanii", "geo": "GB",
+                                                                      "organisations": [o for o in orgs if o][:6],
+                                                                      "excerpt": clean_text(row.get("description"), 400)},
+                                      response_sha256=response.sha256, title=title, document_url="https://www.gov.uk" + link,
+                                      api_url=self.API, published_at=published, occurred_at=published, status="komunikat prasowy"))
+
+
+class FederalRegisterDocuments(SourceAdapter):
+    source_id = "us-federal-register"
+    title = "Federal Register (USA) — dokumenty prezydenta, przepisy i ogłoszenia agencji"
+    publisher = "Office of the Federal Register (NARA) / GPO"
+    homepage = "https://www.federalregister.gov/"
+    documentation_url = "https://www.federalregister.gov/developers/documentation/api/v1"
+    allowed_hosts = ("www.federalregister.gov",)
+    parser_version = "us-fr/1"
+    domain = "governments"
+    rights = Rights(ref=SUPPLEMENT + "us-federal-register", attribution="Źródło: Federal Register (USA), domena publiczna (17 U.S.C. §105)",
+                    terms_url="https://www.federalregister.gov/reader-aids/using-federalregister-gov/understanding-the-federal-register",
+                    public_projection="ALLOW", note="US government works; legal status: official edition is the PDF/GPO version.")
+    schedule = SchedulePolicy(interval_seconds=2 * 3600, freshness_seconds=4 * 86400)
+    limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=40.0, max_requests_per_run=5, max_response_bytes=4_000_000)
+    API = "https://www.federalregister.gov/api/v1/documents.json"
+    TYPES = {"Presidential Document": "dokument prezydenta", "Rule": "przepis", "Proposed Rule": "projekt przepisu", "Notice": "ogłoszenie"}
+    DAYS = 2
+
+    def run(self, ctx: RunContext) -> None:
+        since = (ctx.today_warsaw() - timedelta(days=self.DAYS)).isoformat()
+        params = [("per_page", "100"), ("order", "newest"), ("conditions[publication_date][gte]", since)] + \
+                 [("fields[]", f) for f in ("title", "type", "document_number", "html_url", "publication_date", "agencies", "abstract")]
+        url, pages, today = self.API + "?" + urlencode(params), 0, ctx.today_warsaw().isoformat()
+        while url and pages < self.limits.max_requests_per_run:
+            data, response = ctx.get_json(url)
+            pages += 1
+            rows = data.get("results") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                raise SchemaError("ROOT_TYPE", "fr")
+            with ctx.unit():
+                for index, row in enumerate(rows):
+                    where = "fr[%d.%d]" % (pages, index)
+                    number, kind, link = row.get("document_number"), row.get("type"), row.get("html_url")
+                    try:
+                        day = date_text(row.get("publication_date"), where + ".publication_date")
+                    except SchemaError as error:
+                        ctx.reject(where, error.code)
+                        continue
+                    parts = urlsplit(link or "")
+                    if not (isinstance(number, str) and number) or parts.hostname != "www.federalregister.gov" or kind not in self.TYPES:
+                        ctx.reject(where, "IDENTITY")
+                        continue
+                    if day is None or day > today:
+                        ctx.reject(where, "DATE")
+                        continue
+                    agencies = [clean_text(a.get("name") or a.get("raw_name"), 80) for a in row.get("agencies") or [] if isinstance(a, dict)]
+                    ctx.put_record(Record(canonical_id="usfr:" + number, record_type="us_federal_register", source_id=self.source_id,
+                                          source_record_id=number, payload={"institution": "Rząd federalny USA", "geo": "US", "type": kind,
+                                                                            "agencies": [a for a in agencies if a][:5],
+                                                                            "excerpt": clean_text(row.get("abstract"), 400)},
+                                          response_sha256=response.sha256, title=clean_text(row.get("title"), 400), document_url=link,
+                                          api_url=self.API, published_at=day, occurred_at=day, status=self.TYPES[kind]))
+            nxt = data.get("next_page_url")
+            url = nxt if isinstance(nxt, str) and urlsplit(nxt).hostname == "www.federalregister.gov" else None
+        if url:
+            ctx.mark_partial("MORE_PAGES")                       # continues next run; never skips silently
+
+
+AU_MONTHS = {m: i for i, m in enumerate(("january", "february", "march", "april", "may", "june", "july", "august", "september",
+                                         "october", "november", "december"), start=1)}
+AU_KINDS = (("press conference", "konferencja prasowa"), ("doorstop", "konferencja prasowa"), ("joint press conference", "konferencja prasowa"),
+            ("radio interview", "wywiad"), ("television interview", "wywiad"), ("interview", "wywiad"), ("speech", "wystąpienie"),
+            ("address", "wystąpienie"), ("remarks", "wystąpienie"), ("statement", "oświadczenie"), ("joint statement", "oświadczenie"))
+SYDNEY = ZoneInfo("Australia/Sydney")
+
+
+def au_day(value: str | None) -> str | None:
+    """'Wednesday 25 November 2026' → '2026-11-25' (English month names parsed explicitly, independent of the locale)."""
+    match = re.fullmatch(r"(?:[A-Za-z]+,?\s+)?(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", (value or "").strip())
+    if not match or match.group(2).lower() not in AU_MONTHS:
+        return None
+    try:
+        return date(int(match.group(3)), AU_MONTHS[match.group(2).lower()], int(match.group(1))).isoformat()
+    except ValueError:
+        return None
+
+
+class AustraliaPmMedia(SourceAdapter):
+    source_id = "au-pm-media"
+    title = "Premier Australii — komunikaty, konferencje i wystąpienia"
+    publisher = "Prime Minister of Australia (Department of the Prime Minister and Cabinet)"
+    homepage = "https://www.pm.gov.au/media"
+    documentation_url = "https://www.pm.gov.au/rss.xml"
+    allowed_hosts = ("www.pm.gov.au",)
+    parser_version = "au-pm/1"
+    domain = "governments"
+    rights = Rights(ref=SUPPLEMENT + "au-pm-media", attribution="Źródło: Prime Minister of Australia (pm.gov.au), © Commonwealth of Australia, CC BY 4.0",
+                    terms_url="https://www.pm.gov.au/copyright", public_projection="ALLOW",
+                    note="CC BY 4.0 except the Coat of Arms, photos and graphics (not fetched); attribution required.")
+    schedule = SchedulePolicy(interval_seconds=60 * 60, freshness_seconds=3 * 86400)
+    limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=30.0, max_requests_per_run=1, max_response_bytes=1_000_000)
+    FEED = "https://www.pm.gov.au/rss.xml"
+
+    def run(self, ctx: RunContext) -> None:
+        response = ctx.get_bytes(self.FEED, accept="application/rss+xml, application/xml, text/xml")
+        if response.body.lstrip()[:5].lower() == b"<html":
+            raise SchemaError("HTML_INSTEAD_OF_FEED", "aupm")       # bot challenge page; never worked around
+        items = rss_items(response.body, "aupm")
+        if not items:
+            raise SchemaError("EMPTY_FEED", "aupm")
+        today = datetime.fromisoformat(ctx.now_text().replace("Z", "+00:00")).astimezone(SYDNEY).date().isoformat()
+        with ctx.unit():
+            for index, item in enumerate(items):
+                where = "aupm[%d]" % index
+                link, guid = item["link"], item["guid"] or ""
+                parts = urlsplit(link or "")
+                node = re.fullmatch(r"https://www\.pm\.gov\.au/node/(\d{1,9})", guid)
+                if parts.scheme != "https" or parts.hostname != "www.pm.gov.au" or not parts.path.startswith("/media/") or not node:
+                    ctx.reject(where, "LINK")
+                    continue
+                day = au_day(item["pubDate"])
+                if day is None or day > today:
+                    ctx.reject(where, "DATE")
+                    continue
+                title = clean_text(item["title"], 300)
+                if not title:
+                    ctx.reject(where, "IDENTITY")
+                    continue
+                lowered = title.lower()
+                kind = next((pl for en, pl in AU_KINDS if lowered.startswith(en)), "komunikat")
+                ctx.put_record(Record(canonical_id="aupm:node:" + node.group(1), record_type="gov_press_release", source_id=self.source_id,
+                                      source_record_id=node.group(1), payload={"institution": "Premier Australii", "geo": "AU",
+                                                                               "kind": kind, "excerpt": clean_text(re.sub(r"<[^>]+>", " ", item["description"] or ""), 400)},
+                                      response_sha256=response.sha256, title=title, document_url=link, api_url=self.FEED,
+                                      published_at=day, occurred_at=day, status=kind))
+
+
+JP_KINDS = {"actions": "działania premiera", "diplomatic": "dyplomacja", "statement": "oświadczenie", "speech": "przemówienie",
+            "pressconference": "konferencja prasowa", "decisions": "decyzja"}
+
+
+class JapanPmNews(SourceAdapter):
+    """Prime Minister's Office of Japan — English news feed (https://japan.kantei.go.jp/index-e2.rdf; RSS 2.0 despite the name).
+
+    Rights (checked live 2026-11-25, https://japan.kantei.go.jp/policies/terms_e.html): unless otherwise specified the Public Data
+    License (Version 1.0, Digital Agency) applies — reuse with source citation (site name + page URL), edits must be indicated;
+    symbols, logos and character designs are excluded (never fetched). Older archive pages carrying "All Rights Reserved" are not
+    used: only items of the current cabinet listed in the feed are stored, as title, kind, time and link. No robots.txt (404).
+    The feed `guid` is a position ("item_1"), so the identity is the page path, never the position.
+    """
+    source_id = "jp-pm-news"
+    title = "Premier Japonii — działania, dyplomacja, oświadczenia"
+    publisher = "Prime Minister's Office of Japan (Cabinet Public Affairs Office)"
+    homepage = "https://japan.kantei.go.jp/"
+    documentation_url = "https://japan.kantei.go.jp/index-e2.rdf"
+    allowed_hosts = ("japan.kantei.go.jp",)
+    parser_version = "jp-pm/1"
+    domain = "governments"
+    rights = Rights(ref=SUPPLEMENT + "jp-pm-news", attribution="Źródło: Official Website of the Prime Minister's Office of Japan (japan.kantei.go.jp), Public Data License 1.0",
+                    terms_url="https://japan.kantei.go.jp/policies/terms_e.html", public_projection="ALLOW",
+                    note="PDL1.0: cite site + page URL, indicate edits; no symbols/logos.")
+    schedule = SchedulePolicy(interval_seconds=60 * 60, freshness_seconds=4 * 86400)
+    limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=30.0, max_requests_per_run=1, max_response_bytes=1_000_000)
+    FEED = "https://japan.kantei.go.jp/index-e2.rdf"
+
+    def run(self, ctx: RunContext) -> None:
+        response = ctx.get_bytes(self.FEED, accept="application/rss+xml, application/xml, text/xml, application/octet-stream")
+        if response.body.lstrip()[:5].lower() == b"<html":
+            raise SchemaError("HTML_INSTEAD_OF_FEED", "jppm")
+        items = rss_items(response.body, "jppm")
+        if not items:
+            raise SchemaError("EMPTY_FEED", "jppm")
+        now = ctx.now_text()
+        with ctx.unit():
+            for index, item in enumerate(items):
+                where = "jppm[%d]" % index
+                parts = urlsplit(item["link"] or "")
+                path = re.fullmatch(r"/(\d{2,3})/([a-z_]+)/(\d{6})/([A-Za-z0-9_\-]+)\.html", parts.path or "")
+                if parts.scheme != "https" or parts.hostname != "japan.kantei.go.jp" or not path:
+                    ctx.reject(where, "LINK")
+                    continue
+                try:
+                    moment = datetime.fromisoformat(item["pubDate"] or "")
+                except ValueError:
+                    moment = None
+                if moment is None or moment.tzinfo is None:
+                    ctx.reject(where, "DATE")
+                    continue
+                published = (moment - moment.utcoffset()).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+                if published > now:
+                    ctx.reject(where, "DATE")
+                    continue
+                title = clean_text(item["title"], 300)
+                if not title:
+                    ctx.reject(where, "IDENTITY")
+                    continue
+                key = "%s/%s/%s/%s" % path.groups()
+                kind = JP_KINDS.get(path.group(2), path.group(2))
+                ctx.put_record(Record(canonical_id="jppm:" + key, record_type="gov_press_release", source_id=self.source_id,
+                                      source_record_id=key, payload={"institution": "Premier Japonii", "geo": "JP", "kind": kind, "cabinet": path.group(1)},
+                                      response_sha256=response.sha256, title=title, document_url=item["link"], api_url=self.FEED,
+                                      published_at=published, occurred_at=published, status=kind))

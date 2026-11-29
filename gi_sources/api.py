@@ -1,0 +1,853 @@
+"""Versioned read API (contract gi-read/1) over the normalized store.
+
+Every answer carries the state of the sources it is built from, so a reader can
+tell "nothing new" apart from "the source could not be reached". Projections are
+computed on request and never written back to the store.
+"""
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, timedelta
+from typing import Any, Callable, Mapping
+
+from . import APP_VERSION, READ_CONTRACT, comparison
+from .adapter import WARSAW, SourceAdapter
+from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT, LABELS as LIFECYCLE_LABELS, PHASES as LIFECYCLE_PHASES, build_lifecycle
+from .runner import freshness, utc_now
+from .store import SourceStore, StoreError, parse_utc, utc_text
+
+PREFIX = "/api/gi/v1"
+MAX_LIMIT = 200
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ID = re.compile(r"^(?!.*\.\.)[A-Za-z0-9ĄĆĘŁŃÓŚŹŻąćęłńóśźż_.:/-]{1,120}$")
+FEATURED_SERIES = ("nbp:A:EUR", "nbp:A:USD", "nbp:A:CHF", "nbp:A:GBP",
+                   "nbp:gold")
+SEJM_SOURCES = ("sejm-proceedings", "sejm-votings", "sejm-legislative-processes")
+TECHNICAL_TYPES = frozenset({"sejm_voting_votes", "sejm_mp", "sejm_club", "sejm_committee"})
+GOVERNMENT_SOURCE = "gov-rm-legislative-agenda"
+GOVERNMENT_STATES = {"active": "ACTIVE", "adopted": "ADOPTED", "withdrawn": "WITHDRAWN"}
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str = "") -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def brief(record: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: record[key] for key in (
+        "canonical_id", "record_type", "source_id", "title", "status", "occurred_at", "published_at",
+        "source_updated_at", "effective_from", "effective_to", "document_url", "api_url", "revision",
+        "validation_status", "first_fetched_at", "last_fetched_at", "last_changed_at")}
+
+
+def full(record: Mapping[str, Any]) -> dict[str, Any]:
+    item = brief(record)
+    item["payload"] = record["payload"]
+    item["provenance"] = {"response_sha256": record["response_sha256"], "parser_version": record["parser_version"],
+                          "rights_ref": record["rights_ref"], "content_sha256": record["content_sha256"]}
+    return item
+
+
+def matches(text: str | None, needle: str) -> bool:
+    return needle in (text or "").casefold()
+
+
+def process_lifecycle(store: SourceStore, record: Mapping[str, Any]) -> dict[str, Any]:
+    """Phases of one Sejm process from the identifiers its sources give (gi-legislative-lifecycle/1)."""
+    links = store.links_from(record["canonical_id"])
+    government, government_ids = [], []
+    for link in links:
+        if link["relation"] == "HAS_GOVERNMENT_STAGE":
+            target = store.record(link["to_id"])
+            if target:
+                government.append(target)
+            else:
+                government_ids.append(link["evidence"].get("value") or link["to_id"])
+    acts = [act for act in (store.record(link["to_id"]) for link in links if link["relation"] == "PUBLISHED_AS") if act]
+    votings = [{"canonical_id": link["to_id"], "stage": link["evidence"].get("stage"), "date": link["evidence"].get("date")}
+               for link in links if link["relation"] == "DECIDED_IN_VOTING"]
+    return build_lifecycle(record, government=government, government_ids=government_ids, acts=acts, votings=votings)
+
+
+class Api:
+    def __init__(self, store_path: Any, adapters: Mapping[str, SourceAdapter],
+                 now: Callable[[], datetime] = utc_now) -> None:
+        self.store_path = store_path
+        self.adapters = dict(adapters)
+        self.now = now
+        self.routes: list[tuple[re.Pattern[str], Callable[..., Any], tuple[str, ...]]] = [
+            (re.compile(r"^/status$"), self.status, ()),
+            (re.compile(r"^/changes$"), self.changes, ("since", "source", "limit", "all")),
+            (re.compile(r"^/poland/government/projects$"), self.government_projects, ("q", "kind", "state", "limit", "offset")),
+            (re.compile(r"^/poland/government/project$"), self.government_project, ("id",)),
+            (re.compile(r"^/events$"), self.events, ("since", "class", "limit")),
+            (re.compile(r"^/calendar$"), self.calendar, ("from", "to")),
+            (re.compile(r"^/editorial/brief$"), self.editorial_brief, ("since",)),
+            (re.compile(r"^/editorial/newsroom$"), self.editorial_newsroom, ("date",)),
+            (re.compile(r"^/overview/current$"), self.overview_current, ("date",)),
+            (re.compile(r"^/coverage$"), self.coverage, ()),
+            (re.compile(r"^/ecosystem/audit$"), self.ecosystem_audit, ("since", "limit")),
+            (re.compile(r"^/ecosystem/module-status$"), self.ecosystem_module_status, ()),
+            (re.compile(r"^/search$"), self.search, ("q", "limit")),
+            (re.compile(r"^/records/history$"), self.history, ("id",)),
+            (re.compile(r"^/poland/sejm/overview$"), self.sejm_overview, ("date",)),
+            (re.compile(r"^/poland/sejm/sittings$"), self.sejm_sittings, ("scope",)),
+            (re.compile(r"^/poland/sejm/votings$"), self.sejm_votings, ("sitting", "date", "q", "limit", "offset")),
+            (re.compile(r"^/poland/sejm/votings/(\d{1,4})/(\d{1,4})$"), self.sejm_voting, ()),
+            (re.compile(r"^/poland/sejm/processes$"), self.sejm_processes, ("state", "type", "q", "limit", "offset")),
+            (re.compile(r"^/poland/sejm/processes/([0-9A-Za-z-]{1,16})$"), self.sejm_process, ()),
+            (re.compile(r"^/poland/legislation/lifecycle$"), self.legislation_lifecycle, ("phase", "limit", "offset")),
+            (re.compile(r"^/poland/sejm/mps$"), self.sejm_mps, ("club", "q")),
+            (re.compile(r"^/poland/sejm/mps/(\d{1,5})$"), self.sejm_mp, ("limit",)),
+            (re.compile(r"^/poland/sejm/interpellations$"), self.sejm_interpellations, ("status", "q", "limit", "offset")),
+            (re.compile(r"^/poland/law/acts$"), self.law_acts, ("publisher", "q", "scope", "limit", "offset")),
+            (re.compile(r"^/poland/law/acts/(DU|MP)/(\d{4})/(\d{1,5})$"), self.law_act, ()),
+            (re.compile(r"^/economy/poland$"), self.economy_poland, ()),
+            (re.compile(r"^/economy/series$"), self.economy_series, ("source", "q")),
+            (re.compile(r"^/economy/observations$"), self.economy_observations, ("id", "since", "limit", "revisions")),
+        ]
+
+    # ------------------------------------------------------------------ plumbing
+
+    def get(self, path: str, query: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
+        if not path.startswith(PREFIX):
+            return 404, {"error": "NOT_FOUND"}
+        tail = path[len(PREFIX):]
+        for pattern, handler, allowed in self.routes:
+            match = pattern.match(tail)
+            if not match:
+                continue
+            unknown = set(query) - set(allowed)
+            if unknown:
+                return 400, {"error": "UNKNOWN_PARAMETER", "message": ", ".join(sorted(unknown))}
+            try:
+                with SourceStore(self.store_path, readonly=True) as store:
+                    data, sources = handler(store, query, *match.groups())
+                    return 200, self.envelope(store, data, sources)
+            except ApiError as error:
+                return error.status, {"error": error.code, "message": error.message}
+            except StoreError as error:
+                return 503, {"error": error.code, "message": "Magazyn danych nie jest jeszcze gotowy."}
+        return 404, {"error": "NOT_FOUND"}
+
+    def envelope(self, store: SourceStore, data: Any, sources: tuple[str, ...]) -> dict[str, Any]:
+        now = self.now()
+        nature = store.db.execute("SELECT value FROM meta WHERE key='data_nature'").fetchone()
+        return {"contract": READ_CONTRACT, "app_version": APP_VERSION, "generated_at": utc_text(now),
+                "data_nature": nature[0] if nature else "REAL_PUBLIC_SOURCES",
+                "sources": [self.source_block(store, source_id, now) for source_id in sources if source_id in self.adapters],
+                "data": data}
+
+    def source_block(self, store: SourceStore, source_id: str, now: datetime) -> dict[str, Any]:
+        adapter = self.adapters[source_id]
+        state = store.source_state(source_id) or {}
+        return {"source_id": source_id, "title": adapter.title, "publisher": adapter.publisher,
+                "freshness": freshness(state, adapter, now), "last_success_at": state.get("last_success_at"),
+                "last_attempt_at": state.get("last_attempt_at"), "last_status": state.get("last_status"),
+                "attribution": adapter.rights.attribution, "terms_url": adapter.rights.terms_url,
+                "public_projection": adapter.rights.public_projection}
+
+    @staticmethod
+    def page(query: Mapping[str, str], default: int = 50) -> tuple[int, int]:
+        try:
+            limit = int(query.get("limit", default))
+            offset = int(query.get("offset", 0))
+        except ValueError as exc:
+            raise ApiError(400, "INVALID_PAGING") from exc
+        if not 1 <= limit <= MAX_LIMIT or not 0 <= offset <= 100_000:
+            raise ApiError(400, "INVALID_PAGING")
+        return limit, offset
+
+    @staticmethod
+    def day(value: str | None, name: str) -> str | None:
+        if value is None or value == "":
+            return None
+        if not _DATE.match(value):
+            raise ApiError(400, "INVALID_DATE", name)
+        try:
+            date.fromisoformat(value)
+        except ValueError as exc:
+            raise ApiError(400, "INVALID_DATE", name) from exc
+        return value
+
+    def today(self) -> date:
+        return self.now().astimezone(WARSAW).date()
+
+    @staticmethod
+    def needle(query: Mapping[str, str]) -> str | None:
+        value = (query.get("q") or "").strip()
+        if not value:
+            return None
+        if len(value) < 2 or len(value) > 80:
+            raise ApiError(400, "INVALID_QUERY", "Wpisz od 2 do 80 znaków.")
+        return value.casefold()
+
+    # -------------------------------------------------------------------- centre
+
+    def status(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        now = self.now()
+        states = {state["source_id"]: state for state in store.source_states()}
+        sources = []
+        for source_id, adapter in self.adapters.items():
+            state = states.get(source_id, {})
+            runs = store.runs(source_id, 1)
+            sources.append({**adapter.descriptor(), "enabled": bool(state.get("enabled", 1)),
+                            "interval_seconds": state.get("interval_seconds", adapter.schedule.interval_seconds),
+                            "freshness": freshness(state, adapter, now),
+                            "last_success_at": state.get("last_success_at"), "last_attempt_at": state.get("last_attempt_at"),
+                            "last_status": state.get("last_status"), "last_change_at": state.get("last_change_at"),
+                            "next_due_at": state.get("next_due_at"), "backoff_until": state.get("backoff_until"),
+                            "consecutive_failures": state.get("consecutive_failures", 0),
+                            "last_run": _run(runs[0]) if runs else None})
+        scheduler = store.lease("scheduler")
+        return ({"sources": sources, "counts": store.counts(), "recent_runs": [_run(run) for run in store.runs(None, 15)],
+                 "scheduler": {"active": bool(scheduler and scheduler["expires_at"] > utc_text(now)),
+                               "lease_expires_at": scheduler["expires_at"] if scheduler else None},
+                 "store_ok": store.integrity()}, tuple(self.adapters))
+
+    def changes(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        limit, _offset = self.page(query, 60)
+        since = query.get("since")
+        if since and not re.match(r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?$", since):
+            raise ApiError(400, "INVALID_DATE", "since")
+        source = query.get("source")
+        if source and source not in self.adapters:
+            raise ApiError(400, "UNKNOWN_SOURCE")
+        rows = store.changes(since=since, source_id=source, limit=limit * 4 if query.get("all") != "1" else limit)
+        if query.get("all") != "1":
+            # Bookkeeping records (per-voting vote sheets, reference lists) would drown the reader's feed.
+            rows = [row for row in rows if row["record_type"] not in TECHNICAL_TYPES][:limit]
+        for row in rows:
+            if row["entity_kind"] == "record":
+                record = store.record(row["entity_id"])
+                row["document_url"] = record["document_url"] if record else None
+            else:
+                series = store.series(row["entity_id"])
+                row["title"] = series["name"] if series else row["entity_id"]
+                row["document_url"] = series["source_url"] if series else None
+        return {"changes": rows}, tuple(self.adapters)
+
+    def events(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        limit, _offset = self.page(query, 100)
+        log_class = query.get("class")
+        if log_class and log_class not in ("operational", "audit", "security"):
+            raise ApiError(400, "INVALID_CLASS")
+        if query.get("since") and not re.match(r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?$", query["since"]):
+            raise ApiError(400, "INVALID_DATE", "since")
+        return {"events": store.events(since=query.get("since"), log_class=log_class, limit=limit)}, ()
+
+    def history(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        canonical_id = query.get("id", "")
+        if not _ID.match(canonical_id):
+            raise ApiError(400, "INVALID_ID")
+        record = store.record(canonical_id)
+        if record is None:
+            raise ApiError(404, "NOT_FOUND")
+        return {"record": brief(record), "revisions": store.record_history(canonical_id)}, (record["source_id"],)
+
+    def search(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        needle = self.needle(query)
+        if needle is None:
+            raise ApiError(400, "INVALID_QUERY", "Wpisz od 2 do 80 znaków.")
+        limit, _offset = self.page(query, 40)
+        hits = []
+        for row in store.db.execute(
+                "SELECT canonical_id,record_type,source_id,title,status,occurred_at,published_at,document_url "
+                "FROM records WHERE title IS NOT NULL AND record_type IN "
+                "('sejm_process','legal_act','sejm_voting','sejm_interpellation','sejm_print','sejm_mp','government_project') "
+                "ORDER BY COALESCE(source_updated_at,published_at,occurred_at,last_changed_at) DESC"):
+            if matches(row["title"], needle):
+                hits.append(dict(row))
+                if len(hits) >= limit:
+                    break
+        return {"query": query.get("q"), "results": hits}, tuple(self.adapters)
+
+    def calendar(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        start = self.day(query.get("from"), "from") or self.today().isoformat()
+        end = self.day(query.get("to"), "to") or (date.fromisoformat(start) + timedelta(days=45)).isoformat()
+        if end < start or (date.fromisoformat(end) - date.fromisoformat(start)).days > 400:
+            raise ApiError(400, "INVALID_RANGE")
+        entries: list[dict[str, Any]] = []
+        for record in store.records("sejm_sitting", where="effective_to>=? AND effective_from<=?", params=(start, end),
+                                    order="effective_from", limit=60):
+            if not self._still_listed(store, record):
+                continue
+            entries.append({"date": record["effective_from"], "date_to": record["effective_to"], "kind": "SEJM_SITTING",
+                            "title": record["title"], "canonical_id": record["canonical_id"],
+                            "document_url": record["document_url"], "certainty": record["status"]})
+        for record in store.records("sejm_committee_sitting", where="effective_from>=? AND effective_from<=?",
+                                    params=(start, end), order="occurred_at", limit=120):
+            entries.append({"date": record["effective_from"], "kind": "COMMITTEE_SITTING", "title": record["title"],
+                            "canonical_id": record["canonical_id"], "document_url": record["document_url"],
+                            "detail": record["payload"].get("committee_code"), "starts_at": record["occurred_at"]})
+        for record in store.records("legal_act", where="effective_from>=? AND effective_from<=?", params=(start, end),
+                                    order="effective_from", limit=150):
+            entries.append({"date": record["effective_from"], "kind": "ACT_ENTERS_INTO_FORCE", "title": record["title"],
+                            "canonical_id": record["canonical_id"], "document_url": record["document_url"],
+                            "detail": record["payload"].get("display_address")})
+        # Government plans name a quarter, not a day, so they are not calendar entries; they are listed
+        # with their planned period in the government view.
+        announced: set[tuple[str, str]] = set()
+        for series in store.series_list():
+            upcoming = series["metadata"].get("next_update")
+            key = (str(upcoming), str(series["metadata"].get("indicator_key")))
+            if isinstance(upcoming, str) and start <= upcoming <= end and key not in announced:
+                announced.add(key)
+                entries.append({"date": upcoming, "kind": "STATISTICS_RELEASE", "title": series["name"].split(" — ")[0],
+                                "canonical_id": series["series_id"], "document_url": series["source_url"],
+                                "certainty": "ANNOUNCED_BY_SOURCE"})
+        entries.sort(key=lambda entry: (entry["date"], entry["kind"]))
+        return {"from": start, "to": end, "entries": entries}, ("sejm-proceedings", "sejm-eli-legal-acts", "gov-rm-legislative-agenda",
+                                                                 "gus-dbw-indicators")
+
+    def editorial_brief(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        """Private newsroom package, computed on request; nothing is published or stored."""
+        from .briefing import build_brief
+        since = query.get("since") or utc_text(self.now() - timedelta(hours=24))
+        try:
+            return build_brief(store, self.adapters, since=since, now=self.now()), tuple(self.adapters)
+        except ValueError as error:
+            raise ApiError(400, "INVALID_SINCE", str(error)) from error
+
+    def _edition(self, query: Mapping[str, str]) -> date:
+        value = self.day(query.get("date"), "date")
+        return date.fromisoformat(value) if value else self.now().astimezone(WARSAW).date()
+
+    def editorial_newsroom(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        """Private edition plan (gi-newsroom-feed/1): events, cases, drafts, held items — computed on request, nothing published."""
+        from .newsroom import build_feed
+        return build_feed(store, self.adapters, edition=self._edition(query), now=self.now()), tuple(self.adapters)
+
+    def overview_current(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        """Current-information overview for the portal: only VERIFIED items from sources with public rights."""
+        from .newsroom import build_feed
+        feed = build_feed(store, self.adapters, edition=self._edition(query), now=self.now())
+        return {"edition_date": feed["edition_date"], "window": feed["window"], "plan_status": feed["plan_status"],
+                **feed["portal_projection"]}, tuple(self.adapters)
+
+    def coverage(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        from .coverage import coverage_matrix
+        return coverage_matrix(store, self.now(), self.adapters), tuple(self.adapters)
+
+    def ecosystem_audit(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        """Source runs as sd-audit/1 events for the central journal (statuses and digests only)."""
+        from .audit_export import audit_events
+        since = query.get("since")
+        if since and not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", since):
+            raise ApiError(400, "INVALID_DATE", "since")
+        try:
+            limit = int(query.get("limit", 500))
+        except ValueError as exc:
+            raise ApiError(400, "INVALID_PAGING") from exc
+        if not 1 <= limit <= 5000:
+            raise ApiError(400, "INVALID_PAGING")
+        return {"events": audit_events(store, since=since, limit=limit)}, ()
+
+    def ecosystem_module_status(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        from .audit_export import module_status
+        now = self.now()
+        return ({"channels": [{"source_id": source_id, "title": adapter.title,
+                               "status": module_status(store, adapter, freshness(store.source_state(source_id), adapter, now))}
+                              for source_id, adapter in self.adapters.items()]}, ())
+
+    def _still_listed(self, store: SourceStore, record: Mapping[str, Any]) -> bool:
+        """Planned sittings that the source no longer lists must not be shown as upcoming."""
+        state = store.source_state(record["source_id"]) or {}
+        last = state.get("last_success_at")
+        return not last or record["last_fetched_at"] >= utc_text(_parse(last) - timedelta(hours=1))
+
+    # ---------------------------------------------------------------------- sejm
+
+    def sejm_overview(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        today = self.today().isoformat()
+        day = self.day(query.get("date"), "date") or today
+        sitting = None
+        for record in store.records("sejm_sitting", where="effective_from<=? AND effective_to>=? AND status!='PLANNED'",
+                                    params=(day, day), order="effective_from DESC", limit=1):
+            sitting = {**brief(record), "dates": record["payload"]["dates"], "agenda": record["payload"]["agenda"][:60],
+                       "agenda_intro": record["payload"].get("agenda_intro", []), "number": record["payload"]["number"]}
+        votings = self._votings_on(store, day, 400)
+        last_voting_day = store.db.execute(
+            "SELECT MAX(substr(json_extract(payload_json,'$.date_local'),1,10)) FROM records "
+            "WHERE record_type='sejm_voting' AND substr(json_extract(payload_json,'$.date_local'),1,10)<=?", (day,)).fetchone()[0]
+        committees = [self._committee_brief(record) for record in store.records(
+            "sejm_committee_sitting", where="effective_from=?", params=(day,), order="occurred_at", limit=80)]
+        stage_events = []
+        for row in store.db.execute(
+                "SELECT r.canonical_id,r.title,r.status,r.document_url,json_extract(s.value,'$.name') AS stage,"
+                "json_extract(s.value,'$.decision') AS decision FROM records r, json_each(r.payload_json,'$.stages') s "
+                "WHERE r.record_type='sejm_process' AND json_extract(s.value,'$.date')=? LIMIT 200", (day,)):
+            stage_events.append(dict(row))
+        upcoming = []
+        for record in store.records("sejm_sitting", where="effective_from>?", params=(day,), order="effective_from", limit=12):
+            if self._still_listed(store, record):
+                upcoming.append({**brief(record), "dates": record["payload"]["dates"],
+                                 "agenda_intro": record["payload"].get("agenda_intro", []),
+                                 "agenda": record["payload"]["agenda"][:25]})
+        return ({"date": day, "is_today": day == today, "sitting": sitting,
+                 "votings": {"count": len(votings), "items": votings[:60]},
+                 "last_voting_day": last_voting_day, "committee_sittings": committees,
+                 "process_events": stage_events, "upcoming_sittings": upcoming[:4]}, SEJM_SOURCES)
+
+    def _votings_on(self, store: SourceStore, day: str, limit: int) -> list[dict[str, Any]]:
+        rows = store.records("sejm_voting", where="substr(json_extract(payload_json,'$.date_local'),1,10)=?",
+                             params=(day,), order="occurred_at", limit=limit)
+        return [self._voting_brief(row) for row in rows]
+
+    @staticmethod
+    def _voting_brief(record: Mapping[str, Any]) -> dict[str, Any]:
+        payload = record["payload"]
+        return {**brief(record), **{key: payload.get(key) for key in (
+            "sitting", "sitting_day", "voting_number", "date_local", "topic", "description", "yes", "no", "abstain",
+            "not_participating", "total_voted", "majority_type", "majority_votes", "motion_majority_reached", "kind")},
+                "agenda_title": payload.get("title")}
+
+    @staticmethod
+    def _committee_brief(record: Mapping[str, Any]) -> dict[str, Any]:
+        payload = record["payload"]
+        return {**brief(record), "committee_code": payload.get("committee_code"), "start_local": payload.get("start_local"),
+                "room": payload.get("room"), "remote": payload.get("remote"), "closed": payload.get("closed"),
+                "agenda": payload.get("agenda", [])[:12], "source_status": payload.get("source_status")}
+
+    def sejm_sittings(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        scope = query.get("scope", "upcoming")
+        today = self.today().isoformat()
+        if scope == "upcoming":
+            rows = store.records("sejm_sitting", where="effective_to>=?", params=(today,), order="effective_from", limit=40)
+            rows = [row for row in rows if self._still_listed(store, row)]
+        elif scope == "recent":
+            rows = store.records("sejm_sitting", where="effective_to<? AND status!='PLANNED'", params=(today,),
+                                 order="effective_from DESC", limit=20)
+        else:
+            raise ApiError(400, "INVALID_SCOPE")
+        return ({"scope": scope, "sittings": [{**brief(row), "dates": row["payload"]["dates"], "number": row["payload"]["number"],
+                                               "agenda": row["payload"]["agenda"]} for row in rows]}, ("sejm-proceedings",))
+
+    def sejm_votings(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        limit, offset = self.page(query)
+        where, params = [], []
+        if query.get("sitting"):
+            if not query["sitting"].isdigit():
+                raise ApiError(400, "INVALID_SITTING")
+            where.append("json_extract(payload_json,'$.sitting')=?")
+            params.append(int(query["sitting"]))
+        day = self.day(query.get("date"), "date")
+        if day:
+            where.append("substr(json_extract(payload_json,'$.date_local'),1,10)=?")
+            params.append(day)
+        needle = self.needle(query)
+        clause = " AND ".join(where)
+        if needle:
+            rows = [row for row in store.records("sejm_voting", where=clause, params=params, order="occurred_at DESC", limit=5000)
+                    if matches(row["title"], needle) or matches(row["payload"].get("title"), needle)]
+            total = len(rows)
+            rows = rows[offset: offset + limit]
+        else:
+            total = store.count_records("sejm_voting", where=clause, params=params)
+            rows = store.records("sejm_voting", where=clause, params=params, order="occurred_at DESC", limit=limit, offset=offset)
+        days = [dict(row) for row in store.db.execute(
+            "SELECT substr(json_extract(payload_json,'$.date_local'),1,10) AS day,json_extract(payload_json,'$.sitting') AS sitting,"
+            "COUNT(*) AS votings FROM records WHERE record_type='sejm_voting' GROUP BY 1,2 ORDER BY 1 DESC LIMIT 30")]
+        return ({"total": total, "limit": limit, "offset": offset, "votings": [self._voting_brief(row) for row in rows],
+                 "days": days, "filters": {"sitting": query.get("sitting"), "date": day, "q": query.get("q")}}, ("sejm-votings",))
+
+    def sejm_voting(self, store: SourceStore, _query: Mapping[str, str], sitting: str, number: str) -> tuple[Any, tuple[str, ...]]:
+        term = self._term(store)
+        canonical = "sejm:%d:voting:%d:%d" % (term, int(sitting), int(number))
+        record = store.record(canonical)
+        if record is None:
+            raise ApiError(404, "NOT_FOUND", "Nie ma takiego głosowania w pobranych danych.")
+        votes_id = "sejm:%d:voting-votes:%d:%d" % (term, int(sitting), int(number))
+        details = store.record(votes_id)
+        processes = []
+        for link in store.links_to(canonical):
+            if link["relation"] == "DECIDED_IN_VOTING":
+                process = store.record(link["from_id"])
+                if process:
+                    processes.append({**brief(process), "evidence": link["evidence"]})
+        individual: dict[str, Any]
+        if details:
+            individual = {"state": "AVAILABLE", "clubs": details["payload"]["clubs"], "votes": store.votes(votes_id),
+                          "fetched_at": details["last_fetched_at"]}
+        else:
+            individual = {"state": "NOT_FETCHED_YET", "clubs": {}, "votes": []}
+        return ({"voting": {**self._voting_brief(record), "options": record["payload"].get("options", [])},
+                 "individual_votes": individual, "processes": processes,
+                 "note": ("Wynik arytmetyczny dotyczy wniosku poddanego pod głosowanie. O losie projektu "
+                          "informuje przebieg procesu legislacyjnego.")}, ("sejm-votings",))
+
+    def _term(self, store: SourceStore) -> int:
+        row = store.db.execute("SELECT MAX(json_extract(payload_json,'$.term')) FROM records WHERE record_type IN "
+                               "('sejm_voting','sejm_process','sejm_sitting','sejm_mp')").fetchone()
+        if not row or row[0] is None:
+            raise ApiError(404, "NO_SEJM_DATA", "Dane Sejmu nie zostały jeszcze pobrane.")
+        return int(row[0])
+
+    def sejm_processes(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        limit, offset = self.page(query)
+        where, params = [], []
+        state = query.get("state")
+        mapping = {"in_progress": "IN_PROGRESS", "passed": "PASSED", "closed": "CLOSED_WITHOUT_ADOPTION"}
+        if state:
+            if state not in mapping:
+                raise ApiError(400, "INVALID_STATE")
+            where.append("status=?")
+            params.append(mapping[state])
+        kind = query.get("type")
+        if kind:
+            if kind not in ("BILL", "DRAFT_RESOLUTION", "OTHER", "CONSTITUTIONAL_TRIBUNAL_RULING"):
+                raise ApiError(400, "INVALID_TYPE")
+            where.append("json_extract(payload_json,'$.document_type_code')=?")
+            params.append(kind)
+        clause = " AND ".join(where)
+        order = "COALESCE(source_updated_at,last_changed_at) DESC"
+        needle = self.needle(query)
+        if needle:
+            rows = [row for row in store.records("sejm_process", where=clause, params=params, order=order, limit=5000)
+                    if matches(row["title"], needle) or matches(row["payload"].get("description"), needle)]
+            total = len(rows)
+            rows = rows[offset: offset + limit]
+        else:
+            total = store.count_records("sejm_process", where=clause, params=params)
+            rows = store.records("sejm_process", where=clause, params=params, order=order, limit=limit, offset=offset)
+        counts = {row[0]: row[1] for row in store.db.execute(
+            "SELECT status,COUNT(*) FROM records WHERE record_type='sejm_process' GROUP BY 1")}
+        return ({"total": total, "limit": limit, "offset": offset, "counts_by_state": counts,
+                 "processes": [self._process_brief(row) for row in rows],
+                 "filters": {"state": state, "type": kind, "q": query.get("q")}}, ("sejm-legislative-processes",))
+
+    @staticmethod
+    def _process_brief(record: Mapping[str, Any]) -> dict[str, Any]:
+        payload = record["payload"]
+        return {**brief(record), **{key: payload.get(key) for key in (
+            "number", "document_type", "document_type_code", "title_final", "description", "passed", "closure_date",
+            "process_start_date", "eli", "display_address", "rcl_number", "urgency_status", "last_stage", "stage_count")}}
+
+    def sejm_process(self, store: SourceStore, _query: Mapping[str, str], number: str) -> tuple[Any, tuple[str, ...]]:
+        term = self._term(store)
+        canonical = "sejm:%d:process:%s" % (term, number)
+        record = store.record(canonical)
+        if record is None:
+            raise ApiError(404, "NOT_FOUND", "Nie ma takiego procesu w pobranych danych.")
+        payload = record["payload"]
+        axis: list[dict[str, Any]] = []
+        links = store.links_from(canonical)
+        government = [link for link in links if link["relation"] == "HAS_GOVERNMENT_STAGE"]
+        for link in government:
+            target = store.record(link["to_id"])
+            axis.append({"step": "GOVERNMENT_PROJECT", "state": "LINKED_RECORD" if target else "IDENTIFIER_ONLY",
+                         "identifier": link["evidence"].get("value"), "url": link["evidence"].get("url"),
+                         "record": brief(target) if target else None, "evidence": link["evidence"]})
+        if not government:
+            axis.append({"step": "GOVERNMENT_PROJECT", "state": "NO_IDENTIFIER_IN_SOURCE", "identifier": None,
+                         "url": None, "record": None, "evidence": None})
+        axis.append({"step": "SEJM_PRINT", "state": "CONFIRMED", "identifier": payload["number"],
+                     "date": payload.get("document_date"), "url": record["document_url"]})
+        for stage in payload["stages"]:
+            if stage["depth"] == 0:
+                axis.append({"step": "SEJM_STAGE", "state": "CONFIRMED", "name": stage["name"], "date": stage["date"],
+                             "decision": stage.get("decision"), "type": stage.get("type")})
+        published = [link for link in links if link["relation"] == "PUBLISHED_AS"]
+        seen = set()
+        for link in published:
+            act_id = link["to_id"]
+            if act_id in seen:
+                continue
+            seen.add(act_id)
+            act = store.record(act_id)
+            axis.append({"step": "PUBLICATION", "state": "LINKED_RECORD" if act else "IDENTIFIER_ONLY",
+                         "identifier": act_id.removeprefix("eli:"), "date": act["published_at"] if act else None,
+                         "record": brief(act) if act else None, "evidence": link["evidence"]})
+            if act:
+                axis.append({"step": "ENTRY_INTO_FORCE", "state": "CONFIRMED" if act["effective_from"] else "NOT_STATED_IN_SOURCE",
+                             "date": act["effective_from"], "identifier": act_id.removeprefix("eli:"),
+                             "note": act["payload"].get("comments")})
+        if not published:
+            axis.append({"step": "PUBLICATION", "state": "NOT_PUBLISHED_OR_UNRESOLVED", "identifier": None, "date": None})
+        votings = []
+        for link in links:
+            if link["relation"] == "DECIDED_IN_VOTING":
+                voting = store.record(link["to_id"])
+                votings.append({"canonical_id": link["to_id"], "stage": link["evidence"].get("stage"),
+                                "date": link["evidence"].get("date"),
+                                "voting": self._voting_brief(voting) if voting else None})
+        return ({"process": full(record), "axis": axis, "votings": votings, "lifecycle": process_lifecycle(store, record),
+                 "revisions": len(store.record_history(canonical))},
+                ("sejm-legislative-processes", "sejm-eli-legal-acts", "sejm-votings", GOVERNMENT_SOURCE))
+
+    def legislation_lifecycle(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        limit, offset = self.page(query, 30)
+        phase = query.get("phase")
+        if phase and phase not in LIFECYCLE_LABELS:
+            raise ApiError(400, "INVALID_PHASE")
+        rows = store.records("sejm_process", order="COALESCE(source_updated_at, last_changed_at) DESC", limit=400)
+        items = []
+        for row in rows:
+            cycle = process_lifecycle(store, row)
+            if phase and cycle["current_phase"] != phase:
+                continue
+            items.append({"process": brief(row), "number": row["payload"].get("number"),
+                          **{k: cycle[k] for k in ("current_phase", "current_label", "current_state", "current_date", "governmental")},
+                          "phases": [{k: p[k] for k in ("phase", "state", "date", "source_id")} for p in cycle["phases"]]})
+        return ({"contract": LIFECYCLE_CONTRACT, "phases": [{"phase": k, "label": v} for k, v in LIFECYCLE_PHASES],
+                 "total": len(items), "items": items[offset:offset + limit]},
+                ("sejm-legislative-processes", "sejm-eli-legal-acts", "sejm-votings", GOVERNMENT_SOURCE))
+
+    def sejm_mps(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        where, params = [], []
+        if query.get("club"):
+            where.append("json_extract(payload_json,'$.club')=?")
+            params.append(query["club"][:40])
+        rows = store.records("sejm_mp", where=" AND ".join(where), params=params,
+                             order="json_extract(payload_json,'$.last_first_name')", limit=700)
+        needle = self.needle(query)
+        if needle:
+            rows = [row for row in rows if matches(row["title"], needle)]
+        clubs = [{"id": row["payload"]["id"], "name": row["title"], "members_count": row["payload"].get("members_count")}
+                 for row in store.records("sejm_club", order="title", limit=60)]
+        return ({"mps": [{**brief(row), **{key: row["payload"].get(key) for key in (
+            "id", "name", "club", "active", "district_name", "voivodeship")}} for row in rows], "clubs": clubs},
+                ("sejm-members",))
+
+    def sejm_mp(self, store: SourceStore, query: Mapping[str, str], mp_id: str) -> tuple[Any, tuple[str, ...]]:
+        limit, _offset = self.page(query, 60)
+        term = self._term(store)
+        record = store.record("sejm:%d:mp:%d" % (term, int(mp_id)))
+        if record is None:
+            raise ApiError(404, "NOT_FOUND")
+        votes = []
+        for row in store.db.execute(
+                "SELECT v.vote,v.club,r.title,r.occurred_at,r.document_url,json_extract(r.payload_json,'$.voting_id') AS voting_id,"
+                "json_extract(r.payload_json,'$.sitting') AS sitting,json_extract(r.payload_json,'$.voting_number') AS voting_number "
+                "FROM voting_votes v JOIN records r ON r.canonical_id=v.canonical_id WHERE v.mp_id=? "
+                "ORDER BY r.occurred_at DESC LIMIT ?", (int(mp_id), limit)):
+            votes.append(dict(row))
+        return ({"mp": full(record), "votes": votes,
+                 "note": "Lista obejmuje tylko głosowania, dla których pobrano już głosy imienne."},
+                ("sejm-members", "sejm-votings"))
+
+    def sejm_interpellations(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        limit, offset = self.page(query)
+        where, params = [], []
+        if query.get("status"):
+            if query["status"] not in ("ANSWERED", "PROLONGED", "AWAITING_REPLY"):
+                raise ApiError(400, "INVALID_STATUS")
+            where.append("status=?")
+            params.append(query["status"])
+        clause = " AND ".join(where)
+        order = "COALESCE(source_updated_at,last_changed_at) DESC"
+        needle = self.needle(query)
+        if needle:
+            rows = [row for row in store.records("sejm_interpellation", where=clause, params=params, order=order, limit=5000)
+                    if matches(row["title"], needle)]
+            total = len(rows)
+            rows = rows[offset: offset + limit]
+        else:
+            total = store.count_records("sejm_interpellation", where=clause, params=params)
+            rows = store.records("sejm_interpellation", where=clause, params=params, order=order, limit=limit, offset=offset)
+        return ({"total": total, "limit": limit, "offset": offset, "interpellations": [
+            {**brief(row), **{key: row["payload"].get(key) for key in ("number", "receipt_date", "to", "replies",
+                                                                        "answer_delayed_days", "from_mp_ids")}}
+            for row in rows]}, ("sejm-interpellations",))
+
+    # ----------------------------------------------------------------------- law
+
+    def law_acts(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        limit, offset = self.page(query)
+        where, params = [], []
+        if query.get("publisher"):
+            if query["publisher"] not in ("DU", "MP"):
+                raise ApiError(400, "INVALID_PUBLISHER")
+            where.append("json_extract(payload_json,'$.publisher')=?")
+            params.append(query["publisher"])
+        scope = query.get("scope", "published")
+        today = self.today().isoformat()
+        if scope == "published":
+            order = "published_at DESC, json_extract(payload_json,'$.position') DESC"
+        elif scope == "upcoming":
+            where.append("effective_from>?")
+            params.append(today)
+            order = "effective_from, json_extract(payload_json,'$.position')"
+        elif scope == "laws":
+            where.append("json_extract(payload_json,'$.type')='Ustawa'")
+            order = "published_at DESC, json_extract(payload_json,'$.position') DESC"
+        else:
+            raise ApiError(400, "INVALID_SCOPE")
+        clause = " AND ".join(where)
+        needle = self.needle(query)
+        if needle:
+            rows = [row for row in store.records("legal_act", where=clause, params=params, order=order, limit=5000)
+                    if matches(row["title"], needle)]
+            total = len(rows)
+            rows = rows[offset: offset + limit]
+        else:
+            total = store.count_records("legal_act", where=clause, params=params)
+            rows = store.records("legal_act", where=clause, params=params, order=order, limit=limit, offset=offset)
+        return ({"total": total, "limit": limit, "offset": offset, "acts": [self._act_brief(row) for row in rows],
+                 "filters": {"publisher": query.get("publisher"), "scope": scope, "q": query.get("q")}},
+                ("sejm-eli-legal-acts",))
+
+    @staticmethod
+    def _act_brief(record: Mapping[str, Any]) -> dict[str, Any]:
+        payload = record["payload"]
+        return {**brief(record), **{key: payload.get(key) for key in (
+            "eli", "display_address", "publisher", "type", "source_status", "in_force", "act_date", "promulgation_date",
+            "entry_into_force", "repeal_date", "pdf_url", "comments", "released_by")}}
+
+    def law_act(self, store: SourceStore, _query: Mapping[str, str], publisher: str, year: str, position: str) -> tuple[Any, tuple[str, ...]]:
+        canonical = "eli:%s/%s/%d" % (publisher, year, int(position))
+        record = store.record(canonical)
+        if record is None:
+            raise ApiError(404, "NOT_FOUND", "Tego aktu nie ma w pobranych danych.")
+        related = []
+        for link in store.links_from(canonical) + store.links_to(canonical):
+            other_id = link["to_id"] if link["from_id"] == canonical else link["from_id"]
+            other = store.record(other_id)
+            related.append({"relation": link["relation"], "direction": "out" if link["from_id"] == canonical else "in",
+                            "other_id": other_id, "other": brief(other) if other else None,
+                            "status": link["status"], "evidence": link["evidence"]})
+        return ({"act": full(record), "related": related, "revisions": len(store.record_history(canonical))},
+                ("sejm-eli-legal-acts", "sejm-legislative-processes"))
+
+    # ---------------------------------------------------------------- government
+
+    def government_projects(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        limit, offset = self.page(query)
+        where, params = [], []
+        state = query.get("state")
+        if state:
+            if state not in GOVERNMENT_STATES:
+                raise ApiError(400, "INVALID_STATE")
+            where.append("status=?")
+            params.append(GOVERNMENT_STATES[state])
+        if query.get("kind"):
+            where.append("json_extract(payload_json,'$.kind')=?")
+            params.append(query["kind"][:120])
+        clause = " AND ".join(where)
+        order = "published_at DESC, canonical_id DESC"
+        needle = self.needle(query)
+        if needle:
+            rows = [row for row in store.records("government_project", where=clause, params=params, order=order, limit=8000)
+                    if matches(row["title"], needle) or matches(row["payload"].get("number"), needle)]
+            total = len(rows)
+            rows = rows[offset: offset + limit]
+        else:
+            total = store.count_records("government_project", where=clause, params=params)
+            rows = store.records("government_project", where=clause, params=params, order=order, limit=limit, offset=offset)
+        kinds = [row[0] for row in store.db.execute(
+            "SELECT DISTINCT json_extract(payload_json,'$.kind') FROM records WHERE record_type='government_project' "
+            "AND json_extract(payload_json,'$.kind') IS NOT NULL ORDER BY 1")]
+        return ({"total": total, "limit": limit, "offset": offset, "kinds": kinds,
+                 "source_configured": GOVERNMENT_SOURCE in self.adapters,
+                 "projects": [{**brief(row), **{key: row["payload"].get(key) for key in (
+                     "number", "kind", "type", "responsible", "planned_adoption", "source_status")}} for row in rows],
+                 "statement_nature": "INSTITUTION_DECLARATION"}, (GOVERNMENT_SOURCE,))
+
+    def government_project(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        canonical_id = query.get("id", "")
+        if not _ID.match(canonical_id) or not canonical_id.startswith("rm:agenda:"):
+            raise ApiError(400, "INVALID_ID")
+        record = store.record(canonical_id)
+        if record is None:
+            raise ApiError(404, "NOT_FOUND", "Nie ma takiego projektu w pobranych danych.")
+        sejm = []
+        for link in store.links_to(canonical_id) + store.links_from(canonical_id):
+            other_id = link["from_id"] if link["to_id"] == canonical_id else link["to_id"]
+            other = store.record(other_id)
+            if other and other["record_type"] == "sejm_process":
+                sejm.append({**brief(other), "evidence": link["evidence"], "link_status": link["status"]})
+        return ({"project": full(record), "sejm": sejm, "revisions": len(store.record_history(canonical_id)),
+                 "statement_nature": "INSTITUTION_DECLARATION"}, (GOVERNMENT_SOURCE, "sejm-legislative-processes"))
+
+    # ------------------------------------------------------------------- economy
+
+    def economy_series(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        source = query.get("source")
+        if source and source not in self.adapters:
+            raise ApiError(400, "UNKNOWN_SOURCE")
+        needle = self.needle(query)
+        result = []
+        for series in store.series_list(source):
+            if needle and not (matches(series["name"], needle) or matches(series["series_id"], needle)):
+                continue
+            latest = store.latest_observations(series["series_id"], 1)
+            result.append({**_series(series), "latest": _observation(latest[0]) if latest else None})
+        return {"series": result}, tuple(sorted({item["source_id"] for item in result}))
+
+    def economy_observations(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        series_id = query.get("id", "")
+        if not _ID.match(series_id):
+            raise ApiError(400, "INVALID_ID")
+        series = store.series(series_id)
+        if series is None:
+            raise ApiError(404, "NOT_FOUND")
+        try:
+            limit = int(query.get("limit", 400))
+        except ValueError as exc:
+            raise ApiError(400, "INVALID_PAGING") from exc
+        if not 1 <= limit <= 2000:
+            raise ApiError(400, "INVALID_PAGING")
+        since = self.day(query.get("since"), "since")
+        revisions = query.get("revisions") == "1"
+        rows = store.observations(series_id, since=since, limit=limit, include_superseded=revisions)
+        return ({"series": _series(series), "observations": [_observation(row) for row in rows],
+                 "gaps_interpolated": False}, (series["source_id"],))
+
+    def economy_poland(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        cards = []
+        sources = set()
+        featured = list(FEATURED_SERIES) + [row[0] for row in store.db.execute(
+            "SELECT series_id FROM series WHERE json_extract(metadata_json,'$.dashboard') IS NOT NULL "
+            "ORDER BY json_extract(metadata_json,'$.dashboard')")]
+        for series_id in featured:
+            series = store.series(series_id)
+            if series is None:
+                continue
+            sources.add(series["source_id"])
+            points = store.observations(series_id, limit=260 if series["frequency"] == "D" else 60)
+            numeric = [row for row in points if row["value"] is not None]
+            latest = numeric[-1] if numeric else None
+            previous = numeric[-2] if len(numeric) > 1 else None
+            change = None
+            if latest and previous:
+                # A step between two consecutive published values of the same series; no annualisation.
+                # Percent-type series change in p.p., base-100 indices in index points (gi-series-comparison/1).
+                change = comparison.change(comparison.rule(series["measure"], series["unit"]), latest["value"], previous["value"])
+                if change is not None:
+                    change.update({"previous_period": previous["period"], "previous_value": previous["value_text"]})
+            cards.append({"series": _series(series), "latest": _observation(latest) if latest else None,
+                          "change_from_previous": change,
+                          "points": [{"period": row["period"], "value": row["value"]} for row in numeric]})
+        return {"cards": cards, "gaps_interpolated": False}, tuple(sorted(sources))
+
+
+def _parse(text: str) -> datetime:
+    return parse_utc(text)
+
+
+def _run(run: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: run[key] for key in (
+        "run_id", "source_id", "trigger", "started_at", "finished_at", "status", "duration_ms", "requests",
+        "bytes_fetched", "records_seen", "records_new", "records_revised", "records_unchanged", "observations_new",
+        "observations_revised", "rejected", "error_code")}
+
+
+def _series(series: Mapping[str, Any]) -> dict[str, Any]:
+    item = {key: series[key] for key in (
+        "series_id", "source_id", "name", "definition", "unit", "frequency", "geo", "seasonal_adjustment", "measure",
+        "price_basis", "source_url", "rights_ref", "metadata", "last_fetched_at")}
+    item["comparison"] = comparison.rule(series["measure"], series["unit"])
+    return item
+
+
+def _observation(row: Mapping[str, Any]) -> dict[str, Any]:
+    item = {key: row[key] for key in (
+        "period", "period_start", "period_end", "value", "value_text", "status_flag", "published_at", "source_ref",
+        "revision", "recorded_at", "is_current", "response_sha256")}
+    item.update(comparison.publication(row))
+    if row.get("run_id"):
+        item["run_id"] = row["run_id"]
+    return item
