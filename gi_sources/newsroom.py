@@ -155,7 +155,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
             out["AFTER_CUTOFF"].append({**base, "entity_id": entity})
             continue
         if change["entity_kind"] == "record":
-            record = store.record(entity)
+            record = store.record_at(entity, until)
             if not record or record["record_type"] in REFERENCE_TYPES:
                 continue
             item = {**base, "canonical_id": entity, "record_type": record["record_type"], "title": record["title"],
@@ -184,7 +184,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 out["STAT_REVISION"].append({**item, "period": detail.get("period"), "before": detail.get("before"), "after": detail.get("after")})
                 continue
             before = store.db.execute("SELECT MAX(period_start) FROM observations WHERE series_id=? AND recorded_at<=?", (entity, since)).fetchone()[0]
-            latest = store.latest_observations(entity, 2)
+            latest = store.latest_observations(entity, 2, until=until)
             if not latest:
                 continue
             item.update({"period": latest[0]["period"], "value": latest[0]["value_text"], "status_flag": latest[0]["status_flag"],
@@ -244,8 +244,10 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     confirmations: dict[str, int] = {}
     for event in events:
         cases.find(event["canonical_id"])
-        for row in store.db.execute("SELECT from_id, relation, to_id FROM links WHERE (from_id=? OR to_id=?) AND relation IN (%s)"
-                                    % ",".join("?" * len(CASE_RELATIONS)), (event["canonical_id"], event["canonical_id"], *CASE_RELATIONS)):
+        for row in store.db.execute(
+            "SELECT from_id, relation, to_id FROM links WHERE (from_id=? OR to_id=?) AND first_seen_at<=? AND relation IN (%s)"
+            % ",".join("?" * len(CASE_RELATIONS)), (event["canonical_id"], event["canonical_id"], effective_until, *CASE_RELATIONS)
+        ):
             cases.join(row["from_id"], row["to_id"])
             if row["relation"] == "SAME_EVENT_AS":
                 confirmations[event["canonical_id"]] = confirmations.get(event["canonical_id"], 0) + 1
