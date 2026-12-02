@@ -116,7 +116,7 @@ class EcPressCorner(SourceAdapter):
     rights = Rights(ref=SUPPLEMENT + "ec-press-corner", attribution="Źródło: Komisja Europejska, Press Corner (© Unia Europejska, CC BY 4.0)",
                     terms_url="https://commission.europa.eu/legal-notice_en", public_projection="ALLOW",
                     note="CC BY 4.0 (Commission reuse policy); attribution + indicate changes; no logos.")
-    schedule = SchedulePolicy(interval_seconds=15 * 60, freshness_seconds=2 * 86400)
+    schedule = SchedulePolicy(interval_seconds=15 * 60, freshness_seconds=2 * 86400, dispatch_grace_seconds=60)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=30.0, max_requests_per_run=1, max_response_bytes=1_000_000)
     FEED = "https://ec.europa.eu/commission/presscorner/api/rss?language=en"
     accept_encoding = "identity"           # the gzip+chunked answer of this endpoint breaks off without a clean TLS close

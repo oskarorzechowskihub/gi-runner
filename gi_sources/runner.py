@@ -222,14 +222,20 @@ class Scheduler:
             store.ensure_source(adapter.source_id, adapter.schedule.interval_seconds)
 
     def due(self, store: SourceStore) -> list[str]:
-        stamp = utc_text(self.now())
+        now = self.now()
+        stamp = utc_text(now)
         result = []
         for state in store.source_states():
-            if state["source_id"] not in self.adapters or not state["enabled"]:
+            adapter = self.adapters.get(state["source_id"])
+            if adapter is None or not state["enabled"]:
                 continue
             if state["backoff_until"] and state["backoff_until"] > stamp:
                 continue
-            if state["next_due_at"] is None or state["next_due_at"] <= stamp:
+            eligible = stamp
+            grace = adapter.schedule.dispatch_grace_seconds
+            if grace and state["last_status"] in ("OK", "OK_NO_CHANGE"):
+                eligible = utc_text(now + timedelta(seconds=min(grace, state["interval_seconds"] // 10)))
+            if state["next_due_at"] is None or state["next_due_at"] <= eligible:
                 result.append((state["next_due_at"] or "", state["source_id"]))
         return [source_id for _due, source_id in sorted(result)]
 
