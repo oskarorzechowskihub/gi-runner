@@ -5,6 +5,12 @@ on:
       timezone: Europe/Warsaw
     - cron: '11 21 * * *'
       timezone: Europe/Warsaw
+    - cron: '12 22 * * *'
+      timezone: Europe/Warsaw
+    - cron: '12 0 * * *'
+      timezone: Europe/Warsaw
+    - cron: '12 8 * * *'
+      timezone: Europe/Warsaw
   workflow_dispatch:
     inputs:
       edition_date:

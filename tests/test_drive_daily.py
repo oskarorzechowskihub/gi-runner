@@ -17,7 +17,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from CloudGiWindow import WARSAW, edition_for, warsaw_timestamp
+from CloudGiWindow import SCHEDULE_CLOCKS, WARSAW, edition_for, warsaw_timestamp
 
 WORKFLOW = yaml.load((ROOT / '.github/workflows/gi-drive-daily.yml').read_bytes(), Loader=yaml.BaseLoader)
 JOB = WORKFLOW['jobs']['drive']
@@ -78,7 +78,7 @@ class DailyDeliveryTests(unittest.TestCase):
     def test_schedule_and_job_conditions(self):
         schedules = WORKFLOW['on']['schedule']
         self.assertEqual([(slot['cron'], slot['timezone']) for slot in schedules],
-                         [('54 20 * * *', 'Europe/Warsaw'), ('11 21 * * *', 'Europe/Warsaw')])
+                         [(cron, 'Europe/Warsaw') for cron in SCHEDULE_CLOCKS])
         self.assertEqual(JOB['concurrency']['group'], 'gi-drive-delivery')
         self.assertEqual(JOB['concurrency']['cancel-in-progress'], 'false')
         candidate = WORKFLOW['jobs']['candidate-tests']
@@ -140,19 +140,36 @@ class DailyDeliveryTests(unittest.TestCase):
     def test_scheduled_delay_and_midnight(self):
         day = '2026-12-02'
         scheduled = utc(day, '20:54')
-        self.assertIsNone(edition_for(local(day, '20:45'), FIRST, 'schedule', scheduled))
-        self.assertEqual(edition_for(local(day, '21:42'), FIRST, 'schedule', scheduled), FIRST)
-        self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'schedule', utc(day, '21:11')), FIRST)
+        regular = '54 20 * * *'
+        self.assertIsNone(edition_for(local(day, '20:45'), FIRST, 'schedule', scheduled, schedule=regular))
+        self.assertEqual(edition_for(local(day, '21:42'), FIRST, 'schedule', scheduled, schedule=regular), FIRST)
+        self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'schedule', utc(day, '21:11'),
+                                     schedule='11 21 * * *'), FIRST)
         after_midnight = local('2026-12-03', '00:01')
-        self.assertEqual(edition_for(after_midnight, FIRST, 'schedule', scheduled), FIRST)
-        self.assertIsNone(edition_for(after_midnight, FIRST, 'schedule', utc('2026-12-03', '00:00')))
-        self.assertIsNone(edition_for(local('2026-12-03', '21:11'), FIRST, 'schedule', scheduled))
+        self.assertEqual(edition_for(after_midnight, FIRST, 'schedule', scheduled, schedule=regular), FIRST)
+        self.assertEqual(edition_for(after_midnight, FIRST, 'schedule', utc('2026-12-03', '00:00'),
+                                     schedule=regular), FIRST)
+        self.assertIsNone(edition_for(local('2026-12-03', '21:11'), FIRST, 'schedule', scheduled, schedule=regular))
         crossed = {'run_started_at': utc(day, '23:59'), 'updated_at': utc('2026-12-03', '00:01')}
         self.assertIsNone(edition_for(local('2026-12-03', '21:11'), FIRST, 'workflow_run', None, crossed))
         completed = {'run_started_at': utc(day, '20:49'), 'updated_at': utc(day, '20:51')}
         self.assertEqual(edition_for(after_midnight, FIRST, 'workflow_run', None, completed), FIRST)
         self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'workflow_dispatch', utc(day, '21:47')), FIRST)
         self.assertEqual(warsaw_timestamp(scheduled).date(), FIRST)
+
+    def test_scheduled_recovery_uses_the_canonical_edition_on_both_utc_offsets(self):
+        for day, next_day in (('2026-12-02', '2026-12-03'), ('2027-07-02', '2027-07-03')):
+            for cron, queued_day, clock in (
+                ('12 22 * * *', day, '22:12'), ('12 22 * * *', next_day, '01:00'),
+                ('12 0 * * *', next_day, '00:12'), ('12 8 * * *', next_day, '08:12'),
+            ):
+                with self.subTest(day=day, queued_day=queued_day, clock=clock):
+                    queued = utc(queued_day, clock)
+                    self.assertEqual(edition_for(local(next_day, '09:00'), FIRST, 'schedule', queued, schedule=cron),
+                                     date.fromisoformat(day))
+                    self.assertIsNone(edition_for(local(next_day, '21:00'), FIRST, 'schedule', queued, schedule=cron))
+            self.assertIsNone(edition_for(local(next_day, '09:00'), FIRST, 'schedule', utc(next_day, '08:12'),
+                                           schedule='12 9 * * *'))
 
     def test_explicit_recovery_uses_the_last_closed_edition(self):
         queued = utc('2026-12-03', '00:05')
@@ -175,8 +192,6 @@ class DailyDeliveryTests(unittest.TestCase):
             fixture = Path(temp)
             output = fixture / 'output'
             payload = fixture / 'payload.json'
-            payload.write_text(json.dumps({'workflow_run': {'run_started_at': utc(day, '20:49'),
-                                                             'updated_at': utc(day, '20:51')}}), encoding='utf-8')
             # Run the configured Bash step against the real Python CLI with a fixed clock and local event JSON.
             wrapper = fixture / 'clock.py'
             wrapper.write_text(
@@ -189,15 +204,18 @@ class DailyDeliveryTests(unittest.TestCase):
                 'gate.datetime = Fixed\ngate.main()\n', encoding='utf-8')
             prelude = ('gh() { test "$GITHUB_EVENT_NAME" != workflow_run; printf "%s\\n" "$HARNESS_QUEUED"; }\n'
                        'python() { test "$1" = tools/CloudGiWindow.py; "$HARNESS_PYTHON" "$HARNESS_CLOCK"; }\n')
-            for event, queued, now, expected in (
-                ('workflow_run', '', day + 'T22:10', 'ready=true\nedition=2026-12-02\n'),
-                ('schedule', utc(day, '21:11'), day + 'T22:10', 'ready=true\nedition=2026-12-02\n'),
-                ('schedule', utc('2026-12-01', '21:11'), day + 'T22:10', 'ready=false\n'),
-                ('workflow_dispatch', utc('2026-12-03', '00:05'), '2026-12-03T00:06', 'ready=true\nedition=2026-12-02\n'),
+            ready = 'ready=true\nedition=2026-12-02\n'
+            for event, event_data, queued, now, expected in (
+                ('workflow_run', {'workflow_run': {'run_started_at': utc(day, '20:49'),
+                                                   'updated_at': utc(day, '20:51')}}, '', day + 'T22:10', ready),
+                ('schedule', {'schedule': '11 21 * * *'}, utc(day, '21:11'), day + 'T22:10', ready),
+                ('schedule', {'schedule': '11 21 * * *'}, utc('2026-12-01', '21:11'), day + 'T22:10', 'ready=false\n'),
+                ('schedule', {'schedule': '12 0 * * *'}, utc('2026-12-03', '00:12'), '2026-12-03T00:13', ready),
+                ('workflow_dispatch', {'inputs': {'edition_date': day}},
+                 utc('2026-12-03', '00:05'), '2026-12-03T00:06', ready),
             ):
                 with self.subTest(event=event, queued=queued):
-                    if event == 'workflow_dispatch':
-                        payload.write_text(json.dumps({'inputs': {'edition_date': day}}), encoding='utf-8')
+                    payload.write_text(json.dumps(event_data), encoding='utf-8')
                     output.write_bytes(b'')
                     result = self.shell(prelude + WINDOW['run'], {
                         'GITHUB_EVENT_NAME': event, 'GITHUB_EVENT_PATH': payload.as_posix(),

@@ -52,6 +52,7 @@ def verify_parts(parts, edition):
     feed_sha = report.get('feed_sha256')
     if (package['contract'] != report['contract'] or package['edition_date'] != edition.isoformat()
             or package['approval']['published'] is not False or package['plan_status'] != 'CUTOFF_REACHED'
+            or datetime.fromisoformat(package['window']['until']) != cutoff
             or datetime.fromisoformat(package['window']['effective_until']) != cutoff
             or type(generation) is not int or generation <= 0
             or not isinstance(feed_sha, str) or not re.fullmatch(r'[a-f0-9]{64}', feed_sha)
@@ -155,7 +156,7 @@ def validate_window(parts, edition):
     cutoff = datetime.combine(edition, time(20, 45), WARSAW)
     start = datetime.fromisoformat(os.environ['GI_DRIVE_WINDOW_START'])
     package = json.loads(parts['GI_PAKIET.json'])
-    if (datetime.fromisoformat(package['window']['since']) != start or start >= cutoff
+    if (start.utcoffset() is None or datetime.fromisoformat(package['window']['since']) != start or start >= cutoff
             or package['window']['since_source'] != 'PREVIOUS_EDITION_CUTOFF'):
         raise ValueError('Okno pakietu różni się od potwierdzonego zamknięcia redakcyjnego.')
 
