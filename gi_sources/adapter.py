@@ -62,6 +62,7 @@ class SchedulePolicy:
     interval_seconds: int          # default cadence; the owner can change it per source
     freshness_seconds: int         # older than this without success => STALE
     partial_retry_seconds: int = 300
+    dispatch_grace_seconds: int = 0  # eligible slightly early after a complete success
 
 
 class SourceAdapter:

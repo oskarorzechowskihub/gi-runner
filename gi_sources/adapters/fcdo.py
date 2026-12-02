@@ -22,7 +22,9 @@ COUNTRIES = {
     "zimbabwe": "ZW",
 }
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
-CAPACITY = 60
+# The format currently contains about 226 pages across all countries. A single
+# bounded query lets us cover the lookback without re-polling a permanently full first page.
+CAPACITY = 250
 
 
 class FcdoAdviceUpdates(SourceAdapter):
@@ -32,7 +34,7 @@ class FcdoAdviceUpdates(SourceAdapter):
     homepage = HOME + PREFIX.rstrip("/")
     documentation_url = DOCS
     allowed_hosts = ("www.gov.uk",)
-    parser_version = "fcdo-advice-updates/1"
+    parser_version = "fcdo-advice-updates/2"
     domain = "governments"
     rights = Rights(
         ref="gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#fcdo-advice-updates",
@@ -49,6 +51,9 @@ class FcdoAdviceUpdates(SourceAdapter):
         rows = data.get("results") if isinstance(data, dict) else None
         if not isinstance(rows, list) or not rows or len(rows) > CAPACITY:
             raise SchemaError("FCDO_UNEXPECTED_RESULTS", API)
+        total = data.get("total")
+        if total is not None and (type(total) is not int or total < len(rows)):
+            raise SchemaError("FCDO_UNEXPECTED_TOTAL", API)
         now = datetime.fromisoformat(ctx.now_text())
         since = now - timedelta(days=14)
         oldest = now
@@ -87,5 +92,6 @@ class FcdoAdviceUpdates(SourceAdapter):
                 ))
             if not valid:
                 raise SchemaError("FCDO_NO_VALID_TIMESTAMPS", API)
-        if len(rows) == CAPACITY and oldest >= since:
+        truncated = total > len(rows) if total is not None else len(rows) == CAPACITY
+        if truncated and oldest >= since:
             ctx.mark_partial("FCDO_RECENT_FEED_LIMIT")
