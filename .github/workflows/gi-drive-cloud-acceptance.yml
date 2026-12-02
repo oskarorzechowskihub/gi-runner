@@ -1,0 +1,52 @@
+name: Odbiór chmurowej dostawy GI
+on:
+  workflow_call:
+    inputs:
+      edition:
+        description: Data wydania w Warszawie w formacie YYYY-MM-DD
+        required: true
+        type: string
+      window_start:
+        description: Początek okna z rejestru wydań w ISO 8601 ze strefą
+        required: true
+        type: string
+    secrets:
+      GI_STORE_URL:
+        required: true
+      GI_STORE_TOKEN:
+        required: true
+      GI_DRIVE_OAUTH:
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: gi-drive-delivery
+  cancel-in-progress: false
+jobs:
+  deliver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --disable-pip-version-check -q -r requirements.txt
+      - name: Zbuduj pakiet z odczytu chmurowego GI
+        env:
+          GI_STORE_URL: ${{ secrets.GI_STORE_URL }}
+          GI_STORE_TOKEN: ${{ secrets.GI_STORE_TOKEN }}
+          SD_GI_EDITION: ${{ inputs.edition }}
+          SD_GI_WINDOW_START: ${{ inputs.window_start }}
+        run: |
+          python tools/Build-CloudGiPackage.py --date "$SD_GI_EDITION" \
+            --since "$SD_GI_WINDOW_START" --repo . --tools tools --out "$RUNNER_TEMP/gi-drive-package" --acceptance
+      - name: Zapisz trzy pliki i potwierdź zgodny odczyt zwrotny
+        env:
+          GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
+          SD_GI_EDITION: ${{ inputs.edition }}
+        run: |
+          python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" \
+            --package "$RUNNER_TEMP/gi-drive-package" --acceptance

@@ -11,6 +11,7 @@ permissions:
   contents: read
 jobs:
   cycle:
+    if: github.ref != 'refs/heads/codex/gi-drive-personal-20261202'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -24,6 +25,16 @@ jobs:
           GI_STORE_URL: ${{ secrets.GI_STORE_URL }}
           GI_STORE_TOKEN: ${{ secrets.GI_STORE_TOKEN }}
         run: python -m runner.cycle
+  drive-acceptance:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/gi-drive-personal-20261202'
+    uses: ./.github/workflows/gi-drive-cloud-acceptance.yml
+    with:
+      edition: ${{ vars.GI_DRIVE_ACCEPTANCE_EDITION }}
+      window_start: ${{ vars.GI_DRIVE_ACCEPTANCE_START }}
+    secrets:
+      GI_STORE_URL: ${{ secrets.GI_STORE_URL }}
+      GI_STORE_TOKEN: ${{ secrets.GI_STORE_TOKEN }}
+      GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
   keepalive:
     # GitHub wyłącza harmonogram po 60 dniach bez zmian w repozytorium — raz w tygodniu pusty commit stanu
     if: github.event.schedule == '17 3 * * 1'
