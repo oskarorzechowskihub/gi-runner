@@ -46,6 +46,8 @@ jobs:
     # UTC buckets bound runner usage. The precise gate uses the Warsaw clock in CloudGiWindow.py.
     runs-on: ubuntu-latest
     timeout-minutes: 18
+    outputs:
+      edition: ${{ steps.window.outputs.edition }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,3 +84,68 @@ jobs:
           python tools/Build-CloudGiPackage.py --date "$SD_GI_EDITION" \
             --since "$GI_DRIVE_WINDOW_START" --repo . --tools tools --out "$RUNNER_TEMP/gi-drive-package"
           python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --package "$RUNNER_TEMP/gi-drive-package"
+  portal-projection:
+    needs: drive
+    if: >-
+      github.ref == 'refs/heads/main' && needs.drive.outputs.edition != '' &&
+      vars.GI_PUBLIC_PROJECTION_ENABLED == 'true'
+    environment: gi-portal-projection
+    concurrency:
+      group: gi-portal-projection
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Pobierz przypięty publikator portalu
+        env:
+          GH_TOKEN: ${{ secrets.GI_PORTAL_SOURCE_TOKEN }}
+          SD_PUBLISHER_COMMIT: ${{ vars.GI_PORTAL_PUBLISHER_COMMIT }}
+          SD_PUBLISHER_REPOSITORY: ${{ secrets.GI_PORTAL_PUBLISHER_REPOSITORY }}
+          SD_PUBLISHER_PATH: ${{ secrets.GI_PORTAL_PUBLISHER_PATH }}
+        run: |
+          [[ "$SD_PUBLISHER_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SD_PUBLISHER_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$SD_PUBLISHER_PATH" =~ ^scripts/[-A-Za-z0-9_]+[.]py$ ]]
+          gh api --method GET \
+            "repos/$SD_PUBLISHER_REPOSITORY/contents/$SD_PUBLISHER_PATH" \
+            -f "ref=$SD_PUBLISHER_COMMIT" -H 'Accept: application/vnd.github.raw+json' \
+            > "$RUNNER_TEMP/publish-gi-public-kv.py"
+          python -m py_compile "$RUNNER_TEMP/publish-gi-public-kv.py"
+      - name: Sprawdź, czy data wydania została już wyeksportowana
+        id: projection
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
+          SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
+        run: |
+          python tools/Check-PublicProjection.py --date "$SD_GI_EDITION" \
+            --publisher "$RUNNER_TEMP/publish-gi-public-kv.py" >> "$GITHUB_OUTPUT"
+      - if: steps.projection.outputs.required == 'true'
+        run: python -m pip install --disable-pip-version-check -q -r requirements.txt
+      - name: Przygotuj projekcję z dopuszczonych źródeł z jednej generacji
+        if: steps.projection.outputs.required == 'true'
+        env:
+          GI_STORE_URL: ${{ secrets.GI_STORE_URL }}
+          GI_STORE_TOKEN: ${{ secrets.GI_STORE_TOKEN }}
+          GI_DRIVE_WINDOW_START: ${{ secrets.GI_DRIVE_WINDOW_START }}
+          SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
+        run: |
+          python tools/Build-CloudGiPackage.py --date "$SD_GI_EDITION" \
+            --since "$GI_DRIVE_WINDOW_START" --repo . --tools tools \
+            --out "$RUNNER_TEMP/gi-projection-input" --public-out "$RUNNER_TEMP/gi-public"
+      - name: Zapisz i odczytaj publiczną generację
+        if: steps.projection.outputs.required == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
+        run: python "$RUNNER_TEMP/publish-gi-public-kv.py" "$RUNNER_TEMP/gi-public" --apply

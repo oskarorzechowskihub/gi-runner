@@ -55,6 +55,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--repo', type=Path, required=True)
     parser.add_argument('--tools', type=Path, required=True)
+    parser.add_argument('--public-out', type=Path,
+                        help='Eksport do pustego katalogu z tej samej zweryfikowanej generacji. Bez wysyłania.')
     parser.add_argument('--acceptance', action='store_true',
                         help='Dopuszcza odtworzenie wczorajszego okna wyłącznie do próby dostawy.')
     args = parser.parse_args()
@@ -77,6 +79,7 @@ def main():
     from gi_editorial_handoff import _LOCAL_PATH, build, deliver, render
 
     meta, raw = load_consistent(KV.from_env(), cutoff)
+    public_result = None
     with tempfile.TemporaryDirectory() as temp:
         db_path = Path(temp) / 'gi_sources.sqlite3'
         db_path.write_bytes(raw)
@@ -104,8 +107,13 @@ def main():
                 (cutoff_utc, cutoff_utc),
             ).fetchall()
         adapters = build_adapters()
-        with closing(SourceStore(db_path)) as store:
+        with closing(SourceStore(db_path, readonly=True)) as store:
             feed = build_feed(store, adapters, edition=args.date, now=now, cutoff=cutoff.time(), since_at=args.since)
+            if args.public_out is not None:
+                from gi_sources.portal_export import build_export
+
+                public_result = build_export(store, adapters, now=datetime.fromisoformat(meta['at']),
+                                             edition=args.date, since_at=args.since)
     if feed['plan_status'] != 'CUTOFF_REACHED':
         raise ValueError('Generator nie potwierdził zamknięcia okna.')
     policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
@@ -142,6 +150,13 @@ def main():
     manifest = (json.dumps(record, ensure_ascii=False, indent=1) + '\n').encode()
     deliver(args.out, files, manifest)
     summary = {'generation': meta['generation'], 'package_files': len(files) + 1}
+    if public_result is not None:
+        from gi_sources.portal_export import write_export
+
+        args.public_out.mkdir(parents=True, exist_ok=True)
+        if any(args.public_out.iterdir()):
+            raise ValueError('Eksport publiczny wymaga pustego katalogu docelowego.')
+        summary['public_projection'] = write_export(public_result, args.public_out, generation=meta['generation'])
     if os.environ.get('GITHUB_ACTIONS') != 'true':
         summary['manifest_sha256'] = hashlib.sha256(manifest).hexdigest()
     print(json.dumps(summary))

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -26,6 +27,7 @@ FIRST = date(2026, 12, 2)
 _package = importlib.util.spec_from_file_location('build_cloud', ROOT / 'tools/Build-CloudGiPackage.py')
 build_cloud = importlib.util.module_from_spec(_package)
 _package.loader.exec_module(build_cloud)
+projection_required = runpy.run_path(str(ROOT / 'tools/Check-PublicProjection.py'))['projection_required']
 
 
 def local(day, clock):
@@ -87,6 +89,26 @@ class DailyDeliveryTests(unittest.TestCase):
         for gate in ("github.ref == 'refs/heads/main'", "conclusion == 'success'",
                      "head_branch == 'main'", 'head_repository.full_name == github.repository'):
             self.assertIn(gate, JOB['if'])
+        projection = WORKFLOW['jobs']['portal-projection']
+        self.assertEqual(projection['needs'], 'drive')
+        self.assertIn("vars.GI_PUBLIC_PROJECTION_ENABLED == 'true'", projection['if'])
+        self.assertEqual(projection['environment'], 'gi-portal-projection')
+
+    def test_public_projection_retry_uses_the_committed_edition(self):
+        prefix = 'gi-public/v1'
+        key = f'{prefix}/snapshots/296/index.json'
+        store = unittest.mock.Mock()
+        store.pointer.return_value = None
+        self.assertTrue(projection_required(store, prefix, FIRST))
+        store.pointer.return_value = {'current': '296'}
+        store.values.return_value = {key: None}
+        with self.assertRaisesRegex(ValueError, 'chwilowo niedostępny'):
+            projection_required(store, prefix, FIRST)
+        store.values.return_value = {key: json.dumps({
+            'contract': 'gi-portal-current/1', 'generation': 296, 'edition_date': FIRST.isoformat()})}
+        self.assertFalse(projection_required(store, prefix, FIRST))
+        self.assertTrue(projection_required(store, prefix, date(2026, 12, 3)))
+        self.assertFalse(projection_required(store, prefix, date(2026, 12, 1)))
 
     def test_actions_completion_filter_covers_the_python_window(self):
         buckets = re.findall(r"contains\(github\.event\.workflow_run\.updated_at, '([^']+)'\)", JOB['if'])

@@ -44,6 +44,23 @@ class FixtureDrive:
 
 
 class DriveRetryTest(unittest.TestCase):
+    def test_delivery_does_not_create_ticket_until_all_files_read_back(self):
+        drive = FixtureDrive()
+        parts = {'GI_PAKIET.json': b'json', 'GI_PAKIET.md': b'markdown', 'MANIFEST.json': b'manifest'}
+        ticket = b'ticket'
+        original_media = drive.media
+
+        def partial_read(ident):
+            return b'partial' if ident == 'MANIFEST.json' else original_media(ident)
+
+        with patch.object(drive, 'media', side_effect=partial_read):
+            with self.assertRaisesRegex(ValueError, 'Odczyt po zapisie'):
+                delivery.deliver(drive, 'day', parts, ticket=ticket)
+
+        self.assertNotIn(delivery.EDITORIAL_READY, drive.files)
+        delivery.deliver(drive, 'day', parts, ticket=ticket)
+        self.assertEqual(drive.writes, [*parts, delivery.EDITORIAL_READY])
+
     def test_partial_json_is_completed_and_second_retry_does_not_duplicate(self):
         day = date(2026, 12, 2)
         previous = '2026-12-01T19:45:00Z'
@@ -81,6 +98,11 @@ class DriveRetryTest(unittest.TestCase):
             first = drive.files.copy()
             delivery.main()
 
-        self.assertEqual(drive.writes, ['GI_PAKIET.md', 'MANIFEST.json'])
+        self.assertEqual(drive.writes, ['GI_PAKIET.md', 'MANIFEST.json', delivery.EDITORIAL_READY])
         self.assertEqual(first, drive.files)
         self.assertEqual(drive.files['GI_PAKIET.json'], frozen_json)
+        ticket = json.loads(drive.files[delivery.EDITORIAL_READY])
+        self.assertEqual(ticket['window'], bundle['window'])
+        self.assertEqual(ticket['manifest_sha256'], delivery.sha(drive.files['MANIFEST.json']))
+        self.assertEqual(ticket['generation'], bundle['delivery_snapshot']['gi_generation'])
+        self.assertEqual(ticket['publication'], 'HOLD')
