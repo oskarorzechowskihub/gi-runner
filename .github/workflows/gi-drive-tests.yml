@@ -1,5 +1,6 @@
 name: GI — testy dostawy redakcyjnej
 on:
+  workflow_call:
   push:
     branches: ['codex/**']
     paths:

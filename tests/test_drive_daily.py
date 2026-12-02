@@ -34,8 +34,12 @@ class DailyDeliveryTests(unittest.TestCase):
         schedules = WORKFLOW['on']['schedule']
         self.assertEqual([(slot['cron'], slot['timezone']) for slot in schedules],
                          [('54 20 * * *', 'Europe/Warsaw'), ('11 21 * * *', 'Europe/Warsaw')])
-        self.assertEqual(WORKFLOW['concurrency']['group'], 'gi-drive-delivery')
-        self.assertEqual(WORKFLOW['concurrency']['cancel-in-progress'], 'false')
+        self.assertEqual(JOB['concurrency']['group'], 'gi-drive-delivery')
+        self.assertEqual(JOB['concurrency']['cancel-in-progress'], 'false')
+        candidate = WORKFLOW['jobs']['candidate-tests']
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'", candidate['if'])
+        self.assertEqual(candidate['uses'], './.github/workflows/gi-drive-tests.yml')
+        self.assertNotIn('secrets', candidate)
         self.assertEqual(DELIVERY['if'], "steps.window.outputs.ready == 'true'")
         for gate in ("github.ref == 'refs/heads/main'", "conclusion == 'success'",
                      "head_branch == 'main'", 'head_repository.full_name == github.repository'):

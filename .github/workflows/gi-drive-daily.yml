@@ -17,10 +17,12 @@ on:
 permissions:
   actions: read
   contents: read
-concurrency:
-  group: gi-drive-delivery
-  cancel-in-progress: false
 jobs:
+  candidate-tests:
+    if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+    uses: ./.github/workflows/gi-drive-tests.yml
+    permissions:
+      contents: read
   drive:
     if: >-
       github.ref == 'refs/heads/main' && vars.GI_DRIVE_FIRST_CLOUD_EDITION != '' &&
@@ -38,6 +40,9 @@ jobs:
          contains(github.event.workflow_run.updated_at, 'T20:1') ||
          contains(github.event.workflow_run.updated_at, 'T20:2'))
       ))
+    concurrency:
+      group: gi-drive-delivery
+      cancel-in-progress: false
     # UTC buckets bound runner usage. The precise gate uses the Warsaw clock in CloudGiWindow.py.
     runs-on: ubuntu-latest
     timeout-minutes: 18
