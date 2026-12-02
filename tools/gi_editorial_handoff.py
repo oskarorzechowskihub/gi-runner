@@ -1,0 +1,314 @@
+"""Pakiet GI → proces redakcyjny (gi-editorial-handoff/1): zwięzła, publicznie dozwolona projekcja planu GI
+dla redakcji Świata Dzisiaj — właściciel razem z Claude (czat „gazety” w Claude). Automatyzacje zewnętrzne (np. ChatGPT) mogą
+czytać pakiet tylko jako dodatkowe źródło; redakcja od nich nie zależy.
+
+  python tools/gi_editorial_handoff.py --date 2026-11-25 [--source-dir DIR] [--local-dir DIR] [--drive-dir DIR] [--allow-preview]
+
+* Wejście: newsroom_<data>.json (gi-newsroom-feed/1) i EDITION_STATUS.json z private-local/editions/<data>/ (zadanie 20:46).
+* Filtr praw: tylko źródła, których adapter GI ma public_projection == ALLOW (prawa z kodu pracy ciągłej, nie z treści pliku);
+  sprawa z choćby jednym elementem bez prawa jest pomijana w całości (liczona w `excluded`). Bez surowych `payload`, bez ścieżek lokalnych.
+* Pakiet (stałe nazwy; data w nazwie folderu i w treści): GI_PAKIET.json, GI_PAKIET.md, MANIFEST.json (SHA-256 plików, zapisywany na końcu — konsument czyta MANIFEST).
+* Dostarczenie: zawsze lokalnie (--local-dir, domyślnie private-local/editorial-handoff/<data>); na Drive (--drive-dir/<data> oraz
+  --drive-dir/NAJNOWSZY) wyłącznie po cutoffie (status GI_PACKAGE_READY). Podgląd sprzed cutoffu nigdy nie opuszcza komputera.
+  Zapis atomowy (plik tymczasowy → os.replace). Nic nie jest usuwane. To nie jest wydanie: approval_required=true, published=false.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GI_CODE = ROOT / "private-local" / "gi-continuous-20261125" / "code"
+from edition_standard import STANDARD, coverage_seed
+
+CONTRACT = "gi-editorial-handoff/1"
+EVENT_KEYS = ("canonical_id", "title", "record_type", "event_kind", "topic", "geo", "importance", "occurred_at", "published_at", "detected_at",
+              "official_url", "source", "source_id", "status", "change_kind", "draft_sentence", "importance_reasons")
+STAT_KEYS = ("series_id", "name", "geo", "unit", "period", "value", "status_flag", "previous_period", "previous_value", "official_url",
+             "human_url", "source", "source_id", "draft_sentence", "headline", "before", "after")
+AHEAD_KEYS = ("canonical_id", "title", "record_type", "occurred_at", "published_at", "official_url", "source_id", "status")
+RULES = [
+    "Pakiet jest wejściem dla redakcji, nie wydaniem. Plan i szkice wymagają zatwierdzenia; niezatwierdzone wydanie pozostaje prywatne (HOLD).",
+    "Wiadomością dnia może być tylko zdarzenie z okna wydania (EVENT/EVENT_UPDATE) albo nowy odczyt statystyki z nagłówkiem.",
+    "Korekta danych historycznych, uzupełnienie starszych okresów i pierwszy import NIE są wiadomościami dnia (najwyżej aneks danych).",
+    "Każdy fakt podawać z atrybucją źródła (pole `source`) i odsyłaczem do strony oficjalnej (`official_url`).",
+    "Źródła bez prawa publicznej projekcji (np. NBP, IMF) są wyłączone z pakietu; nie uzupełniać ich z innych miejsc bez zgody właściciela.",
+    "Zdarzenia po cutoffie należą do następnego wydania.",
+    "Pakiet GI nie zastępuje gazety ani pełnego researchu: ważne wydarzenia spoza GI redakcja znajduje i weryfikuje niezależnie.",
+]
+_LOCAL_PATH = re.compile(r"[A-Za-z]:\\|/Users/|\\Users\\")
+README = """# Pakiet GI dla redakcji Świata Dzisiaj (gi-editorial-handoff/1)
+
+Codziennie ok. 20:46 (po cutoffie 20:45 Europe/Warsaw) komputer właściciela zapisuje tu pakiet GI:
+`<RRRR-MM-DD>/` oraz kopię `NAJNOWSZY/`. Każdy folder: `GI_PAKIET.md` (do czytania), `GI_PAKIET.json` (pełne dane), `MANIFEST.json`.
+
+Jak korzystać (redakcja: właściciel + Claude, czat „gazety”; automatyzacje zewnętrzne tylko jako dodatkowe źródło):
+1. Otwórz `NAJNOWSZY/MANIFEST.json`. Użyj pakietu tylko, gdy `edition_date` = dzisiejsza data, a `edition_status` = `GI_PACKAGE_READY`.
+   W przeciwnym razie pakietu dziś nie ma — redakcja pracuje na pełnym researchu i zaznacza brak danych GI.
+2. Czytaj `GI_PAKIET.md`; szczegóły i odsyłacze w `GI_PAKIET.json` (`cases`, `events`, `statistics`, `dates_ahead`).
+3. Przestrzegaj sekcji „Zasady” w pakiecie: plan wymaga zatwierdzenia, korekty danych historycznych nie są wiadomościami dnia,
+   każdy fakt z atrybucją i odsyłaczem do źródła oficjalnego.
+
+Pakiet to wejście dla redakcji, nie wydanie. Zawiera wyłącznie źródła z prawem publicznej projekcji (bez NBP i IMF) i dane publiczne.
+"""
+
+
+def public_rights() -> dict[str, dict]:
+    """source_id -> {public: bool, attribution} from the adapters of the continuous-run code (single source of truth)."""
+    sys.path.insert(0, str(GI_CODE))
+    try:
+        from gi_sources.registry import build_adapters
+        return {sid: {"public": a.rights.public_projection == "ALLOW", "attribution": a.rights.attribution} for sid, a in build_adapters().items()}
+    finally:
+        sys.path.remove(str(GI_CODE))
+
+
+def source_gaps(at_text: str | None) -> list[dict] | None:
+    """Scheduled GI sources that were not fresh (or were in backoff) at the cutoff — places where GI may have missed news.
+    Read-only from the continuous-run store; None when the store cannot be read (never guessed)."""
+    import sqlite3
+    store = GI_CODE.parent / "data" / "gi_sources.sqlite3"
+    if not store.exists() or not at_text:
+        return None
+    sys.path.insert(0, str(GI_CODE))
+    try:
+        from gi_sources.registry import build_adapters
+        adapters = build_adapters()
+    finally:
+        sys.path.remove(str(GI_CODE))
+    at = datetime.fromisoformat(at_text.replace("Z", "+00:00"))
+    db = sqlite3.connect("file:%s?mode=ro" % store.as_posix(), uri=True)
+    gaps = []
+    for sid, last_ok, status, backoff in db.execute("SELECT source_id, last_success_at, last_status, backoff_until FROM source_state"):
+        adapter = adapters.get(sid)
+        if adapter is None:
+            continue
+        age = (at - datetime.fromisoformat(last_ok.replace("Z", "+00:00"))).total_seconds() if last_ok else None
+        in_backoff = bool(backoff) and datetime.fromisoformat(backoff.replace("Z", "+00:00")) > at
+        if age is None or age > adapter.schedule.freshness_seconds or in_backoff:
+            gaps.append({"source_id": sid, "title": adapter.title, "last_success_at": last_ok, "last_status": status, "in_backoff": in_backoff})
+    db.close()
+    return gaps
+
+
+def pick(item: dict, keys) -> dict:
+    return {k: item[k] for k in keys if k in item and item[k] is not None}
+
+
+def build(feed: dict, rights: dict[str, dict]) -> dict:
+    ok = lambda sid: bool(rights.get(sid, {}).get("public"))  # noqa: E731 — unknown source = not allowed
+    events = {e["canonical_id"]: e for e in feed["events"]}
+    releases = feed["statistics"]["releases"]
+    stats_by_id = {s["series_id"]: s for s in releases}
+    excluded = {"events_without_rights": 0, "cases_with_restricted_items": 0, "statistics_without_rights": 0, "dates_ahead_without_rights": 0}
+    kept_events = []
+    for e in feed["events"]:
+        if ok(e["source_id"]) and e["verification"]["status"] != "BLOCKED_RIGHTS":
+            kept_events.append({**pick(e, EVENT_KEYS), "verification": e["verification"]["status"]})
+        else:
+            excluded["events_without_rights"] += 1
+    kept_cases = []
+    for c in feed["cases"]:
+        members = [events.get(i) or stats_by_id.get(i) for i in c["items"]]
+        if c["verification"] == "BLOCKED_RIGHTS" or any(m is None or not ok(m["source_id"]) for m in members):
+            excluded["cases_with_restricted_items"] += 1
+            continue
+        kept_cases.append(pick(c, ("case_id", "title", "topic", "geo", "importance", "why", "related_earlier", "verification", "items", "linked_records", "draft")))
+    kept_ids = {c["case_id"] for c in kept_cases}
+    plan = feed["edition_plan"]
+
+    def stats(rows):
+        out = []
+        for s in rows:
+            if ok(s["source_id"]):
+                out.append({**pick(s, STAT_KEYS), **({"verification": s["verification"]["status"]} if "verification" in s else {})})
+            else:
+                excluded["statistics_without_rights"] += 1
+        return out
+    ahead = []
+    for a in feed["dates_ahead"]:
+        if ok(a["source_id"]):
+            ahead.append(pick(a, AHEAD_KEYS))
+        else:
+            excluded["dates_ahead_without_rights"] += 1
+    used_sources = sorted({e["source_id"] for e in kept_events} | {s["source_id"] for s in releases if ok(s["source_id"])} | {a["source_id"] for a in ahead})
+    return {
+        "contract": CONTRACT, "role": "Wejście GI dla redakcji Świata Dzisiaj (właściciel + Claude, czat „gazety”; cutoff 20:45 Europe/Warsaw). Nie jest wydaniem ani pełnym researchem.",
+        "edition_date": feed["edition_date"], "feed_generated_at": feed["generated_at"], "window": feed["window"], "plan_status": feed["plan_status"],
+        "approval": {"required": True, "approved": False, "published": False, "by": "redakcja/właściciel"},
+        "rules": RULES,
+        "edition_plan": {"ekspres_candidates": [i for i in plan["ekspres_candidates"] if i in kept_ids],
+                         "koneser_candidates": [i for i in plan["koneser_candidates"] if i in kept_ids],
+                         "app_only": [i for i in plan["app_only"] if i in kept_ids],
+                         "held_for_check": [h for h in plan["held_for_check"] if h["case_id"] in kept_ids]},
+        "production_standard": STANDARD,
+        "research_coverage_seed": coverage_seed(),
+        "research_coverage_note": "Siatka startowa redakcji. Rekordy GI zawierają daty z dostawcy i wykrycie przez GI. Żadna komórka nie jest przez to odebrana.",
+        "cases": kept_cases, "events": kept_events,
+        "statistics": {"releases": stats(releases), "revisions_not_news": stats(feed["statistics"]["revisions_not_news"]),
+                       "older_periods_backfilled": feed["statistics"]["older_periods_backfilled"]},
+        "dates_ahead": ahead,
+        "excluded": {**excluded, **feed["excluded"]},
+        "sources": [{"source_id": sid, "attribution": rights[sid]["attribution"]} for sid in used_sources],
+    }
+
+
+def render(pkg: dict) -> str:
+    cases = {c["case_id"]: c for c in pkg["cases"]}
+    w = pkg["window"]
+    lines = [f"# GI → redakcja: pakiet na wydanie {pkg['edition_date']}", "",
+             f"Okno {w['since']} → {w['until']} (UTC), cutoff {w['cutoff_local']}. Stan planu: **{pkg['plan_status']}**. "
+             "To nie jest wydanie — wymaga zatwierdzenia redakcji; nic nie zostało opublikowane.", "", "## Zasady", ""]
+    lines += ["- " + r for r in pkg["rules"]] + [""]
+    ch = pkg.get("changes_vs_previous") or {}
+    if ch.get("previous_date"):
+        lines += ["## Zmiany względem poprzedniego pakietu (%s)" % ch["previous_date"], "",
+                  "- Sprawy: nowe %d, kontynuowane %d, zakończone %d." % (ch["new_cases"], ch["continuing_cases"], ch["ended_cases"])]
+        lines += ["- Nowe (najważniejsze): " + "; ".join(ch["new_top"][:6])] if ch["new_top"] else []
+        lines += ["- Kontynuowane: " + "; ".join(ch["continuing_top"])] if ch["continuing_top"] else []
+        if ch["countries_gone"] or ch["topics_gone"]:
+            lines.append("- **Do sprawdzenia (możliwe pominięcie):** zniknęły kraje %s; tematy %s — koniec sprawy czy cisza źródła? Uzupełnić researchem." % (
+                ", ".join(ch["countries_gone"]) or "—", ", ".join(ch["topics_gone"]) or "—"))
+        if ch["countries_new"]:
+            lines.append("- Nowe kraje w pakiecie: " + ", ".join(ch["countries_new"]))
+        lines.append("")
+    gaps = pkg.get("source_gaps")
+    if gaps is None:
+        lines += ["## Luki w źródłach GI", "", "- Stan źródeł nieznany (magazyn GI nieczytelny) — traktować pakiet jako niepełny.", ""]
+    elif gaps:
+        lines += ["## Luki w źródłach GI w chwili cutoffu (uzupełnić researchem)", ""]
+        lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy", g["last_status"],
+                                                                 ", odroczone" if g["in_backoff"] else "") for g in gaps] + [""]
+    lines += ["## Kandydaci do Ekspresu", ""]
+    for case_id in pkg["edition_plan"]["ekspres_candidates"]:
+        c = cases[case_id]
+        lines.append(f"### {c['title']}  \n*{c['topic']} · ważność {c['importance']} · {', '.join(c['geo']) or '—'} · {c['verification']}*")
+        lines += ["- " + f for f in c["draft"]["facts"]]
+        lines += ["- Źródła: " + "; ".join(c["draft"]["sources"])] + [f"- [odsyłacz]({u})" for u in c["draft"]["links"][:3]] + [""]
+    others = [i for i in pkg["edition_plan"]["koneser_candidates"] if i not in pkg["edition_plan"]["ekspres_candidates"]]
+    lines += [f"## Pozostali kandydaci do Konesera ({len(others)})", ""]
+    lines += [f"- {cases[i]['title']} ({cases[i]['topic']}, {', '.join(cases[i]['geo']) or '—'}) — {cases[i]['draft']['links'][0] if cases[i]['draft']['links'] else 'bez odsyłacza'}"
+              for i in others[:80]]
+    if len(others) > 80:
+        lines.append(f"- … oraz {len(others) - 80} kolejnych (pełna lista w GI_PAKIET.json)")
+    st = pkg["statistics"]
+    lines += ["", "## Dane (aneks — nie są wiadomościami dnia, chyba że oznaczono nagłówek)", ""]
+    lines += ["- " + s.get("draft_sentence", s.get("name", s["series_id"])) for s in st["releases"][:40]] or ["- brak nowych odczytów"]
+    lines += ["", f"Korekty danych historycznych (nie są wiadomościami): {len(st['revisions_not_news'])}. "
+                  f"Uzupełnione starsze okresy: {st['older_periods_backfilled']}.", "", "## Terminy w najbliższych dniach", ""]
+    lines += [f"- {a.get('occurred_at', '?')}: {a['title']}" for a in pkg["dates_ahead"][:30]] or ["- brak"]
+    ex = pkg["excluded"]
+    lines += ["", "## Wyłączone z pakietu", "",
+              f"- bez prawa publicznej projekcji: zdarzenia {ex['events_without_rights']}, sprawy {ex['cases_with_restricted_items']}, "
+              f"statystyki {ex['statistics_without_rights']}, terminy {ex['dates_ahead_without_rights']}",
+              f"- pierwszy import (nie wiadomość): {ex.get('backfill_first_import', 0)}; po cutoffie (następne wydanie): {ex.get('after_cutoff_next_edition', 0)}",
+              "", "## Źródła i atrybucje", ""]
+    lines += [f"- `{s['source_id']}` — {s['attribution']}" for s in pkg["sources"]]
+    return "\n".join(lines) + "\n"
+
+
+def changes_vs_previous(pkg: dict, packages_root: Path, date_text: str) -> dict:
+    """Compare with the most recent earlier package (same local root): new / continuing / ended cases (stable case ids) and the countries
+    and topics that disappeared — a prompt for the editors to check whether a story ended or a source went quiet, not a verdict."""
+    earlier = sorted(p for p in packages_root.glob("20??-??-??") if p.name < date_text and (p / "GI_PAKIET.json").exists()) if packages_root.exists() else []
+    if not earlier:
+        return {"previous_date": None, "note": "brak wcześniejszego pakietu"}
+    prev = json.loads((earlier[-1] / "GI_PAKIET.json").read_text(encoding="utf-8"))
+    cur_cases, prev_cases = {c["case_id"]: c for c in pkg["cases"]}, {c["case_id"]: c for c in prev.get("cases", [])}
+    geo = lambda cases: {g for c in cases.values() for g in c.get("geo") or []}  # noqa: E731
+    topics = lambda cases: {c.get("topic") for c in cases.values() if c.get("topic")}  # noqa: E731
+    new = sorted(set(cur_cases) - set(prev_cases), key=lambda i: -cur_cases[i].get("importance", 0))
+    cont = sorted(set(cur_cases) & set(prev_cases), key=lambda i: -cur_cases[i].get("importance", 0))
+    ended = sorted(set(prev_cases) - set(cur_cases), key=lambda i: -prev_cases[i].get("importance", 0))
+    return {"previous_date": earlier[-1].name, "new_cases": len(new), "continuing_cases": len(cont), "ended_cases": len(ended),
+            "new_top": [cur_cases[i]["title"] for i in new[:10]], "continuing_top": [cur_cases[i]["title"] for i in cont[:5]],
+            "ended_top": [prev_cases[i]["title"] for i in ended[:5]],
+            "countries_gone": sorted(geo(prev_cases) - geo(cur_cases)), "countries_new": sorted(geo(cur_cases) - geo(prev_cases)),
+            "topics_gone": sorted(topics(prev_cases) - topics(cur_cases))}
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("." + path.name + ".tmp")
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def deliver(target: Path, files: dict[str, bytes], manifest: bytes) -> None:
+    for name, data in files.items():
+        write_atomic(target / name, data)
+    write_atomic(target / "MANIFEST.json", manifest)      # last: a consumer that sees the manifest sees complete files
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--date", required=True)
+    ap.add_argument("--source-dir", type=Path)
+    ap.add_argument("--local-dir", type=Path)
+    ap.add_argument("--drive-dir", type=Path)
+    ap.add_argument("--allow-preview", action="store_true", help="build a local package from a pre-cutoff preview (never sent to Drive)")
+    ap.add_argument("--result-file", type=Path, help="also write the result JSON here (read by edition_cutoff.py)")
+    a = ap.parse_args(argv)
+    src = a.source_dir or ROOT / "private-local" / "editions" / a.date
+    status = json.loads((src / "EDITION_STATUS.json").read_text(encoding="utf-8"))
+    ready = status.get("status") in ("GI_PACKAGE_READY", "EDITION_READY_HOLD", "PLAN_READY_HOLD_BUILD_FAILED")
+    if not ready and not a.allow_preview:
+        print(json.dumps({"status": "REFUSED_NOT_AFTER_CUTOFF", "edition_status": status.get("status")}, ensure_ascii=False))
+        return 2
+    feed_bytes = (src / f"newsroom_{a.date}.json").read_bytes()
+    pkg = build(json.loads(feed_bytes), public_rights())
+    pkg["changes_vs_previous"] = changes_vs_previous(pkg, (a.local_dir or ROOT / "private-local" / "editorial-handoff" / a.date).parent, a.date)
+    try:
+        pkg["source_gaps"] = source_gaps((pkg.get("window") or {}).get("until"))
+    except Exception as exc:  # noqa: BLE001 — a store problem must not stop the package; it is reported instead
+        pkg["source_gaps"] = None
+        pkg["source_gaps_error"] = type(exc).__name__
+    files = {"GI_PAKIET.json": (json.dumps(pkg, ensure_ascii=False, indent=1) + "\n").encode("utf-8"),
+             "GI_PAKIET.md": render(pkg).encode("utf-8")}
+    leaks = [name for name, data in files.items() if _LOCAL_PATH.search(data.decode("utf-8"))]
+    if leaks:
+        print(json.dumps({"status": "REFUSED_LOCAL_PATH_IN_PACKAGE", "files": leaks}, ensure_ascii=False))
+        return 3
+    manifest = {"contract": CONTRACT, "edition_date": a.date, "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "edition_status": status.get("status") if ready else "PREVIEW_LOCAL_ONLY", "cutoff": status.get("cutoff"),
+                "approval_required": True, "published": False, "feed_sha256": hashlib.sha256(feed_bytes).hexdigest(),
+                "files": [{"name": n, "bytes": len(d), "sha256": hashlib.sha256(d).hexdigest()} for n, d in files.items()],
+                "counts": {"cases": len(pkg["cases"]), "ekspres": len(pkg["edition_plan"]["ekspres_candidates"]), "events": len(pkg["events"]),
+                           "stat_releases": len(pkg["statistics"]["releases"]), "excluded": pkg["excluded"]}}
+    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    local = a.local_dir or ROOT / "private-local" / "editorial-handoff" / a.date
+    deliver(local, files, manifest_bytes)
+    result = {"status": "LOCAL_ONLY_PREVIEW" if not ready else "LOCAL_ONLY", "local_dir": str(local), "counts": manifest["counts"],
+              "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest()}
+    if ready and a.drive_dir:
+        if not a.drive_dir.anchor or not Path(a.drive_dir.anchor).exists():
+            result["status"] = "LOCAL_ONLY_DRIVE_UNAVAILABLE"
+        else:
+            try:
+                deliver(a.drive_dir / a.date, files, manifest_bytes)
+                deliver(a.drive_dir / "NAJNOWSZY", files, manifest_bytes)
+                readme = a.drive_dir / "README_DLA_AUTOMATYZACJI.md"
+                if not readme.exists() or readme.read_bytes() != README.encode("utf-8"):
+                    write_atomic(readme, README.encode("utf-8"))
+                result.update(status="DELIVERED_TO_DRIVE", drive_dir=str(a.drive_dir / a.date))
+            except OSError as exc:
+                result.update(status="LOCAL_ONLY_DRIVE_WRITE_FAILED", error=type(exc).__name__)
+    # The result also goes to a file: under the Windows task (pythonw, no console) stdout of a child may be lost (25.11.2026 20:46:
+    # delivery succeeded, stdout came back empty). The file is the contract; stdout is a convenience. ASCII-escaped, encoding-proof.
+    if a.result_file:
+        write_atomic(a.result_file, (json.dumps(result, ensure_ascii=True) + "\n").encode("ascii"))
+    print(json.dumps(result, ensure_ascii=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
