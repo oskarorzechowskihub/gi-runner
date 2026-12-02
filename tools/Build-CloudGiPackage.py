@@ -9,24 +9,43 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from time import sleep
 from zoneinfo import ZoneInfo
 
 from CloudGiWindow import edition_is_open
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
+READ_DELAYS = (0, 5, 15, 20, 30)
 
 
 def load_consistent(kv, cutoff):
-    for _ in range(3):
-        manifest = json.loads(kv.get('gi/meta.json'))
-        contents = gzip.decompress(kv.get('gi/db.sqlite3.gz'))
-        if manifest['bytes'] == len(contents) and manifest['sha256'] == hashlib.sha256(contents).hexdigest():
-            saved = datetime.fromisoformat(manifest['at'])
-            if saved < cutoff:
-                raise ValueError('Ostatnia generacja GI poprzedza cutoff.')
-            return manifest, contents
-    raise ValueError('Generacja GI zmieniła się podczas pobierania.')
+    reason = 'Brak metadanych generacji GI.'
+    # KV exposes the metadata and the database through separately cached keys.
+    # The previous database can still match the committed manifest during rollover.
+    for delay in READ_DELAYS:
+        if delay:
+            sleep(delay)
+        raw_manifest = kv.get('gi/meta.json')
+        if raw_manifest is None:
+            continue
+        manifest = json.loads(raw_manifest)
+        saved = datetime.fromisoformat(manifest['at'])
+        if saved < cutoff:
+            reason = 'Ostatnia widoczna generacja GI poprzedza cutoff.'
+            continue
+        reason = 'Brak spójnej pary metadanych i bazy GI po ponowieniu.'
+        for key in ('gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz'):
+            compressed = kv.get(key)
+            if not compressed:
+                continue
+            try:
+                contents = gzip.decompress(compressed)
+            except (OSError, EOFError):
+                continue
+            if manifest['bytes'] == len(contents) and manifest['sha256'] == hashlib.sha256(contents).hexdigest():
+                return manifest, contents
+    raise ValueError(reason)
 
 
 def main():

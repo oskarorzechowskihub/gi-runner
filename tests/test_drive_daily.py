@@ -1,4 +1,7 @@
 from datetime import date, datetime, timezone
+import gzip
+from hashlib import sha256
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -7,6 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -19,6 +23,9 @@ JOB = WORKFLOW['jobs']['drive']
 WINDOW = next(step for step in JOB['steps'] if step.get('id') == 'window')
 DELIVERY = JOB['steps'][-1]
 FIRST = date(2026, 12, 2)
+_package = importlib.util.spec_from_file_location('build_cloud', ROOT / 'tools/Build-CloudGiPackage.py')
+build_cloud = importlib.util.module_from_spec(_package)
+_package.loader.exec_module(build_cloud)
 
 
 def local(day, clock):
@@ -30,6 +37,42 @@ def utc(day, clock):
 
 
 class DailyDeliveryTests(unittest.TestCase):
+    def test_snapshot_retries_inconsistent_and_stale_edge_values(self):
+        cutoff = local('2026-12-02', '20:45')
+        data = b'fresh sqlite snapshot bytes'
+
+        def metadata(clock):
+            return json.dumps({'bytes': len(data), 'sha256': sha256(data).hexdigest(),
+                               'at': utc('2026-12-02', clock), 'generation': 17}).encode()
+
+        fresh = metadata('20:52')
+        stale = metadata('20:44')
+        wrong = gzip.compress(b'other generation')
+        good = gzip.compress(data)
+
+        class KV:
+            def __init__(self, reads):
+                self.reads = {key: iter(values) for key, values in reads.items()}
+
+            def get(self, key):
+                return next(self.reads[key])
+
+        meta_key, db_key, prev_key = 'gi/meta.json', 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz'
+        with patch.object(build_cloud, 'sleep') as pause:
+            rollover = KV({meta_key: [stale, fresh, fresh], db_key: [wrong, good], prev_key: [None]})
+            self.assertEqual(build_cloud.load_consistent(rollover, cutoff), (json.loads(fresh), data))
+            self.assertEqual([call.args[0] for call in pause.call_args_list], [5, 15])
+        with patch.object(build_cloud, 'sleep') as pause:
+            committed = KV({meta_key: [fresh], db_key: [wrong], prev_key: [good]})
+            self.assertEqual(build_cloud.load_consistent(committed, cutoff), (json.loads(fresh), data))
+            pause.assert_not_called()
+        with patch.object(build_cloud, 'sleep'):
+            inconsistent = KV({meta_key: [fresh] * 5, db_key: [wrong] * 5, prev_key: [b'invalid gzip'] * 5})
+            with self.assertRaisesRegex(ValueError, 'Brak spójnej pary'):
+                build_cloud.load_consistent(inconsistent, cutoff)
+            with self.assertRaisesRegex(ValueError, 'poprzedza cutoff'):
+                build_cloud.load_consistent(KV({meta_key: [stale] * 5}), cutoff)
+
     def test_schedule_and_job_conditions(self):
         schedules = WORKFLOW['on']['schedule']
         self.assertEqual([(slot['cron'], slot['timezone']) for slot in schedules],
