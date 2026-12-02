@@ -5,7 +5,12 @@ on:
       timezone: Europe/Warsaw
     - cron: '11 21 * * *'
       timezone: Europe/Warsaw
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      edition_date:
+        description: Data wydania dla ponowienia po północy (RRRR-MM-DD)
+        required: false
+        type: string
   workflow_run:
     workflows: ['GI — cykl źródeł']
     types: [completed]

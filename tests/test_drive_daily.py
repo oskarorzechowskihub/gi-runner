@@ -74,12 +74,26 @@ class DailyDeliveryTests(unittest.TestCase):
         self.assertIsNone(edition_for(local(day, '20:45'), FIRST, 'schedule', scheduled))
         self.assertEqual(edition_for(local(day, '21:42'), FIRST, 'schedule', scheduled), FIRST)
         self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'schedule', utc(day, '21:11')), FIRST)
-        self.assertIsNone(edition_for(local('2026-12-03', '00:01'), FIRST, 'schedule', scheduled))
+        after_midnight = local('2026-12-03', '00:01')
+        self.assertEqual(edition_for(after_midnight, FIRST, 'schedule', scheduled), FIRST)
+        self.assertIsNone(edition_for(after_midnight, FIRST, 'schedule', utc('2026-12-03', '00:00')))
         self.assertIsNone(edition_for(local('2026-12-03', '21:11'), FIRST, 'schedule', scheduled))
         crossed = {'run_started_at': utc(day, '23:59'), 'updated_at': utc('2026-12-03', '00:01')}
         self.assertIsNone(edition_for(local('2026-12-03', '21:11'), FIRST, 'workflow_run', None, crossed))
+        completed = {'run_started_at': utc(day, '20:49'), 'updated_at': utc(day, '20:51')}
+        self.assertEqual(edition_for(after_midnight, FIRST, 'workflow_run', None, completed), FIRST)
         self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'workflow_dispatch', utc(day, '21:47')), FIRST)
         self.assertEqual(warsaw_timestamp(scheduled).date(), FIRST)
+
+    def test_explicit_recovery_uses_the_last_closed_edition(self):
+        queued = utc('2026-12-03', '00:05')
+        now = local('2026-12-03', '00:06')
+        self.assertIsNone(edition_for(now, FIRST, 'workflow_dispatch', queued))
+        self.assertEqual(edition_for(now, FIRST, 'workflow_dispatch', queued, requested_edition='2026-12-02'), FIRST)
+        self.assertIsNone(edition_for(now, FIRST, 'workflow_dispatch', queued, requested_edition='2026-12-03'))
+        self.assertIsNone(edition_for(now, FIRST, 'workflow_dispatch', queued, requested_edition='2026-12-01'))
+        with self.assertRaises(ValueError):
+            edition_for(now, FIRST, 'workflow_dispatch', queued, requested_edition='20261202')
 
     def shell(self, source, environment):
         bash = os.environ.get('GI_TEST_BASH', 'bash')
@@ -97,28 +111,31 @@ class DailyDeliveryTests(unittest.TestCase):
             # Run the configured Bash step against the real Python CLI with a fixed clock and local event JSON.
             wrapper = fixture / 'clock.py'
             wrapper.write_text(
-                'import sys\nfrom datetime import datetime\n'
+                'import os, sys\nfrom datetime import datetime\n'
                 'sys.path.insert(0, "tools")\nimport CloudGiWindow as gate\n'
                 'class Fixed(datetime):\n'
                 '    @classmethod\n'
                 '    def now(cls, tz):\n'
-                '        return datetime(2026, 12, 2, 22, 10, tzinfo=tz)\n'
+                '        return datetime.fromisoformat(os.environ["HARNESS_NOW"]).replace(tzinfo=tz)\n'
                 'gate.datetime = Fixed\ngate.main()\n', encoding='utf-8')
             prelude = ('gh() { test "$GITHUB_EVENT_NAME" != workflow_run; printf "%s\\n" "$HARNESS_QUEUED"; }\n'
                        'python() { test "$1" = tools/CloudGiWindow.py; "$HARNESS_PYTHON" "$HARNESS_CLOCK"; }\n')
-            for event, queued, expected in (
-                ('workflow_run', '', 'ready=true\nedition=2026-12-02\n'),
-                ('schedule', utc(day, '21:11'), 'ready=true\nedition=2026-12-02\n'),
-                ('schedule', utc('2026-12-01', '21:11'), 'ready=false\n'),
+            for event, queued, now, expected in (
+                ('workflow_run', '', day + 'T22:10', 'ready=true\nedition=2026-12-02\n'),
+                ('schedule', utc(day, '21:11'), day + 'T22:10', 'ready=true\nedition=2026-12-02\n'),
+                ('schedule', utc('2026-12-01', '21:11'), day + 'T22:10', 'ready=false\n'),
+                ('workflow_dispatch', utc('2026-12-03', '00:05'), '2026-12-03T00:06', 'ready=true\nedition=2026-12-02\n'),
             ):
                 with self.subTest(event=event, queued=queued):
+                    if event == 'workflow_dispatch':
+                        payload.write_text(json.dumps({'inputs': {'edition_date': day}}), encoding='utf-8')
                     output.write_bytes(b'')
                     result = self.shell(prelude + WINDOW['run'], {
                         'GITHUB_EVENT_NAME': event, 'GITHUB_EVENT_PATH': payload.as_posix(),
                         'GITHUB_OUTPUT': output.as_posix(), 'GITHUB_REPOSITORY': 'local/test', 'GITHUB_RUN_ID': '1',
                         'GI_DRIVE_FIRST_CLOUD_EDITION': day, 'GI_DRIVE_WINDOW_START': utc('2026-12-01', '20:45'),
                         'HARNESS_PYTHON': Path(sys.executable).as_posix(), 'HARNESS_CLOCK': wrapper.as_posix(),
-                        'HARNESS_QUEUED': queued,
+                        'HARNESS_QUEUED': queued, 'HARNESS_NOW': now,
                     })
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(output.read_text(), expected)

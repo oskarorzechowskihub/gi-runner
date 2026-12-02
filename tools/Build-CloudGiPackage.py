@@ -11,6 +11,8 @@ import sys
 import tempfile
 from zoneinfo import ZoneInfo
 
+from CloudGiWindow import edition_is_open
+
 
 WARSAW = ZoneInfo('Europe/Warsaw')
 
@@ -42,11 +44,12 @@ def main():
     if args.since.utcoffset() is None or args.since >= cutoff or now < cutoff:
         raise SystemExit('Wymagany rzeczywisty początek okna i osiągnięty cutoff.')
     local_day = now.astimezone(WARSAW).date()
-    dates = {local_day}
     if args.acceptance:
-        dates.add(local_day - timedelta(days=1))
-    if args.date not in dates:
-        raise SystemExit('Automatyczny pakiet jest związany z bieżącą datą w Warszawie.')
+        eligible = args.date in {local_day, local_day - timedelta(days=1)}
+    else:
+        eligible = edition_is_open(now, args.date)
+    if not eligible:
+        raise SystemExit('Automatyczny pakiet jest związany z ostatnim zamkniętym wydaniem w Warszawie.')
     sys.path[:0] = [str(args.repo.resolve()), str(args.tools.resolve())]
     from runner.kv import KV
     from gi_sources.newsroom import build_feed
