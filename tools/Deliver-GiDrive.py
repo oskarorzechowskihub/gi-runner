@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
@@ -24,7 +25,13 @@ def sha(content):
 
 
 def verify_package(folder, edition):
-    manifest_raw = (folder / 'MANIFEST.json').read_bytes()
+    return verify_parts({name: (folder / name).read_bytes() for name in (*NAMES, 'MANIFEST.json')}, edition)
+
+
+def verify_parts(parts, edition):
+    if set(parts) != NAMES | {'MANIFEST.json'} or not all(isinstance(value, bytes) for value in parts.values()):
+        raise ValueError('Niekompletny zestaw plików pakietu.')
+    manifest_raw = parts['MANIFEST.json']
     report = json.loads(manifest_raw)
     if report.get('contract') != 'gi-editorial-handoff/1' or report.get('edition_date') != edition.isoformat():
         raise ValueError('Niezgodny kontrakt lub data pakietu.')
@@ -35,18 +42,16 @@ def verify_package(folder, edition):
         raise ValueError('Pakiet GI nie przeszedł bramki cutoffu i prywatności.')
     if len(report['files']) != 2 or {row['name'] for row in report['files']} != NAMES:
         raise ValueError('Manifest wymaga dokładnie dwóch formatów i pliku kontrolnego.')
-    parts = {}
     for row in report['files']:
-        data = (folder / row['name']).read_bytes()
+        data = parts[row['name']]
         if len(data) != row['bytes'] or sha(data) != row['sha256']:
             raise ValueError('Pakiet GI nie zgadza się z manifestem.')
-        parts[row['name']] = data
     package = json.loads(parts['GI_PAKIET.json'])
     if (package['contract'] != report['contract'] or package['edition_date'] != edition.isoformat()
             or package['approval']['published'] is not False or package['plan_status'] != 'CUTOFF_REACHED'
             or datetime.fromisoformat(package['window']['effective_until']) != cutoff):
         raise ValueError('Treść pakietu nie zgadza się z manifestem.')
-    return {**parts, 'MANIFEST.json': manifest_raw}
+    return parts
 
 
 def http(url, method='GET', body=None, headers=None):
@@ -112,23 +117,74 @@ class Drive:
         return wire_json(url, 'POST', blob, {**self.headers, 'Content-Type': 'multipart/related; boundary=' + boundary})
 
 
-def deliver(drive, folder, parts):
+def destination(drive, folder, create=False):
     parent = drive.root_folder
     root = drive.metadata(parent)
     if root['id'] != parent or root['mimeType'] != FOLDER_MIME or not root['capabilities']['canAddChildren']:
         raise ValueError('Nie potwierdzono możliwości zapisu do folderu redakcji.')
-    child = drive.by_name(parent, folder) or drive.mkdir(folder)
+    child = drive.by_name(parent, folder)
+    if child is None:
+        if not create:
+            return None
+        child = drive.mkdir(folder)
     if (child['mimeType'] != FOLDER_MIME or child['parents'] != [parent]
             or child.get('appProperties', {}).get('sd_writer') != 'gi-delivery-v1'):
         raise ValueError('Datowany folder istnieje w innym obiegu. Wstrzymano zapis.')
+    return child['id']
+
+
+def read_part(drive, folder, name):
+    item = drive.by_name(folder, name)
+    if item is None:
+        return None
+    if item['parents'] != [folder]:
+        raise ValueError('Zwrócono plik z innego folderu.')
+    raw = drive.media(item['id'])
+    if item.get('appProperties', {}).get('sd_sha256') != sha(raw):
+        raise ValueError('Zapisana suma kontrolna pliku GI jest niezgodna.')
+    return raw
+
+
+def validate_window(parts, edition):
+    cutoff = datetime.combine(edition, time(20, 45), WARSAW)
+    start = datetime.fromisoformat(os.environ['GI_DRIVE_WINDOW_START'])
+    package = json.loads(parts['GI_PAKIET.json'])
+    if (datetime.fromisoformat(package['window']['since']) != start or start >= cutoff
+            or package['window']['since_source'] != 'PREVIOUS_EDITION_CUTOFF'):
+        raise ValueError('Okno pakietu różni się od potwierdzonego zamknięcia redakcyjnego.')
+
+
+def recover_package(snapshot, edition):
+    # The first uploaded file fixes the complete delivery payload across runner retries.
+    from gi_editorial_handoff import render
+
+    package = json.loads(snapshot)
+    parts = {'GI_PAKIET.json': snapshot, 'GI_PAKIET.md': render(package).encode()}
+    validate_window(parts, edition)
+    meta = package['delivery_snapshot']
+    if type(meta['gi_generation']) is not int or not re.fullmatch(r'[a-f0-9]{64}', meta['feed_sha256']):
+        raise ValueError('Brak metadanych generacji w skopiowanym pakiecie.')
+    cutoff = datetime.combine(edition, time(20, 45), WARSAW)
+    manifest = {
+        'contract': package['contract'], 'edition_date': edition.isoformat(),
+        'created_at': package['feed_generated_at'], 'edition_status': 'GI_PACKAGE_READY',
+        'cutoff': cutoff.isoformat(), 'approval_required': True, 'published': False,
+        'feed_sha256': meta['feed_sha256'], 'gi_generation': meta['gi_generation'],
+        'files': [{'name': name, 'bytes': len(data), 'sha256': sha(data)} for name, data in parts.items()],
+    }
+    parts['MANIFEST.json'] = (json.dumps(manifest, ensure_ascii=False, indent=1) + '\n').encode()
+    return verify_parts(parts, edition)
+
+
+def deliver(drive, folder, parts):
     receipts = []
-    for name in sorted(parts, key=lambda x: x == 'MANIFEST.json'):
+    for name in ('GI_PAKIET.json', 'GI_PAKIET.md', 'MANIFEST.json'):
         data = parts[name]
-        result = drive.by_name(child['id'], name)
+        result = drive.by_name(folder, name)
         created = result is None
         if created:
-            result = drive.put(child['id'], name, data)
-        if result.get('parents') != [child['id']] or drive.media(result['id']) != data:
+            result = drive.put(folder, name, data)
+        if result.get('parents') != [folder] or drive.media(result['id']) != data:
             raise ValueError('Odczyt po zapisie jest niezgodny. Nie zastępuję pliku.')
         receipts.append({'name': name, 'sha256': sha(data), 'verified': True, 'created': created})
     return {'pinned_parent_verified': True, 'files': receipts}
@@ -137,22 +193,44 @@ def deliver(drive, folder, parts):
 def main():
     parser = argparse.ArgumentParser(description='Wysłanie i odczyt zwrotny ukończonego pakietu GI.')
     parser.add_argument('--date', required=True, type=date.fromisoformat)
-    parser.add_argument('--package', required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--package', type=Path)
+    mode.add_argument('--check-existing', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--acceptance', action='store_true',
                         help='Zapisuje próbę rzeczywistego pakietu w osobnym podfolderze.')
     args = parser.parse_args()
-    parts = verify_package(args.package, args.date)
+    if args.check_existing and (args.acceptance or args.dry_run):
+        parser.error('Odczyt gotowej dostawy dotyczy zwykłego obiegu.')
+    parts = verify_package(args.package, args.date) if args.package else None
     if args.dry_run:
         print(json.dumps({'prepared': {key: sha(data) for key, data in parts.items()}}))
         return
     if not args.acceptance and args.date < date.fromisoformat(os.environ['GI_DRIVE_FIRST_CLOUD_EDITION']):
         raise SystemExit('Ta data należy do istniejącego mechanizmu dostawy.')
-    auth = json.loads(os.environ['GI_DRIVE_OAUTH'])
+    drive = Drive(json.loads(os.environ['GI_DRIVE_OAUTH']))
     name = args.date.isoformat()
     if args.acceptance:
         name = 'PROBA_CHMUROWA-' + name
-    receipt = deliver(Drive(auth), name, parts)
+    folder = destination(drive, name, create=not args.check_existing)
+    if not args.acceptance:
+        frozen = read_part(drive, folder, 'GI_PAKIET.json') if folder else None
+        committed = read_part(drive, folder, 'MANIFEST.json') if folder else None
+        if committed is not None:
+            markdown = read_part(drive, folder, 'GI_PAKIET.md')
+            parts = verify_parts({'GI_PAKIET.json': frozen, 'GI_PAKIET.md': markdown, 'MANIFEST.json': committed}, args.date)
+            validate_window(parts, args.date)
+        elif frozen is not None:
+            parts = recover_package(frozen, args.date)
+        elif args.check_existing:
+            raise SystemExit(3)
+        else:
+            validate_window(parts, args.date)
+            recovered = recover_package(parts['GI_PAKIET.json'], args.date)
+            if any(parts[k] != recovered[k] for k in NAMES):
+                raise ValueError('Markdown nie daje się odtworzyć z pakietu.')
+            parts = recovered
+    receipt = deliver(drive, folder, parts)
     if os.environ.get('GITHUB_ACTIONS') == 'true':
         # Public runner logs contain the result only. The package and Drive IDs remain private.
         print(json.dumps({'acceptance': args.acceptance, 'files_read_back': len(receipt['files']),
@@ -162,4 +240,9 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except HTTPError as error:
+        raise SystemExit(f'Google Drive HTTP {error.code}.') from None
+    except URLError:
+        raise SystemExit('Blad transportu Google Drive.') from None

@@ -102,6 +102,10 @@ def main():
     package['changes_vs_previous'] = None
     if args.acceptance:
         package['delivery_label'] = 'CLOUD_ACCEPTANCE'
+    package['delivery_snapshot'] = {
+        'feed_sha256': hashlib.sha256(json.dumps(feed, ensure_ascii=False, indent=1).encode()).hexdigest(),
+        'gi_generation': meta['generation'],
+    }
     files = {'GI_PAKIET.json': (json.dumps(package, ensure_ascii=False, indent=1) + '\n').encode(),
              'GI_PAKIET.md': render(package).encode()}
     if any(_LOCAL_PATH.search(data.decode()) for data in files.values()):
@@ -110,8 +114,7 @@ def main():
         'contract': package['contract'], 'edition_date': args.date.isoformat(),
         'created_at': now.isoformat(timespec='seconds'), 'edition_status': 'GI_PACKAGE_READY',
         'cutoff': cutoff.isoformat(), 'approval_required': True, 'published': False,
-        'feed_sha256': hashlib.sha256(json.dumps(feed, ensure_ascii=False, indent=1).encode()).hexdigest(),
-        'gi_generation': meta['generation'],
+        **package['delivery_snapshot'],
         'files': [{'name': name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()} for name, data in files.items()],
     }
     manifest = (json.dumps(record, ensure_ascii=False, indent=1) + '\n').encode()
