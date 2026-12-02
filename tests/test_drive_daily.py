@@ -1,0 +1,140 @@
+from datetime import date, datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from CloudGiWindow import WARSAW, edition_for, warsaw_timestamp
+
+WORKFLOW = yaml.load((ROOT / '.github/workflows/gi-drive-daily.yml').read_bytes(), Loader=yaml.BaseLoader)
+JOB = WORKFLOW['jobs']['drive']
+WINDOW = next(step for step in JOB['steps'] if step.get('id') == 'window')
+DELIVERY = JOB['steps'][-1]
+FIRST = date(2026, 12, 2)
+
+
+def local(day, clock):
+    return datetime.fromisoformat(f'{day}T{clock}').replace(tzinfo=WARSAW)
+
+
+def utc(day, clock):
+    return local(day, clock).astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+class DailyDeliveryTests(unittest.TestCase):
+    def test_schedule_and_job_conditions(self):
+        schedules = WORKFLOW['on']['schedule']
+        self.assertEqual([(slot['cron'], slot['timezone']) for slot in schedules],
+                         [('54 20 * * *', 'Europe/Warsaw'), ('11 21 * * *', 'Europe/Warsaw')])
+        self.assertEqual(WORKFLOW['concurrency']['group'], 'gi-drive-delivery')
+        self.assertEqual(WORKFLOW['concurrency']['cancel-in-progress'], 'false')
+        self.assertEqual(DELIVERY['if'], "steps.window.outputs.ready == 'true'")
+        for gate in ("github.ref == 'refs/heads/main'", "conclusion == 'success'",
+                     "head_branch == 'main'", 'head_repository.full_name == github.repository'):
+            self.assertIn(gate, JOB['if'])
+
+    def test_actions_completion_filter_covers_the_python_window(self):
+        buckets = re.findall(r"contains\(github\.event\.workflow_run\.updated_at, '([^']+)'\)", JOB['if'])
+        self.assertTrue(buckets)
+        self.assertNotIn('workflow_run.created_at', JOB['if'])
+        for day in ('2026-12-02', '2027-07-02', '2027-03-28', '2027-10-31'):
+            for hour, minutes in ((20, range(51, 60)), (21, range(29))):
+                for minute in minutes:
+                    clock = f'{hour}:{minute:02}:59'
+                    stamp = utc(day, clock)
+                    with self.subTest(day=day, clock=clock):
+                        self.assertTrue(any(bucket in stamp for bucket in buckets))
+                        run = {'run_started_at': utc(day, '20:44'), 'updated_at': stamp}
+                        self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'workflow_run', None, run),
+                                         date.fromisoformat(day))
+
+    def test_source_started_before_and_after_cutoff(self):
+        for day in ('2026-12-02', '2027-07-02'):
+            for started, completed, expected in (
+                ('20:40', '20:44', False), ('20:44', '20:50:59', False), ('20:44', '20:51', True),
+                ('20:49', '20:51', True), ('21:20', '21:28:59', True), ('21:20', '21:29', False),
+                ('21:22', '21:18', False), ('21:45', '22:15', False),
+            ):
+                with self.subTest(day=day, started=started, completed=completed):
+                    run = {'run_started_at': utc(day, started), 'updated_at': utc(day, completed)}
+                    self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'workflow_run', None, run) is not None,
+                                     expected)
+
+    def test_scheduled_delay_and_midnight(self):
+        day = '2026-12-02'
+        scheduled = utc(day, '20:54')
+        self.assertIsNone(edition_for(local(day, '20:45'), FIRST, 'schedule', scheduled))
+        self.assertEqual(edition_for(local(day, '21:42'), FIRST, 'schedule', scheduled), FIRST)
+        self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'schedule', utc(day, '21:11')), FIRST)
+        self.assertIsNone(edition_for(local('2026-12-03', '00:01'), FIRST, 'schedule', scheduled))
+        self.assertIsNone(edition_for(local('2026-12-03', '21:11'), FIRST, 'schedule', scheduled))
+        crossed = {'run_started_at': utc(day, '23:59'), 'updated_at': utc('2026-12-03', '00:01')}
+        self.assertIsNone(edition_for(local('2026-12-03', '21:11'), FIRST, 'workflow_run', None, crossed))
+        self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'workflow_dispatch', utc(day, '21:47')), FIRST)
+        self.assertEqual(warsaw_timestamp(scheduled).date(), FIRST)
+
+    def shell(self, source, environment):
+        bash = os.environ.get('GI_TEST_BASH', 'bash')
+        return subprocess.run([bash, '-e', '-o', 'pipefail', '-c', source], cwd=ROOT, text=True,
+                              capture_output=True, env={**os.environ, **environment}, check=False)
+
+    def test_workflow_routes_schedule_and_checks_source_payload(self):
+        day = '2026-12-02'
+        with TemporaryDirectory() as temp:
+            fixture = Path(temp)
+            output = fixture / 'output'
+            payload = fixture / 'payload.json'
+            payload.write_text(json.dumps({'workflow_run': {'run_started_at': utc(day, '20:49'),
+                                                             'updated_at': utc(day, '20:51')}}), encoding='utf-8')
+            # Run the configured Bash step against the real Python CLI with a fixed clock and local event JSON.
+            wrapper = fixture / 'clock.py'
+            wrapper.write_text(
+                'import sys\nfrom datetime import datetime\n'
+                'sys.path.insert(0, "tools")\nimport CloudGiWindow as gate\n'
+                'class Fixed(datetime):\n'
+                '    @classmethod\n'
+                '    def now(cls, tz):\n'
+                '        return datetime(2026, 12, 2, 22, 10, tzinfo=tz)\n'
+                'gate.datetime = Fixed\ngate.main()\n', encoding='utf-8')
+            prelude = ('gh() { test "$GITHUB_EVENT_NAME" != workflow_run; printf "%s\\n" "$HARNESS_QUEUED"; }\n'
+                       'python() { test "$1" = tools/CloudGiWindow.py; "$HARNESS_PYTHON" "$HARNESS_CLOCK"; }\n')
+            for event, queued, expected in (
+                ('workflow_run', '', 'ready=true\nedition=2026-12-02\n'),
+                ('schedule', utc(day, '21:11'), 'ready=true\nedition=2026-12-02\n'),
+                ('schedule', utc('2026-12-01', '21:11'), 'ready=false\n'),
+            ):
+                with self.subTest(event=event, queued=queued):
+                    output.write_bytes(b'')
+                    result = self.shell(prelude + WINDOW['run'], {
+                        'GITHUB_EVENT_NAME': event, 'GITHUB_EVENT_PATH': payload.as_posix(),
+                        'GITHUB_OUTPUT': output.as_posix(), 'GITHUB_REPOSITORY': 'local/test', 'GITHUB_RUN_ID': '1',
+                        'GI_DRIVE_FIRST_CLOUD_EDITION': day, 'GI_DRIVE_WINDOW_START': utc('2026-12-01', '20:45'),
+                        'HARNESS_PYTHON': Path(sys.executable).as_posix(), 'HARNESS_CLOCK': wrapper.as_posix(),
+                        'HARNESS_QUEUED': queued,
+                    })
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text(), expected)
+
+    def test_workflow_retries_from_existing_or_builds_once(self):
+        stub = ('python() { printf "%s\\n" "$*"; if [[ "$*" == *--check-existing ]]; '
+                'then return "$HARNESS_CHECK"; fi; }\n')
+        for check, expected, code in ((0, 1, 0), (3, 3, 0), (1, 1, 1)):
+            with self.subTest(check=check):
+                result = self.shell(stub + DELIVERY['run'], {
+                    'HARNESS_CHECK': str(check), 'SD_GI_EDITION': '2026-12-02',
+                    'GI_DRIVE_WINDOW_START': '2026-12-01T19:45:00Z', 'RUNNER_TEMP': '/tmp',
+                })
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(len(result.stdout.splitlines()), expected)
+                self.assertIn('--check-existing', result.stdout.splitlines()[0])
+                if check == 3:
+                    self.assertIn('Build-CloudGiPackage.py', result.stdout.splitlines()[1])
+                    self.assertIn('--package', result.stdout.splitlines()[2])
