@@ -74,9 +74,19 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
                     {"id": item_id, "title": event["title"], "kind": event["event_kind"], "topic": event["topic"], "when": event_time(event),
                      "fact": event["draft_sentence"], "url": event.get("official_url"), "source_id": event["source_id"],
                      "attribution": sources[event["source_id"]]["attribution"]})
-    new_cases = {"gi-case:" + e["canonical_id"] for e in events.values()} | {c["case_id"] for c in feed["cases"] if c["case_id"].startswith("gi-case:stat:")}
-    linked = {c["case_id"] for c in feed["cases"] if any(i in events for i in c["items"])}
-    projection = {**projection, "overview": [o for o in projection["overview"] if o["case_id"] in new_cases | linked]}
+    public_cases = set()
+    for case in feed["cases"]:
+        if case["verification"] != "VERIFIED":
+            continue
+        if case["case_id"].startswith("gi-case:stat:"):
+            public_cases.add(case["case_id"])
+        elif any(item in events for item in case["items"]):
+            anchor = store.record(case["anchor"])
+            if anchor is None or anchor["source_id"] in public:
+                public_cases.add(case["case_id"])
+    overview = [item for item in projection["overview"] if item["case_id"] in public_cases]
+    topics = {topic: [case_id for case_id in ids if case_id in public_cases]
+              for topic, ids in projection["topics"].items()}
     legislation = []
     if "sejm-legislative-processes" in public:
         for row in store.records("sejm_process", order="COALESCE(source_updated_at, last_changed_at) DESC", limit=LEGISLATION_LIMIT):
@@ -87,7 +97,7 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
                                 "phases": [{k: p[k] for k in ("phase", "state", "date", "source_id")} for p in cycle["phases"]]})
     return {"contract": CONTRACT, "generated_at": utc_text(now), "edition_date": feed["edition_date"], "window": feed["window"], "plan_status": feed["plan_status"],
             "notice": "Dane z oficjalnych źródeł publicznych zebrane przez GI. Wartości jak opublikowane; okresy i źródła podane przy każdej liczbie.",
-            "sources": sources, "overview": projection["overview"], "topics": projection["topics"],
+            "sources": sources, "overview": overview, "topics": {topic: ids for topic, ids in topics.items() if ids},
             "legislation": {"contract": LIFECYCLE_CONTRACT, "items": legislation,
                             "rule": "Etapy z identyfikatorów Sejmu, wykazu RM i ELI; brak powiązania jest pokazany, nie zgadywany."},
             "countries": {k: v for k, v in sorted(countries.items()) if k not in AREAS},
@@ -95,34 +105,40 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
             "companies": projection["companies"], "companies_note": projection["companies_note"]}
 
 
-def main(argv: list[str] | None = None) -> int:
-    from .registry import build_adapters, store_path
-    parser = argparse.ArgumentParser(prog="gi_sources.portal_export")
-    parser.add_argument("--data-dir")
-    parser.add_argument("--out", required=True)
-    parser.add_argument("--date")
-    parser.add_argument("--since", help="ISO timestamp with timezone of the previous edition cutoff")
-    args = parser.parse_args(argv)
-    since_at = datetime.fromisoformat(args.since.replace("Z", "+00:00")) if args.since else None
-    store = SourceStore(store_path(args.data_dir), readonly=True)
-    try:
-        result = build_export(store, build_adapters(), now=datetime.now(timezone.utc), edition=date.fromisoformat(args.date) if args.date else None, since_at=since_at)
-    finally:
-        store.close()
-    out = Path(args.out)                                     # directory: index.json + countries/<ISO>.json (one small file per page)
+def write_export(result: dict[str, Any], out: Path, *, generation: int | None = None) -> dict[str, Any]:
+    if generation is not None and (type(generation) is not int or not 1 <= generation < 2**53):
+        raise ValueError("Invalid public GI generation")
+    generation_field = {} if generation is None else {"generation": generation}
     (out / "countries").mkdir(parents=True, exist_ok=True)
-    index = {k: v for k, v in result.items() if k not in ("countries", "areas")}
+    index = {k: v for k, v in result.items() if k not in ("countries", "areas")} | generation_field
     index["countries_available"] = sorted(result["countries"])
     index["areas"] = result["areas"]
     dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     (out / "index.json").write_text(dump(index), encoding="utf-8")
     sizes = []
     for code, data in result["countries"].items():
-        text = dump({"contract": CONTRACT, "generated_at": result["generated_at"], "country": code, **data})
+        text = dump({"contract": CONTRACT, "generated_at": result["generated_at"], "country": code, **generation_field, **data})
         (out / "countries" / (code + ".json")).write_text(text, encoding="utf-8")
         sizes.append(len(text.encode("utf-8")))
-    print(json.dumps({"index_bytes": len(dump(index).encode("utf-8")), "countries": len(sizes), "largest_country_bytes": max(sizes or [0]),
-                      "overview": len(result["overview"]), "sources": len(result["sources"])}))
+    return {"index_bytes": len(dump(index).encode("utf-8")), "countries": len(sizes),
+            "largest_country_bytes": max(sizes or [0]), "overview": len(result["overview"]),
+            "sources": len(result["sources"])} | generation_field
+
+
+def main(argv: list[str] | None = None) -> int:
+    from .registry import build_adapters, store_path
+    parser = argparse.ArgumentParser(prog="gi_sources.portal_export")
+    parser.add_argument("--data-dir")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--date", type=date.fromisoformat)
+    parser.add_argument("--since", type=datetime.fromisoformat, help="ISO timestamp with timezone of the previous edition cutoff")
+    args = parser.parse_args(argv)
+    store = SourceStore(store_path(args.data_dir), readonly=True)
+    try:
+        result = build_export(store, build_adapters(), now=datetime.now(timezone.utc), edition=args.date, since_at=args.since)
+    finally:
+        store.close()
+    print(json.dumps(write_export(result, args.out)))
     return 0
 
 

@@ -581,6 +581,25 @@ class SourceStore:
             result.append(item)
         return result
 
+    def record_at(self, canonical_id: str, until: str) -> dict[str, Any] | None:
+        record = self.record(canonical_id)
+        if record is None or record["last_changed_at"] <= until:
+            return record
+        history = self.record_history(canonical_id)
+        snapshot = next((revision for revision in reversed(history) if revision["recorded_at"] <= until), None)
+        if snapshot is None:
+            return None
+        url = record["document_url"]
+        for revision in reversed(history):
+            if revision["revision"] <= snapshot["revision"]:
+                break
+            for change in revision["changed_fields"]:
+                if change["field"] == "document_url":
+                    before = change["before"]
+                    # Long URLs are clipped in the audit history and cannot be recovered exactly.
+                    url = before if isinstance(before, str) and not before.endswith("...") else None
+        return {**record, **snapshot, "document_url": url}
+
     def records(self, record_type: str, *, where: str = "", params: Sequence[Any] = (), order: str = "occurred_at DESC",
                 limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
         sql = "SELECT * FROM records WHERE record_type=?" + (" AND " + where if where else "") + " ORDER BY " + order + " LIMIT ? OFFSET ?"
@@ -638,7 +657,18 @@ class SourceStore:
         params.append(limit)
         return [dict(row) for row in self.db.execute(sql, params)][::-1]
 
-    def latest_observations(self, series_id: str, count: int = 2) -> list[dict[str, Any]]:
+    def latest_observations(self, series_id: str, count: int = 2, *, until: str | None = None) -> list[dict[str, Any]]:
+        if until is not None:
+            return [dict(row) for row in self.db.execute(
+                """SELECT o.* FROM observations o
+                   WHERE o.series_id=? AND o.recorded_at<=?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM observations newer
+                       WHERE newer.series_id=o.series_id AND newer.period=o.period
+                         AND newer.revision>o.revision AND newer.recorded_at<=?
+                     )
+                   ORDER BY o.period_start DESC, o.period DESC LIMIT ?""",
+                (series_id, until, until, count))]
         return [dict(row) for row in self.db.execute(
             "SELECT * FROM observations WHERE series_id=? AND is_current=1 ORDER BY period_start DESC LIMIT ?",
             (series_id, count))]

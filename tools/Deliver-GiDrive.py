@@ -17,6 +17,7 @@ SCOPE = 'https://www.googleapis.com/auth/drive.file'
 API = 'https://www.googleapis.com/drive/v3/files'
 UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files'
 NAMES = {'GI_PAKIET.json', 'GI_PAKIET.md'}
+EDITORIAL_READY = 'REDAKCJA_READY.json'
 WARSAW = ZoneInfo('Europe/Warsaw')
 
 
@@ -47,9 +48,15 @@ def verify_parts(parts, edition):
         if len(data) != row['bytes'] or sha(data) != row['sha256']:
             raise ValueError('Pakiet GI nie zgadza się z manifestem.')
     package = json.loads(parts['GI_PAKIET.json'])
+    generation = report.get('gi_generation')
+    feed_sha = report.get('feed_sha256')
     if (package['contract'] != report['contract'] or package['edition_date'] != edition.isoformat()
             or package['approval']['published'] is not False or package['plan_status'] != 'CUTOFF_REACHED'
-            or datetime.fromisoformat(package['window']['effective_until']) != cutoff):
+            or datetime.fromisoformat(package['window']['until']) != cutoff
+            or datetime.fromisoformat(package['window']['effective_until']) != cutoff
+            or type(generation) is not int or generation <= 0
+            or not isinstance(feed_sha, str) or not re.fullmatch(r'[a-f0-9]{64}', feed_sha)
+            or package.get('delivery_snapshot') != {'gi_generation': generation, 'feed_sha256': feed_sha}):
         raise ValueError('Treść pakietu nie zgadza się z manifestem.')
     return parts
 
@@ -149,7 +156,7 @@ def validate_window(parts, edition):
     cutoff = datetime.combine(edition, time(20, 45), WARSAW)
     start = datetime.fromisoformat(os.environ['GI_DRIVE_WINDOW_START'])
     package = json.loads(parts['GI_PAKIET.json'])
-    if (datetime.fromisoformat(package['window']['since']) != start or start >= cutoff
+    if (start.utcoffset() is None or datetime.fromisoformat(package['window']['since']) != start or start >= cutoff
             or package['window']['since_source'] != 'PREVIOUS_EDITION_CUTOFF'):
         raise ValueError('Okno pakietu różni się od potwierdzonego zamknięcia redakcyjnego.')
 
@@ -176,10 +183,31 @@ def recover_package(snapshot, edition):
     return verify_parts(parts, edition)
 
 
-def deliver(drive, folder, parts):
+def editorial_ticket(parts, edition):
+    verify_parts(parts, edition)
+    validate_window(parts, edition)
+    manifest_raw = parts['MANIFEST.json']
+    manifest = json.loads(manifest_raw)
+    package = json.loads(parts['GI_PAKIET.json'])
+    data = {
+        'schema': 'sd-editorial-ready/1',
+        'status': 'RESEARCH_READY',
+        'edition_date': edition.isoformat(),
+        'manifest_sha256': sha(manifest_raw),
+        'generation': manifest['gi_generation'],
+        'window': package['window'],
+        'files': manifest['files'],
+        'publication': 'HOLD',
+    }
+    return (json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
+
+
+def deliver(drive, folder, parts, ticket=None):
     receipts = []
-    for name in ('GI_PAKIET.json', 'GI_PAKIET.md', 'MANIFEST.json'):
-        data = parts[name]
+    writes = {name: parts[name] for name in ('GI_PAKIET.json', 'GI_PAKIET.md', 'MANIFEST.json')}
+    if ticket is not None:
+        writes[EDITORIAL_READY] = ticket
+    for name, data in writes.items():
         result = drive.by_name(folder, name)
         created = result is None
         if created:
@@ -230,10 +258,12 @@ def main():
             if any(parts[k] != recovered[k] for k in NAMES):
                 raise ValueError('Markdown nie daje się odtworzyć z pakietu.')
             parts = recovered
-    receipt = deliver(drive, folder, parts)
+    ticket = None if args.acceptance else editorial_ticket(parts, args.date)
+    receipt = deliver(drive, folder, parts, ticket=ticket)
     if os.environ.get('GITHUB_ACTIONS') == 'true':
         # Public runner logs contain the result only. The package and Drive IDs remain private.
-        print(json.dumps({'acceptance': args.acceptance, 'files_read_back': len(receipt['files']),
+        print(json.dumps({'acceptance': args.acceptance, 'files_read_back': len(parts),
+                          'research_ready': ticket is not None,
                           'pinned_parent_verified': receipt['pinned_parent_verified']}))
     else:
         print(json.dumps(receipt))

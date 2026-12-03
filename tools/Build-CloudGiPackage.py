@@ -9,22 +9,43 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from time import sleep
 from zoneinfo import ZoneInfo
+
+from CloudGiWindow import edition_is_open
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
+READ_DELAYS = (0, 5, 15, 20, 30)
 
 
 def load_consistent(kv, cutoff):
-    for _ in range(3):
-        manifest = json.loads(kv.get('gi/meta.json'))
-        contents = gzip.decompress(kv.get('gi/db.sqlite3.gz'))
-        if manifest['bytes'] == len(contents) and manifest['sha256'] == hashlib.sha256(contents).hexdigest():
-            saved = datetime.fromisoformat(manifest['at'])
-            if saved < cutoff:
-                raise ValueError('Ostatnia generacja GI poprzedza cutoff.')
-            return manifest, contents
-    raise ValueError('Generacja GI zmieniła się podczas pobierania.')
+    reason = 'Brak metadanych generacji GI.'
+    # KV exposes the metadata and the database through separately cached keys.
+    # The previous database can still match the committed manifest during rollover.
+    for delay in READ_DELAYS:
+        if delay:
+            sleep(delay)
+        raw_manifest = kv.get('gi/meta.json')
+        if raw_manifest is None:
+            continue
+        manifest = json.loads(raw_manifest)
+        saved = datetime.fromisoformat(manifest['at'])
+        if saved < cutoff:
+            reason = 'Ostatnia widoczna generacja GI poprzedza cutoff.'
+            continue
+        reason = 'Brak spójnej pary metadanych i bazy GI po ponowieniu.'
+        for key in ('gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz'):
+            compressed = kv.get(key)
+            if not compressed:
+                continue
+            try:
+                contents = gzip.decompress(compressed)
+            except (OSError, EOFError):
+                continue
+            if manifest['bytes'] == len(contents) and manifest['sha256'] == hashlib.sha256(contents).hexdigest():
+                return manifest, contents
+    raise ValueError(reason)
 
 
 def main():
@@ -34,6 +55,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--repo', type=Path, required=True)
     parser.add_argument('--tools', type=Path, required=True)
+    parser.add_argument('--public-out', type=Path,
+                        help='Eksport do pustego katalogu z tej samej zweryfikowanej generacji. Bez wysyłania.')
     parser.add_argument('--acceptance', action='store_true',
                         help='Dopuszcza odtworzenie wczorajszego okna wyłącznie do próby dostawy.')
     args = parser.parse_args()
@@ -42,11 +65,12 @@ def main():
     if args.since.utcoffset() is None or args.since >= cutoff or now < cutoff:
         raise SystemExit('Wymagany rzeczywisty początek okna i osiągnięty cutoff.')
     local_day = now.astimezone(WARSAW).date()
-    dates = {local_day}
     if args.acceptance:
-        dates.add(local_day - timedelta(days=1))
-    if args.date not in dates:
-        raise SystemExit('Automatyczny pakiet jest związany z bieżącą datą w Warszawie.')
+        eligible = args.date in {local_day, local_day - timedelta(days=1)}
+    else:
+        eligible = edition_is_open(now, args.date)
+    if not eligible:
+        raise SystemExit('Automatyczny pakiet jest związany z ostatnim zamkniętym wydaniem w Warszawie.')
     sys.path[:0] = [str(args.repo.resolve()), str(args.tools.resolve())]
     from runner.kv import KV
     from gi_sources.newsroom import build_feed
@@ -55,6 +79,7 @@ def main():
     from gi_editorial_handoff import _LOCAL_PATH, build, deliver, render
 
     meta, raw = load_consistent(KV.from_env(), cutoff)
+    public_result = None
     with tempfile.TemporaryDirectory() as temp:
         db_path = Path(temp) / 'gi_sources.sqlite3'
         db_path.write_bytes(raw)
@@ -82,8 +107,13 @@ def main():
                 (cutoff_utc, cutoff_utc),
             ).fetchall()
         adapters = build_adapters()
-        with closing(SourceStore(db_path)) as store:
+        with closing(SourceStore(db_path, readonly=True)) as store:
             feed = build_feed(store, adapters, edition=args.date, now=now, cutoff=cutoff.time(), since_at=args.since)
+            if args.public_out is not None:
+                from gi_sources.portal_export import build_export
+
+                public_result = build_export(store, adapters, now=datetime.fromisoformat(meta['at']),
+                                             edition=args.date, since_at=args.since)
     if feed['plan_status'] != 'CUTOFF_REACHED':
         raise ValueError('Generator nie potwierdził zamknięcia okna.')
     policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
@@ -120,6 +150,13 @@ def main():
     manifest = (json.dumps(record, ensure_ascii=False, indent=1) + '\n').encode()
     deliver(args.out, files, manifest)
     summary = {'generation': meta['generation'], 'package_files': len(files) + 1}
+    if public_result is not None:
+        from gi_sources.portal_export import write_export
+
+        args.public_out.mkdir(parents=True, exist_ok=True)
+        if any(args.public_out.iterdir()):
+            raise ValueError('Eksport publiczny wymaga pustego katalogu docelowego.')
+        summary['public_projection'] = write_export(public_result, args.public_out, generation=meta['generation'])
     if os.environ.get('GITHUB_ACTIONS') != 'true':
         summary['manifest_sha256'] = hashlib.sha256(manifest).hexdigest()
     print(json.dumps(summary))
