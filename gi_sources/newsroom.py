@@ -290,20 +290,25 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
         statuses = {m["verification"]["status"] for m in members}
         status = ("BLOCKED_RIGHTS" if statuses == {"BLOCKED_RIGHTS"} else "NEEDS_CHECK" if "NEEDS_CHECK" in statuses or "BLOCKED_RIGHTS" in statuses
                   else "VERIFIED")
-        linked = [row[0] for row in store.db.execute("SELECT to_id FROM links WHERE from_id=? AND relation IN ('PUBLISHED_AS','INITIATED_BY_PRINT')", (key,))]
+        linked = [row[0] for row in store.db.execute(
+            "SELECT to_id FROM links WHERE from_id=? AND first_seen_at<=? AND relation IN ('PUBLISHED_AS','INITIATED_BY_PRINT')",
+            (key, effective_until),
+        )]
         # Earlier information of this case = records linked to the case anchor in the store that are not part of today's window
         # (e.g. the print that started a law, an earlier stage). Only stored links are used — nothing is inferred.
         in_window = {m["canonical_id"] for m in members}
         earlier = []
         for row in store.db.execute("SELECT DISTINCT CASE WHEN from_id=? THEN to_id ELSE from_id END AS other, relation FROM links "
-                                    "WHERE (from_id=? OR to_id=?) AND relation IN (%s)" % ",".join("?" * len(CASE_RELATIONS)),
-                                    (key, key, key, *CASE_RELATIONS)):
-            rec = store.record(row[0]) if row[0] not in in_window else None
+                                    "WHERE (from_id=? OR to_id=?) AND first_seen_at<=? AND relation IN (%s)"
+                                    % ",".join("?" * len(CASE_RELATIONS)),
+                                    (key, key, key, effective_until, *CASE_RELATIONS)):
+            rec = store.record_at(row[0], effective_until) if row[0] not in in_window else None
             if rec:
                 earlier.append({"id": row[0], "relation": row[1], "title": rec.get("title"), "date": rec.get("published_at") or rec.get("occurred_at")})
         earlier.sort(key=lambda r: r.get("date") or "")
         case_list.append({
-            "case_id": "gi-case:" + key, "anchor": key, "title": (store.record(key) or {}).get("title") or lead["title"],
+            "case_id": "gi-case:" + key, "anchor": key,
+            "title": (store.record_at(key, effective_until) or {}).get("title") or lead["title"],
             "topic": lead["topic"], "geo": sorted({m["geo"] for m in members if m.get("geo")}), "importance": sum(m["importance"] for m in members),
             "why": {"lead": lead["title"], "reasons": lead["importance_reasons"], "concerns": {"topic": lead["topic"], "kind": lead["event_kind"],
                     "geo": sorted({m["geo"] for m in members if m.get("geo")}), "sources": sorted({m["source"] for m in members})},

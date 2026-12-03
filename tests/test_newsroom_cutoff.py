@@ -1,12 +1,12 @@
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from gi_sources.newsroom import classify
-from gi_sources.store import Observation, Record, Series, SourceStore
+from gi_sources.newsroom import build_feed, classify
+from gi_sources.store import Link, Observation, Record, Series, SourceStore, utc_text
 
 START = '2026-12-01T19:45:00Z'
 CUTOFF = '2026-12-02T19:45:00Z'
@@ -53,3 +53,54 @@ class NewsroomCutoffTests(unittest.TestCase):
             self.assertEqual((entry['period'], entry['value']), ('2026-10', '14'))
             self.assertEqual((entry['previous_period'], entry['previous_value']), ('2026-09', '12'))
             self.assertEqual(entry['evidence'], {'response_sha256': october.response_sha256})
+
+
+    def test_closed_case_ignores_later_titles_and_links_during_48_and_72_hour_replay(self):
+        self.maxDiff = None
+        anchor_id = 'leg:process:201'
+        print_id = 'leg:print:12'
+        voting_id = 'leg:voting:50'
+        later_act_id = 'leg:publication:77'
+        anchor = Record(anchor_id, 'sejm_process', SOURCE, '201', {}, 'a' * 64, title='Known process title',
+                        published_at='2026-12-02T10:00:00Z')
+        earlier = Record(print_id, 'sejm_print', SOURCE, '12', {}, 'b' * 64, title='Known previous print',
+                         published_at='2026-12-01T19:44:00Z')
+        for edition, hours in ((date(2026, 12, 3), 48), (date(2026, 12, 4), 72)):
+            cutoff = datetime.fromisoformat(START) + timedelta(hours=hours)
+            after = utc_text(cutoff + timedelta(seconds=1))
+            end = utc_text(cutoff)
+            voting = Record(voting_id, 'sejm_voting', SOURCE, '50', {'yes': 3}, 'c' * 64, title='Vote at cutoff',
+                            occurred_at=end)
+            later_act = Record(later_act_id, 'legal_act', SOURCE, '77', {}, 'd' * 64, title='Publication after cutoff',
+                               published_at=after)
+            with self.subTest(edition=edition), TemporaryDirectory() as temp, closing(
+                SourceStore(Path(temp) / 'gi.sqlite', data_nature='TEST_FIXTURE')
+            ) as store:
+                for record, when in (
+                    (earlier, earlier.published_at), (anchor, anchor.published_at), (voting, end),
+                    (replace(anchor, title='Process revised after cutoff'), after),
+                    (replace(earlier, title='Print revised after cutoff'), after), (later_act, after),
+                ):
+                    store.put_record(record, run_id='fixture', now=when, parser_version='1', rights_ref='fixture')
+                for to_id, relation, when in (
+                    (print_id, 'INITIATED_BY_PRINT', end), (voting_id, 'DECIDED_IN_VOTING', end),
+                    (later_act_id, 'PUBLISHED_AS', after),
+                ):
+                    store.put_link(Link(anchor_id, relation, to_id, {}), source_id=SOURCE, now=when)
+                feed = build_feed(store, {}, edition=edition, now=cutoff + timedelta(hours=12),
+                                  since_at=datetime.fromisoformat(START))
+                case = next(case for case in feed['cases'] if case['anchor'] == anchor_id)
+                self.assertEqual(feed['window']['since'], START)
+                self.assertEqual(feed['window']['effective_until'], end)
+                self.assertEqual(
+                    (case['title'], case['linked_records'], case['related_earlier'], sorted(case['items'])),
+                    (
+                        anchor.title,
+                        [print_id],
+                        [
+                            {'id': print_id, 'relation': 'INITIATED_BY_PRINT', 'title': earlier.title,
+                             'date': earlier.published_at},
+                        ],
+                        [anchor_id, voting_id],
+                    ),
+                )
