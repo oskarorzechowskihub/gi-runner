@@ -1,0 +1,159 @@
+"""Format bazy GI w KV (DEC-17, wariant 1) — wspólny dla zapisującego (runner.cycle) i wszystkich czytelników.
+
+Dwa układy, rozpoznawane po `gi/meta.json`:
+- `gzip-legacy` (dotychczasowy): meta bez pola `store`; baza = jedna wartość `gi/db.sqlite3.gz`, poprzednia = `gi/db.prev.sqlite3.gz`.
+- `xz-ab` (krok 0 przy 1 części, krok 1 przy N części): meta.store = {format: gi-db/2, encoding: xz, slot: A|B,
+  parts: [{key, bytes, sha256}], stored_bytes}. Skompresowany strumień xz pocięty na części `gi/db/<slot>/<i>.xz` (≤ PART_BYTES).
+  Zapis naprzemienny A/B: nowa generacja trafia do slotu, na który NIE wskazuje bieżąca meta, a meta (manifest) zapisywana jest
+  na końcu, warunkowo (If-Generation). Poprzednia generacja zostaje nietknięta w drugim slocie (meta.prev_store) — bez kopii `prev`.
+Czytelnik zawsze: meta → części → suma każdej części → złożenie → dekompresja → suma i rozmiar całości z meta. Każda
+niezgodność = `Inconsistent` (nic nie jest zwracane częściowo); `load_consistent` ponawia z odstępem (KV: spójność ostateczna).
+Tylko biblioteka standardowa.
+"""
+import gzip, hashlib, json, lzma, time
+
+LEGACY_DB, LEGACY_PREV, META = 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/meta.json'
+FORMAT = 'gi-db/2'
+MIB = 1024 * 1024
+PART_BYTES = 20 * MIB          # zapas poniżej limitu 25 MiB na wartość KV
+MAX_PARTS = 3                   # budżet zapisów konta (GI_MAGAZYN_KROKI_0_1_04XII.md §2): (N + 2) × 96 + briefy ≤ ~500/dobę
+WARN_BYTES, ALARM_BYTES = 15 * MIB, 20 * MIB   # próg na największą pojedynczą wartość (gzip-legacy) — alarm w chmurze
+
+
+class Inconsistent(Exception):
+    """Meta i dane nie tworzą jednej spójnej generacji (w trakcie zapisu, spójność ostateczna KV albo uszkodzenie)."""
+
+
+class TooLarge(Exception):
+    """Baza po kompresji przekracza MAX_PARTS × PART_BYTES — nic nie zapisano."""
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def layout(meta):
+    store = (meta or {}).get('store')
+    if not store:
+        return 'gzip-legacy'
+    if store.get('format') != FORMAT or store.get('encoding') != 'xz' or store.get('slot') not in ('A', 'B') or not store.get('parts'):
+        raise Inconsistent('nieznany opis magazynu w meta')
+    return 'xz-ab'
+
+
+def part_key(slot, i):
+    return f'gi/db/{slot}/{i}.xz'
+
+
+def read_db(get, meta):
+    """Zwraca surowe bajty SQLite dla generacji opisanej w meta albo zgłasza Inconsistent. `get(key) -> bytes | None`."""
+    if layout(meta) == 'gzip-legacy':
+        blob = get(LEGACY_DB)
+        if blob is None:
+            raise Inconsistent('brak gi/db.sqlite3.gz')
+        try:
+            raw = gzip.decompress(blob)
+        except (OSError, EOFError) as e:
+            raise Inconsistent('uszkodzony gzip') from e
+    else:
+        chunks = []
+        for p in meta['store']['parts']:
+            data = get(p['key'])
+            if data is None or len(data) != p['bytes'] or sha(data) != p['sha256']:
+                raise Inconsistent(f'część {p["key"]} niezgodna z manifestem')
+            chunks.append(data)
+        try:
+            raw = lzma.decompress(b''.join(chunks), format=lzma.FORMAT_XZ)
+        except lzma.LZMAError as e:
+            raise Inconsistent('uszkodzony strumień xz') from e
+    if meta.get('sha256') and (sha(raw) != meta['sha256'] or len(raw) != meta.get('bytes', len(raw))):
+        raise Inconsistent('suma lub rozmiar bazy niezgodne z meta')
+    return raw
+
+
+def load_consistent(get, tries=4, wait=20.0, sleep=time.sleep):
+    """Stabilna para (meta, baza): meta przed i po odczycie identyczna, wszystkie sumy zgodne. Ponawia przy Inconsistent."""
+    last = None
+    for attempt in range(tries):
+        meta = json.loads(get(META) or b'{}')
+        if not meta.get('generation'):
+            return meta, None
+        try:
+            raw = read_db(get, meta)
+            if json.loads(get(META) or b'{}') == meta:
+                return meta, raw
+            last = Inconsistent('meta zmieniła się w trakcie odczytu')
+        except Inconsistent as e:
+            last = e
+        if attempt + 1 < tries:
+            sleep(wait)
+    raise last
+
+
+def compress(raw, encoding):
+    if encoding == 'gzip':
+        return gzip.compress(raw, 6)
+    return lzma.compress(raw, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=6)
+
+
+def stage_xz(raw, meta, part_bytes=PART_BYTES, max_parts=MAX_PARTS):
+    """Przygotowuje zapis xz-ab: (store, [(key, data)]). Nic nie zapisuje."""
+    comp = compress(raw, 'xz')
+    n = max(1, -(-len(comp) // part_bytes))
+    if n > max_parts:
+        raise TooLarge(f'{len(comp)} B po xz = {n} części > {max_parts}')
+    cur = (meta.get('store') or {}).get('slot')
+    slot = 'B' if cur == 'A' else 'A'
+    chunks = [comp[i * part_bytes:(i + 1) * part_bytes] for i in range(n)]
+    parts = [(part_key(slot, i), c) for i, c in enumerate(chunks)]
+    store = {'format': FORMAT, 'encoding': 'xz', 'slot': slot, 'stored_bytes': len(comp),
+             'parts': [{'key': k, 'bytes': len(c), 'sha256': sha(c)} for k, c in parts]}
+    return store, parts
+
+
+def size_alarm(largest_value, total_stored, max_parts=MAX_PARTS, part_bytes=PART_BYTES):
+    """'ok' | 'warn' | 'alarm' — największa pojedyncza wartość (limit 25 MiB) albo zbliżanie się do pułapu części."""
+    if largest_value >= ALARM_BYTES or total_stored >= max_parts * part_bytes * 0.9:
+        return 'alarm'
+    if largest_value >= WARN_BYTES or total_stored >= max_parts * part_bytes * 0.75:
+        return 'warn'
+    return 'ok'
+
+
+def restore_prev_meta(meta, now):
+    """Meta przywracająca poprzednią generację z drugiego slotu (xz-ab). Nowa generacja = bieżąca + 1 (CAS jak przy zwykłym zapisie);
+    bieżąca (wycofywana) zostaje w prev_store, więc przywrócenie też da się cofnąć. Nic nie zapisuje."""
+    p = meta.get('prev_store')
+    if layout(meta) != 'xz-ab' or not p or not p.get('sha256'):
+        raise Inconsistent('brak poprzedniej generacji xz w drugim slocie')
+    store = {k: p[k] for k in ('format', 'encoding', 'slot', 'stored_bytes', 'parts')}
+    cur = {**meta['store'], 'generation': meta['generation'], 'sha256': meta.get('sha256'), 'bytes': meta.get('bytes')}
+    return {**meta, 'generation': meta['generation'] + 1, 'sha256': p['sha256'], 'bytes': p['bytes'], 'at': now,
+            'run': 'restore-prev', 'store': store, 'prev_store': cur, 'restored_generation': p['generation']}
+
+
+def main(argv=None):
+    """python -m runner.dbstore check                  → (tylko odczyt) generacja, układ, rozmiary, zgodność sum
+       python -m runner.dbstore restore-prev [--apply] → powrót do poprzedniej generacji xz (bez --apply: tylko sprawdzenie)"""
+    import sys
+    from .kv import KV
+    args = argv if argv is not None else sys.argv[1:]
+    if not args or args[0] not in ('check', 'restore-prev'):
+        raise SystemExit(main.__doc__)
+    kv = KV.from_env()
+    meta, raw = load_consistent(kv.get)
+    store = meta.get('store') or {}
+    if args[0] == 'check':
+        print(json.dumps({'generation': meta.get('generation'), 'layout': layout(meta), 'db_bytes': len(raw) if raw else 0,
+                          'stored_bytes': store.get('stored_bytes'), 'parts': len(store.get('parts', [])) or 1, 'consistent': True}))
+        return
+    new = restore_prev_meta(meta, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+    read_db(kv.get, new)  # poprzednia generacja musi być w całości czytelna i zgodna, zanim meta na nią wskaże
+    if '--apply' in args:
+        kv.put(META, json.dumps(new).encode(), if_generation=meta['generation'])
+    print(json.dumps({'from_generation': meta['generation'], 'restored_generation': new['restored_generation'],
+                      'new_generation': new['generation'], 'applied': '--apply' in args}))
+
+
+if __name__ == '__main__':
+    main()

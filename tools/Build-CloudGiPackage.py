@@ -16,15 +16,17 @@ WARSAW = ZoneInfo('Europe/Warsaw')
 
 
 def load_consistent(kv, cutoff):
-    for _ in range(3):
-        manifest = json.loads(kv.get('gi/meta.json'))
-        contents = gzip.decompress(kv.get('gi/db.sqlite3.gz'))
-        if manifest['bytes'] == len(contents) and manifest['sha256'] == hashlib.sha256(contents).hexdigest():
-            saved = datetime.fromisoformat(manifest['at'])
-            if saved < cutoff:
-                raise ValueError('Ostatnia generacja GI poprzedza cutoff.')
-            return manifest, contents
-    raise ValueError('Generacja GI zmieniła się podczas pobierania.')
+    # DEC-17: układ bazy (gzip-legacy albo części xz A/B) rozpoznaje runner.dbstore po meta; sumy części i całości sprawdzane tam.
+    from runner.dbstore import Inconsistent, load_consistent as load
+    try:
+        manifest, contents = load(kv.get, tries=3, wait=20)
+    except Inconsistent as error:
+        raise ValueError('Generacja GI zmieniła się podczas pobierania.') from error
+    if contents is None:
+        raise ValueError('Brak bazy GI w KV.')
+    if datetime.fromisoformat(manifest['at']) < cutoff:
+        raise ValueError('Ostatnia generacja GI poprzedza cutoff.')
+    return manifest, contents
 
 
 def main():
