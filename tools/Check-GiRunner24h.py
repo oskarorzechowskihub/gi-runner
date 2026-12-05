@@ -221,11 +221,15 @@ def main():
     token = os.environ.get('GI_STORE_TOKEN')
     if token:
         def get(key):
+            return request(f'{STORE}/v/{key}', token)  # 404 = HTTPError (OSError) — briefy i reszta raportują to jak dotąd
+
+        def get_db(key):
+            """Tylko dla runner.dbstore: brak klucza (404, np. spójność ostateczna KV tuż po cyklu) = None → load_consistent ponowi."""
             try:
-                return request(f'{STORE}/v/{key}', token)
+                return get(key)
             except HTTPError as error:
                 if error.code == 404:
-                    return None  # brak klucza (np. spójność ostateczna KV tuż po cyklu) — load_consistent ponowi odczyt
+                    return None
                 raise
 
         try:
@@ -233,7 +237,7 @@ def main():
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             from runner.dbstore import Inconsistent, layout, load_consistent
             try:
-                meta, raw = load_consistent(get, tries=3, wait=20)
+                meta, raw = load_consistent(get_db, tries=3, wait=20)
             except Inconsistent as error:
                 raise ValueError('No matching stable KV snapshot') from error
             if raw is None:
