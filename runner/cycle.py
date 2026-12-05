@@ -11,7 +11,9 @@ Kroki i zabezpieczenia:
 Format bazy w KV (DEC-17): runner.dbstore. Odczyt rozpoznaje układ po meta (gzip-legacy albo xz-ab). Zapis wg GI_DB_LAYOUT:
 `gzip-legacy` (domyślnie — zachowanie sprzed DEC-17) albo `xz-ab` (części xz w slocie A/B, meta jako manifest zapisywany na końcu).
 Powrót: GI_DB_LAYOUT=gzip-legacy — następny cykl czyta bazę z xz i zapisuje ją znów jako gi/db.sqlite3.gz.
-Alarm rozmiaru w chmurze: adnotacja ::warning:: od 15 MiB, ::error:: i kod 6 od 20 MiB (po udanym zapisie — dane są bezpieczne).
+Przełącznik w chmurze: zmienna repozytorium GI_DB_LAYOUT, przekazywana do kroku cyklu w .github/workflows/gi.yml.
+Alarm rozmiaru w chmurze (po udanym zapisie — dane są bezpieczne): gzip-legacy — ::warning:: od 15 MiB, ::error:: i kod 6 od 20 MiB;
+xz-ab — ::warning:: od 75 %, ::error:: i kod 6 od 90 % pułapu MAX_PARTS × PART_BYTES.
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
 """
 import gzip, hashlib, json, os, sqlite3, subprocess, sys, tempfile, time
@@ -34,7 +36,7 @@ def gi(*args, timeout=1500):
 
 def main() -> int:
     kv = KV.from_env()
-    want_layout = os.environ.get('GI_DB_LAYOUT', 'gzip-legacy')
+    want_layout = os.environ.get('GI_DB_LAYOUT') or 'gzip-legacy'   # pusta zmienna = domyślnie
     if want_layout not in ('gzip-legacy', 'xz-ab'):
         print(json.dumps({'error': f'nieznany GI_DB_LAYOUT={want_layout}'})); return 2
     try:

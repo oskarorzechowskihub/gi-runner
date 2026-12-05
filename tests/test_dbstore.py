@@ -30,7 +30,8 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
         self.kvdir, self.data = t / 'kv', t / 'data'
-        self.env = mock.patch.dict(os.environ, {'KV_MOCK_DIR': str(self.kvdir), 'GI_BRIEF': '0', 'GI_CONSISTENCY_WAIT': '0'})
+        self.env = mock.patch.dict(os.environ, {'KV_MOCK_DIR': str(self.kvdir), 'GI_BRIEF': '0', 'GI_CONSISTENCY_WAIT': '0',
+                                                'GI_CYCLE_PAUSED': '1'})
         self.env.start()
         self.paths = mock.patch.multiple(cycle, DATA=self.data, DB=self.data / 'gi_sources.sqlite3')
         self.paths.start()
@@ -275,6 +276,19 @@ class Failures(Base):
         with mock.patch('builtins.print') as p:
             dbstore.main(['check'])
         self.assertIn('"consistent": true', p.call_args.args[0])
+
+    def test_restore_apply_requires_paused_cycle(self):
+        self.cycle('xz-ab'); self.cycle('xz-ab')
+        before = self.meta()
+        with mock.patch.dict(os.environ, {'GI_CYCLE_PAUSED': ''}), self.assertRaises(SystemExit):
+            dbstore.main(['restore-prev', '--apply'])
+        self.assertEqual(self.meta(), before, 'bez wstrzymanego cyklu nic nie zapisano')
+        with mock.patch.dict(os.environ, {'GI_CYCLE_PAUSED': ''}), mock.patch('builtins.print') as p:
+            dbstore.main(['restore-prev'])                           # samo sprawdzenie działa zawsze
+        self.assertIn('"applied": false', p.call_args.args[0])
+        with mock.patch.dict(os.environ, {'GI_DB_LAYOUT': ''}), self.fake_gi():
+            self.assertEqual(cycle.main(), 0, 'pusta zmienna GI_DB_LAYOUT (brak zmiennej repozytorium) = domyślny układ')
+        self.assertNotIn('store', self.meta())
 
     def test_size_alarm_in_cloud(self):
         M = dbstore.MIB

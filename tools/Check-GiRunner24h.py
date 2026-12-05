@@ -221,7 +221,12 @@ def main():
     token = os.environ.get('GI_STORE_TOKEN')
     if token:
         def get(key):
-            return request(f'{STORE}/v/{key}', token)
+            try:
+                return request(f'{STORE}/v/{key}', token)
+            except HTTPError as error:
+                if error.code == 404:
+                    return None  # brak klucza (np. spójność ostateczna KV tuż po cyklu) — load_consistent ponowi odczyt
+                raise
 
         try:
             # DEC-17: układ bazy (gzip-legacy albo części xz A/B) rozpoznaje runner.dbstore po meta
