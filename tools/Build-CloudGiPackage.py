@@ -9,24 +9,42 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from time import sleep
 from zoneinfo import ZoneInfo
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
+READ_DELAYS = (0, 5, 15, 20, 30)
 
 
 def load_consistent(kv, cutoff):
-    # DEC-17: układ bazy (gzip-legacy albo części xz A/B) rozpoznaje runner.dbstore po meta; sumy części i całości sprawdzane tam.
-    from runner.dbstore import Inconsistent, load_consistent as load
-    try:
-        manifest, contents = load(kv.get, tries=3, wait=20)
-    except Inconsistent as error:
-        raise ValueError('Generacja GI zmieniła się podczas pobierania.') from error
-    if contents is None:
-        raise ValueError('Brak bazy GI w KV.')
-    if datetime.fromisoformat(manifest['at']) < cutoff:
-        raise ValueError('Ostatnia generacja GI poprzedza cutoff.')
-    return manifest, contents
+    # DEC-17 + PR #5: układ bazy (gzip-legacy albo części xz A/B) rozpoznaje runner.dbstore po meta; sumy części i całości sprawdzane tam.
+    # KV buforuje meta i dane osobno: przy rolloverze gzip-legacy poprzednia wartość może jeszcze odpowiadać zatwierdzonej meta.
+    # Generacja przywrócona ma data_at (czas danych): cutoff porównywany z nim, nie z czasem przywrócenia.
+    from runner.dbstore import LEGACY_DB, LEGACY_PREV, META, Inconsistent, read_db
+    reason = 'Brak metadanych generacji GI.'
+    for delay in READ_DELAYS:
+        if delay:
+            sleep(delay)
+        raw_manifest = kv.get(META)
+        if raw_manifest is None:
+            continue
+        manifest = json.loads(raw_manifest)
+        if datetime.fromisoformat(manifest.get('data_at') or manifest['at']) < cutoff:
+            reason = 'Ostatnia widoczna generacja GI poprzedza cutoff.'
+            continue
+        reason = 'Brak spójnej pary metadanych i bazy GI po ponowieniu.'
+        if not manifest.get('sha256'):
+            continue
+        for alias in (LEGACY_DB, LEGACY_PREV):
+            def get(key, alias=alias):
+                return kv.get(alias if key == LEGACY_DB else key)
+            try:
+                return manifest, read_db(get, manifest)
+            except Inconsistent:
+                if manifest.get('store'):
+                    break  # xz-ab: tylko części ze slotu wskazanego przez meta
+    raise ValueError(reason)
 
 
 def main():
