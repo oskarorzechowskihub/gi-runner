@@ -104,6 +104,13 @@ class DailyDeliveryTests(unittest.TestCase):
             self.assertIn('--planned-window', run)
             self.assertNotIn('--since', run)
 
+    def test_delivery_tests_run_on_any_change_under_tests(self):
+        # Także same dane testowe (np. tests/OKNO_PLANOWANE_WEKTORY.json) uruchamiają testy dostawy.
+        triggers = yaml.load((ROOT / '.github/workflows/gi-drive-tests.yml').read_bytes(), Loader=yaml.BaseLoader)['on']
+        for event in ('push', 'pull_request'):
+            with self.subTest(event=event):
+                self.assertIn('tests/**', triggers[event]['paths'])
+
     def test_package_takes_either_the_planned_window_or_an_explicit_start(self):
         base = ['Build-CloudGiPackage.py', '--out', 'out', '--repo', '.', '--tools', 'tools']
         for extra in (['--date', '2026-12-02'], ['--date', '2026-12-02', '--planned-window', '--since', '2026-12-01T19:45:00Z']):

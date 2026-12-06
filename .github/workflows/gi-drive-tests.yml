@@ -9,7 +9,7 @@ on:
       - 'tools/*CloudGi*.py'
       - 'gi_sources/newsroom.py'
       - 'gi_sources/store.py'
-      - 'tests/test_*'
+      - 'tests/**'
       - 'requirements.txt'
   pull_request:
     paths:
@@ -18,7 +18,7 @@ on:
       - 'tools/*CloudGi*.py'
       - 'gi_sources/newsroom.py'
       - 'gi_sources/store.py'
-      - 'tests/test_*'
+      - 'tests/**'
       - 'requirements.txt'
 permissions:
   contents: read

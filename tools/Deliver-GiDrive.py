@@ -1,5 +1,5 @@
 import argparse
-from datetime import date, datetime, time
+from datetime import date, datetime
 import hashlib
 import json
 import os
@@ -38,7 +38,7 @@ def verify_parts(parts, edition):
     report = json.loads(manifest_raw)
     if report.get('contract') != 'gi-editorial-handoff/1' or report.get('edition_date') != edition.isoformat():
         raise ValueError('Niezgodny kontrakt lub data pakietu.')
-    cutoff = datetime.combine(edition, time(20, 45), WARSAW)
+    cutoff = planned_window(edition)[1]
     if (datetime.fromisoformat(report['cutoff']) != cutoff or datetime.now(WARSAW) <= cutoff
             or report.get('edition_status') != 'GI_PACKAGE_READY' or report.get('published') is not False
             or report.get('approval_required') is not True):
@@ -174,7 +174,7 @@ def recover_package(snapshot, edition):
     meta = package['delivery_snapshot']
     if type(meta['gi_generation']) is not int or not re.fullmatch(r'[a-f0-9]{64}', meta['feed_sha256']):
         raise ValueError('Brak metadanych generacji w skopiowanym pakiecie.')
-    cutoff = datetime.combine(edition, time(20, 45), WARSAW)
+    cutoff = planned_window(edition)[1]
     manifest = {
         'contract': package['contract'], 'edition_date': edition.isoformat(),
         'created_at': package['feed_generated_at'], 'edition_status': 'GI_PACKAGE_READY',

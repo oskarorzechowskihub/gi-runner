@@ -66,14 +66,18 @@ class DriveRetryTest(unittest.TestCase):
             window = {'since': since, 'until': until, 'effective_until': effective or until, 'since_source': source}
             return {'GI_PAKIET.json': json.dumps({'window': window}).encode()}
 
-        december, autumn = date(2026, 12, 2), date(2026, 10, 25)
+        december, autumn, spring = date(2026, 12, 2), date(2026, 10, 25), date(2027, 3, 28)
         delivery.validate_window(parts('2026-12-01T19:45:00Z', '2026-12-02T19:45:00Z'), december)
         delivery.validate_window(parts('2026-10-24T18:45:00Z', '2026-10-25T19:45:00Z'), autumn)  # 25 h
+        delivery.validate_window(parts('2027-03-27T19:45:00Z', '2027-03-28T18:45:00Z'), spring)  # 23 h
         for day, rejected in (
             (december, parts('2026-12-01T19:45:00Z', '2026-12-02T19:45:00Z', source='PREVIOUS_EDITION_CUTOFF')),
+            (december, parts('2026-12-01T19:45:00Z', '2026-12-02T19:45:00Z', source='ASSUMED_24H')),
             (december, parts('2026-11-30T19:45:00Z', '2026-12-02T19:45:00Z')),  # okno rosnące od dawnego cutoffu
             (december, parts('2026-12-01T19:45:00Z', '2026-12-02T19:45:00Z', effective='2026-12-02T19:00:00Z')),
             (autumn, parts('2026-10-24T19:45:00Z', '2026-10-25T19:45:00Z')),  # 24 h w UTC zamiast granic lokalnych
+            (spring, parts('2027-03-27T18:45:00Z', '2027-03-28T18:45:00Z')),  # 24 h w UTC przed planowanym końcem
+            (spring, parts('2027-03-27T19:45:00Z', '2027-03-28T19:45:00Z')),  # 24 h w UTC od planowanego początku
         ):
             with self.subTest(day=day, window=rejected), self.assertRaisesRegex(ValueError, 'planowanego okna'):
                 delivery.validate_window(rejected, day)

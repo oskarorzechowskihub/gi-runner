@@ -1,6 +1,7 @@
 """sd-planned-window/1: jedna definicja okna (D−1 20:45, D 20:45] Europe/Warsaw, sprawdzana wektorami ze specyfikacji."""
 from contextlib import closing, redirect_stdout
 from datetime import date, datetime, time, timedelta, timezone
+import importlib.util
 import io
 import json
 import os
@@ -8,12 +9,13 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import CloudGiWindow
 from CloudGiWindow import planned_window
+from gi_sources import newsroom
 from gi_sources.newsroom import build_feed, edition_window
 from gi_sources.store import SourceStore
 
@@ -22,6 +24,26 @@ VECTORS = json.loads((ROOT / 'tests/OKNO_PLANOWANE_WEKTORY.json').read_bytes())
 
 def utc(moment):
     return moment.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def load_tool(name):
+    spec = importlib.util.spec_from_file_location(name.replace('-', '_') + '_okno', ROOT / 'tools' / f'{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def clock(moment):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.astimezone(tz)
+
+    return Clock
+
+
+build_cloud = load_tool('Build-CloudGiPackage')
+delivery = load_tool('Deliver-GiDrive')
 
 
 class PlannedWindowTests(unittest.TestCase):
@@ -72,3 +94,81 @@ class PlannedWindowTests(unittest.TestCase):
                     redirect_stdout(out):
                 CloudGiWindow.main()
         self.assertEqual(out.getvalue(), 'ready=true\nedition=2026-12-02\n')
+
+
+class CloudPackageEndToEndTests(unittest.TestCase):
+    """Build-CloudGiPackage.main --planned-window; podmienione są tylko odczyt KV (load_consistent) i generator (build_feed)."""
+
+    def build(self, day, marker=None):
+        start, cutoff = planned_window(day)
+        now = (cutoff + timedelta(minutes=9)).astimezone(timezone.utc)
+        real_feed, feeds, exports = newsroom.build_feed, [], []
+
+        def feed(store, adapters, **kwargs):
+            feeds.append(kwargs)
+            result = real_feed(store, adapters, **kwargs)
+            if marker is not None:
+                result['window']['since_source'] = marker  # generator, który nie potwierdza okna planowanego
+            return result
+
+        def export(store, adapters, **kwargs):
+            exports.append(kwargs)
+            return 'projekcja'
+
+        with TemporaryDirectory() as temp:
+            temp = Path(temp)
+            with closing(SourceStore(temp / 'kv.sqlite3')):
+                pass
+            load = Mock(return_value=({'generation': 7, 'at': utc(now)}, (temp / 'kv.sqlite3').read_bytes()))
+            out, public = temp / 'out', temp / 'public'
+            argv = ['Build-CloudGiPackage.py', '--date', day.isoformat(), '--planned-window', '--out', str(out),
+                    '--repo', str(ROOT), '--tools', str(ROOT / 'tools'), '--public-out', str(public)]
+            error = None
+            with patch.object(sys, 'argv', argv), patch.object(sys, 'path', list(sys.path)), \
+                    patch.object(build_cloud, 'datetime', clock(now)), patch.object(build_cloud, 'load_consistent', load), \
+                    patch('runner.kv.KV.from_env', return_value='kv'), patch.object(newsroom, 'build_feed', feed), \
+                    patch('gi_sources.portal_export.build_export', export), \
+                    patch('gi_sources.portal_export.write_export', return_value={'files': 0}) as write, \
+                    redirect_stdout(io.StringIO()):
+                try:
+                    build_cloud.main()
+                except ValueError as caught:
+                    error = caught
+            parts = {path.name: path.read_bytes() for path in out.iterdir()} if out.exists() else {}
+            public_created = public.exists()
+        load.assert_called_once_with('kv', cutoff)
+        self.assertEqual([(call['edition'], call['cutoff'], call['since_at']) for call in feeds], [(day, time(20, 45), start)])
+        self.assertEqual([call['since_at'] for call in exports], [start])
+        return {'error': error, 'parts': parts, 'public_created': public_created, 'write': write, 'now': now}
+
+    def test_planned_window_never_yields_assumed_or_previous_marker(self):
+        for vector in VECTORS['vectors']:
+            day = date.fromisoformat(vector['edition_date'])
+            with self.subTest(edition=vector['edition_date']):
+                result = self.build(day)
+                self.assertIsNone(result['error'])
+                parts = result['parts']
+                self.assertEqual(sorted(parts), ['GI_PAKIET.json', 'GI_PAKIET.md', 'MANIFEST.json'])
+                window = json.loads(parts['GI_PAKIET.json'])['window']
+                self.assertEqual(window['since_source'], 'PLANNED_WINDOW')
+                self.assertEqual((window['since'], window['until'], window['effective_until']),
+                                 (vector['since_utc'], vector['until_utc'], vector['until_utc']))
+                result['write'].assert_called_once()
+                # Dostawa na Dysk przyjmuje ten pakiet (I1): bilet redakcyjny i odtworzenie z samego GI_PAKIET.json.
+                with patch.object(delivery, 'datetime', clock(result['now'])):
+                    ticket = json.loads(delivery.editorial_ticket(parts, day))
+                    recovered = delivery.recover_package(parts['GI_PAKIET.json'], day)
+                self.assertEqual(ticket['window'], window)
+                self.assertEqual({name: recovered[name] for name in delivery.NAMES},
+                                 {name: parts[name] for name in delivery.NAMES})
+
+    def test_package_is_refused_when_the_generator_does_not_confirm_the_planned_window(self):
+        for marker in ('PREVIOUS_EDITION_CUTOFF', 'ASSUMED_24H'):
+            with self.subTest(marker=marker):
+                result = self.build(date(2026, 12, 5), marker)
+                self.assertIsInstance(result['error'], ValueError)
+                self.assertEqual(str(result['error']), 'Generator nie potwierdził okna planowanego.')
+                # Nic nie zapisano: ani pakietu, ani projekcji publicznej.
+                self.assertEqual(result['parts'], {})
+                self.assertFalse(result['public_created'])
+                result['write'].assert_not_called()
