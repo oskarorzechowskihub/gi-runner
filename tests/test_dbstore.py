@@ -331,6 +331,39 @@ class Readers(Base):
         tool = load_tool('Check-GiRunner24h')
         self.assertTrue(callable(tool.main))
 
+    def test_check_tool_404_brief_reported_part_retried(self):
+        """Brak briefu (404) = wpis ok: false 'HTTP 404', bez awarii narzędzia; chwilowy 404 części bazy = ponowienie odczytu."""
+        from urllib.error import HTTPError
+        self.cycle('xz-ab'); self.cycle('xz-ab')
+        tool = load_tool('Check-GiRunner24h')
+        part = self.meta()['store']['parts'][0]['key']
+        calls = []
+
+        def request(url, token=None):
+            key = url.split('/v/', 1)[1]
+            calls.append(key)
+            data = self.kv.get(key)
+            if data is None or (key == part and calls.count(part) == 1):
+                raise HTTPError(url, 404, 'Not Found', {}, None)
+            return data
+        tmp = Path(self.tmp.name)
+        (tmp / 'actions.json').write_text('{"runs": []}', encoding='utf-8')
+        out = tmp / 'doba.json'
+        argv = ['Check-GiRunner24h', '2026-12-03T00:00:00Z', '2026-12-04T00:00:00Z',
+                '--actions-json', str(tmp / 'actions.json'), '--out', str(out)]
+        fast = functools.partial(dbstore.load_consistent, sleep=lambda s: None)
+        with mock.patch.object(tool, 'request', request), mock.patch.object(dbstore, 'load_consistent', fast), \
+                mock.patch.object(tool, 'database_report', return_value={'integrity_ok': True, 'all_active_sources_ok': True}), \
+                mock.patch.object(sys, 'argv', argv), mock.patch.dict(os.environ, {'GI_STORE_TOKEN': 'test'}), \
+                mock.patch('builtins.print'):
+            tool.main()
+        report = json.loads(out.read_text(encoding='utf-8'))
+        self.assertTrue(report['kv']['ok'])
+        self.assertEqual(report['kv']['layout'], 'xz-ab')
+        self.assertEqual(calls.count(part), 2, 'chwilowy 404 części → ponowienie')
+        self.assertEqual(report['evening_briefs'], {'2026-12-03': {'ok': False, 'reason': 'HTTP 404'}})
+        self.assertNotIn('private_check_error', report)
+
 
 if __name__ == '__main__':
     unittest.main()
