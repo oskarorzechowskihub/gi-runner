@@ -11,6 +11,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
+from CloudGiWindow import planned_window
+
 
 FOLDER_MIME = 'application/vnd.google-apps.folder'
 SCOPE = 'https://www.googleapis.com/auth/drive.file'
@@ -153,12 +155,13 @@ def read_part(drive, folder, name):
 
 
 def validate_window(parts, edition):
-    cutoff = datetime.combine(edition, time(20, 45), WARSAW)
-    start = datetime.fromisoformat(os.environ['GI_DRIVE_WINDOW_START'])
-    package = json.loads(parts['GI_PAKIET.json'])
-    if (start.utcoffset() is None or datetime.fromisoformat(package['window']['since']) != start or start >= cutoff
-            or package['window']['since_source'] != 'PREVIOUS_EDITION_CUTOFF'):
-        raise ValueError('Okno pakietu różni się od potwierdzonego zamknięcia redakcyjnego.')
+    # I1: pakiet daty D niesie okno planowane (D−1 20:45, D 20:45] Europe/Warsaw; dawny znacznik nie jest przyjmowany (I5).
+    start, cutoff = planned_window(edition)
+    window = json.loads(parts['GI_PAKIET.json'])['window']
+    if (window['since_source'] != 'PLANNED_WINDOW' or datetime.fromisoformat(window['since']) != start
+            or datetime.fromisoformat(window['until']) != cutoff
+            or datetime.fromisoformat(window['effective_until']) != cutoff):
+        raise ValueError('Okno pakietu różni się od planowanego okna wydania.')
 
 
 def recover_package(snapshot, edition):

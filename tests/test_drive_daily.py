@@ -2,6 +2,7 @@ from datetime import date, datetime, timezone
 import gzip
 from hashlib import sha256
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -93,6 +94,27 @@ class DailyDeliveryTests(unittest.TestCase):
         self.assertEqual(projection['needs'], 'drive')
         self.assertIn("vars.GI_PUBLIC_PROJECTION_ENABLED == 'true'", projection['if'])
         self.assertEqual(projection['environment'], 'gi-portal-projection')
+
+    def test_workflow_builds_the_planned_window_without_a_window_secret(self):
+        self.assertNotIn(b'GI_DRIVE_WINDOW_START', (ROOT / '.github/workflows/gi-drive-daily.yml').read_bytes())
+        builds = [step['run'] for job in WORKFLOW['jobs'].values() for step in job.get('steps', [])
+                  if 'Build-CloudGiPackage.py' in step.get('run', '')]
+        self.assertEqual(len(builds), 2)
+        for run in builds:
+            self.assertIn('--planned-window', run)
+            self.assertNotIn('--since', run)
+
+    def test_package_takes_either_the_planned_window_or_an_explicit_start(self):
+        base = ['Build-CloudGiPackage.py', '--out', 'out', '--repo', '.', '--tools', 'tools']
+        for extra in (['--date', '2026-12-02'], ['--date', '2026-12-02', '--planned-window', '--since', '2026-12-01T19:45:00Z']):
+            with self.subTest(extra=extra), patch.object(sys, 'argv', base + extra), \
+                    patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit) as stop:
+                build_cloud.main()
+            self.assertEqual(stop.exception.code, 2)
+        # The planned start is computed from the date alone; a future edition stops at the cutoff gate.
+        with patch.object(sys, 'argv', base + ['--date', '2099-01-02', '--planned-window']), \
+                self.assertRaisesRegex(SystemExit, 'osiągnięty cutoff'):
+            build_cloud.main()
 
     def test_public_projection_retry_uses_the_committed_edition(self):
         prefix = 'gi-public/v1'
@@ -220,7 +242,7 @@ class DailyDeliveryTests(unittest.TestCase):
                     result = self.shell(prelude + WINDOW['run'], {
                         'GITHUB_EVENT_NAME': event, 'GITHUB_EVENT_PATH': payload.as_posix(),
                         'GITHUB_OUTPUT': output.as_posix(), 'GITHUB_REPOSITORY': 'local/test', 'GITHUB_RUN_ID': '1',
-                        'GI_DRIVE_FIRST_CLOUD_EDITION': day, 'GI_DRIVE_WINDOW_START': utc('2026-12-01', '20:45'),
+                        'GI_DRIVE_FIRST_CLOUD_EDITION': day,
                         'HARNESS_PYTHON': Path(sys.executable).as_posix(), 'HARNESS_CLOCK': wrapper.as_posix(),
                         'HARNESS_QUEUED': queued, 'HARNESS_NOW': now,
                     })
@@ -233,12 +255,12 @@ class DailyDeliveryTests(unittest.TestCase):
         for check, expected, code in ((0, 1, 0), (3, 3, 0), (1, 1, 1)):
             with self.subTest(check=check):
                 result = self.shell(stub + DELIVERY['run'], {
-                    'HARNESS_CHECK': str(check), 'SD_GI_EDITION': '2026-12-02',
-                    'GI_DRIVE_WINDOW_START': '2026-12-01T19:45:00Z', 'RUNNER_TEMP': '/tmp',
+                    'HARNESS_CHECK': str(check), 'SD_GI_EDITION': '2026-12-02', 'RUNNER_TEMP': '/tmp',
                 })
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(len(result.stdout.splitlines()), expected)
                 self.assertIn('--check-existing', result.stdout.splitlines()[0])
                 if check == 3:
                     self.assertIn('Build-CloudGiPackage.py', result.stdout.splitlines()[1])
+                    self.assertIn('--planned-window', result.stdout.splitlines()[1])
                     self.assertIn('--package', result.stdout.splitlines()[2])

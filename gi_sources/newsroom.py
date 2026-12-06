@@ -10,10 +10,12 @@ Rules that keep statistics from becoming false news:
   STAT_BACKFILL and corrections of published periods are STAT_REVISION — revisions never become news of the day.
 * A STAT_RELEASE is a news candidate only for headline series (or an actual change of a policy-rate level); all others go to
   the data appendix of the edition.
-* Window = the REAL cutoff of the previous edition (`since`, supplied by the editorial tooling from the edition register —
-  it may be days earlier, the same day, or a non-standard hour) → this edition's cutoff (20:45 Europe/Warsaw; GI package
-  hand-off 20:46, editing afterwards). Without `since` the window falls back to 24 h and says so (since_source
-  ASSUMED_24H). Anything detected later belongs to the next edition. Before the cutoff the plan is OPEN and must not be closed.
+* Window = the planned window of edition D (sd-planned-window/1): (D−1 20:45, D 20:45] Europe/Warsaw, boundaries in local
+  time (23 h / 25 h on DST change days), since_source PLANNED_WINDOW (GI package hand-off 20:46, editing afterwards). It
+  depends only on the date D — not on the edition state nor on the last approved publication cutoff. An explicit other `since`
+  (local tools, acceptance replay) keeps the former marker PREVIOUS_EDITION_CUTOFF and a non-standard cutoff without `since`
+  keeps ASSUMED_24H; the cloud GI delivery accepts only PLANNED_WINDOW. Anything detected later belongs to the next edition.
+  Before the cutoff the plan is OPEN and must not be closed.
 * Draft sentences are assembled from stored fields only (numbers, dates, titles, sources) — no generated claims.
 """
 from __future__ import annotations
@@ -56,7 +58,7 @@ CASE_RELATIONS = ("DECIDED_IN_VOTING", "INITIATED_BY_PRINT", "PART_OF_PROCESS", 
 
 
 def edition_window(edition: date, cutoff: time = CUTOFF, since: datetime | None = None) -> tuple[str, str]:
-    """(since, until) in UTC. `since` = the real cutoff of the previous edition; None → 24 h before this cutoff."""
+    """(since, until) in UTC. None → planned window (D−1 cutoff, D cutoff] in Warsaw local time; `since` = explicit other start."""
     end = datetime.combine(edition, cutoff, WARSAW).astimezone(timezone.utc)
     if since is not None:
         if since.tzinfo is None:
@@ -234,6 +236,11 @@ def _stat_sentence(item: Mapping[str, Any]) -> str:
 def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edition: date, now: datetime, top: int = 8,
                cutoff: time = CUTOFF, since_at: datetime | None = None) -> dict[str, Any]:
     since, until = edition_window(edition, cutoff, since_at)
+    # sd-planned-window/1: the default window at the standard cutoff is the planned window, also when `since_at` names its start.
+    if (since, until) == edition_window(edition):
+        since_source = "PLANNED_WINDOW"
+    else:
+        since_source = "PREVIOUS_EDITION_CUTOFF" if since_at is not None else "ASSUMED_24H"
     now_text = utc_text(now)
     open_plan = now_text < until
     effective_until = min(until, now_text)
@@ -344,7 +351,7 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     return {
         "contract": CONTRACT, "generated_at": now_text, "edition_date": edition.isoformat(),
         "window": {"since": since, "until": until, "cutoff_local": cutoff.strftime("%H:%M") + " Europe/Warsaw", "effective_until": effective_until,
-                   "since_source": "PREVIOUS_EDITION_CUTOFF" if since_at is not None else "ASSUMED_24H"},
+                   "since_source": since_source},
         "plan_status": "OPEN_BEFORE_CUTOFF" if open_plan else "CUTOFF_REACHED",
         "approval": {"required": True, "by": "redakcja/właściciel", "publishes_nothing": True,
                      "note": "Plan i szkice wymagają zatwierdzenia redakcji. Niezatwierdzone wydanie pozostaje prywatne (HOLD)."},
@@ -413,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--date", help="edition date YYYY-MM-DD (default: today in Warsaw)")
     parser.add_argument("--out", required=True, help="directory for newsroom_<date>.json and .md")
     parser.add_argument("--cutoff", default=CUTOFF.strftime("%H:%M"), help="editorial cutoff HH:MM Europe/Warsaw (default 20:45)")
-    parser.add_argument("--since", help="ISO time WITH zone of the previous edition's real cutoff (window start); default 24 h before the cutoff")
+    parser.add_argument("--since", help="ISO time WITH zone of an explicit other window start; default the planned window (D-1 20:45, D 20:45]")
     args = parser.parse_args(argv)
     since_at = datetime.fromisoformat(args.since.replace("Z", "+00:00")) if args.since else None
     now = datetime.now(timezone.utc)

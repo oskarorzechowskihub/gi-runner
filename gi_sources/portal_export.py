@@ -131,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--date", type=date.fromisoformat)
-    parser.add_argument("--since", type=datetime.fromisoformat, help="ISO timestamp with timezone of the previous edition cutoff")
+    parser.add_argument("--since", type=datetime.fromisoformat, help="ISO timestamp with timezone of an explicit other window start; default the planned window (D-1 20:45, D 20:45]")
     args = parser.parse_args(argv)
     store = SourceStore(store_path(args.data_dir), readonly=True)
     try:
