@@ -132,27 +132,66 @@ def restore_prev_meta(meta, now):
             'run': 'restore-prev', 'store': store, 'prev_store': cur, 'restored_generation': p['generation']}
 
 
+def restore_file_plan(raw, meta, now):
+    """Odtworzenie z kopii niezależnej (plik .sqlite3 / .xz / .gz): (nowa meta, [(klucz, dane)]) w wolnym slocie xz-ab.
+    Wymaga czytelników zgodnych z xz-ab. Bieżąca generacja (jeśli xz-ab) zostaje w prev_store. Nic nie zapisuje."""
+    import sqlite3, tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as t:
+        p = Path(t) / 'kopia.sqlite3'
+        p.write_bytes(raw)
+        con = sqlite3.connect(p.as_uri() + '?mode=ro', uri=True)
+        try:
+            check = con.execute('PRAGMA integrity_check').fetchone()[0]
+        finally:
+            con.close()
+    if check != 'ok':
+        raise Inconsistent('kopia nie przechodzi PRAGMA integrity_check')
+    store, parts = stage_xz(raw, meta)
+    gen = int(meta.get('generation', 0))
+    new = {**meta, 'generation': gen + 1, 'sha256': sha(raw), 'bytes': len(raw), 'at': now, 'run': 'restore-file',
+           'store': store, 'restored_from': 'file'}
+    if layout(meta) == 'xz-ab' and meta.get('sha256'):
+        new['prev_store'] = {**meta['store'], 'generation': gen, 'sha256': meta['sha256'], 'bytes': meta.get('bytes')}
+    else:
+        new.pop('prev_store', None)
+    return new, parts
+
+
 def main(argv=None):
-    """python -m runner.dbstore check                  → (tylko odczyt) generacja, układ, rozmiary, zgodność sum
-       python -m runner.dbstore restore-prev [--apply] → powrót do poprzedniej generacji xz (bez --apply: tylko sprawdzenie)"""
+    """python -m runner.dbstore check                           → (tylko odczyt) generacja, układ, rozmiary, zgodność sum
+       python -m runner.dbstore restore-prev [--apply]          → powrót do poprzedniej generacji xz z drugiego slotu
+       python -m runner.dbstore restore-file <plik> [--apply]   → odtworzenie z kopii niezależnej (.sqlite3/.xz/.gz)
+       Bez --apply: tylko sprawdzenie (nic nie zapisuje). Z --apply: części, potem meta warunkowo (If-Generation)."""
     import sys
+    from pathlib import Path
     from .kv import KV
     args = argv if argv is not None else sys.argv[1:]
-    if not args or args[0] not in ('check', 'restore-prev'):
+    if not args or args[0] not in ('check', 'restore-prev', 'restore-file') or (args[0] == 'restore-file' and len(args) < 2):
         raise SystemExit(main.__doc__)
     kv = KV.from_env()
-    meta, raw = load_consistent(kv.get)
-    store = meta.get('store') or {}
     if args[0] == 'check':
+        meta, raw = load_consistent(kv.get)
+        store = meta.get('store') or {}
         print(json.dumps({'generation': meta.get('generation'), 'layout': layout(meta), 'db_bytes': len(raw) if raw else 0,
                           'stored_bytes': store.get('stored_bytes'), 'parts': len(store.get('parts', [])) or 1, 'consistent': True}))
         return
-    new = restore_prev_meta(meta, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
-    read_db(kv.get, new)  # poprzednia generacja musi być w całości czytelna i zgodna, zanim meta na nią wskaże
+    meta = json.loads(kv.get(META) or b'{}')  # bieżąca generacja może być uszkodzona — właśnie dlatego przywracamy
+    now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    if args[0] == 'restore-prev':
+        new, puts = restore_prev_meta(meta, now), []
+        read_db(kv.get, new)  # poprzednia generacja musi być w całości czytelna i zgodna, zanim meta na nią wskaże
+    else:
+        path = Path(args[1])
+        data = path.read_bytes()
+        raw = lzma.decompress(data) if path.suffix == '.xz' else gzip.decompress(data) if path.suffix == '.gz' else data
+        new, puts = restore_file_plan(raw, meta, now)
     if '--apply' in args:
-        kv.put(META, json.dumps(new).encode(), if_generation=meta['generation'])
-    print(json.dumps({'from_generation': meta['generation'], 'restored_generation': new['restored_generation'],
-                      'new_generation': new['generation'], 'applied': '--apply' in args}))
+        for key, data in puts:
+            kv.put(key, data)
+        kv.put(META, json.dumps(new).encode(), if_generation=meta.get('generation', 0))
+    print(json.dumps({'mode': args[0], 'from_generation': meta.get('generation'), 'new_generation': new['generation'],
+                      'restored_generation': new.get('restored_generation'), 'parts': len(puts), 'applied': '--apply' in args}))
 
 
 if __name__ == '__main__':

@@ -223,6 +223,44 @@ class Failures(Base):
         with self.assertRaises(dbstore.Inconsistent):
             dbstore.restore_prev_meta({'generation': 3}, 'x')
 
+    def test_restore_from_independent_backup_file(self):
+        self.cycle('xz-ab'); self.cycle('xz-ab')
+        backup = Path(self.tmp.name) / 'GI_BAZA_kopia.sqlite3.xz'
+        meta, raw = self.snapshot()
+        backup.write_bytes(dbstore.compress(raw, 'xz'))              # kopia dobowa poza KV (np. Drive)
+        self.cycle('xz-ab')                                          # baza poszła dalej
+        bad = self.kvdir / self.meta()['store']['parts'][0]['key'].replace('/', '__')
+        bad.write_bytes(b'uszkodzenie')                              # bieżąca generacja zniszczona
+        with self.assertRaises(dbstore.Inconsistent):
+            self.snapshot()
+        with mock.patch('builtins.print') as p:
+            dbstore.main(['restore-file', str(backup)])              # bez --apply: tylko sprawdzenie
+        self.assertIn('"applied": false', p.call_args.args[0])
+        with self.assertRaises(dbstore.Inconsistent):
+            self.snapshot()
+        with mock.patch('builtins.print'):
+            dbstore.main(['restore-file', str(backup), '--apply'])
+        m2, raw2 = self.snapshot()
+        self.assertEqual(raw2, raw)
+        self.assertEqual(m2['restored_from'], 'file')
+        self.assertEqual(self.cycle('xz-ab'), 0, 'cykl wraca do pracy na odtworzonej bazie')
+        broken = Path(self.tmp.name) / 'zla.sqlite3'
+        broken.write_bytes(b'SQLite format 3\x00' + b'\x00' * 4096)
+        with self.assertRaises(Exception):
+            dbstore.restore_file_plan(broken.read_bytes(), self.meta(), 'x')
+
+    def test_restore_prev_cli_when_current_is_corrupt(self):
+        self.cycle('xz-ab'); self.cycle('xz-ab')
+        m = self.meta()
+        (self.kvdir / m['store']['parts'][0]['key'].replace('/', '__')).write_bytes(b'uszkodzenie')
+        with mock.patch('builtins.print'):
+            dbstore.main(['restore-prev', '--apply'])
+        meta, raw = self.snapshot()
+        self.assertEqual(meta['sha256'], m['prev_store']['sha256'])
+        with mock.patch('builtins.print') as p:
+            dbstore.main(['check'])
+        self.assertIn('"consistent": true', p.call_args.args[0])
+
     def test_size_alarm_in_cloud(self):
         self.assertEqual(dbstore.size_alarm(14 * dbstore.MIB, 14 * dbstore.MIB), 'ok')
         self.assertEqual(dbstore.size_alarm(15 * dbstore.MIB, 15 * dbstore.MIB), 'warn')
