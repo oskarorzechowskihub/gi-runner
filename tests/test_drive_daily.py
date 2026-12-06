@@ -1,0 +1,244 @@
+from datetime import date, datetime, timezone
+import gzip
+from hashlib import sha256
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from CloudGiWindow import SCHEDULE_CLOCKS, WARSAW, edition_for, warsaw_timestamp
+
+WORKFLOW = yaml.load((ROOT / '.github/workflows/gi-drive-daily.yml').read_bytes(), Loader=yaml.BaseLoader)
+JOB = WORKFLOW['jobs']['drive']
+WINDOW = next(step for step in JOB['steps'] if step.get('id') == 'window')
+DELIVERY = JOB['steps'][-1]
+FIRST = date(2026, 12, 2)
+_package = importlib.util.spec_from_file_location('build_cloud', ROOT / 'tools/Build-CloudGiPackage.py')
+build_cloud = importlib.util.module_from_spec(_package)
+_package.loader.exec_module(build_cloud)
+projection_required = runpy.run_path(str(ROOT / 'tools/Check-PublicProjection.py'))['projection_required']
+
+
+def local(day, clock):
+    return datetime.fromisoformat(f'{day}T{clock}').replace(tzinfo=WARSAW)
+
+
+def utc(day, clock):
+    return local(day, clock).astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+class DailyDeliveryTests(unittest.TestCase):
+    def test_snapshot_retries_inconsistent_and_stale_edge_values(self):
+        cutoff = local('2026-12-02', '20:45')
+        data = b'fresh sqlite snapshot bytes'
+
+        def metadata(clock):
+            return json.dumps({'bytes': len(data), 'sha256': sha256(data).hexdigest(),
+                               'at': utc('2026-12-02', clock), 'generation': 17}).encode()
+
+        fresh = metadata('20:52')
+        stale = metadata('20:44')
+        wrong = gzip.compress(b'other generation')
+        good = gzip.compress(data)
+
+        class KV:
+            def __init__(self, reads):
+                self.reads = {key: iter(values) for key, values in reads.items()}
+
+            def get(self, key):
+                return next(self.reads[key])
+
+        meta_key, db_key, prev_key = 'gi/meta.json', 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz'
+        with patch.object(build_cloud, 'sleep') as pause:
+            rollover = KV({meta_key: [stale, fresh, fresh], db_key: [wrong, good], prev_key: [None]})
+            self.assertEqual(build_cloud.load_consistent(rollover, cutoff), (json.loads(fresh), data))
+            self.assertEqual([call.args[0] for call in pause.call_args_list], [5, 15])
+        with patch.object(build_cloud, 'sleep') as pause:
+            committed = KV({meta_key: [fresh], db_key: [wrong], prev_key: [good]})
+            self.assertEqual(build_cloud.load_consistent(committed, cutoff), (json.loads(fresh), data))
+            pause.assert_not_called()
+        with patch.object(build_cloud, 'sleep'):
+            inconsistent = KV({meta_key: [fresh] * 5, db_key: [wrong] * 5, prev_key: [b'invalid gzip'] * 5})
+            with self.assertRaisesRegex(ValueError, 'Brak spójnej pary'):
+                build_cloud.load_consistent(inconsistent, cutoff)
+            with self.assertRaisesRegex(ValueError, 'poprzedza cutoff'):
+                build_cloud.load_consistent(KV({meta_key: [stale] * 5}), cutoff)
+
+    def test_schedule_and_job_conditions(self):
+        schedules = WORKFLOW['on']['schedule']
+        self.assertEqual([(slot['cron'], slot['timezone']) for slot in schedules],
+                         [(cron, 'Europe/Warsaw') for cron in SCHEDULE_CLOCKS])
+        self.assertEqual(JOB['concurrency']['group'], 'gi-drive-delivery')
+        self.assertEqual(JOB['concurrency']['cancel-in-progress'], 'false')
+        candidate = WORKFLOW['jobs']['candidate-tests']
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'", candidate['if'])
+        self.assertEqual(candidate['uses'], './.github/workflows/gi-drive-tests.yml')
+        self.assertNotIn('secrets', candidate)
+        self.assertEqual(DELIVERY['if'], "steps.window.outputs.ready == 'true'")
+        for gate in ("github.ref == 'refs/heads/main'", "conclusion == 'success'",
+                     "head_branch == 'main'", 'head_repository.full_name == github.repository'):
+            self.assertIn(gate, JOB['if'])
+        projection = WORKFLOW['jobs']['portal-projection']
+        self.assertEqual(projection['needs'], 'drive')
+        self.assertIn("vars.GI_PUBLIC_PROJECTION_ENABLED == 'true'", projection['if'])
+        self.assertEqual(projection['environment'], 'gi-portal-projection')
+
+    def test_public_projection_retry_uses_the_committed_edition(self):
+        prefix = 'gi-public/v1'
+        key = f'{prefix}/snapshots/296/index.json'
+        store = unittest.mock.Mock()
+        store.pointer.return_value = None
+        self.assertTrue(projection_required(store, prefix, FIRST))
+        store.pointer.return_value = {'current': '296'}
+        store.values.return_value = {key: None}
+        with self.assertRaisesRegex(ValueError, 'chwilowo niedostępny'):
+            projection_required(store, prefix, FIRST)
+        store.values.return_value = {key: json.dumps({
+            'contract': 'gi-portal-current/1', 'generation': 296, 'edition_date': FIRST.isoformat()})}
+        self.assertFalse(projection_required(store, prefix, FIRST))
+        self.assertTrue(projection_required(store, prefix, date(2026, 12, 3)))
+        self.assertFalse(projection_required(store, prefix, date(2026, 12, 1)))
+
+    def test_actions_completion_filter_covers_the_python_window(self):
+        buckets = re.findall(r"contains\(github\.event\.workflow_run\.updated_at, '([^']+)'\)", JOB['if'])
+        self.assertTrue(buckets)
+        self.assertNotIn('workflow_run.created_at', JOB['if'])
+        for day in ('2026-12-02', '2027-07-02', '2027-03-28', '2027-10-31'):
+            for hour, minutes in ((20, range(51, 60)), (21, range(29))):
+                for minute in minutes:
+                    clock = f'{hour}:{minute:02}:59'
+                    stamp = utc(day, clock)
+                    with self.subTest(day=day, clock=clock):
+                        self.assertTrue(any(bucket in stamp for bucket in buckets))
+                        run = {'run_started_at': utc(day, '20:44'), 'updated_at': stamp}
+                        self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'workflow_run', None, run),
+                                         date.fromisoformat(day))
+
+    def test_source_started_before_and_after_cutoff(self):
+        for day in ('2026-12-02', '2027-07-02'):
+            for started, completed, expected in (
+                ('20:40', '20:44', False), ('20:44', '20:50:59', False), ('20:44', '20:51', True),
+                ('20:49', '20:51', True), ('21:20', '21:28:59', True), ('21:20', '21:29', False),
+                ('21:22', '21:18', False), ('21:45', '22:15', False),
+            ):
+                with self.subTest(day=day, started=started, completed=completed):
+                    run = {'run_started_at': utc(day, started), 'updated_at': utc(day, completed)}
+                    self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'workflow_run', None, run) is not None,
+                                     expected)
+
+    def test_scheduled_delay_and_midnight(self):
+        day = '2026-12-02'
+        scheduled = utc(day, '20:54')
+        regular = '54 20 * * *'
+        self.assertIsNone(edition_for(local(day, '20:45'), FIRST, 'schedule', scheduled, schedule=regular))
+        self.assertEqual(edition_for(local(day, '21:42'), FIRST, 'schedule', scheduled, schedule=regular), FIRST)
+        self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'schedule', utc(day, '21:11'),
+                                     schedule='11 21 * * *'), FIRST)
+        after_midnight = local('2026-12-03', '00:01')
+        self.assertEqual(edition_for(after_midnight, FIRST, 'schedule', scheduled, schedule=regular), FIRST)
+        self.assertEqual(edition_for(after_midnight, FIRST, 'schedule', utc('2026-12-03', '00:00'),
+                                     schedule=regular), FIRST)
+        self.assertIsNone(edition_for(local('2026-12-03', '21:11'), FIRST, 'schedule', scheduled, schedule=regular))
+        crossed = {'run_started_at': utc(day, '23:59'), 'updated_at': utc('2026-12-03', '00:01')}
+        self.assertIsNone(edition_for(local('2026-12-03', '21:11'), FIRST, 'workflow_run', None, crossed))
+        completed = {'run_started_at': utc(day, '20:49'), 'updated_at': utc(day, '20:51')}
+        self.assertEqual(edition_for(after_midnight, FIRST, 'workflow_run', None, completed), FIRST)
+        self.assertEqual(edition_for(local(day, '22:10'), FIRST, 'workflow_dispatch', utc(day, '21:47')), FIRST)
+        self.assertEqual(warsaw_timestamp(scheduled).date(), FIRST)
+
+    def test_scheduled_recovery_uses_the_canonical_edition_on_both_utc_offsets(self):
+        for day, next_day in (('2026-12-02', '2026-12-03'), ('2027-07-02', '2027-07-03')):
+            for cron, queued_day, clock in (
+                ('12 22 * * *', day, '22:12'), ('12 22 * * *', next_day, '01:00'),
+                ('12 0 * * *', next_day, '00:12'), ('12 8 * * *', next_day, '08:12'),
+            ):
+                with self.subTest(day=day, queued_day=queued_day, clock=clock):
+                    queued = utc(queued_day, clock)
+                    self.assertEqual(edition_for(local(next_day, '09:00'), FIRST, 'schedule', queued, schedule=cron),
+                                     date.fromisoformat(day))
+                    self.assertIsNone(edition_for(local(next_day, '21:00'), FIRST, 'schedule', queued, schedule=cron))
+            self.assertIsNone(edition_for(local(next_day, '09:00'), FIRST, 'schedule', utc(next_day, '08:12'),
+                                           schedule='12 9 * * *'))
+
+    def test_explicit_recovery_uses_the_last_closed_edition(self):
+        queued = utc('2026-12-03', '00:05')
+        now = local('2026-12-03', '00:06')
+        self.assertIsNone(edition_for(now, FIRST, 'workflow_dispatch', queued))
+        self.assertEqual(edition_for(now, FIRST, 'workflow_dispatch', queued, requested_edition='2026-12-02'), FIRST)
+        self.assertIsNone(edition_for(now, FIRST, 'workflow_dispatch', queued, requested_edition='2026-12-03'))
+        self.assertIsNone(edition_for(now, FIRST, 'workflow_dispatch', queued, requested_edition='2026-12-01'))
+        with self.assertRaises(ValueError):
+            edition_for(now, FIRST, 'workflow_dispatch', queued, requested_edition='20261202')
+
+    def shell(self, source, environment):
+        bash = os.environ.get('GI_TEST_BASH', 'bash')
+        return subprocess.run([bash, '-e', '-o', 'pipefail', '-c', source], cwd=ROOT, text=True,
+                              capture_output=True, env={**os.environ, **environment}, check=False)
+
+    def test_workflow_routes_schedule_and_checks_source_payload(self):
+        day = '2026-12-02'
+        with TemporaryDirectory() as temp:
+            fixture = Path(temp)
+            output = fixture / 'output'
+            payload = fixture / 'payload.json'
+            # Run the configured Bash step against the real Python CLI with a fixed clock and local event JSON.
+            wrapper = fixture / 'clock.py'
+            wrapper.write_text(
+                'import os, sys\nfrom datetime import datetime\n'
+                'sys.path.insert(0, "tools")\nimport CloudGiWindow as gate\n'
+                'class Fixed(datetime):\n'
+                '    @classmethod\n'
+                '    def now(cls, tz):\n'
+                '        return datetime.fromisoformat(os.environ["HARNESS_NOW"]).replace(tzinfo=tz)\n'
+                'gate.datetime = Fixed\ngate.main()\n', encoding='utf-8')
+            prelude = ('gh() { test "$GITHUB_EVENT_NAME" != workflow_run; printf "%s\\n" "$HARNESS_QUEUED"; }\n'
+                       'python() { test "$1" = tools/CloudGiWindow.py; "$HARNESS_PYTHON" "$HARNESS_CLOCK"; }\n')
+            ready = 'ready=true\nedition=2026-12-02\n'
+            for event, event_data, queued, now, expected in (
+                ('workflow_run', {'workflow_run': {'run_started_at': utc(day, '20:49'),
+                                                   'updated_at': utc(day, '20:51')}}, '', day + 'T22:10', ready),
+                ('schedule', {'schedule': '11 21 * * *'}, utc(day, '21:11'), day + 'T22:10', ready),
+                ('schedule', {'schedule': '11 21 * * *'}, utc('2026-12-01', '21:11'), day + 'T22:10', 'ready=false\n'),
+                ('schedule', {'schedule': '12 0 * * *'}, utc('2026-12-03', '00:12'), '2026-12-03T00:13', ready),
+                ('workflow_dispatch', {'inputs': {'edition_date': day}},
+                 utc('2026-12-03', '00:05'), '2026-12-03T00:06', ready),
+            ):
+                with self.subTest(event=event, queued=queued):
+                    payload.write_text(json.dumps(event_data), encoding='utf-8')
+                    output.write_bytes(b'')
+                    result = self.shell(prelude + WINDOW['run'], {
+                        'GITHUB_EVENT_NAME': event, 'GITHUB_EVENT_PATH': payload.as_posix(),
+                        'GITHUB_OUTPUT': output.as_posix(), 'GITHUB_REPOSITORY': 'local/test', 'GITHUB_RUN_ID': '1',
+                        'GI_DRIVE_FIRST_CLOUD_EDITION': day, 'GI_DRIVE_WINDOW_START': utc('2026-12-01', '20:45'),
+                        'HARNESS_PYTHON': Path(sys.executable).as_posix(), 'HARNESS_CLOCK': wrapper.as_posix(),
+                        'HARNESS_QUEUED': queued, 'HARNESS_NOW': now,
+                    })
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text(), expected)
+
+    def test_workflow_retries_from_existing_or_builds_once(self):
+        stub = ('python() { printf "%s\\n" "$*"; if [[ "$*" == *--check-existing ]]; '
+                'then return "$HARNESS_CHECK"; fi; }\n')
+        for check, expected, code in ((0, 1, 0), (3, 3, 0), (1, 1, 1)):
+            with self.subTest(check=check):
+                result = self.shell(stub + DELIVERY['run'], {
+                    'HARNESS_CHECK': str(check), 'SD_GI_EDITION': '2026-12-02',
+                    'GI_DRIVE_WINDOW_START': '2026-12-01T19:45:00Z', 'RUNNER_TEMP': '/tmp',
+                })
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(len(result.stdout.splitlines()), expected)
+                self.assertIn('--check-existing', result.stdout.splitlines()[0])
+                if check == 3:
+                    self.assertIn('Build-CloudGiPackage.py', result.stdout.splitlines()[1])
+                    self.assertIn('--package', result.stdout.splitlines()[2])
