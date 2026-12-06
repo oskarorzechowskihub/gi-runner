@@ -167,13 +167,18 @@ def main(argv=None):
     """python -m runner.dbstore check                           → (tylko odczyt) generacja, układ, rozmiary, zgodność sum
        python -m runner.dbstore restore-prev [--apply]          → powrót do poprzedniej generacji xz z drugiego slotu
        python -m runner.dbstore restore-file <plik> [--apply]   → odtworzenie z kopii niezależnej (.sqlite3/.xz/.gz)
-       Bez --apply: tylko sprawdzenie (nic nie zapisuje). Z --apply: części, potem meta warunkowo (If-Generation)."""
-    import sys
+       Bez --apply: tylko sprawdzenie (nic nie zapisuje). Z --apply: części, potem meta warunkowo (If-Generation).
+       --apply tylko przy wstrzymanym cyklu (GI_CYCLE_PAUSED=1): cykl w trakcie pisze do slotu, na który nie wskazuje meta —
+       tego samego, którego używa przywracanie — i mógłby nadpisać przywróconą generację, zanim przegra zapis meta."""
+    import os, sys
     from pathlib import Path
     from .kv import KV
     args = argv if argv is not None else sys.argv[1:]
     if not args or args[0] not in ('check', 'restore-prev', 'restore-file') or (args[0] == 'restore-file' and len(args) < 2):
         raise SystemExit(main.__doc__)
+    if '--apply' in args and os.environ.get('GI_CYCLE_PAUSED') != '1':
+        raise SystemExit('--apply tylko przy wstrzymanym cyklu: `gh workflow disable gi.yml`, poczekać na koniec bieżącego '
+                         'przebiegu, potem GI_CYCLE_PAUSED=1; po sprawdzeniu (`check`) `gh workflow enable gi.yml`.')
     kv = KV.from_env()
     if args[0] == 'check':
         meta, raw = load_consistent(kv.get)
