@@ -107,13 +107,18 @@ class DailyDeliveryTests(unittest.TestCase):
     def test_delivery_tests_run_on_changes_to_everything_they_load(self):
         # Testy dostawy ładują tools/*.py (tools/ jest na sys.path; m.in. gi_editorial_handoff → edition_standard dla
         # build/render, Check-PublicProjection), cały pakiet gi_sources (generator, portal_export, adaptery z build_adapters),
-        # runner/ oraz dane testowe z tests/ (np. OKNO_PLANOWANE_WEKTORY.json). Zmiana każdego z tych plików uruchamia testy.
+        # runner/ oraz dane testowe z tests/ (np. OKNO_PLANOWANE_WEKTORY.json). Poza tymi katalogami czytają oba workflowy
+        # (gi-drive-daily.yml: WORKFLOW i harness basha; gi-drive-tests.yml: ten test), a CI instaluje requirements.txt.
+        # Zmiana każdego z tych plików uruchamia testy.
         def covered(path, patterns):
             # Składnia filtrów ścieżek GitHub: '*' nie przechodzi przez '/', '**' przechodzi.
             return any(re.fullmatch(re.escape(p).replace(r'\*\*', '.*').replace(r'\*', '[^/]*'), path) for p in patterns)
 
         loaded = [path.relative_to(ROOT).as_posix() for folder in ('tools', 'gi_sources', 'runner', 'tests')
                   for path in sorted((ROOT / folder).rglob('*')) if path.is_file() and '__pycache__' not in path.parts]
+        for outside in ('.github/workflows/gi-drive-daily.yml', '.github/workflows/gi-drive-tests.yml', 'requirements.txt'):
+            self.assertTrue((ROOT / outside).is_file(), outside)
+            loaded.append(outside)
         for required in ('tools/gi_editorial_handoff.py', 'tools/edition_standard.py', 'gi_sources/portal_export.py',
                          'tests/OKNO_PLANOWANE_WEKTORY.json'):
             self.assertIn(required, loaded)
