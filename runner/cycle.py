@@ -10,7 +10,9 @@ Kroki i zabezpieczenia:
 - po 19:45 UTC (20:45 czasu polskiego zimą) raz dziennie pakiet `gi_sources brief` od końca poprzedniego pakietu → gi/brief/<data>.json/.md.
 Format bazy w KV (DEC-17): runner.dbstore. Odczyt rozpoznaje układ po meta (gzip-legacy albo xz-ab). Zapis wg GI_DB_LAYOUT:
 `gzip-legacy` (domyślnie — zachowanie sprzed DEC-17) albo `xz-ab` (części xz w slocie A/B, meta jako manifest zapisywany na końcu).
-Powrót: GI_DB_LAYOUT=gzip-legacy — następny cykl czyta bazę z xz i zapisuje ją znów jako gi/db.sqlite3.gz.
+Powrót: GI_DB_LAYOUT=gzip-legacy — następny cykl czyta bazę z xz i zapisuje ją znów jako gi/db.sqlite3.gz — tylko gdy gzip
+(i odtwarzany prev) mieści się w limicie wartości KV; inaczej nic nie zapisuje (kod 7), a meta zostaje na xz-ab.
+Zwykła generacja usuwa z meta pola przywrócenia (restored_generation, restored_from, data_at).
 Przełącznik w chmurze: zmienna repozytorium GI_DB_LAYOUT, przekazywana do kroku cyklu w .github/workflows/gi.yml.
 Alarm rozmiaru w chmurze (po udanym zapisie — dane są bezpieczne): gzip-legacy — ::warning:: od 15 MiB, ::error:: i kod 6 od 20 MiB;
 xz-ab — ::warning:: od 75 %, ::error:: i kod 6 od 90 % pułapu MAX_PARTS × PART_BYTES.
@@ -89,6 +91,8 @@ def main() -> int:
         print(json.dumps({**summary, 'error': 'ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'})); return 4
     new_meta = {**meta, 'generation': gen + 1, 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
                 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'run': os.environ.get('GITHUB_RUN_ID', 'local'), 'summary': summary}
+    for k in ('restored_generation', 'restored_from', 'data_at'):   # zwykła generacja = dane bieżące, nie przywrócone
+        new_meta.pop(k, None)
     writes = 2 if 'brief' in summary else 0
     if want_layout == 'xz-ab':
         try:
@@ -100,16 +104,22 @@ def main() -> int:
             kv.put(key, data)
         new_meta['store'] = store
         if meta.get('store'):
-            new_meta['prev_store'] = {**meta['store'], 'generation': gen, 'sha256': meta.get('sha256'), 'bytes': meta.get('bytes')}
+            new_meta['prev_store'] = {**meta['store'], 'generation': gen, 'sha256': meta.get('sha256'), 'bytes': meta.get('bytes'),
+                                      'data_at': meta.get('data_at') or meta.get('at')}
         else:
             new_meta.pop('prev_store', None)
         largest, total, writes = max(p['bytes'] for p in store['parts']), store['stored_bytes'], writes + len(parts) + 1
     else:
         gz = gzip.compress(raw, 6)
+        prev_gz = gzip.compress(prev_raw, 6) if blob is None and prev_raw is not None else None  # powrót z xz-ab
+        if max(len(gz), len(prev_gz or b'')) > dbstore.KV_VALUE_LIMIT:  # sprawdzone przed pierwszym zapisem
+            print(f'::error::Baza GI jako gzip ({len(gz)} B) przekracza limit wartości KV — nic nie zapisano; '
+                  'gzip-legacy (także powrót z xz-ab) niemożliwy, potrzebny układ xz-ab (DEC-17)')
+            print(json.dumps({**summary, 'error': 'gzip powyżej limitu wartości KV — nic nie zapisano'})); return 7
         if blob is not None:
             kv.put(KEY_PREV, blob)
-        elif prev_raw is not None:      # powrót z xz-ab: poprzednia generacja jako gzip, czytelnicy legacy znów mają prev
-            kv.put(KEY_PREV, gzip.compress(prev_raw, 6))
+        elif prev_gz is not None:       # powrót z xz-ab: poprzednia generacja jako gzip, czytelnicy legacy znów mają prev
+            kv.put(KEY_PREV, prev_gz)
         kv.put(KEY_DB, gz)
         new_meta.pop('store', None); new_meta.pop('prev_store', None)
         largest = total = len(gz)

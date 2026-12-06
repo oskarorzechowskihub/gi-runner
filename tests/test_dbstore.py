@@ -7,8 +7,11 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tools'))  # Build-CloudGiPackage po scaleniu z PR #5 importuje CloudGiWindow
 from runner import cycle, dbstore  # noqa: E402
 from runner.kv import KV  # noqa: E402
+
+REAL_WRITERS_STOPPED = dbstore.writers_stopped
 
 
 def load_tool(name):
@@ -35,11 +38,13 @@ class Base(unittest.TestCase):
         self.env.start()
         self.paths = mock.patch.multiple(cycle, DATA=self.data, DB=self.data / 'gi_sources.sqlite3')
         self.paths.start()
+        self.gh = mock.patch.object(dbstore, 'writers_stopped', return_value=(True, {'state': 'disabled_manually'}))
+        self.gh.start()                  # bez sieci: potwierdzenie z GitHub podstawione (osobny test sprawdza prawdziwą funkcję)
         self.kv = KV(mock=str(self.kvdir))
         self.rows = 0
 
     def tearDown(self):
-        self.paths.stop(); self.env.stop(); self.tmp.cleanup()
+        self.gh.stop(); self.paths.stop(); self.env.stop(); self.tmp.cleanup()
 
     def fake_gi(self, payload=2000):
         """Zastępuje `python -m gi_sources run --due`: dopisuje wiersze (część losowa = słabo kompresowalna) do bazy."""
@@ -49,6 +54,8 @@ class Base(unittest.TestCase):
             for _ in range(20):
                 self.rows += 1
                 con.execute('INSERT INTO t (txt, blob) VALUES (?, ?)', ('rekord ' * 50, os.urandom(payload)))
+            con.execute('CREATE TABLE IF NOT EXISTS runs (run_id TEXT, finished_at TEXT)')  # czas danych (jak gi_sources)
+            con.execute('INSERT INTO runs VALUES (?, ?)', (str(self.rows), f'2026-12-05T10:{self.rows // 20 % 60:02d}:00Z'))
             con.commit(); con.close()
             return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'runs': [{'status': 'OK', 'records_new': 20}]}), stderr='')
         return mock.patch.object(cycle, 'gi', side_effect=run)
@@ -254,11 +261,22 @@ class Failures(Base):
         self.assertIn('"applied": false', p.call_args.args[0])
         with self.assertRaises(dbstore.Inconsistent):
             self.snapshot()
-        with mock.patch('builtins.print'):
+        with self.assertRaises(SystemExit):                            # --apply bez progu ciągłości (--not-before) albo --allow-older
             dbstore.main(['restore-file', str(backup), '--apply'])
+        with mock.patch('builtins.print'), self.assertRaises(SystemExit):  # dane kopii (10:02) starsze niż cutoff wydania
+            dbstore.main(['restore-file', str(backup), '--apply', '--not-before', '2026-12-05T10:30:00Z'])
+        with self.assertRaises(dbstore.Inconsistent):
+            self.snapshot()                                          # nic nie zapisano
+        with mock.patch('builtins.print'):
+            dbstore.main(['restore-file', str(backup), '--apply', '--not-before', '2026-12-05T10:00:00Z'])
         m2, raw2 = self.snapshot()
         self.assertEqual(raw2, raw)
         self.assertEqual(m2['restored_from'], 'file')
+        self.assertEqual(m2['data_at'], '2026-12-05T10:02:00Z', 'meta: czas danych kopii, nie czas przywrócenia')
+        tool = load_tool('Build-CloudGiPackage')
+        with mock.patch.object(tool, 'sleep'), self.assertRaises(ValueError):  # dane sprzed cutoffu ≠ wydanie po cutoffie
+            tool.load_consistent(self.kv, datetime(2026, 12, 5, 10, 30, tzinfo=timezone.utc))
+        self.assertEqual(tool.load_consistent(self.kv, datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc))[1], raw)
         self.assertEqual(self.cycle('xz-ab'), 0, 'cykl wraca do pracy na odtworzonej bazie')
         broken = Path(self.tmp.name) / 'zla.sqlite3'
         broken.write_bytes(b'SQLite format 3\x00' + b'\x00' * 4096)
@@ -270,12 +288,14 @@ class Failures(Base):
         m = self.meta()
         (self.kvdir / m['store']['parts'][0]['key'].replace('/', '__')).write_bytes(b'uszkodzenie')
         with mock.patch('builtins.print'):
-            dbstore.main(['restore-prev', '--apply'])
+            dbstore.main(['restore-prev', '--apply', '--not-before', m['prev_store']['data_at']])
         meta, raw = self.snapshot()
         self.assertEqual(meta['sha256'], m['prev_store']['sha256'])
+        self.assertEqual(meta['data_at'], m['prev_store']['data_at'])
         with mock.patch('builtins.print') as p:
             dbstore.main(['check'])
         self.assertIn('"consistent": true', p.call_args.args[0])
+        self.assertIn('"legacy_rollback": "ok"', p.call_args.args[0], 'check mówi, czy powrót do gzip mieści się w limicie KV')
 
     def test_restore_apply_requires_paused_cycle(self):
         self.cycle('xz-ab'); self.cycle('xz-ab')
@@ -289,6 +309,49 @@ class Failures(Base):
         with mock.patch.dict(os.environ, {'GI_DB_LAYOUT': ''}), self.fake_gi():
             self.assertEqual(cycle.main(), 0, 'pusta zmienna GI_DB_LAYOUT (brak zmiennej repozytorium) = domyślny układ')
         self.assertNotIn('store', self.meta())
+
+    def test_regular_cycle_clears_restore_fields(self):
+        self.cycle('xz-ab'); self.cycle('xz-ab'); self.cycle('xz-ab')
+        m = self.meta()
+        self.assertTrue(m['prev_store']['data_at'], 'prev_store niesie czas danych swojej generacji')
+        with mock.patch('builtins.print'):
+            dbstore.main(['restore-prev', '--apply', '--allow-older'])
+        r = self.meta()
+        self.assertEqual((r['restored_generation'], r['data_at']), (m['generation'] - 1, m['prev_store']['data_at']))
+        self.assertEqual(self.cycle('xz-ab'), 0)
+        n = self.meta()
+        self.assertEqual(n['generation'], r['generation'] + 1)
+        for k in ('restored_generation', 'restored_from', 'data_at'):
+            self.assertNotIn(k, n, 'zwykła generacja nie udaje przywróconej')
+        self.assertEqual(n['prev_store']['data_at'], r['data_at'], 'czas danych przywróconej generacji zachowany w prev_store')
+
+    def test_legacy_rollback_refused_above_kv_limit(self):
+        self.cycle('xz-ab'); self.cycle('xz-ab')
+        before, files = self.meta(), sorted(p.name for p in self.kvdir.iterdir())
+        with mock.patch.object(dbstore, 'KV_VALUE_LIMIT', 1000), mock.patch('builtins.print') as p:
+            self.assertEqual(self.cycle('gzip-legacy'), 7)
+        self.assertTrue(any('::error::' in str(c.args[0]) for c in p.call_args_list))
+        self.assertEqual(self.meta(), before, 'meta zostaje na xz-ab')
+        self.assertEqual(sorted(p.name for p in self.kvdir.iterdir()), files, 'odmowa przed pierwszym zapisem')
+        self.assertEqual(self.cycle('gzip-legacy'), 0, 'w limicie powrót działa')
+
+    def test_apply_requires_github_confirmation(self):
+        def gh(state, in_progress=0):
+            def run(cmd, **kw):
+                path = cmd[2]
+                out = ({'total_count': in_progress if 'status=in_progress' in path else 0} if '/runs?' in path else {'state': state})
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(out), stderr='')
+            return run
+        self.assertFalse(REAL_WRITERS_STOPPED(run=gh('active'))[0])
+        self.assertFalse(REAL_WRITERS_STOPPED(run=gh('disabled_manually', in_progress=1))[0])
+        self.assertTrue(REAL_WRITERS_STOPPED(run=gh('disabled_manually'))[0])
+        with self.assertRaises(SystemExit):
+            REAL_WRITERS_STOPPED(run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout='', stderr='brak gh'))
+        self.cycle('xz-ab'); self.cycle('xz-ab')
+        before = self.meta()
+        with mock.patch.object(dbstore, 'writers_stopped', return_value=(False, {'state': 'active'})), self.assertRaises(SystemExit):
+            dbstore.main(['restore-prev', '--apply', '--allow-older'])  # GI_CYCLE_PAUSED=1 nie wystarcza
+        self.assertEqual(self.meta(), before)
 
     def test_size_alarm_in_cloud(self):
         M = dbstore.MIB
@@ -324,7 +387,7 @@ class Readers(Base):
         m, raw = tool.load_consistent(self.kv, cutoff)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), m['sha256'])
         self.assertEqual(m['store']['encoding'], 'xz')
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError), mock.patch.object(tool, 'sleep'):
             tool.load_consistent(self.kv, datetime(2999, 1, 1, tzinfo=timezone.utc))
 
     def test_check_tool_imports_reader(self):
