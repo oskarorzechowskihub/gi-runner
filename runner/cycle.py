@@ -112,7 +112,7 @@ def main() -> int:
         new_meta.pop('store', None); new_meta.pop('prev_store', None)
         largest = total = len(gz)
         writes += (2 if prev_raw is not None else 1) + 1
-    new_meta['size_state'] = state = dbstore.size_alarm(largest, total)
+    new_meta['size_state'] = state = dbstore.size_alarm(largest, total, want_layout)
     try:
         kv.put(KEY_META, json.dumps(new_meta).encode(), if_generation=gen)
     except Conflict:
@@ -122,10 +122,11 @@ def main() -> int:
     print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw), 'layout': want_layout, 'stored_bytes': total,
                       'largest_value': largest, 'kv_writes': writes, 'size_state': state}))
     if state == 'alarm':
-        print(f'::error::Magazyn GI: największa wartość {largest} B, razem {total} B — próg alarmu (DEC-17); wymagany następny krok')
+        print(f'::error::Magazyn GI ({want_layout}): największa wartość {largest} B, razem {total} B — próg alarmu (DEC-17); wymagany następny krok')
         return 6
     if state == 'warn':
-        print(f'::warning::Magazyn GI: największa wartość {largest} B, razem {total} B — próg ostrzeżenia 15 MiB (DEC-17)')
+        print(f'::warning::Magazyn GI ({want_layout}): największa wartość {largest} B, razem {total} B — próg ostrzeżenia '
+              f'(gzip-legacy: 15 MiB na wartość; xz-ab: 75 % pułapu części) (DEC-17)')
     return 0 if r.returncode == 0 else 1
 
 

@@ -17,7 +17,8 @@ FORMAT = 'gi-db/2'
 MIB = 1024 * 1024
 PART_BYTES = 20 * MIB          # zapas poniżej limitu 25 MiB na wartość KV
 MAX_PARTS = 3                   # budżet zapisów konta (GI_MAGAZYN_KROKI_0_1_04XII.md §2): (N + 2) × 96 + briefy ≤ ~500/dobę
-WARN_BYTES, ALARM_BYTES = 15 * MIB, 20 * MIB   # próg na największą pojedynczą wartość (gzip-legacy) — alarm w chmurze
+WARN_BYTES, ALARM_BYTES = 15 * MIB, 20 * MIB   # gzip-legacy: próg na jedyną wartość bazy (limit KV 25 MiB) — alarm w chmurze
+CAP_WARN, CAP_ALARM = 0.75, 0.9                 # xz-ab: zajętość pułapu MAX_PARTS × PART_BYTES — alarm w chmurze
 
 
 class Inconsistent(Exception):
@@ -111,13 +112,17 @@ def stage_xz(raw, meta, part_bytes=PART_BYTES, max_parts=MAX_PARTS):
     return store, parts
 
 
-def size_alarm(largest_value, total_stored, max_parts=MAX_PARTS, part_bytes=PART_BYTES):
-    """'ok' | 'warn' | 'alarm' — największa pojedyncza wartość (limit 25 MiB) albo zbliżanie się do pułapu części."""
-    if largest_value >= ALARM_BYTES or total_stored >= max_parts * part_bytes * 0.9:
+def size_alarm(largest_value, total_stored, kind='gzip-legacy', max_parts=None, part_bytes=None):
+    """'ok' | 'warn' | 'alarm'.
+    gzip-legacy: jedyna wartość bazy względem progów WARN_BYTES / ALARM_BYTES (limit KV 25 MiB na wartość).
+    xz-ab: każda część ma z konstrukcji ≤ PART_BYTES (< 25 MiB), więc pełna część przy ≥ 2 częściach to stan normalny —
+    liczy się tylko zajętość pułapu MAX_PARTS × PART_BYTES (CAP_WARN / CAP_ALARM); po jego przekroczeniu stage_xz → TooLarge."""
+    if kind == 'xz-ab':
+        used = total_stored / ((max_parts or MAX_PARTS) * (part_bytes or PART_BYTES))
+        return 'alarm' if used >= CAP_ALARM else 'warn' if used >= CAP_WARN else 'ok'
+    if largest_value >= ALARM_BYTES:
         return 'alarm'
-    if largest_value >= WARN_BYTES or total_stored >= max_parts * part_bytes * 0.75:
-        return 'warn'
-    return 'ok'
+    return 'warn' if largest_value >= WARN_BYTES else 'ok'
 
 
 def restore_prev_meta(meta, now):

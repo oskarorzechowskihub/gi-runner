@@ -139,6 +139,21 @@ class MultiPart(Base):
         self.assertEqual(self.meta(), before)
         self.assertFalse(any(p.name.startswith('gi__db__') for p in self.kvdir.iterdir()))
 
+    def test_full_parts_are_not_an_alarm(self):
+        """Przy ≥ 2 częściach największa część = PART_BYTES; w skali testu PART_BYTES = ALARM_BYTES (jak 20 MiB w produkcji)."""
+        K = 16 * 1024
+        small = functools.partial(dbstore.stage_xz, part_bytes=K, max_parts=64)
+        with mock.patch.multiple(dbstore, PART_BYTES=K, MAX_PARTS=64, WARN_BYTES=12 * 1024, ALARM_BYTES=K), \
+                mock.patch.object(cycle.dbstore, 'stage_xz', small):
+            self.cycle('xz-ab', payload=8000)
+            with mock.patch('builtins.print') as p:
+                self.assertEqual(self.cycle('xz-ab', payload=8000), 0, 'pełne części to stan normalny — bez czerwonego przebiegu')
+        m = self.meta()
+        self.assertGreaterEqual(len(m['store']['parts']), 2)
+        self.assertEqual(max(x['bytes'] for x in m['store']['parts']), K)
+        self.assertEqual(m['size_state'], 'ok')
+        self.assertFalse(any('::error::' in str(c.args[0]) for c in p.call_args_list))
+
 
 class Failures(Base):
     def test_interrupted_write_keeps_previous_generation_readable(self):
@@ -262,15 +277,21 @@ class Failures(Base):
         self.assertIn('"consistent": true', p.call_args.args[0])
 
     def test_size_alarm_in_cloud(self):
-        self.assertEqual(dbstore.size_alarm(14 * dbstore.MIB, 14 * dbstore.MIB), 'ok')
-        self.assertEqual(dbstore.size_alarm(15 * dbstore.MIB, 15 * dbstore.MIB), 'warn')
-        self.assertEqual(dbstore.size_alarm(20 * dbstore.MIB, 20 * dbstore.MIB), 'alarm')
-        self.assertEqual(dbstore.size_alarm(5 * dbstore.MIB, 55 * dbstore.MIB), 'alarm')
+        M = dbstore.MIB
+        self.assertEqual(dbstore.size_alarm(14 * M, 14 * M), 'ok')
+        self.assertEqual(dbstore.size_alarm(15 * M, 15 * M), 'warn')
+        self.assertEqual(dbstore.size_alarm(20 * M, 20 * M), 'alarm')
+        # xz-ab z prawdziwymi stałymi (3 × 20 MiB): pełna część 20 MiB przy 2 częściach to stan normalny, nie alarm
+        self.assertEqual(dbstore.size_alarm(20 * M, 25 * M, 'xz-ab'), 'ok')
+        self.assertEqual(dbstore.size_alarm(20 * M, 40 * M, 'xz-ab'), 'ok')
+        self.assertEqual(dbstore.size_alarm(20 * M, 45 * M, 'xz-ab'), 'warn')
+        self.assertEqual(dbstore.size_alarm(20 * M, 54 * M, 'xz-ab'), 'alarm')
+        self.assertEqual(dbstore.size_alarm(5 * M, 5 * M, 'xz-ab'), 'ok')
         with mock.patch.multiple(dbstore, WARN_BYTES=1, ALARM_BYTES=10 ** 12):
             with mock.patch('builtins.print') as p:
                 self.assertEqual(self.cycle(), 0)
             self.assertTrue(any('::warning::' in str(c.args[0]) for c in p.call_args_list))
-        with mock.patch.multiple(dbstore, WARN_BYTES=1, ALARM_BYTES=2):
+        with mock.patch.multiple(dbstore, CAP_WARN=0, CAP_ALARM=0):
             with mock.patch('builtins.print') as p:
                 self.assertEqual(self.cycle('xz-ab'), 6, 'alarm = czerwony przebieg (powiadomienie GitHub), po udanym zapisie')
             self.assertTrue(any('::error::' in str(c.args[0]) for c in p.call_args_list))
