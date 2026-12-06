@@ -104,16 +104,29 @@ class DailyDeliveryTests(unittest.TestCase):
             self.assertIn('--planned-window', run)
             self.assertNotIn('--since', run)
 
-    def test_delivery_tests_run_on_any_change_under_tests(self):
-        # Także same dane testowe (np. tests/OKNO_PLANOWANE_WEKTORY.json) uruchamiają testy dostawy.
+    def test_delivery_tests_run_on_changes_to_everything_they_load(self):
+        # Testy dostawy ładują tools/*.py (tools/ jest na sys.path; m.in. gi_editorial_handoff → edition_standard dla
+        # build/render, Check-PublicProjection), cały pakiet gi_sources (generator, portal_export, adaptery z build_adapters),
+        # runner/ oraz dane testowe z tests/ (np. OKNO_PLANOWANE_WEKTORY.json). Zmiana każdego z tych plików uruchamia testy.
+        def covered(path, patterns):
+            # Składnia filtrów ścieżek GitHub: '*' nie przechodzi przez '/', '**' przechodzi.
+            return any(re.fullmatch(re.escape(p).replace(r'\*\*', '.*').replace(r'\*', '[^/]*'), path) for p in patterns)
+
+        loaded = [path.relative_to(ROOT).as_posix() for folder in ('tools', 'gi_sources', 'runner', 'tests')
+                  for path in sorted((ROOT / folder).rglob('*')) if path.is_file() and '__pycache__' not in path.parts]
+        for required in ('tools/gi_editorial_handoff.py', 'tools/edition_standard.py', 'gi_sources/portal_export.py',
+                         'tests/OKNO_PLANOWANE_WEKTORY.json'):
+            self.assertIn(required, loaded)
         triggers = yaml.load((ROOT / '.github/workflows/gi-drive-tests.yml').read_bytes(), Loader=yaml.BaseLoader)['on']
         for event in ('push', 'pull_request'):
             with self.subTest(event=event):
-                self.assertIn('tests/**', triggers[event]['paths'])
+                self.assertEqual([path for path in loaded if not covered(path, triggers[event]['paths'])], [])
 
     def test_package_takes_either_the_planned_window_or_an_explicit_start(self):
         base = ['Build-CloudGiPackage.py', '--out', 'out', '--repo', '.', '--tools', 'tools']
-        for extra in (['--date', '2026-12-02'], ['--date', '2026-12-02', '--planned-window', '--since', '2026-12-01T19:45:00Z']):
+        # Okno planowane ma stały cutoff 20:45: budowanie nie przyjmuje żadnego --cutoff.
+        for extra in (['--date', '2026-12-02'], ['--date', '2026-12-02', '--planned-window', '--since', '2026-12-01T19:45:00Z'],
+                      ['--date', '2026-12-02', '--planned-window', '--cutoff', '19:30']):
             with self.subTest(extra=extra), patch.object(sys, 'argv', base + extra), \
                     patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit) as stop:
                 build_cloud.main()

@@ -2,6 +2,7 @@
 from contextlib import closing, redirect_stdout
 from datetime import date, datetime, time, timedelta, timezone
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -15,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import CloudGiWindow
 from CloudGiWindow import planned_window
-from gi_sources import newsroom
+# portal_export importuje build_feed przy pierwszym imporcie; tu, zanim test E2E podmieni newsroom.build_feed.
+from gi_sources import newsroom, portal_export
 from gi_sources.newsroom import build_feed, edition_window
 from gi_sources.store import SourceStore
 
@@ -76,6 +78,16 @@ class PlannedWindowTests(unittest.TestCase):
             # Explicit other inputs keep the former markers for local tools; the cloud delivery rejects them (I5).
             self.assertEqual(source(since_at=start - timedelta(days=2)), 'PREVIOUS_EDITION_CUTOFF')
             self.assertEqual(source(cutoff=time(18, 0)), 'ASSUMED_24H')
+            # Okno przesunięte do innego cutoffu nigdy nie jest oknem planowanym (stały cutoff 20:45).
+            shifted = datetime.combine(day - timedelta(days=1), time(19, 30), CloudGiWindow.WARSAW)
+            self.assertEqual(source(cutoff=time(19, 30), since_at=shifted), 'PREVIOUS_EDITION_CUTOFF')
+
+    def test_planned_window_has_a_fixed_cutoff(self):
+        # sd-planned-window/1 zależy tylko od daty D: funkcja nie przyjmuje cutoffu, więc nie da się nią policzyć okna przesuniętego.
+        self.assertEqual(list(inspect.signature(planned_window).parameters), ['edition'])
+        with self.assertRaises(TypeError):
+            planned_window(date(2026, 12, 5), time(19, 30))
+        self.assertEqual({moment.time() for moment in planned_window(date(2026, 12, 5))}, {time(20, 45)})
 
     def test_gate_needs_no_window_secret(self):
         class Fixed(datetime):
@@ -97,12 +109,18 @@ class PlannedWindowTests(unittest.TestCase):
 
 
 class CloudPackageEndToEndTests(unittest.TestCase):
-    """Build-CloudGiPackage.main --planned-window; podmienione są tylko odczyt KV (load_consistent) i generator (build_feed)."""
+    """Build-CloudGiPackage.main --planned-window: od argumentów do plików pakietu i wyniku projekcji publicznej.
+
+    Podmienione są: odczyt KV (runner.kv.KV.from_env i load_consistent; zwracają pustą, prawdziwą bazę SourceStore),
+    generator newsroom.build_feed (opakowanie prawdziwego generatora, które zapisuje argumenty i w teście odmowy zmienia
+    znacznik), portal_export.build_export (opakowanie prawdziwego eksportu, które zapisuje argumenty) oraz
+    portal_export.write_export (atrapa bez zapisu projekcji; sprawdzany jest przekazany jej wynik eksportu) i zegar.
+    """
 
     def build(self, day, marker=None):
         start, cutoff = planned_window(day)
         now = (cutoff + timedelta(minutes=9)).astimezone(timezone.utc)
-        real_feed, feeds, exports = newsroom.build_feed, [], []
+        real_feed, real_export, feeds, exports = newsroom.build_feed, portal_export.build_export, [], []
 
         def feed(store, adapters, **kwargs):
             feeds.append(kwargs)
@@ -113,7 +131,7 @@ class CloudPackageEndToEndTests(unittest.TestCase):
 
         def export(store, adapters, **kwargs):
             exports.append(kwargs)
-            return 'projekcja'
+            return real_export(store, adapters, **kwargs)
 
         with TemporaryDirectory() as temp:
             temp = Path(temp)
@@ -154,6 +172,14 @@ class CloudPackageEndToEndTests(unittest.TestCase):
                 self.assertEqual((window['since'], window['until'], window['effective_until']),
                                  (vector['since_utc'], vector['until_utc'], vector['until_utc']))
                 result['write'].assert_called_once()
+                # Projekcja publiczna z tej samej generacji też ma okno planowane z granicami wektora.
+                public = result['write'].call_args.args[0]
+                self.assertEqual(public['contract'], 'gi-portal-current/1')
+                self.assertEqual((public['window']['since_source'], public['window']['since'], public['window']['until'],
+                                  public['window']['effective_until'], public['plan_status']),
+                                 ('PLANNED_WINDOW', vector['since_utc'], vector['until_utc'], vector['until_utc'],
+                                  'CUTOFF_REACHED'))
+                self.assertEqual(result['write'].call_args.kwargs, {'generation': 7})
                 # Dostawa na Dysk przyjmuje ten pakiet (I1): bilet redakcyjny i odtworzenie z samego GI_PAKIET.json.
                 with patch.object(delivery, 'datetime', clock(result['now'])):
                     ticket = json.loads(delivery.editorial_ticket(parts, day))
