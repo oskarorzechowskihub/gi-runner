@@ -1,0 +1,263 @@
+"""Izolowane testy formatu bazy GI w KV (DEC-17, kroki 0 i 1). KV = katalog tymczasowy (KV_MOCK_DIR); bez sieci i produkcji.
+python -m unittest tests.test_dbstore -v"""
+import functools, gzip, hashlib, importlib.util, json, os, sqlite3, subprocess, sys, tempfile, unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from runner import cycle, dbstore  # noqa: E402
+from runner.kv import KV  # noqa: E402
+
+
+def load_tool(name):
+    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), ROOT / 'tools' / f'{name}.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def legacy_reader(kv):
+    """Czytelnik sprzed DEC-17 (jak dotychczasowe narzędzia i lustro PC): gzip z jednej wartości + suma z meta."""
+    meta = json.loads(kv.get('gi/meta.json'))
+    raw = gzip.decompress(kv.get('gi/db.sqlite3.gz'))
+    return hashlib.sha256(raw).hexdigest() == meta['sha256'] and len(raw) == meta['bytes']
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.kvdir, self.data = t / 'kv', t / 'data'
+        self.env = mock.patch.dict(os.environ, {'KV_MOCK_DIR': str(self.kvdir), 'GI_BRIEF': '0', 'GI_CONSISTENCY_WAIT': '0'})
+        self.env.start()
+        self.paths = mock.patch.multiple(cycle, DATA=self.data, DB=self.data / 'gi_sources.sqlite3')
+        self.paths.start()
+        self.kv = KV(mock=str(self.kvdir))
+        self.rows = 0
+
+    def tearDown(self):
+        self.paths.stop(); self.env.stop(); self.tmp.cleanup()
+
+    def fake_gi(self, payload=2000):
+        """Zastępuje `python -m gi_sources run --due`: dopisuje wiersze (część losowa = słabo kompresowalna) do bazy."""
+        def run(*args, timeout=0):
+            con = sqlite3.connect(cycle.DB)
+            con.execute('CREATE TABLE IF NOT EXISTS t (i INTEGER PRIMARY KEY, txt TEXT, blob BLOB)')
+            for _ in range(20):
+                self.rows += 1
+                con.execute('INSERT INTO t (txt, blob) VALUES (?, ?)', ('rekord ' * 50, os.urandom(payload)))
+            con.commit(); con.close()
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'runs': [{'status': 'OK', 'records_new': 20}]}), stderr='')
+        return mock.patch.object(cycle, 'gi', side_effect=run)
+
+    def cycle(self, layout='gzip-legacy', **kw):
+        with mock.patch.dict(os.environ, {'GI_DB_LAYOUT': layout}), self.fake_gi(**kw):
+            return cycle.main()
+
+    def meta(self):
+        return json.loads(self.kv.get('gi/meta.json') or b'{}')
+
+    def snapshot(self):
+        return dbstore.load_consistent(self.kv.get, tries=1, sleep=lambda s: None)
+
+
+class LegacyAndSwitch(Base):
+    def test_legacy_unchanged_default(self):
+        self.assertEqual(self.cycle(), 0)
+        self.assertEqual(self.cycle(), 0)
+        m = self.meta()
+        self.assertEqual(m['generation'], 2)
+        self.assertNotIn('store', m)
+        self.assertIsNotNone(self.kv.get('gi/db.prev.sqlite3.gz'))
+        self.assertTrue(legacy_reader(self.kv))
+        self.assertEqual(m['summary']['records_new'], 20)
+
+    def test_switch_to_xz_ab_alternates_slots_and_keeps_prev(self):
+        self.cycle(); self.cycle()
+        self.assertEqual(self.cycle('xz-ab'), 0)
+        m3 = self.meta()
+        self.assertEqual(m3['store']['slot'], 'A')
+        self.assertNotIn('prev_store', m3)
+        self.assertFalse(legacy_reader(self.kv), 'stary czytelnik musi odmówić (fail-closed), a nie czytać nieaktualną bazę')
+        meta, raw = self.snapshot()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), m3['sha256'])
+        self.assertEqual(self.cycle('xz-ab'), 0)
+        m4 = self.meta()
+        self.assertEqual(m4['store']['slot'], 'B')
+        self.assertEqual(m4['prev_store']['slot'], 'A')
+        self.assertEqual(m4['prev_store']['generation'], 3)
+        a_part = m3['store']['parts'][0]
+        self.assertEqual(hashlib.sha256(self.kv.get(a_part['key'])).hexdigest(), a_part['sha256'], 'slot A nienaruszony')
+        self.assertEqual(json.loads(cycle.json.dumps(m4['summary']))['records_new'], 20)
+
+    def test_rollback_to_legacy(self):
+        self.cycle(); self.cycle('xz-ab'); self.cycle('xz-ab')
+        before = self.meta()
+        self.assertEqual(self.cycle('gzip-legacy'), 0)
+        m = self.meta()
+        self.assertNotIn('store', m); self.assertNotIn('prev_store', m)
+        self.assertTrue(legacy_reader(self.kv), 'po powrocie stary czytelnik znów działa')
+        prev = gzip.decompress(self.kv.get('gi/db.prev.sqlite3.gz'))
+        self.assertEqual(hashlib.sha256(prev).hexdigest(), before['sha256'], 'prev = generacja sprzed powrotu')
+
+    def test_kv_writes_budget_per_run(self):
+        self.cycle()
+        self.cycle()
+        self.assertEqual(self.meta()['generation'], 2)
+        with mock.patch('builtins.print') as p:
+            self.cycle('xz-ab')
+        out = json.loads(next(c.args[0] for c in p.call_args_list if c.args and str(c.args[0]).startswith('{')))
+        self.assertEqual(out['kv_writes'], 2, 'xz-ab przy 1 części: część + meta (bez kopii prev) — o 1 zapis mniej niż dziś')
+
+
+class MultiPart(Base):
+    def test_parts_written_before_manifest_and_read_back(self):
+        small = functools.partial(dbstore.stage_xz, part_bytes=16 * 1024, max_parts=64)
+        with mock.patch.object(cycle.dbstore, 'stage_xz', small):
+            self.cycle(payload=8000); self.cycle('xz-ab', payload=8000)
+        m = self.meta()
+        self.assertGreater(len(m['store']['parts']), 2)
+        order = []
+        real_put = KV.put
+        def spy(kv, key, data, if_generation=None):
+            order.append(key); return real_put(kv, key, data, if_generation)
+        with mock.patch.object(cycle.dbstore, 'stage_xz', small), mock.patch.object(KV, 'put', spy):
+            self.assertEqual(self.cycle('xz-ab', payload=8000), 0)
+        self.assertEqual(order[-1], 'gi/meta.json', 'manifest (meta) zapisywany jako ostatni')
+        self.assertTrue(all(k.startswith('gi/db/B/') for k in order[:-1]))
+        meta, raw = self.snapshot()
+        self.assertEqual(len(raw), meta['bytes'])
+
+    def test_too_large_writes_nothing(self):
+        self.cycle()
+        before = self.meta()
+        tiny = functools.partial(dbstore.stage_xz, part_bytes=1024, max_parts=2)
+        with mock.patch.object(cycle.dbstore, 'stage_xz', tiny):
+            self.assertEqual(self.cycle('xz-ab', payload=8000), 7)
+        self.assertEqual(self.meta(), before)
+        self.assertFalse(any(p.name.startswith('gi__db__') for p in self.kvdir.iterdir()))
+
+
+class Failures(Base):
+    def test_interrupted_write_keeps_previous_generation_readable(self):
+        self.cycle('xz-ab'); self.cycle('xz-ab')
+        before = self.meta()
+        real_put = KV.put
+        def crash(kv, key, data, if_generation=None):
+            if key == 'gi/meta.json':
+                raise RuntimeError('przerwany przebieg (np. anulowanie zadania)')
+            return real_put(kv, key, data, if_generation)
+        with mock.patch.object(KV, 'put', crash), self.assertRaises(RuntimeError):
+            self.cycle('xz-ab')
+        meta, raw = self.snapshot()
+        self.assertEqual(meta, before)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), before['sha256'])
+        self.assertEqual(self.cycle('xz-ab'), 0, 'następny cykl kontynuuje od nienaruszonej generacji')
+
+    def test_legacy_interrupted_write_is_detected(self):
+        self.cycle(); self.cycle()
+        real_put = KV.put
+        def crash(kv, key, data, if_generation=None):
+            if key == 'gi/meta.json':
+                raise RuntimeError('przerwany przebieg')
+            return real_put(kv, key, data, if_generation)
+        with mock.patch.object(KV, 'put', crash), self.assertRaises(RuntimeError):
+            self.cycle()
+        with self.assertRaises(dbstore.Inconsistent):
+            self.snapshot()  # w starym układzie przerwany zapis zostawia niespójność — powód zapisu A/B z manifestem na końcu
+
+    def test_inconsistent_manifest_and_corrupted_part(self):
+        self.cycle('xz-ab')
+        m = self.meta()
+        key = m['store']['parts'][0]['key']
+        p = self.kvdir / key.replace('/', '__')
+        p.write_bytes(p.read_bytes()[:-1] + b'\x00')
+        slept = []
+        with self.assertRaises(dbstore.Inconsistent):
+            dbstore.load_consistent(self.kv.get, tries=3, wait=1, sleep=slept.append)
+        self.assertEqual(slept, [1, 1], 'ponowienia z odstępem, potem odmowa — bez częściowych danych')
+        bad = {**m, 'sha256': '0' * 64}
+        self.kv.put('gi/meta.json', json.dumps(bad).encode())
+        with self.assertRaises(dbstore.Inconsistent):
+            self.snapshot()
+        self.assertEqual(self.cycle('xz-ab'), 3, 'runner nic nie zapisuje przy niespójnej bazie')
+
+    def test_eventual_consistency_retry_succeeds(self):
+        self.cycle('xz-ab'); self.cycle('xz-ab')
+        m = self.meta()
+        key = m['store']['parts'][0]['key']
+        stale = {'n': 1}
+        def get(k):
+            if k == key and stale['n']:
+                stale['n'] -= 1
+                return b'stara-wartosc'
+            return self.kv.get(k)
+        meta, raw = dbstore.load_consistent(get, tries=3, wait=0, sleep=lambda s: None)
+        self.assertEqual(meta['generation'], m['generation'])
+
+    def test_cas_conflict_leaves_foreign_generation(self):
+        self.cycle('xz-ab')
+        real_put = KV.put
+        def racer(kv, key, data, if_generation=None):
+            if key.startswith('gi/db/'):
+                foreign = {**json.loads(kv.get('gi/meta.json')), 'generation': 99}
+                real_put(kv, 'gi/meta.json', json.dumps(foreign).encode())
+            return real_put(kv, key, data, if_generation)
+        with mock.patch.object(KV, 'put', racer):
+            self.assertEqual(self.cycle('xz-ab'), 4)
+        self.assertEqual(self.meta()['generation'], 99)
+
+    def test_restore_prev(self):
+        self.cycle('xz-ab'); self.cycle('xz-ab'); self.cycle('xz-ab')
+        m = self.meta()
+        new = dbstore.restore_prev_meta(m, '2026-12-04T00:00:00Z')
+        raw = dbstore.read_db(self.kv.get, new)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), m['prev_store']['sha256'])
+        self.assertEqual(new['generation'], m['generation'] + 1)
+        self.assertEqual(new['prev_store']['sha256'], m['sha256'], 'przywrócenie da się cofnąć')
+        self.kv.put('gi/meta.json', json.dumps(new).encode(), if_generation=m['generation'])
+        self.assertEqual(self.cycle('xz-ab'), 0)
+        self.assertEqual(self.meta()['store']['slot'], 'B' if new['store']['slot'] == 'A' else 'A')
+        with self.assertRaises(dbstore.Inconsistent):
+            dbstore.restore_prev_meta({'generation': 3}, 'x')
+
+    def test_size_alarm_in_cloud(self):
+        self.assertEqual(dbstore.size_alarm(14 * dbstore.MIB, 14 * dbstore.MIB), 'ok')
+        self.assertEqual(dbstore.size_alarm(15 * dbstore.MIB, 15 * dbstore.MIB), 'warn')
+        self.assertEqual(dbstore.size_alarm(20 * dbstore.MIB, 20 * dbstore.MIB), 'alarm')
+        self.assertEqual(dbstore.size_alarm(5 * dbstore.MIB, 55 * dbstore.MIB), 'alarm')
+        with mock.patch.multiple(dbstore, WARN_BYTES=1, ALARM_BYTES=10 ** 12):
+            with mock.patch('builtins.print') as p:
+                self.assertEqual(self.cycle(), 0)
+            self.assertTrue(any('::warning::' in str(c.args[0]) for c in p.call_args_list))
+        with mock.patch.multiple(dbstore, WARN_BYTES=1, ALARM_BYTES=2):
+            with mock.patch('builtins.print') as p:
+                self.assertEqual(self.cycle('xz-ab'), 6, 'alarm = czerwony przebieg (powiadomienie GitHub), po udanym zapisie')
+            self.assertTrue(any('::error::' in str(c.args[0]) for c in p.call_args_list))
+        self.assertEqual(self.meta()['size_state'], 'alarm')
+        self.assertEqual(self.meta()['generation'], 2)
+
+
+class Readers(Base):
+    def test_build_cloud_package_reader_both_layouts(self):
+        tool = load_tool('Build-CloudGiPackage')
+        cutoff = datetime(2000, 1, 1, tzinfo=timezone.utc)
+        self.cycle()
+        m, raw = tool.load_consistent(self.kv, cutoff)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), m['sha256'])
+        self.cycle('xz-ab')
+        m, raw = tool.load_consistent(self.kv, cutoff)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), m['sha256'])
+        self.assertEqual(m['store']['encoding'], 'xz')
+        with self.assertRaises(ValueError):
+            tool.load_consistent(self.kv, datetime(2999, 1, 1, tzinfo=timezone.utc))
+
+    def test_check_tool_imports_reader(self):
+        tool = load_tool('Check-GiRunner24h')
+        self.assertTrue(callable(tool.main))
+
+
+if __name__ == '__main__':
+    unittest.main()

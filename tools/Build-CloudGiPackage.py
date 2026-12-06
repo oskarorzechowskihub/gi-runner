@@ -20,32 +20,17 @@ READ_DELAYS = (0, 5, 15, 20, 30)
 
 
 def load_consistent(kv, cutoff):
-    reason = 'Brak metadanych generacji GI.'
-    # KV exposes the metadata and the database through separately cached keys.
-    # The previous database can still match the committed manifest during rollover.
-    for delay in READ_DELAYS:
-        if delay:
-            sleep(delay)
-        raw_manifest = kv.get('gi/meta.json')
-        if raw_manifest is None:
-            continue
-        manifest = json.loads(raw_manifest)
-        saved = datetime.fromisoformat(manifest['at'])
-        if saved < cutoff:
-            reason = 'Ostatnia widoczna generacja GI poprzedza cutoff.'
-            continue
-        reason = 'Brak spójnej pary metadanych i bazy GI po ponowieniu.'
-        for key in ('gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz'):
-            compressed = kv.get(key)
-            if not compressed:
-                continue
-            try:
-                contents = gzip.decompress(compressed)
-            except (OSError, EOFError):
-                continue
-            if manifest['bytes'] == len(contents) and manifest['sha256'] == hashlib.sha256(contents).hexdigest():
-                return manifest, contents
-    raise ValueError(reason)
+    # DEC-17: układ bazy (gzip-legacy albo części xz A/B) rozpoznaje runner.dbstore po meta; sumy części i całości sprawdzane tam.
+    from runner.dbstore import Inconsistent, load_consistent as load
+    try:
+        manifest, contents = load(kv.get, tries=3, wait=20)
+    except Inconsistent as error:
+        raise ValueError('Generacja GI zmieniła się podczas pobierania.') from error
+    if contents is None:
+        raise ValueError('Brak bazy GI w KV.')
+    if datetime.fromisoformat(manifest['at']) < cutoff:
+        raise ValueError('Ostatnia generacja GI poprzedza cutoff.')
+    return manifest, contents
 
 
 def main():

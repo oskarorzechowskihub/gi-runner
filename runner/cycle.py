@@ -8,11 +8,16 @@ Kroki i zabezpieczenia:
 - przed zapisem PRAGMA integrity_check; poprzednia baza zostaje jako gi/db.prev.sqlite3.gz; meta zapisywana warunkowo
   (If-Generation = generacja z początku cyklu; inny zapisujący → 409 → nic nie nadpisuje);
 - po 19:45 UTC (20:45 czasu polskiego zimą) raz dziennie pakiet `gi_sources brief` od końca poprzedniego pakietu → gi/brief/<data>.json/.md.
+Format bazy w KV (DEC-17): runner.dbstore. Odczyt rozpoznaje układ po meta (gzip-legacy albo xz-ab). Zapis wg GI_DB_LAYOUT:
+`gzip-legacy` (domyślnie — zachowanie sprzed DEC-17) albo `xz-ab` (części xz w slocie A/B, meta jako manifest zapisywany na końcu).
+Powrót: GI_DB_LAYOUT=gzip-legacy — następny cykl czyta bazę z xz i zapisuje ją znów jako gi/db.sqlite3.gz.
+Alarm rozmiaru w chmurze: adnotacja ::warning:: od 15 MiB, ::error:: i kod 6 od 20 MiB (po udanym zapisie — dane są bezpieczne).
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
 """
 import gzip, hashlib, json, os, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 
+from . import dbstore
 from .kv import KV, Conflict
 
 # gi_sources odmawia katalogu danych wewnątrz swojego kodu — domyślnie katalog tymczasowy poza repozytorium
@@ -29,17 +34,18 @@ def gi(*args, timeout=1500):
 
 def main() -> int:
     kv = KV.from_env()
-    meta = json.loads(kv.get(KEY_META) or b'{}')
+    want_layout = os.environ.get('GI_DB_LAYOUT', 'gzip-legacy')
+    if want_layout not in ('gzip-legacy', 'xz-ab'):
+        print(json.dumps({'error': f'nieznany GI_DB_LAYOUT={want_layout}'})); return 2
+    try:
+        meta, prev_raw = dbstore.load_consistent(kv.get, wait=float(os.environ.get('GI_CONSISTENCY_WAIT', '20')))
+    except dbstore.Inconsistent as e:
+        print(json.dumps({'error': f'baza w KV niespójna z meta ({e}) — nic nie zapisuję'})); return 3
     gen = int(meta.get('generation', 0))
     DATA.mkdir(parents=True, exist_ok=True)
-    blob = kv.get(KEY_DB)
-    if blob is None and gen:
-        print(json.dumps({'error': 'brak bazy w KV przy generacji > 0'})); return 2
-    if blob is not None:
-        raw = gzip.decompress(blob)
-        if meta.get('sha256') and hashlib.sha256(raw).hexdigest() != meta['sha256']:
-            print(json.dumps({'error': 'suma kontrolna bazy z KV niezgodna — nic nie zapisuję'})); return 3
-        DB.write_bytes(raw)
+    blob = kv.get(KEY_DB) if dbstore.layout(meta) == 'gzip-legacy' else None  # tylko do kopii prev i przywrócenia przy konflikcie
+    if prev_raw is not None:
+        DB.write_bytes(prev_raw)
     t0 = time.time()
     r = gi(*os.environ.get('GI_RUN_ARGS', 'run --due').split())
     summary = {'exit': r.returncode, 'seconds': round(time.time() - t0, 1)}
@@ -79,17 +85,47 @@ def main() -> int:
         print(json.dumps({**summary, 'note': 'błąd cyklu bez zmian w bazie — nic nie zapisuję'})); return 1
     if int(json.loads(kv.get(KEY_META) or b'{}').get('generation', 0)) != gen:
         print(json.dumps({**summary, 'error': 'ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'})); return 4
-    if blob is not None:
-        kv.put(KEY_PREV, blob)
-    kv.put(KEY_DB, gzip.compress(raw, 6))
     new_meta = {**meta, 'generation': gen + 1, 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
                 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'run': os.environ.get('GITHUB_RUN_ID', 'local'), 'summary': summary}
+    writes = 2 if 'brief' in summary else 0
+    if want_layout == 'xz-ab':
+        try:
+            store, parts = dbstore.stage_xz(raw, meta)
+        except dbstore.TooLarge as e:
+            print(f'::error::Baza GI za duża na budżet części KV ({e}) — nic nie zapisano; potrzebny krok 2 magazynu')
+            print(json.dumps({**summary, 'error': 'baza za duża na budżet części — nic nie zapisano'})); return 7
+        for key, data in parts:          # części najpierw, do slotu, na który nie wskazuje bieżąca meta
+            kv.put(key, data)
+        new_meta['store'] = store
+        if meta.get('store'):
+            new_meta['prev_store'] = {**meta['store'], 'generation': gen, 'sha256': meta.get('sha256'), 'bytes': meta.get('bytes')}
+        else:
+            new_meta.pop('prev_store', None)
+        largest, total, writes = max(p['bytes'] for p in store['parts']), store['stored_bytes'], writes + len(parts) + 1
+    else:
+        gz = gzip.compress(raw, 6)
+        if blob is not None:
+            kv.put(KEY_PREV, blob)
+        elif prev_raw is not None:      # powrót z xz-ab: poprzednia generacja jako gzip, czytelnicy legacy znów mają prev
+            kv.put(KEY_PREV, gzip.compress(prev_raw, 6))
+        kv.put(KEY_DB, gz)
+        new_meta.pop('store', None); new_meta.pop('prev_store', None)
+        largest = total = len(gz)
+        writes += (2 if prev_raw is not None else 1) + 1
+    new_meta['size_state'] = state = dbstore.size_alarm(largest, total)
     try:
         kv.put(KEY_META, json.dumps(new_meta).encode(), if_generation=gen)
     except Conflict:
-        kv.put(KEY_DB, blob) if blob is not None else None  # przywróć bazę zgodną z cudzą meta
-        print(json.dumps({**summary, 'error': 'konflikt generacji przy zapisie meta — przywrócono poprzednią bazę'})); return 4
-    print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw)}))
+        if want_layout == 'gzip-legacy' and blob is not None:
+            kv.put(KEY_DB, blob)  # przywróć bazę zgodną z cudzą meta (w xz-ab części w drugim slocie nie są przez nikogo wskazane)
+        print(json.dumps({**summary, 'error': 'konflikt generacji przy zapisie meta — bieżąca baza nienaruszona'})); return 4
+    print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw), 'layout': want_layout, 'stored_bytes': total,
+                      'largest_value': largest, 'kv_writes': writes, 'size_state': state}))
+    if state == 'alarm':
+        print(f'::error::Magazyn GI: największa wartość {largest} B, razem {total} B — próg alarmu (DEC-17); wymagany następny krok')
+        return 6
+    if state == 'warn':
+        print(f'::warning::Magazyn GI: największa wartość {largest} B, razem {total} B — próg ostrzeżenia 15 MiB (DEC-17)')
     return 0 if r.returncode == 0 else 1
 
 

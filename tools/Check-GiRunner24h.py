@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -223,16 +224,18 @@ def main():
             return request(f'{STORE}/v/{key}', token)
 
         try:
-            for _ in range(3):
-                meta = json.loads(get('gi/meta.json'))
-                blob = get('gi/db.sqlite3.gz')
-                raw = gzip.decompress(blob)
-                if meta == json.loads(get('gi/meta.json')) and digest(raw) == meta['sha256'] and len(raw) == meta['bytes']:
-                    output['kv'] = {'ok': True, 'generation': meta['generation'], 'at': meta['at'], 'sha256': meta['sha256'],
-                                    'compressed_bytes': len(blob), 'db_bytes': len(raw), 'run': meta.get('run')}
-                    break
-            else:
-                raise ValueError('No matching stable KV snapshot')
+            # DEC-17: układ bazy (gzip-legacy albo części xz A/B) rozpoznaje runner.dbstore po meta
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from runner.dbstore import Inconsistent, layout, load_consistent
+            try:
+                meta, raw = load_consistent(get, tries=3, wait=20)
+            except Inconsistent as error:
+                raise ValueError('No matching stable KV snapshot') from error
+            if raw is None:
+                raise ValueError('No GI database in KV')
+            stored = (meta.get('store') or {}).get('stored_bytes') if layout(meta) == 'xz-ab' else len(get('gi/db.sqlite3.gz'))
+            output['kv'] = {'ok': True, 'generation': meta['generation'], 'at': meta['at'], 'sha256': meta['sha256'],
+                            'compressed_bytes': stored, 'db_bytes': len(raw), 'run': meta.get('run'), 'layout': layout(meta)}
             output['database'] = database_report(raw, start, end)
             output['evening_briefs'] = check_briefs(get, start, end)
             mirror = json.loads(options.mirror_state.read_bytes()) if options.mirror_state else None
