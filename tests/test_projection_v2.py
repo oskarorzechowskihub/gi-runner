@@ -1,20 +1,51 @@
 from datetime import date, datetime, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import runpy
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import MagicMock, patch
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 job = runpy.run_path(str(TOOLS / "Project-GiDrive.py"))
 from gi_drive_promotion_ledger import intended_pointer
+from ScopedProjectionKv import POINTER
 
 DATE = date(2026, 12, 11)
 NOW = datetime(2026, 12, 11, 20, tzinfo=timezone.utc)
 GENERATED = "2026-12-11T19:55:00Z"
+
+
+class WorkerClientTests(unittest.TestCase):
+    def test_worker_requests_identify_the_automation(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.status = 200
+        response.read.return_value = b"{}"
+        with patch.dict(os.environ, {"GI_PROJECTION_WRITER_TOKEN": "fixture-" * 5}):
+            inspector = job["Inspection"]()
+        with patch.object(inspector.store.connection, "open", return_value=response) as adapter:
+            self.assertEqual(inspector.store.key(POINTER), b"{}")
+        request = adapter.call_args.args[0]
+        self.assertEqual(request.get_header("User-agent"), "Swiat-Dzisiaj-GI-Projection/1.0")
+        self.assertTrue(request.get_header("Authorization").startswith("Bearer "))
+
+        open_public = MagicMock(return_value=response)
+        with patch.dict(inspector.legacy_v2.__globals__, {"urlopen": open_public}):
+            response.geturl.return_value = job["PUBLIC_ORIGIN"] + "/gi/v2/current.json"
+            response.headers = {"X-SD-GI-V2-Reader": "1"}
+            self.assertEqual(inspector.legacy_v2(), {})
+            response.geturl.return_value = job["PUBLIC_ORIGIN"] + "/gi/current/index.json"
+            response.headers = {"X-SD-GI": "kv", "X-SD-GI-Generation": "91"}
+            self.assertEqual(inspector.public_file("91", "index.json"), b"{}")
+        for call in open_public.call_args_list:
+            request = call.args[0]
+            self.assertEqual(request.get_header("User-agent"), "Swiat-Dzisiaj-GI-Projection/1.0")
+            self.assertIsNone(request.get_header("Authorization"))
 
 
 class Ledger:

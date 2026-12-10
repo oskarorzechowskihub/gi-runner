@@ -14,6 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ORIGIN = "https://sd-gi-projection-writer.oskarorzechowski02.workers.dev"
 POINTER = "gi-public/v1/current"
+WORKER_USER_AGENT = "Swiat-Dzisiaj-GI-Projection/1.0"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -41,7 +42,7 @@ class ScopedKv:
         self.request(key, data)
 
     def request(self, key, data=None):
-        headers = {"Authorization": self.authorization}
+        headers = {"Authorization": self.authorization, "User-Agent": WORKER_USER_AGENT}
         if data is not None:
             headers["Content-Type"] = "application/octet-stream"
         request = Request(ORIGIN + "/values/" + quote(key, safe=""), data=data, headers=headers,
