@@ -1,6 +1,6 @@
 import argparse
 from contextlib import closing
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import gzip
 import hashlib
 import json
@@ -12,7 +12,7 @@ import tempfile
 from time import sleep
 from zoneinfo import ZoneInfo
 
-from CloudGiWindow import edition_is_open
+from CloudGiWindow import edition_is_open, planned_window
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
@@ -51,7 +51,11 @@ def load_consistent(kv, cutoff):
 def main():
     parser = argparse.ArgumentParser(description='Buduje prywatny pakiet redakcyjny z autorytatywnej bazy GI w KV.')
     parser.add_argument('--date', type=date.fromisoformat, required=True)
-    parser.add_argument('--since', type=datetime.fromisoformat, required=True)
+    window = parser.add_mutually_exclusive_group(required=True)
+    window.add_argument('--since', type=datetime.fromisoformat,
+                        help='Jawny początek okna ze strefą (próba odbioru, narzędzia lokalne).')
+    window.add_argument('--planned-window', action='store_true',
+                        help='Okno planowane sd-planned-window/1: (D−1 20:45, D 20:45] Europe/Warsaw, liczone z --date.')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--repo', type=Path, required=True)
     parser.add_argument('--tools', type=Path, required=True)
@@ -61,8 +65,9 @@ def main():
                         help='Dopuszcza odtworzenie wczorajszego okna wyłącznie do próby dostawy.')
     args = parser.parse_args()
     now = datetime.now(timezone.utc)
-    cutoff = datetime.combine(args.date, time(20, 45), WARSAW)
-    if args.since.utcoffset() is None or args.since >= cutoff or now < cutoff:
+    planned_start, cutoff = planned_window(args.date)
+    since = planned_start if args.planned_window else args.since
+    if since.utcoffset() is None or since >= cutoff or now < cutoff:
         raise SystemExit('Wymagany rzeczywisty początek okna i osiągnięty cutoff.')
     local_day = now.astimezone(WARSAW).date()
     if args.acceptance:
@@ -108,14 +113,16 @@ def main():
             ).fetchall()
         adapters = build_adapters()
         with closing(SourceStore(db_path, readonly=True)) as store:
-            feed = build_feed(store, adapters, edition=args.date, now=now, cutoff=cutoff.time(), since_at=args.since)
+            feed = build_feed(store, adapters, edition=args.date, now=now, cutoff=cutoff.time(), since_at=since)
             if args.public_out is not None:
                 from gi_sources.portal_export import build_export
 
                 public_result = build_export(store, adapters, now=datetime.fromisoformat(meta['at']),
-                                             edition=args.date, since_at=args.since)
+                                             edition=args.date, since_at=since)
     if feed['plan_status'] != 'CUTOFF_REACHED':
         raise ValueError('Generator nie potwierdził zamknięcia okna.')
+    if args.planned_window and feed['window']['since_source'] != 'PLANNED_WINDOW':
+        raise ValueError('Generator nie potwierdził okna planowanego.')
     policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
               for sid, adapter in adapters.items()}
     package = build(feed, policy)

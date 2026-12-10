@@ -1,5 +1,5 @@
 import argparse
-from datetime import date, datetime, time
+from datetime import date, datetime
 import hashlib
 import json
 import os
@@ -10,6 +10,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
+
+from CloudGiWindow import planned_window
 
 
 FOLDER_MIME = 'application/vnd.google-apps.folder'
@@ -36,7 +38,7 @@ def verify_parts(parts, edition):
     report = json.loads(manifest_raw)
     if report.get('contract') != 'gi-editorial-handoff/1' or report.get('edition_date') != edition.isoformat():
         raise ValueError('Niezgodny kontrakt lub data pakietu.')
-    cutoff = datetime.combine(edition, time(20, 45), WARSAW)
+    cutoff = planned_window(edition)[1]
     if (datetime.fromisoformat(report['cutoff']) != cutoff or datetime.now(WARSAW) <= cutoff
             or report.get('edition_status') != 'GI_PACKAGE_READY' or report.get('published') is not False
             or report.get('approval_required') is not True):
@@ -153,12 +155,13 @@ def read_part(drive, folder, name):
 
 
 def validate_window(parts, edition):
-    cutoff = datetime.combine(edition, time(20, 45), WARSAW)
-    start = datetime.fromisoformat(os.environ['GI_DRIVE_WINDOW_START'])
-    package = json.loads(parts['GI_PAKIET.json'])
-    if (start.utcoffset() is None or datetime.fromisoformat(package['window']['since']) != start or start >= cutoff
-            or package['window']['since_source'] != 'PREVIOUS_EDITION_CUTOFF'):
-        raise ValueError('Okno pakietu różni się od potwierdzonego zamknięcia redakcyjnego.')
+    # I1: pakiet daty D niesie okno planowane (D−1 20:45, D 20:45] Europe/Warsaw; dawny znacznik nie jest przyjmowany (I5).
+    start, cutoff = planned_window(edition)
+    window = json.loads(parts['GI_PAKIET.json'])['window']
+    if (window['since_source'] != 'PLANNED_WINDOW' or datetime.fromisoformat(window['since']) != start
+            or datetime.fromisoformat(window['until']) != cutoff
+            or datetime.fromisoformat(window['effective_until']) != cutoff):
+        raise ValueError('Okno pakietu różni się od planowanego okna wydania.')
 
 
 def recover_package(snapshot, edition):
@@ -171,7 +174,7 @@ def recover_package(snapshot, edition):
     meta = package['delivery_snapshot']
     if type(meta['gi_generation']) is not int or not re.fullmatch(r'[a-f0-9]{64}', meta['feed_sha256']):
         raise ValueError('Brak metadanych generacji w skopiowanym pakiecie.')
-    cutoff = datetime.combine(edition, time(20, 45), WARSAW)
+    cutoff = planned_window(edition)[1]
     manifest = {
         'contract': package['contract'], 'edition_date': edition.isoformat(),
         'created_at': package['feed_generated_at'], 'edition_status': 'GI_PACKAGE_READY',

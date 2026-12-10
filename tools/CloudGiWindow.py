@@ -23,6 +23,15 @@ def warsaw_timestamp(value):
     return stamp.astimezone(WARSAW)
 
 
+def planned_window(edition):
+    """sd-planned-window/1: okno wydania D = (D−1 20:45, D 20:45] Europe/Warsaw, znacznik PLANNED_WINDOW.
+
+    Granice liczone w czasie lokalnym, więc w dni zmiany czasu okno trwa 23 h albo 25 h. Zależy wyłącznie od daty D,
+    nie od stanu wydania ani od ostatniego zatwierdzonego cutoffu publikacyjnego. Wektory: tests/OKNO_PLANOWANE_WEKTORY.json.
+    """
+    return datetime.combine(edition - timedelta(days=1), CUTOFF, WARSAW), datetime.combine(edition, CUTOFF, WARSAW)
+
+
 def edition_is_open(now, day):
     """Keep the last closed edition eligible until the next editorial cutoff."""
     return (datetime.combine(day, CUTOFF, WARSAW) < now
@@ -73,12 +82,7 @@ def main():
     if edition is None:
         print('ready=false')
         return
-    try:
-        start = warsaw_timestamp(os.environ['GI_DRIVE_WINDOW_START'])
-    except (KeyError, ValueError):
-        raise SystemExit('Brak prawidłowego wcześniejszego zamknięcia redakcyjnego.') from None
-    if start >= datetime.combine(edition, CUTOFF, WARSAW):
-        raise SystemExit('Brak prawidłowego wcześniejszego zamknięcia redakcyjnego.')
+    # Okno planowane jest zawsze zdefiniowane przez datę wydania (planned_window), bez sekretu z początkiem okna.
     print(f'ready=true\nedition={edition.isoformat()}')
 
 

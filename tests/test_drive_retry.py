@@ -61,6 +61,30 @@ class DriveRetryTest(unittest.TestCase):
         delivery.deliver(drive, 'day', parts, ticket=ticket)
         self.assertEqual(drive.writes, [*parts, delivery.EDITORIAL_READY])
 
+    def test_window_must_be_the_planned_window_of_the_edition(self):
+        def parts(since, until, source='PLANNED_WINDOW', effective=None):
+            window = {'since': since, 'until': until, 'effective_until': effective or until, 'since_source': source}
+            return {'GI_PAKIET.json': json.dumps({'window': window}).encode()}
+
+        december, autumn, spring = date(2026, 12, 2), date(2026, 10, 25), date(2027, 3, 28)
+        delivery.validate_window(parts('2026-12-01T19:45:00Z', '2026-12-02T19:45:00Z'), december)
+        delivery.validate_window(parts('2026-10-24T18:45:00Z', '2026-10-25T19:45:00Z'), autumn)  # 25 h
+        delivery.validate_window(parts('2027-03-27T19:45:00Z', '2027-03-28T18:45:00Z'), spring)  # 23 h
+        for day, rejected in (
+            (december, parts('2026-12-01T19:45:00Z', '2026-12-02T19:45:00Z', source='PREVIOUS_EDITION_CUTOFF')),
+            (december, parts('2026-12-01T19:45:00Z', '2026-12-02T19:45:00Z', source='ASSUMED_24H')),
+            (december, parts('2026-11-30T19:45:00Z', '2026-12-02T19:45:00Z')),  # okno rosnące od dawnego cutoffu
+            (december, parts('2026-12-01T19:45:00Z', '2026-12-02T19:45:00Z', effective='2026-12-02T19:00:00Z')),
+            # Sam koniec okna (until) inny niż planowany, przy poprawnych since i effective_until.
+            (december, parts('2026-12-01T19:45:00Z', '2026-12-02T20:45:00Z', effective='2026-12-02T19:45:00Z')),
+            (spring, parts('2027-03-27T19:45:00Z', '2027-03-28T19:45:00Z', effective='2027-03-28T18:45:00Z')),
+            (autumn, parts('2026-10-24T19:45:00Z', '2026-10-25T19:45:00Z')),  # 24 h w UTC zamiast granic lokalnych
+            (spring, parts('2027-03-27T18:45:00Z', '2027-03-28T18:45:00Z')),  # 24 h w UTC przed planowanym końcem
+            (spring, parts('2027-03-27T19:45:00Z', '2027-03-28T19:45:00Z')),  # 24 h w UTC od planowanego początku
+        ):
+            with self.subTest(day=day, window=rejected), self.assertRaisesRegex(ValueError, 'planowanego okna'):
+                delivery.validate_window(rejected, day)
+
     def test_partial_json_is_completed_and_second_retry_does_not_duplicate(self):
         day = date(2026, 12, 2)
         previous = '2026-12-01T19:45:00Z'
@@ -70,7 +94,7 @@ class DriveRetryTest(unittest.TestCase):
             'plan_status': 'CUTOFF_REACHED', 'feed_generated_at': '2026-12-02T19:54:00Z',
             'approval': {'published': False},
             'window': {'since': previous, 'until': cutoff, 'effective_until': cutoff,
-                       'since_source': 'PREVIOUS_EDITION_CUTOFF', 'cutoff_local': '20:45'},
+                       'since_source': 'PLANNED_WINDOW', 'cutoff_local': '20:45'},
             'delivery_snapshot': {'gi_generation': 2, 'feed_sha256': 'a' * 64},
             'cases': [], 'rules': [], 'sources': [], 'source_gaps': [], 'dates_ahead': [],
             'edition_plan': {'ekspres_candidates': [], 'koneser_candidates': []},
@@ -90,7 +114,7 @@ class DriveRetryTest(unittest.TestCase):
         with (
             patch.object(delivery, 'Drive', return_value=drive),
             patch.object(delivery, 'datetime', FixedClock),
-            patch.dict(os.environ, {'GI_DRIVE_WINDOW_START': previous, 'GI_DRIVE_FIRST_CLOUD_EDITION': day.isoformat(),
+            patch.dict(os.environ, {'GI_DRIVE_FIRST_CLOUD_EDITION': day.isoformat(),
                                     'GI_DRIVE_OAUTH': '{}', 'GITHUB_ACTIONS': 'true'}),
             patch.object(sys, 'argv', ['Deliver-GiDrive.py', '--date', day.isoformat(), '--check-existing']),
         ):

@@ -1,0 +1,81 @@
+{
+ "schema": "sd-planned-window-vectors/1",
+ "definition_id": "sd-planned-window/1",
+ "rule": "(D-1 20:45, D 20:45] Europe/Warsaw; granice liczone w czasie lokalnym (23 h / 25 h w dniach zmiany czasu)",
+ "since_source": "PLANNED_WINDOW",
+ "interval": "(since, until]",
+ "vectors": [
+  {
+   "edition_date": "2026-12-02",
+   "since_utc": "2026-12-01T19:45:00Z",
+   "until_utc": "2026-12-02T19:45:00Z",
+   "since_local": "2026-12-01T20:45:00+01:00",
+   "until_local": "2026-12-02T20:45:00+01:00",
+   "hours": 24.0
+  },
+  {
+   "edition_date": "2026-12-03",
+   "since_utc": "2026-12-02T19:45:00Z",
+   "until_utc": "2026-12-03T19:45:00Z",
+   "since_local": "2026-12-02T20:45:00+01:00",
+   "until_local": "2026-12-03T20:45:00+01:00",
+   "hours": 24.0
+  },
+  {
+   "edition_date": "2026-12-04",
+   "since_utc": "2026-12-03T19:45:00Z",
+   "until_utc": "2026-12-04T19:45:00Z",
+   "since_local": "2026-12-03T20:45:00+01:00",
+   "until_local": "2026-12-04T20:45:00+01:00",
+   "hours": 24.0
+  },
+  {
+   "edition_date": "2026-12-05",
+   "since_utc": "2026-12-04T19:45:00Z",
+   "until_utc": "2026-12-05T19:45:00Z",
+   "since_local": "2026-12-04T20:45:00+01:00",
+   "until_local": "2026-12-05T20:45:00+01:00",
+   "hours": 24.0
+  },
+  {
+   "edition_date": "2026-10-25",
+   "since_utc": "2026-10-24T18:45:00Z",
+   "until_utc": "2026-10-25T19:45:00Z",
+   "since_local": "2026-10-24T20:45:00+02:00",
+   "until_local": "2026-10-25T20:45:00+01:00",
+   "hours": 25.0
+  },
+  {
+   "edition_date": "2026-10-26",
+   "since_utc": "2026-10-25T19:45:00Z",
+   "until_utc": "2026-10-26T19:45:00Z",
+   "since_local": "2026-10-25T20:45:00+01:00",
+   "until_local": "2026-10-26T20:45:00+01:00",
+   "hours": 24.0
+  },
+  {
+   "edition_date": "2027-03-28",
+   "since_utc": "2027-03-27T19:45:00Z",
+   "until_utc": "2027-03-28T18:45:00Z",
+   "since_local": "2027-03-27T20:45:00+01:00",
+   "until_local": "2027-03-28T20:45:00+02:00",
+   "hours": 23.0
+  },
+  {
+   "edition_date": "2027-03-29",
+   "since_utc": "2027-03-28T18:45:00Z",
+   "until_utc": "2027-03-29T18:45:00Z",
+   "since_local": "2027-03-28T20:45:00+02:00",
+   "until_local": "2027-03-29T20:45:00+02:00",
+   "hours": 24.0
+  },
+  {
+   "edition_date": "2027-01-01",
+   "since_utc": "2026-12-31T19:45:00Z",
+   "until_utc": "2027-01-01T19:45:00Z",
+   "since_local": "2026-12-31T20:45:00+01:00",
+   "until_local": "2027-01-01T20:45:00+01:00",
+   "hours": 24.0
+  }
+ ]
+}
