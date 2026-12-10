@@ -107,12 +107,17 @@ class DailyDeliveryTests(unittest.TestCase):
                          '${{ vars.GI_PORTAL_PUBLISHER_SSH_FINGERPRINT }}')
         self.assertIn('--output "$RUNNER_TEMP/publish-gi-public-kv.py"', steps[guard]['run'])
         prepare = next(i for i, step in enumerate(steps) if 'Project-GiDrive.py prepare' in step.get('run', ''))
-        promote = next(i for i, step in enumerate(steps) if '--apply' in step.get('run', ''))
+        promote = next(i for i, step in enumerate(steps) if 'tools/ScopedProjectionKv.py' in step.get('run', ''))
         finalize = next(i for i, step in enumerate(steps) if 'Project-GiDrive.py finalize' in step.get('run', ''))
         self.assertLess(first_use, prepare)
         self.assertLess(prepare, promote)
         self.assertLess(promote, finalize)
         self.assertNotIn('GI_DRIVE_OAUTH', steps[promote]['env'])
+        self.assertIn('--publisher "$RUNNER_TEMP/publish-gi-public-kv.py"', steps[promote]['run'])
+        for index in (prepare, promote, finalize):
+            self.assertEqual(steps[index]['env']['GI_PROJECTION_WRITER_TOKEN'],
+                             '${{ secrets.GI_PROJECTION_WRITER_TOKEN }}')
+            self.assertNotIn('CLOUDFLARE_API_TOKEN', steps[index]['env'])
 
     def test_workflow_builds_the_planned_window_without_a_window_secret(self):
         self.assertNotIn(b'GI_DRIVE_WINDOW_START', (ROOT / '.github/workflows/gi-drive-daily.yml').read_bytes())

@@ -6,16 +6,15 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 import runpy
 import sys
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from gi_drive_promotion_ledger import DrivePromotionLedger, recover_promotion
 from gi_promotion_ledger import SCHEMA
 from gi_retention_plan import pointer_ids
+from ScopedProjectionKv import ScopedKv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gi_sources.portal_contract_v2 import upgrade
@@ -57,34 +56,16 @@ def drive_ledger():
 
 class Inspection:
     def __init__(self):
-        account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
-        namespace = os.environ["SD_PORTAL_FILES_KV_NAMESPACE_ID"]
-        if not all(re.fullmatch(r"[a-f0-9]{32}", value) for value in (account, namespace)):
-            raise ValueError("Invalid production KV binding")
-        self.base = f"https://api.cloudflare.com/client/v4/accounts/{account}/storage/kv/namespaces/{namespace}"
-        self.token = os.environ["CLOUDFLARE_API_TOKEN"]
+        self.store = ScopedKv()
 
     def key(self, key, *, missing_ok=False):
-        request = Request(self.base + "/values/" + quote(key, safe=""),
-                          headers={"Authorization": "Bearer " + self.token})
-        try:
-            with urlopen(request, timeout=30) as reply:
-                return reply.read()
-        except HTTPError as error:
-            if missing_ok and error.code == 404:
-                return None
-            raise
+        return self.store.key(key, missing_ok=missing_ok)
 
     def stage_v2(self, generation, data):
         key = f"gi-public/v2/snapshots/{generation}/current.json"
         existing = self.key(key, missing_ok=True)
         if existing is None:
-            request = Request(self.base + "/values/" + quote(key, safe=""), data=data, method="PUT",
-                              headers={"Authorization": "Bearer " + self.token,
-                                       "Content-Type": "application/octet-stream"})
-            with urlopen(request, timeout=30) as reply:
-                if json.loads(reply.read()).get("success") is not True:
-                    raise ValueError("Cloudflare did not acknowledge the v2 snapshot")
+            self.store.put(key, data)
             existing = self.key(key)
         if existing != data:
             raise ValueError("Immutable v2 snapshot does not match the durable intent")

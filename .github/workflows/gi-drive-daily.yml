@@ -125,9 +125,7 @@ jobs:
       - name: Odtwórz pokwitowanie i sprawdź potrzebę projekcji
         id: projection
         env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
+          GI_PROJECTION_WRITER_TOKEN: ${{ secrets.GI_PROJECTION_WRITER_TOKEN }}
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
           SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
@@ -153,9 +151,7 @@ jobs:
       - name: Utrwal zamiar przed zmianą publicznego wskaźnika
         if: steps.projection.outputs.required == 'true'
         env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
+          GI_PROJECTION_WRITER_TOKEN: ${{ secrets.GI_PROJECTION_WRITER_TOKEN }}
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
           SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
@@ -165,16 +161,14 @@ jobs:
       - name: Zapisz publiczną generację
         if: steps.projection.outputs.required == 'true'
         env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
-        run: python "$RUNNER_TEMP/publish-gi-public-kv.py" "$RUNNER_TEMP/gi-public" --apply
+          GI_PROJECTION_WRITER_TOKEN: ${{ secrets.GI_PROJECTION_WRITER_TOKEN }}
+        run: >-
+          python tools/ScopedProjectionKv.py --publisher "$RUNNER_TEMP/publish-gi-public-kv.py"
+          --projection "$RUNNER_TEMP/gi-public"
       - name: Odbierz publiczny indeks, kraj i zgodny eksport v2 oraz zapisz pokwitowanie
         if: steps.projection.outputs.required == 'true'
         env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
+          GI_PROJECTION_WRITER_TOKEN: ${{ secrets.GI_PROJECTION_WRITER_TOKEN }}
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
           SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
