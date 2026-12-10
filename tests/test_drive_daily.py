@@ -98,14 +98,21 @@ class DailyDeliveryTests(unittest.TestCase):
     def test_public_projection_checks_the_signed_publisher_before_execution(self):
         steps = WORKFLOW['jobs']['portal-projection']['steps']
         guard = next(i for i, step in enumerate(steps) if 'tools/gi_publisher_gate.py' in step.get('run', ''))
-        first_use = next(i for i, step in enumerate(steps) if 'tools/Check-PublicProjection.py' in step.get('run', ''))
+        first_use = next(i for i, step in enumerate(steps)
+                         if 'python "$RUNNER_TEMP/publish-gi-public-kv.py"' in step.get('run', ''))
         self.assertLess(guard, first_use)
         self.assertNotIn('if', steps[guard])
         self.assertNotIn('continue-on-error', steps[guard])
         self.assertEqual(steps[guard]['env']['GI_PORTAL_PUBLISHER_SSH_FINGERPRINT'],
                          '${{ vars.GI_PORTAL_PUBLISHER_SSH_FINGERPRINT }}')
         self.assertIn('--output "$RUNNER_TEMP/publish-gi-public-kv.py"', steps[guard]['run'])
-        self.assertIn('--publisher "$RUNNER_TEMP/publish-gi-public-kv.py"', steps[first_use]['run'])
+        prepare = next(i for i, step in enumerate(steps) if 'Project-GiDrive.py prepare' in step.get('run', ''))
+        promote = next(i for i, step in enumerate(steps) if '--apply' in step.get('run', ''))
+        finalize = next(i for i, step in enumerate(steps) if 'Project-GiDrive.py finalize' in step.get('run', ''))
+        self.assertLess(first_use, prepare)
+        self.assertLess(prepare, promote)
+        self.assertLess(promote, finalize)
+        self.assertNotIn('GI_DRIVE_OAUTH', steps[promote]['env'])
 
     def test_workflow_builds_the_planned_window_without_a_window_secret(self):
         self.assertNotIn(b'GI_DRIVE_WINDOW_START', (ROOT / '.github/workflows/gi-drive-daily.yml').read_bytes())

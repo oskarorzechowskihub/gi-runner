@@ -122,16 +122,17 @@ jobs:
           [[ "$SD_PUBLISHER_PATH" =~ ^scripts/[-A-Za-z0-9_]+[.]py$ ]]
           python tools/gi_publisher_gate.py --commit "$SD_PUBLISHER_COMMIT" \
             --output "$RUNNER_TEMP/publish-gi-public-kv.py"
-      - name: Sprawdź, czy data wydania została już wyeksportowana
+      - name: Odtwórz pokwitowanie i sprawdź potrzebę projekcji
         id: projection
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
+          GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
+          GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
           SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
         run: |
-          python tools/Check-PublicProjection.py --date "$SD_GI_EDITION" \
-            --publisher "$RUNNER_TEMP/publish-gi-public-kv.py" >> "$GITHUB_OUTPUT"
+          python tools/Project-GiDrive.py check --date "$SD_GI_EDITION" >> "$GITHUB_OUTPUT"
       - if: steps.projection.outputs.required == 'true'
         run: python -m pip install --disable-pip-version-check -q -r requirements.txt
       - name: Przygotuj projekcję z dopuszczonych źródeł z jednej generacji
@@ -144,10 +145,37 @@ jobs:
           python tools/Build-CloudGiPackage.py --date "$SD_GI_EDITION" \
             --planned-window --repo . --tools tools \
             --out "$RUNNER_TEMP/gi-projection-input" --public-out "$RUNNER_TEMP/gi-public"
-      - name: Zapisz i odczytaj publiczną generację
+      - name: Sprawdź dokładne wejście podpisanym publikatorem
+        if: steps.projection.outputs.required == 'true'
+        run: |
+          python "$RUNNER_TEMP/publish-gi-public-kv.py" "$RUNNER_TEMP/gi-public" \
+            > "$RUNNER_TEMP/gi-projection-validation.json"
+      - name: Utrwal zamiar przed zmianą publicznego wskaźnika
+        if: steps.projection.outputs.required == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
+          GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
+          GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
+          SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
+        run: |
+          python tools/Project-GiDrive.py prepare --date "$SD_GI_EDITION" \
+            --projection "$RUNNER_TEMP/gi-public" --receipt "$RUNNER_TEMP/gi-projection-validation.json"
+      - name: Zapisz publiczną generację
         if: steps.projection.outputs.required == 'true'
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
         run: python "$RUNNER_TEMP/publish-gi-public-kv.py" "$RUNNER_TEMP/gi-public" --apply
+      - name: Odbierz rzeczywisty publiczny indeks i kraj oraz zapisz pokwitowanie
+        if: steps.projection.outputs.required == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
+          GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
+          GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
+          SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
+        run: python tools/Project-GiDrive.py finalize --date "$SD_GI_EDITION"
