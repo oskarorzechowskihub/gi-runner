@@ -1,0 +1,32 @@
+name: GI — jednorazowe przygotowanie rejestru projekcji
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Po decyzji właściciela wpisz CREATE_LEDGER'
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  bootstrap-gi-projection-ledger:
+    if: github.ref == 'refs/heads/main' && inputs.confirm == 'CREATE_LEDGER' && vars.GI_PUBLIC_PROJECTION_ENABLED != 'true'
+    environment: gi-portal-projection
+    concurrency:
+      group: gi-portal-projection
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Przygotuj lub odczytaj prywatny rejestr na Dysku
+        env:
+          GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
+          GI_PROJECTION_RUNTIME_FLAG: ${{ vars.GI_PUBLIC_PROJECTION_ENABLED }}
+        run: python tools/Prepare-GiDriveLedger.py --create --out "$RUNNER_TEMP/gi-ledger-private.json"
+
