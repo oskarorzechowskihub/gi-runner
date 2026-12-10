@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 from gi_drive_promotion_ledger import DrivePromotionLedger, recover_promotion
 from gi_promotion_ledger import SCHEMA
 from gi_retention_plan import pointer_ids
-from ScopedProjectionKv import ScopedKv
+from ScopedProjectionKv import ScopedKv, WORKER_USER_AGENT
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gi_sources.portal_contract_v2 import upgrade
@@ -24,6 +24,7 @@ PREFIX = "gi-public/v1"
 PUBLIC_ORIGIN = "https://sd-portal.oskarorzechowski02.workers.dev"
 PUBLIC_FILES = ("index.json", "countries/PL.json")
 V2_FILE = "v2/current.json"
+PUBLIC_HEADERS = {"Cache-Control": "no-cache", "User-Agent": WORKER_USER_AGENT}
 
 
 def serialized_job():
@@ -72,7 +73,7 @@ class Inspection:
 
     def legacy_v2(self):
         url = PUBLIC_ORIGIN + "/gi/" + V2_FILE
-        with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30) as reply:
+        with urlopen(Request(url, headers=PUBLIC_HEADERS), timeout=30) as reply:
             if (reply.geturl() != url or reply.headers.get("X-SD-GI-V2-Reader") != "1"
                     or reply.headers.get("X-SD-GI-Generation") is not None):
                 raise ValueError("Production Worker must support the shared projection pointer first")
@@ -91,7 +92,7 @@ class Inspection:
         url = PUBLIC_ORIGIN + "/gi/" + (path if path == V2_FILE else "current/" + path)
         if path not in {"index.json", V2_FILE}:
             url += f"?generation={generation}"
-        with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30) as reply:
+        with urlopen(Request(url, headers=PUBLIC_HEADERS), timeout=30) as reply:
             if (reply.geturl() != url or reply.headers.get("X-SD-GI") != "kv"
                     or reply.headers.get("X-SD-GI-Generation") != generation):
                 raise ValueError("Public endpoint has not adopted the intended GI generation")
