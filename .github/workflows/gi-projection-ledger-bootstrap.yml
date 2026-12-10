@@ -1,9 +1,9 @@
-name: GI — jednorazowe przygotowanie rejestru projekcji
+name: GI — przygotowanie i odbiór konfiguracji projekcji
 on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: 'Po decyzji właściciela wpisz CREATE_LEDGER'
+        description: 'CREATE_LEDGER tworzy rejestr, VERIFY_CONFIGURATION wykonuje odbiór tylko do odczytu'
         type: string
         required: true
 permissions:
@@ -29,4 +29,40 @@ jobs:
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_PROJECTION_RUNTIME_FLAG: ${{ vars.GI_PUBLIC_PROJECTION_ENABLED }}
         run: python tools/Prepare-GiDriveLedger.py --create --out "$RUNNER_TEMP/gi-ledger-private.json"
+  verify-gi-projection-configuration:
+    if: github.ref == 'refs/heads/main' && inputs.confirm == 'VERIFY_CONFIGURATION' && vars.GI_PUBLIC_PROJECTION_ENABLED != 'true'
+    environment: gi-portal-projection
+    concurrency:
+      group: gi-portal-projection
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Odczytaj i zweryfikuj podpis dokładnego publikatora
+        env:
+          GH_TOKEN: ${{ secrets.GI_PORTAL_SOURCE_TOKEN }}
+          SD_PUBLISHER_COMMIT: ${{ vars.GI_PORTAL_PUBLISHER_COMMIT }}
+          SD_PUBLISHER_REPOSITORY: ${{ secrets.GI_PORTAL_PUBLISHER_REPOSITORY }}
+          SD_PUBLISHER_PATH: ${{ secrets.GI_PORTAL_PUBLISHER_PATH }}
+          GI_PORTAL_PUBLISHER_SSH_PUBLIC_KEY: ${{ vars.GI_PORTAL_PUBLISHER_SSH_PUBLIC_KEY }}
+          GI_PORTAL_PUBLISHER_SSH_FINGERPRINT: ${{ vars.GI_PORTAL_PUBLISHER_SSH_FINGERPRINT }}
+        run: |
+          test -n "$GH_TOKEN"
+          python tools/gi_publisher_gate.py --commit "$SD_PUBLISHER_COMMIT" \
+            --output "$RUNNER_TEMP/publish-gi-public-kv.py"
+      - name: Odczytaj przypięty rejestr i sprawdź stan początkowy
+        env:
+          GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
+          GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
+        run: python tools/Check-GiProjectionReadiness.py ledger
+      - name: Odczytaj wskaźnik przez ograniczony adapter
+        env:
+          GI_PROJECTION_WRITER_TOKEN: ${{ secrets.GI_PROJECTION_WRITER_TOKEN }}
+        run: python tools/Check-GiProjectionReadiness.py adapter
 

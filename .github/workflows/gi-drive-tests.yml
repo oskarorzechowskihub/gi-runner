@@ -5,10 +5,12 @@ on:
     branches: ['codex/**']
     paths:
       - '.github/workflows/gi-drive-*.yml'
+      - '.github/workflows/gi-projection-ledger-bootstrap.yml'
       - 'tools/*GiDrive*.py'
       - 'tools/*CloudGi*.py'
       - 'tools/Check-GiRunner24h.py'
       - 'tools/Check-PublicProjection.py'
+      - 'tools/Check-GiProjectionReadiness.py'
       - 'tools/ScopedProjectionKv.py'
       - 'tools/gi_publisher_gate.py'
       - 'tools/gi*ledger.py'
@@ -22,10 +24,12 @@ on:
   pull_request:
     paths:
       - '.github/workflows/gi-drive-*.yml'
+      - '.github/workflows/gi-projection-ledger-bootstrap.yml'
       - 'tools/*GiDrive*.py'
       - 'tools/*CloudGi*.py'
       - 'tools/Check-GiRunner24h.py'
       - 'tools/Check-PublicProjection.py'
+      - 'tools/Check-GiProjectionReadiness.py'
       - 'tools/ScopedProjectionKv.py'
       - 'tools/gi_publisher_gate.py'
       - 'tools/gi*ledger.py'
