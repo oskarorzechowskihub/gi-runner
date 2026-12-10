@@ -24,6 +24,7 @@ jobs:
         env:
           GI_STORE_URL: ${{ secrets.GI_STORE_URL }}
           GI_STORE_TOKEN: ${{ secrets.GI_STORE_TOKEN }}
+          GI_DB_LAYOUT: ${{ vars.GI_DB_LAYOUT || 'gzip-legacy' }}  # DEC-17: przełącznik = zmienna repozytorium (brak = jak dziś)
         run: python -m runner.cycle
   drive-acceptance:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/gi-drive-personal-20261202'
