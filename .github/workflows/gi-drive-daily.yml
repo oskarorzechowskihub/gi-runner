@@ -108,21 +108,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Pobierz przypięty publikator portalu
+      - name: Zweryfikuj podpis i pobierz przypięty publikator portalu
         env:
           GH_TOKEN: ${{ secrets.GI_PORTAL_SOURCE_TOKEN }}
           SD_PUBLISHER_COMMIT: ${{ vars.GI_PORTAL_PUBLISHER_COMMIT }}
           SD_PUBLISHER_REPOSITORY: ${{ secrets.GI_PORTAL_PUBLISHER_REPOSITORY }}
           SD_PUBLISHER_PATH: ${{ secrets.GI_PORTAL_PUBLISHER_PATH }}
+          GI_PORTAL_PUBLISHER_SSH_PUBLIC_KEY: ${{ vars.GI_PORTAL_PUBLISHER_SSH_PUBLIC_KEY }}
+          GI_PORTAL_PUBLISHER_SSH_FINGERPRINT: ${{ vars.GI_PORTAL_PUBLISHER_SSH_FINGERPRINT }}
         run: |
           [[ "$SD_PUBLISHER_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$SD_PUBLISHER_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
           [[ "$SD_PUBLISHER_PATH" =~ ^scripts/[-A-Za-z0-9_]+[.]py$ ]]
-          gh api --method GET \
-            "repos/$SD_PUBLISHER_REPOSITORY/contents/$SD_PUBLISHER_PATH" \
-            -f "ref=$SD_PUBLISHER_COMMIT" -H 'Accept: application/vnd.github.raw+json' \
-            > "$RUNNER_TEMP/publish-gi-public-kv.py"
-          python -m py_compile "$RUNNER_TEMP/publish-gi-public-kv.py"
+          python tools/gi_publisher_gate.py --commit "$SD_PUBLISHER_COMMIT" \
+            --output "$RUNNER_TEMP/publish-gi-public-kv.py"
       - name: Sprawdź, czy data wydania została już wyeksportowana
         id: projection
         env:
