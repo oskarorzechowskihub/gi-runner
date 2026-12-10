@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import sys
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -16,10 +17,14 @@ from gi_drive_promotion_ledger import DrivePromotionLedger, recover_promotion
 from gi_promotion_ledger import SCHEMA
 from gi_retention_plan import pointer_ids
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gi_sources.portal_contract_v2 import upgrade
+
 TOOLS = Path(__file__).parent
 PREFIX = "gi-public/v1"
 PUBLIC_ORIGIN = "https://sd-portal.oskarorzechowski02.workers.dev"
 PUBLIC_FILES = ("index.json", "countries/PL.json")
+V2_FILE = "v2/current.json"
 
 
 def serialized_job():
@@ -70,16 +75,40 @@ class Inspection:
                 return None
             raise
 
+    def stage_v2(self, generation, data):
+        key = f"gi-public/v2/snapshots/{generation}/current.json"
+        existing = self.key(key, missing_ok=True)
+        if existing is None:
+            request = Request(self.base + "/values/" + quote(key, safe=""), data=data, method="PUT",
+                              headers={"Authorization": "Bearer " + self.token,
+                                       "Content-Type": "application/octet-stream"})
+            with urlopen(request, timeout=30) as reply:
+                if json.loads(reply.read()).get("success") is not True:
+                    raise ValueError("Cloudflare did not acknowledge the v2 snapshot")
+            existing = self.key(key)
+        if existing != data:
+            raise ValueError("Immutable v2 snapshot does not match the durable intent")
+
+    def legacy_v2(self):
+        url = PUBLIC_ORIGIN + "/gi/" + V2_FILE
+        with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30) as reply:
+            if (reply.geturl() != url or reply.headers.get("X-SD-GI-V2-Reader") != "1"
+                    or reply.headers.get("X-SD-GI-Generation") is not None):
+                raise ValueError("Production Worker must support the shared projection pointer first")
+            return json.loads(reply.read())
+
     def pointer(self):
         raw = self.key(PREFIX + "/current", missing_ok=True)
         return raw.decode("utf-8") if raw is not None else None
 
     def snapshot_file(self, generation, path):
+        if path == V2_FILE:
+            return self.key(f"gi-public/v2/snapshots/{generation}/current.json")
         return self.key(f"{PREFIX}/snapshots/{generation}/{path}")
 
     def public_file(self, generation, path):
-        url = f"{PUBLIC_ORIGIN}/gi/current/{path}"
-        if path != "index.json":
+        url = PUBLIC_ORIGIN + "/gi/" + (path if path == V2_FILE else "current/" + path)
+        if path not in {"index.json", V2_FILE}:
             url += f"?generation={generation}"
         with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30) as reply:
             if (reply.geturl() != url or reply.headers.get("X-SD-GI") != "kv"
@@ -98,6 +127,17 @@ def recover(ledger, inspection, pending, pointer, now):
     }
     public = {path: inspection.public_file(generation, path) for path in PUBLIC_FILES}
     promotion = recover_promotion(pending, snapshot, public)
+    if "v2_sha256" in pending:
+        public_v2 = inspection.public_file(generation, V2_FILE)
+        if (sha256(public_v2).hexdigest() != pending["v2_sha256"]
+                or public_v2 != inspection.snapshot_file(generation, V2_FILE)):
+            raise ValueError("Public v2 does not match the durable intent")
+        v2 = json.loads(public_v2)
+        if (v2.get("contract") != "gi-portal-current/2"
+                or v2.get("generation") != int(generation)
+                or v2.get("edition_date") != pending["edition_date"]
+                or v2.get("generated_at") != pending["generated_at"]):
+            raise ValueError("Public v2 belongs to another edition or generation")
     if inspection.pointer() != pointer:
         raise ValueError("Public pointer changed during readback")
     receipt = {
@@ -106,6 +146,8 @@ def recover(ledger, inspection, pending, pointer, now):
         "pointer_sha256": sha256(pointer.encode("utf-8")).hexdigest(),
         "promoted_at_utc": now.isoformat().replace("+00:00", "Z"),
     }
+    if "v2_sha256" in pending:
+        receipt["v2_sha256"] = pending["v2_sha256"]
     return ledger.record(receipt)
 
 
@@ -118,6 +160,10 @@ def should_build(ledger, inspection, edition, now):
         return True
     active = pointer_ids(pointer)
     if not active:
+        legacy = inspection.legacy_v2()
+        if (legacy.get("contract") != "gi-portal-current/2"
+                or legacy.get("relations", {}).get("items") != []):
+            raise ValueError("A published v2 relation set requires explicit carry-forward")
         return True
     generation = active[0]
     index = json.loads(inspection.snapshot_file(generation, "index.json"))
@@ -140,11 +186,27 @@ def prepare(ledger, inspection, edition, projection, receipt, now):
     generated = datetime.fromisoformat(receipt["generated_at"])
     if not -timedelta(minutes=5) <= now - generated <= timedelta(hours=36):
         raise ValueError("Projection candidate is outside its freshness window")
-    return ledger.prepare({
-        "generation": str(receipt["generation"]), "edition_date": edition.isoformat(),
+    pointer = inspection.pointer()
+    active = pointer_ids(pointer)
+    if active:
+        previous_v2 = json.loads(inspection.snapshot_file(active[0], V2_FILE))
+    else:
+        previous_v2 = inspection.legacy_v2()
+    if (previous_v2.get("relations", {}).get("items") != []
+            or not isinstance(previous_v2.get("markets"), dict) or not previous_v2["markets"]):
+        raise ValueError("Current v2 includes compatibility data requiring carry-forward")
+    v2 = upgrade(index, markets=previous_v2["markets"])
+    v2_raw = json.dumps(v2, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    generation = str(receipt["generation"])
+    status = ledger.prepare({
+        "generation": generation, "edition_date": edition.isoformat(),
         "generated_at": receipt["generated_at"], "manifest_sha256": receipt["manifest_sha256"],
-        "files": receipt["files"], "before_pointer": inspection.pointer(),
+        "files": receipt["files"], "before_pointer": pointer, "v2_sha256": sha256(v2_raw).hexdigest(),
     })
+    inspection.stage_v2(generation, v2_raw)
+    if inspection.pointer() != pointer:
+        raise ValueError("GI pointer changed while staging")
+    return status
 
 
 def main():

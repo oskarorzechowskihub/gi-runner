@@ -44,7 +44,8 @@ def parse_ledger(raw):
 def validate_intent(intent):
     if (
         not isinstance(intent, dict)
-        or set(intent) != {"generation", "manifest_sha256", "edition_date", "generated_at", "files", "before_pointer"}
+        or set(intent) not in ({"generation", "manifest_sha256", "edition_date", "generated_at", "files", "before_pointer"},
+                               {"generation", "manifest_sha256", "edition_date", "generated_at", "files", "before_pointer", "v2_sha256"})
         or not valid_id(intent["generation"]) or not isinstance(intent["manifest_sha256"], str)
         or not DIGEST.fullmatch(intent["manifest_sha256"])
         or not isinstance(intent["generated_at"], str) or not intent["generated_at"].endswith("Z")
@@ -53,6 +54,8 @@ def validate_intent(intent):
         or (intent["before_pointer"] is not None and not isinstance(intent["before_pointer"], str))
     ):
         raise DriveLedgerConflict("malformed promotion intent")
+    if "v2_sha256" in intent and not DIGEST.fullmatch(str(intent["v2_sha256"])):
+        raise DriveLedgerConflict("malformed v2 digest")
     datetime.fromisoformat(intent["generated_at"])
     date.fromisoformat(intent["edition_date"])
     before = pointer_ids(intent["before_pointer"])
@@ -171,12 +174,13 @@ class DrivePromotionLedger:
         version, pending, indexed = self.state()
         previous = indexed.get(receipt["generation"])
         if previous is not None:
-            if any(previous[key] != receipt[key] for key in IDENTITY_FIELDS):
+            if any(previous.get(key) != receipt.get(key) for key in IDENTITY_FIELDS):
                 raise DriveLedgerConflict("existing Drive receipt disagrees with the verified promotion")
             return self.result("ALREADY_RECORDED", previous)
 
         if (
             pending is None or any(pending[key] != receipt[key] for key in ("generation", "manifest_sha256"))
+            or pending.get("v2_sha256") != receipt.get("v2_sha256")
             or sha256(intended_pointer(pending).encode("utf-8")).hexdigest() != receipt["pointer_sha256"]
         ):
             raise DriveLedgerConflict("promotion has no matching durable Drive intent")

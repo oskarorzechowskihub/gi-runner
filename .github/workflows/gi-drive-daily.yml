@@ -169,7 +169,7 @@ jobs:
           SD_PORTAL_FILES_KV_NAMESPACE_ID: ${{ vars.SD_PORTAL_FILES_KV_NAMESPACE_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.GI_PORTAL_FILES_KV_TOKEN }}
         run: python "$RUNNER_TEMP/publish-gi-public-kv.py" "$RUNNER_TEMP/gi-public" --apply
-      - name: Odbierz rzeczywisty publiczny indeks i kraj oraz zapisz pokwitowanie
+      - name: Odbierz publiczny indeks, kraj i zgodny eksport v2 oraz zapisz pokwitowanie
         if: steps.projection.outputs.required == 'true'
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}

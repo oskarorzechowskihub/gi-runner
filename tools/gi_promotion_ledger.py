@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 SCHEMA = "sd-gi-promotion-receipt/1"
 GENERATION = re.compile(r"[1-9][0-9]{0,15}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
-IDENTITY_FIELDS = ("generation", "manifest_sha256", "pointer_sha256")
+IDENTITY_FIELDS = ("generation", "manifest_sha256", "pointer_sha256", "v2_sha256")
 
 
 def encoded(record):
@@ -20,7 +20,7 @@ def encoded(record):
 def validate_record(record):
     if (
         not isinstance(record, dict)
-        or set(record) != {"schema", "status", "generation", "manifest_sha256", "promoted_at_utc", "pointer_sha256"}
+        or set(record) - {"v2_sha256"} != {"schema", "status", "generation", "manifest_sha256", "promoted_at_utc", "pointer_sha256"}
         or record["schema"] != SCHEMA or record["status"] != "POINTER_VERIFIED"
         or not isinstance(record["generation"], str) or not GENERATION.fullmatch(record["generation"])
         or int(record["generation"]) >= 2**53
@@ -29,6 +29,8 @@ def validate_record(record):
         or not isinstance(record["promoted_at_utc"], str) or not record["promoted_at_utc"].endswith("Z")
     ):
         raise ValueError("malformed promotion receipt")
+    if "v2_sha256" in record and not DIGEST.fullmatch(str(record["v2_sha256"])):
+        raise ValueError("malformed v2 receipt digest")
     datetime.fromisoformat(record["promoted_at_utc"])
 
 
@@ -82,6 +84,6 @@ class PromotionLedger:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
         saved, digest = self.read(target)
-        if any(saved[key] != receipt[key] for key in IDENTITY_FIELDS):
+        if any(saved.get(key) != receipt.get(key) for key in IDENTITY_FIELDS):
             raise ValueError("existing durable receipt disagrees with the verified promotion")
         return {"status": "RECORDED" if created else "ALREADY_RECORDED", "sha256": digest, "receipt": saved}
