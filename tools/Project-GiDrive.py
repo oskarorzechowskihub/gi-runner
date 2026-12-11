@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import sys
+from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -15,7 +16,7 @@ from gi_drive_promotion_ledger import DrivePromotionLedger, recover_promotion
 from gi_promotion_ledger import SCHEMA
 from gi_projection_input import input_name, pack_input, restore_input, save_input
 from gi_retention_plan import pointer_ids
-from ScopedProjectionKv import ScopedKv, WORKER_USER_AGENT
+from ScopedProjectionKv import READBACK_DELAYS, ScopedKv, WORKER_USER_AGENT
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gi_sources.portal_contract_v2 import upgrade
@@ -26,6 +27,10 @@ PUBLIC_ORIGIN = "https://sd-portal.oskarorzechowski02.workers.dev"
 PUBLIC_FILES = ("index.json", "countries/PL.json")
 V2_FILE = "v2/current.json"
 PUBLIC_HEADERS = {"Cache-Control": "no-cache", "User-Agent": WORKER_USER_AGENT}
+
+
+class ProjectionReadPending(RuntimeError):
+    """Public reads have not observed the pointer that the writer confirmed."""
 
 
 def serialized_job():
@@ -64,10 +69,12 @@ class Inspection:
     def key(self, key, *, missing_ok=False):
         return self.store.key(key, missing_ok=missing_ok)
 
-    def stage_v2(self, generation, data):
+    def stage_v2(self, generation, data, *, require_staged=False):
         key = f"gi-public/v2/snapshots/{generation}/current.json"
         existing = self.key(key, missing_ok=True)
         if existing is None:
+            if require_staged:
+                raise ValueError("Staged-only promotion requires the immutable v2 file to exist")
             self.store.put(key, data)
             existing = self.key(key)
         if existing != data:
@@ -95,9 +102,10 @@ class Inspection:
         if path not in {"index.json", V2_FILE}:
             url += f"?generation={generation}"
         with urlopen(Request(url, headers=PUBLIC_HEADERS), timeout=30) as reply:
-            if (reply.geturl() != url or reply.headers.get("X-SD-GI") != "kv"
-                    or reply.headers.get("X-SD-GI-Generation") != generation):
-                raise ValueError("Public endpoint has not adopted the intended GI generation")
+            if reply.geturl() != url:
+                raise ValueError("Unexpected redirect during public projection readback")
+            if reply.headers.get("X-SD-GI") != "kv" or reply.headers.get("X-SD-GI-Generation") != generation:
+                raise ProjectionReadPending("Public endpoint has not adopted the intended GI generation")
             return reply.read()
 
 
@@ -161,7 +169,7 @@ def should_build(ledger, inspection, edition, now):
     return date.fromisoformat(index["edition_date"]) < edition
 
 
-def prepare(ledger, inspection, edition, projection, receipt, now, *, preserve=None):
+def prepare(ledger, inspection, edition, projection, receipt, now, *, preserve=None, staged_generation=None):
     index = json.loads((projection / "index.json").read_bytes())
     if (index.get("contract") != "gi-portal-current/1" or index.get("edition_date") != edition.isoformat()
             or "PL" not in index["countries_available"] or receipt.get("status") != "VALIDATED_ONLY"
@@ -187,13 +195,19 @@ def prepare(ledger, inspection, edition, projection, receipt, now, *, preserve=N
         "generated_at": receipt["generated_at"], "manifest_sha256": receipt["manifest_sha256"],
         "files": receipt["files"], "before_pointer": pointer, "v2_sha256": sha256(v2_raw).hexdigest(),
     }
-    if preserve is not None:
+    if preserve is not None or staged_generation is not None:
         pending = ledger.pending()
         if pending is not None and pending != intent:
             raise ValueError("Signed candidate does not match the durable projection intent")
+        if staged_generation is not None and (pending is None or generation != staged_generation):
+            raise ValueError("Staged-only promotion requires the authorized durable intent")
+    if preserve is not None:
         preserve(intent)
     status = ledger.prepare(intent)
-    inspection.stage_v2(generation, v2_raw)
+    if staged_generation is None:
+        inspection.stage_v2(generation, v2_raw)
+    else:
+        inspection.stage_v2(generation, v2_raw, require_staged=True)
     if inspection.pointer() != pointer:
         raise ValueError("GI pointer changed while staging")
     return status
@@ -206,11 +220,17 @@ def main():
     parser.add_argument("--projection", type=Path)
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--recovery-input", type=Path)
+    parser.add_argument("--staged-generation")
     args = parser.parse_args()
     try:
         serialized_job()
         ledger, drive, read_part = drive_ledger()
         inspection, now = Inspection(), datetime.now(timezone.utc)
+        if args.staged_generation is not None:
+            pending = ledger.pending()
+            if (args.recovery_input is not None or pending is None
+                    or pending["generation"] != args.staged_generation):
+                raise ValueError("Staged-only promotion requires the authorized durable intent and stored Drive input")
         if args.action == "check":
             seed = args.recovery_input.read_bytes() if args.recovery_input is not None else None
             seeded = seed is not None
@@ -239,12 +259,22 @@ def main():
             def preserve(intent):
                 save_input(drive, read_part, intent, pack_input(args.projection))
 
-            print(prepare(ledger, inspection, args.date, args.projection, receipt, now, preserve=preserve))
+            print(prepare(ledger, inspection, args.date, args.projection, receipt, now,
+                          preserve=None if args.staged_generation else preserve,
+                          staged_generation=args.staged_generation))
         else:
             pending = ledger.pending()
             if not pending or pending["edition_date"] != args.date.isoformat():
                 raise ValueError("No matching durable intent to finalize")
-            recorded = recover(ledger, inspection, pending, inspection.pointer(), now)
+            for delay in READBACK_DELAYS:
+                if delay:
+                    sleep(delay)
+                try:
+                    recorded = recover(ledger, inspection, pending, inspection.pointer(), now)
+                    break
+                except ProjectionReadPending:
+                    if delay == READBACK_DELAYS[-1]:
+                        raise
             if recorded is None:
                 raise ValueError("GI pointer has not advanced; retain the durable intent")
             print(json.dumps(recorded))

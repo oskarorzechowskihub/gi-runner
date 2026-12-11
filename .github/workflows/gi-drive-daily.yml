@@ -25,6 +25,10 @@ on:
         description: SHA-256 dokładnej prywatnej kopii wejścia GI
         required: false
         type: string
+      staged_projection_generation:
+        description: Generacja do potwierdzenia z już zapisanej migawki
+        required: false
+        type: string
   workflow_run:
     workflows: ['GI — cykl źródeł']
     types: [completed]
@@ -100,7 +104,11 @@ jobs:
     needs: drive
     if: >-
       github.ref == 'refs/heads/main' && needs.drive.outputs.edition != '' &&
-      vars.GI_PUBLIC_PROJECTION_ENABLED == 'true'
+      ((inputs.staged_projection_generation == '' && vars.GI_PUBLIC_PROJECTION_ENABLED == 'true') ||
+      (github.event_name == 'workflow_dispatch' && vars.GI_PUBLIC_PROJECTION_ENABLED == 'false' &&
+       inputs.staged_projection_generation != '' &&
+       inputs.staged_projection_generation == vars.GI_STAGED_PROJECTION_PERMIT &&
+       inputs.projection_recovery_commit == '' && inputs.projection_recovery_sha256 == ''))
     environment: gi-portal-projection
     concurrency:
       group: gi-portal-projection
@@ -151,8 +159,12 @@ jobs:
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
           SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
+          STAGED_GENERATION: ${{ inputs.staged_projection_generation }}
         run: |
           args=(--date "$SD_GI_EDITION" --projection "$RUNNER_TEMP/gi-public")
+          if [[ -n "$STAGED_GENERATION" ]]; then
+            args+=(--staged-generation "$STAGED_GENERATION")
+          fi
           if [[ -f "$RUNNER_TEMP/gi-recovery-input.json" ]]; then
             args+=(--recovery-input "$RUNNER_TEMP/gi-recovery-input.json")
           fi
@@ -181,16 +193,26 @@ jobs:
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
           SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
+          STAGED_GENERATION: ${{ inputs.staged_projection_generation }}
         run: |
+          args=()
+          if [[ -n "$STAGED_GENERATION" ]]; then
+            args+=(--staged-generation "$STAGED_GENERATION")
+          fi
           python tools/Project-GiDrive.py prepare --date "$SD_GI_EDITION" \
-            --projection "$RUNNER_TEMP/gi-public" --receipt "$RUNNER_TEMP/gi-projection-validation.json"
+            --projection "$RUNNER_TEMP/gi-public" --receipt "$RUNNER_TEMP/gi-projection-validation.json" "${args[@]}"
       - name: Zapisz publiczną generację
         if: steps.projection.outputs.required == 'true'
         env:
           GI_PROJECTION_WRITER_TOKEN: ${{ secrets.GI_PROJECTION_WRITER_TOKEN }}
-        run: >-
-          python tools/ScopedProjectionKv.py --publisher "$RUNNER_TEMP/publish-gi-public-kv.py"
-          --projection "$RUNNER_TEMP/gi-public"
+          STAGED_GENERATION: ${{ inputs.staged_projection_generation }}
+        run: |
+          args=()
+          if [[ -n "$STAGED_GENERATION" ]]; then
+            args+=(--staged-generation "$STAGED_GENERATION")
+          fi
+          python tools/ScopedProjectionKv.py --publisher "$RUNNER_TEMP/publish-gi-public-kv.py" \
+            --projection "$RUNNER_TEMP/gi-public" "${args[@]}"
       - name: Odbierz publiczny indeks, kraj i zgodny eksport v2 oraz zapisz pokwitowanie
         if: steps.projection.outputs.required == 'true'
         env:
@@ -198,4 +220,10 @@ jobs:
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
           SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
-        run: python tools/Project-GiDrive.py finalize --date "$SD_GI_EDITION"
+          STAGED_GENERATION: ${{ inputs.staged_projection_generation }}
+        run: |
+          args=()
+          if [[ -n "$STAGED_GENERATION" ]]; then
+            args+=(--staged-generation "$STAGED_GENERATION")
+          fi
+          python tools/Project-GiDrive.py finalize --date "$SD_GI_EDITION" "${args[@]}"

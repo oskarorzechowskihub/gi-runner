@@ -16,7 +16,7 @@ job = runpy.run_path(str(TOOLS / "Project-GiDrive.py"))
 from gi_drive_promotion_ledger import DriveLedgerConflict, DrivePromotionLedger, LEDGER_SCHEMA, intended_pointer
 from gi_projection_input import input_name, pack_input, restore_input
 from gi_promotion_ledger import encoded
-from ScopedProjectionKv import POINTER
+from ScopedProjectionKv import POINTER, ScopedKv
 
 DATE = date(2026, 12, 11)
 NOW = datetime(2026, 12, 11, 20, tzinfo=timezone.utc)
@@ -49,6 +49,32 @@ class WorkerClientTests(unittest.TestCase):
             request = call.args[0]
             self.assertEqual(request.get_header("User-agent"), "Swiat-Dzisiaj-GI-Projection/1.0")
             self.assertIsNone(request.get_header("Authorization"))
+
+    def test_staged_only_mode_never_writes_missing_snapshot_files(self):
+        with patch.dict(os.environ, {"GI_PROJECTION_WRITER_TOKEN": "fixture-" * 5}):
+            store = ScopedKv(staged_only=True)
+            inspector = job["Inspection"]()
+        with patch.object(store, "put") as write:
+            with self.assertRaisesRegex(RuntimeError, "requires all immutable v1"):
+                store.put_files({"gi-public/v1/snapshots/1157/index.json": b"{}"})
+            write.assert_not_called()
+        with patch.object(inspector, "key", return_value=None), patch.object(inspector.store, "put") as write:
+            with self.assertRaisesRegex(ValueError, "requires the immutable v2"):
+                inspector.stage_v2("1157", b"{}", require_staged=True)
+            write.assert_not_called()
+
+    @patch("ScopedProjectionKv.sleep")
+    def test_pointer_write_waits_for_consistency_without_rewriting(self, _sleep):
+        intended = {"schema": "sd-gi-public-pointer/1", "current": "1157", "previous": None}
+        with patch.dict(os.environ, {"GI_PROJECTION_WRITER_TOKEN": "fixture-" * 5}):
+            store = ScopedKv(staged_only=True)
+        with patch.object(store, "pointer", side_effect=[None, None, intended]), patch.object(store, "put") as write:
+            store.put_pointer(intended)
+            write.assert_called_once_with(POINTER, json.dumps(intended, separators=(",", ":")).encode())
+        with patch.object(store, "pointer", return_value={"current": "1158"}), patch.object(store, "put") as write:
+            with self.assertRaisesRegex(RuntimeError, "changed before"):
+                store.put_pointer(intended)
+            write.assert_not_called()
 
 
 class DriveTransport:
@@ -173,9 +199,11 @@ class Snapshot:
         return {"contract": "gi-portal-current/2", "relations": {"items": self.previous_relations},
                 "markets": {"display_rights": "NO_LICENSE"}}
 
-    def stage_v2(self, generation, raw):
+    def stage_v2(self, generation, raw, *, require_staged=False):
         if self.ledger.intent["v2_sha256"] != sha256(raw).hexdigest():
             raise AssertionError("v2 staged before durable intent")
+        if require_staged and self.kv.get((generation, "v2/current.json")) != raw:
+            raise ValueError("Staged-only promotion requires matching v2 bytes")
         self.kv[generation, "v2/current.json"] = raw
 
     def snapshot_file(self, generation, name):
@@ -248,3 +276,15 @@ class SharedProjectionTests(unittest.TestCase):
         self.assertEqual(self.ledger.pending(), pending)
         self.assertEqual(self.snapshot.kv, {("91", "v2/current.json"): prior_v2})
         self.assertIsNone(self.snapshot.pointer())
+
+    def test_staged_only_cannot_create_a_new_intent_or_select_a_different_generation(self):
+        with self.assertRaisesRegex(ValueError, "requires the authorized durable intent"):
+            job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW,
+                           staged_generation="91")
+        self.assertIsNone(self.ledger.pending())
+        job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW)
+        pending = self.ledger.pending()
+        with self.assertRaisesRegex(ValueError, "requires the authorized durable intent"):
+            job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW,
+                           staged_generation="92")
+        self.assertEqual(self.ledger.pending(), pending)
