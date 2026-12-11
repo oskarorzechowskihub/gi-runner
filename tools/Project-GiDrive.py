@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 from gi_drive_promotion_ledger import DrivePromotionLedger, recover_promotion
 from gi_promotion_ledger import SCHEMA
+from gi_projection_input import input_name, pack_input, restore_input, save_input
 from gi_retention_plan import pointer_ids
 from ScopedProjectionKv import ScopedKv, WORKER_USER_AGENT
 
@@ -47,12 +48,13 @@ def drive_ledger():
         raw = delivery["http"]("https://www.googleapis.com" + path, method, body, headers)
         return raw if "alt=media" in path else json.loads(raw)
 
-    return DrivePromotionLedger(
+    ledger = DrivePromotionLedger(
         request=request,
         assert_exclusive=serialized_job,
         file_id=os.environ["GI_PROJECTION_LEDGER_ID"],
         parent_id=drive.root_folder,
     )
+    return ledger, drive, delivery["read_part"]
 
 
 class Inspection:
@@ -159,7 +161,7 @@ def should_build(ledger, inspection, edition, now):
     return date.fromisoformat(index["edition_date"]) < edition
 
 
-def prepare(ledger, inspection, edition, projection, receipt, now):
+def prepare(ledger, inspection, edition, projection, receipt, now, *, preserve=None):
     index = json.loads((projection / "index.json").read_bytes())
     if (index.get("contract") != "gi-portal-current/1" or index.get("edition_date") != edition.isoformat()
             or "PL" not in index["countries_available"] or receipt.get("status") != "VALIDATED_ONLY"
@@ -180,11 +182,17 @@ def prepare(ledger, inspection, edition, projection, receipt, now):
     v2 = upgrade(index, markets=previous_v2["markets"])
     v2_raw = json.dumps(v2, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     generation = str(receipt["generation"])
-    status = ledger.prepare({
+    intent = {
         "generation": generation, "edition_date": edition.isoformat(),
         "generated_at": receipt["generated_at"], "manifest_sha256": receipt["manifest_sha256"],
         "files": receipt["files"], "before_pointer": pointer, "v2_sha256": sha256(v2_raw).hexdigest(),
-    })
+    }
+    if preserve is not None:
+        pending = ledger.pending()
+        if pending is not None and pending != intent:
+            raise ValueError("Signed candidate does not match the durable projection intent")
+        preserve(intent)
+    status = ledger.prepare(intent)
     inspection.stage_v2(generation, v2_raw)
     if inspection.pointer() != pointer:
         raise ValueError("GI pointer changed while staging")
@@ -197,17 +205,41 @@ def main():
     parser.add_argument("--date", type=date.fromisoformat, required=True)
     parser.add_argument("--projection", type=Path)
     parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--recovery-input", type=Path)
     args = parser.parse_args()
     try:
         serialized_job()
-        ledger, inspection, now = drive_ledger(), Inspection(), datetime.now(timezone.utc)
+        ledger, drive, read_part = drive_ledger()
+        inspection, now = Inspection(), datetime.now(timezone.utc)
         if args.action == "check":
-            print(f"required={str(should_build(ledger, inspection, args.date, now)).lower()}")
+            seed = args.recovery_input.read_bytes() if args.recovery_input is not None else None
+            seeded = seed is not None
+            if seeded and ledger.pending() is None:
+                raise ValueError("An explicit recovery input requires an existing durable intent")
+            required = should_build(ledger, inspection, args.date, now)
+            pending = ledger.pending() if required else None
+            if pending is not None:
+                if args.projection is None:
+                    parser.error("check requires a projection directory to restore a pending generation")
+                name = input_name(pending)
+                raw = read_part(drive, drive.root_folder, name)
+                if raw is None and seeded:
+                    raw = seed
+                if raw is None:
+                    raise ValueError(f"Exact recovery input missing for pending generation {pending['generation']}")
+                if seeded and raw != seed:
+                    raise ValueError("Supplied recovery input disagrees with the copy already preserved on Drive")
+                restore_input(raw, args.projection)
+            print(f"required={str(required).lower()}")
+            print(f"restored={str(pending is not None).lower()}")
         elif args.action == "prepare":
             if args.projection is None or args.receipt is None:
                 parser.error("prepare requires the local projection and validation receipt")
-            print(prepare(ledger, inspection, args.date, args.projection,
-                          json.loads(args.receipt.read_bytes()), now))
+            receipt = json.loads(args.receipt.read_bytes())
+            def preserve(intent):
+                save_input(drive, read_part, intent, pack_input(args.projection))
+
+            print(prepare(ledger, inspection, args.date, args.projection, receipt, now, preserve=preserve))
         else:
             pending = ledger.pending()
             if not pending or pending["edition_date"] != args.date.isoformat():

@@ -1,8 +1,11 @@
 """Fixed-ID Drive promotion ledger protocol, with no bundled network transport."""
 from hashlib import sha256
 from datetime import date, datetime
+from http.client import IncompleteRead
 import json
 import re
+from time import sleep
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 
 from gi_promotion_ledger import DIGEST, IDENTITY_FIELDS, encoded, validate_record
@@ -13,10 +16,21 @@ FILE_ID = re.compile(r"[A-Za-z0-9_-]{20,120}")
 FIELDS = "id,parents,mimeType,trashed,version,sha256Checksum,appProperties,capabilities(canEdit)"
 APP_PROPERTY = "sdGiProjectionLedger"
 MIME = "application/json"
+READ_DELAYS = (0, 1, 3)
 
 
 class DriveLedgerConflict(ValueError):
     """Drive ledger identity or bytes changed outside this operation."""
+
+
+class DriveReadUnstable(DriveLedgerConflict):
+    """Drive metadata and media do not yet describe the same revision."""
+
+
+def transient(error):
+    if isinstance(error, HTTPError):
+        return error.code in {408, 429, 500, 502, 503, 504}
+    return isinstance(error, (DriveReadUnstable, URLError, TimeoutError, ConnectionError, IncompleteRead))
 
 
 def parse_ledger(raw):
@@ -130,7 +144,7 @@ class DrivePromotionLedger:
             raise DriveLedgerConflict("fixed Drive ledger binding or access does not match")
         return int(reply["version"]), reply.get("sha256Checksum")
 
-    def snapshot(self):
+    def read_once(self):
         self.assert_exclusive()
         first = self.metadata(self.request("GET", self.metadata_path))
         raw = self.request("GET", self.media_path)
@@ -139,9 +153,19 @@ class DrivePromotionLedger:
             raise DriveLedgerConflict("Drive media read must return exact bytes")
         digest = sha256(raw).hexdigest()
         if first != second or second[1] not in {None, digest}:
-            raise DriveLedgerConflict("Drive version or checksum changed during media read")
+            raise DriveReadUnstable("Drive version or checksum changed during media read")
         pending, indexed = parse_ledger(raw)
         return second[0], digest, pending, indexed
+
+    def snapshot(self):
+        for delay in READ_DELAYS:
+            if delay:
+                sleep(delay)
+            try:
+                return self.read_once()
+            except (DriveReadUnstable, OSError, IncompleteRead) as error:
+                if not transient(error) or delay == READ_DELAYS[-1]:
+                    raise
 
     def state(self):
         version, digest, pending, indexed = self.snapshot()
@@ -188,18 +212,39 @@ class DrivePromotionLedger:
 
     def write(self, version, pending, indexed):
         content = encoded({"schema": LEDGER_SCHEMA, "receipts": list(indexed.values()), "pending": pending})
-        self.assert_exclusive()
-        update_version, update_digest = self.metadata(self.request("PATCH", self.update_path, content, MIME))
-        new_version, new_digest, saved_pending, saved = self.snapshot()
         digest = sha256(content).hexdigest()
-        if (
-            new_version != update_version or new_version <= version
-            or new_digest != digest or update_digest not in {None, digest}
-            or saved_pending != pending or saved != indexed
-        ):
-            raise DriveLedgerConflict("Drive update did not match version and exact readback")
-        self._expected = new_version, new_digest
-        return saved
+        self.assert_exclusive()
+        try:
+            update_version, update_digest = self.metadata(self.request("PATCH", self.update_path, content, MIME))
+        except (OSError, IncompleteRead, json.JSONDecodeError) as error:
+            if not isinstance(error, json.JSONDecodeError) and not transient(error):
+                raise
+            update_version = None
+        else:
+            if update_version <= version or update_digest not in {None, digest}:
+                raise DriveLedgerConflict("Drive write acknowledgement does not match the proposed revision")
+
+        # A PATCH can succeed even when its response is lost. Settle it by reading
+        # the same file and exact target revision, without sending a second PATCH.
+        for delay in READ_DELAYS:
+            if delay:
+                sleep(delay)
+            try:
+                new_version, new_digest, saved_pending, saved = self.read_once()
+            except (DriveReadUnstable, OSError, IncompleteRead) as error:
+                if not transient(error):
+                    raise
+                continue
+            if (new_version, new_digest) == self._expected:
+                continue
+            if (
+                new_version <= version or (update_version is not None and new_version != update_version)
+                or new_digest != digest or saved_pending != pending or saved != indexed
+            ):
+                raise DriveLedgerConflict("Drive update did not match version and exact readback")
+            self._expected = new_version, new_digest
+            return saved
+        raise DriveLedgerConflict("Drive PATCH outcome is unresolved; retain the intent and inspect the same file")
 
     def result(self, status, receipt):
         version, digest = self._expected

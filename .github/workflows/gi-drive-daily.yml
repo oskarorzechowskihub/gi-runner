@@ -17,6 +17,14 @@ on:
         description: Data wydania dla ponowienia po północy (RRRR-MM-DD)
         required: false
         type: string
+      projection_recovery_commit:
+        description: Zatwierdzony commit z prywatną kopią wejścia istniejącego zamiaru GI
+        required: false
+        type: string
+      projection_recovery_sha256:
+        description: SHA-256 dokładnej prywatnej kopii wejścia GI
+        required: false
+        type: string
   workflow_run:
     workflows: ['GI — cykl źródeł']
     types: [completed]
@@ -122,6 +130,20 @@ jobs:
           [[ "$SD_PUBLISHER_PATH" =~ ^scripts/[-A-Za-z0-9_]+[.]py$ ]]
           python tools/gi_publisher_gate.py --commit "$SD_PUBLISHER_COMMIT" \
             --output "$RUNNER_TEMP/publish-gi-public-kv.py"
+      - name: Pobierz zatwierdzoną kopię wejścia z prywatnego repozytorium
+        if: github.event_name == 'workflow_dispatch' && (inputs.projection_recovery_commit != '' || inputs.projection_recovery_sha256 != '')
+        env:
+          GH_TOKEN: ${{ secrets.GI_PORTAL_SOURCE_TOKEN }}
+          SD_PUBLISHER_REPOSITORY: ${{ secrets.GI_PORTAL_PUBLISHER_REPOSITORY }}
+          RECOVERY_COMMIT: ${{ inputs.projection_recovery_commit }}
+          RECOVERY_SHA256: ${{ inputs.projection_recovery_sha256 }}
+        run: |
+          [[ "$SD_PUBLISHER_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$RECOVERY_COMMIT" =~ ^[0-9a-f]{40}$ && "$RECOVERY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$(gh api "repos/$SD_PUBLISHER_REPOSITORY" --jq .private)" == true ]]
+          gh api "repos/$SD_PUBLISHER_REPOSITORY/contents/private-gi-recovery/input.json?ref=$RECOVERY_COMMIT" \
+            -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/gi-recovery-input.json"
+          printf '%s  %s\n' "$RECOVERY_SHA256" "$RUNNER_TEMP/gi-recovery-input.json" | sha256sum --check --status
       - name: Odtwórz pokwitowanie i sprawdź potrzebę projekcji
         id: projection
         env:
@@ -130,11 +152,15 @@ jobs:
           GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
           SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
         run: |
-          python tools/Project-GiDrive.py check --date "$SD_GI_EDITION" >> "$GITHUB_OUTPUT"
-      - if: steps.projection.outputs.required == 'true'
+          args=(--date "$SD_GI_EDITION" --projection "$RUNNER_TEMP/gi-public")
+          if [[ -f "$RUNNER_TEMP/gi-recovery-input.json" ]]; then
+            args+=(--recovery-input "$RUNNER_TEMP/gi-recovery-input.json")
+          fi
+          python tools/Project-GiDrive.py check "${args[@]}" >> "$GITHUB_OUTPUT"
+      - if: steps.projection.outputs.required == 'true' && steps.projection.outputs.restored != 'true'
         run: python -m pip install --disable-pip-version-check -q -r requirements.txt
       - name: Przygotuj projekcję z dopuszczonych źródeł z jednej generacji
-        if: steps.projection.outputs.required == 'true'
+        if: steps.projection.outputs.required == 'true' && steps.projection.outputs.restored != 'true'
         env:
           GI_STORE_URL: ${{ secrets.GI_STORE_URL }}
           GI_STORE_TOKEN: ${{ secrets.GI_STORE_TOKEN }}

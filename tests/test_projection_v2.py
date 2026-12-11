@@ -8,11 +8,14 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError, URLError
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 job = runpy.run_path(str(TOOLS / "Project-GiDrive.py"))
-from gi_drive_promotion_ledger import intended_pointer
+from gi_drive_promotion_ledger import DriveLedgerConflict, DrivePromotionLedger, LEDGER_SCHEMA, intended_pointer
+from gi_projection_input import input_name, pack_input, restore_input
+from gi_promotion_ledger import encoded
 from ScopedProjectionKv import POINTER
 
 DATE = date(2026, 12, 11)
@@ -46,6 +49,97 @@ class WorkerClientTests(unittest.TestCase):
             request = call.args[0]
             self.assertEqual(request.get_header("User-agent"), "Swiat-Dzisiaj-GI-Projection/1.0")
             self.assertIsNone(request.get_header("Authorization"))
+
+
+class DriveTransport:
+    def __init__(self):
+        self.version = 1
+        self.raw = encoded({"schema": LEDGER_SCHEMA, "pending": None, "receipts": []})
+        self.stale_reads = 0
+        self.patch_attempts = 0
+        self.apply_patch = True
+        self.lose_patch_response = True
+        self.unavailable_reads = 0
+
+    def request(self, method, path, body=None, mime=None):
+        if method == "PATCH":
+            self.patch_attempts += 1
+            if self.apply_patch:
+                self.old_raw, self.raw = self.raw, body
+                self.version += 1
+            if self.lose_patch_response:
+                raise URLError("response lost")
+        if "alt=media" in path:
+            if self.unavailable_reads:
+                self.unavailable_reads -= 1
+                raise HTTPError(path, 503, "Unstable backend", {}, None)
+            if self.patch_attempts and self.stale_reads:
+                self.stale_reads -= 1
+                return self.old_raw
+            return self.raw
+        return {
+            "id": "l" * 20, "parents": ["p" * 20], "mimeType": "application/json",
+            "trashed": False, "version": str(self.version),
+            "sha256Checksum": sha256(self.raw).hexdigest(),
+            "appProperties": {"sdGiProjectionLedger": "1"}, "capabilities": {"canEdit": True},
+        }
+
+    def client(self):
+        return DrivePromotionLedger(request=self.request, assert_exclusive=lambda: None,
+                                    file_id="l" * 20, parent_id="p" * 20)
+
+
+class ProductionRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.transport = DriveTransport()
+        self.intent = {"generation": "1157", "edition_date": DATE.isoformat(), "generated_at": GENERATED,
+                       "manifest_sha256": "a" * 64, "v2_sha256": "c" * 64, "files": 218,
+                       "before_pointer": None}
+
+    @patch("gi_drive_promotion_ledger.sleep")
+    def test_1157_write_survives_lost_response_and_stale_media_1158_still_blocked(self, _sleep):
+        self.transport.unavailable_reads = 1
+        self.transport.stale_reads = 1
+        self.assertEqual(self.transport.client().prepare(self.intent), "INTENT_RECORDED")
+        self.assertEqual(self.transport.patch_attempts, 1)
+
+        restarted = self.transport.client()
+        with self.assertRaisesRegex(DriveLedgerConflict, "blocks a new intent"):
+            restarted.prepare(dict(self.intent, generation="1158", manifest_sha256="b" * 64))
+        self.assertEqual(restarted.prepare(self.intent), "INTENT_ALREADY_RECORDED")
+        self.assertEqual(self.transport.patch_attempts, 1)
+
+        self.transport.stale_reads = 1
+        result = restarted.record({"schema": "sd-gi-promotion-receipt/1", "status": "POINTER_VERIFIED",
+                                   "generation": "1157", "manifest_sha256": self.intent["manifest_sha256"],
+                                   "pointer_sha256": sha256(intended_pointer(self.intent).encode()).hexdigest(),
+                                   "v2_sha256": self.intent["v2_sha256"], "promoted_at_utc": GENERATED})
+        self.assertEqual(result["status"], "RECORDED")
+        self.assertIsNone(restarted.pending())
+        self.assertEqual(self.transport.patch_attempts, 2)
+
+    @patch("gi_drive_promotion_ledger.sleep")
+    def test_unknown_write_is_not_replayed_and_same_intent_remains_possible(self, _sleep):
+        self.transport.apply_patch = False
+        with self.assertRaisesRegex(DriveLedgerConflict, "outcome is unresolved"):
+            self.transport.client().prepare(self.intent)
+        self.assertEqual(self.transport.patch_attempts, 1)
+        self.assertIsNone(self.transport.client().pending())
+        self.transport.apply_patch = True
+        self.assertEqual(self.transport.client().prepare(self.intent), "INTENT_RECORDED")
+
+    def test_restore_copies_exact_bytes_and_uses_the_pending_generation_identity(self):
+        with TemporaryDirectory() as directory:
+            source, target = Path(directory) / "source", Path(directory) / "restored"
+            (source / "countries").mkdir(parents=True)
+            (source / "index.json").write_bytes(b'{"generation":1157}\n')
+            (source / "countries/PL.json").write_bytes(b'{"country":"PL","generation":1157}\n')
+            raw = pack_input(source)
+            restore_input(raw, target)
+            self.assertEqual(pack_input(target), raw)
+            self.assertNotEqual(input_name(self.intent), input_name(dict(self.intent, generation="1158")))
+            with self.assertRaisesRegex(ValueError, "empty target"):
+                restore_input(raw, target)
 
 
 class Ledger:
@@ -137,3 +231,20 @@ class SharedProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requiring carry-forward"):
             job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW)
         self.assertIsNone(self.ledger.intent)
+
+    def test_exact_input_is_retained_before_staging_and_another_generation_cannot_replace_it(self):
+        preserve = MagicMock(side_effect=lambda intent: self.assertIsNone(self.ledger.pending()))
+        job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW, preserve=preserve)
+        pending = self.ledger.pending()
+        self.assertEqual(preserve.call_args.args[0], pending)
+        prior_v2 = self.snapshot.kv["91", "v2/current.json"]
+        preserve.reset_mock()
+        self.index["generation"] = 92
+        (self.projection / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "does not match the durable projection intent"):
+            job["prepare"](self.ledger, self.snapshot, DATE, self.projection,
+                           dict(self.receipt, generation=92, manifest_sha256="b" * 64), NOW, preserve=preserve)
+        preserve.assert_not_called()
+        self.assertEqual(self.ledger.pending(), pending)
+        self.assertEqual(self.snapshot.kv, {("91", "v2/current.json"): prior_v2})
+        self.assertIsNone(self.snapshot.pointer())
