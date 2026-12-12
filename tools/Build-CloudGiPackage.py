@@ -13,6 +13,7 @@ from time import sleep
 from zoneinfo import ZoneInfo
 
 from CloudGiWindow import edition_is_open, planned_window
+from gi_source_rights import CATALOG_PIN, SIDECAR, from_catalog, seal
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
@@ -64,7 +65,15 @@ def main():
                         help='Eksport do pustego katalogu z tej samej zweryfikowanej generacji. Bez wysyłania.')
     parser.add_argument('--acceptance', action='store_true',
                         help='Dopuszcza odtworzenie wczorajszego okna wyłącznie do próby dostawy.')
+    parser.add_argument('--rights-catalog', type=Path)
+    parser.add_argument('--rights-catalog-sha256')
     args = parser.parse_args()
+    if bool(args.rights_catalog) != bool(args.rights_catalog_sha256):
+        parser.error('Katalog praw i jego dokładna suma SHA-256 są wymagane razem.')
+    rights_view = (
+        from_catalog(args.rights_catalog.read_bytes(), args.rights_catalog_sha256)
+        if args.rights_catalog else None
+    )
     now = datetime.now(timezone.utc)
     planned_start, cutoff = planned_window(args.date)
     since = planned_start if args.planned_window else args.since
@@ -144,8 +153,12 @@ def main():
         'feed_sha256': hashlib.sha256(json.dumps(feed, ensure_ascii=False, indent=1).encode()).hexdigest(),
         'gi_generation': meta['generation'],
     }
+    if rights_view is not None:
+        package[CATALOG_PIN] = rights_view['view_of']
     files = {'GI_PAKIET.json': (json.dumps(package, ensure_ascii=False, indent=1) + '\n').encode(),
              'GI_PAKIET.md': render(package).encode()}
+    if rights_view is not None:
+        files[SIDECAR] = seal(rights_view, files['GI_PAKIET.json'])
     if any(_LOCAL_PATH.search(data.decode()) for data in files.values()):
         raise ValueError('Wykryto lokalną ścieżkę w pakiecie.')
     record = {

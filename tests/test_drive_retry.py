@@ -12,6 +12,7 @@ sys.path.insert(0, str(TOOLS))
 spec = importlib.util.spec_from_file_location('deliver_gi_drive', TOOLS / 'Deliver-GiDrive.py')
 delivery = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(delivery)
+from gi_source_rights import CATALOG_PIN, SIDECAR, from_catalog, seal
 
 
 class FixtureDrive:
@@ -44,6 +45,64 @@ class FixtureDrive:
 
 
 class DriveRetryTest(unittest.TestCase):
+    def test_rights_transport_recovers_frozen_package_before_issuing_ticket(self):
+        day = date(2026, 12, 2)
+        bundle = {
+            'contract': 'gi-editorial-handoff/1', 'edition_date': day.isoformat(),
+            'plan_status': 'CUTOFF_REACHED', 'feed_generated_at': '2026-12-02T19:54:00Z',
+            'approval': {'published': False},
+            'window': {'since': '2026-12-01T19:45:00Z', 'until': '2026-12-02T19:45:00Z',
+                       'effective_until': '2026-12-02T19:45:00Z', 'since_source': 'PLANNED_WINDOW'},
+            'delivery_snapshot': {'gi_generation': 2, 'feed_sha256': 'a' * 64},
+        }
+        source = {'source_id': 'example', 'scope': 'GI_RECORDS_ONLY', 'stage': 'PRODUCTION',
+                  'rule_id': 'gi:example', 'version': 1, 'grants': [], 'owner_decision': None}
+        catalog = {'schema': 'sd-ecosystem-rights/1', 'version': '1.0-rc.2',
+                   'active_owner_decisions': [], 'gi_profiles': [source]}
+        raw_catalog = json.dumps(catalog).encode()
+        view = from_catalog(raw_catalog, delivery.sha(raw_catalog))
+        bundle[CATALOG_PIN] = view['view_of']
+        frozen_json = json.dumps(bundle).encode()
+        frozen_sidecar = seal(view, frozen_json)
+        newer = {**bundle, 'delivery_snapshot': {'gi_generation': 3, 'feed_sha256': 'b' * 64}}
+        newer_json = json.dumps(newer).encode()
+        newer_sidecar = seal(view, newer_json)
+        drive = FixtureDrive()
+        drive.files['GI_PAKIET.json'] = frozen_json
+        self.assertIsNone(delivery.resume_delivery(drive, 'day', day, None))
+        self.assertNotIn(delivery.EDITORIAL_READY, drive.files)
+        with patch('gi_editorial_handoff.render', return_value='Markdown'):
+            parts = delivery.resume_delivery(drive, 'day', day, {SIDECAR: newer_sidecar})
+            self.assertEqual(parts['GI_PAKIET.json'], frozen_json)
+            self.assertEqual(parts[SIDECAR], frozen_sidecar)
+            ticket = delivery.editorial_ticket(parts, day)
+            expected = {'name': SIDECAR, 'bytes': len(frozen_sidecar), 'sha256': delivery.sha(frozen_sidecar)}
+            self.assertIn(expected, json.loads(ticket)['files'])
+            delivery.deliver(drive, 'day', parts, ticket=ticket)
+            self.assertEqual(drive.writes, ['GI_PAKIET.md', SIDECAR, 'MANIFEST.json', delivery.EDITORIAL_READY])
+            self.assertEqual(delivery.resume_delivery(drive, 'day', day, None), parts)
+        drive.files[SIDECAR] = newer_sidecar
+        with self.assertRaisesRegex(ValueError, 'nie zgadza się z manifestem'):
+            delivery.resume_delivery(drive, 'day', day, None)
+
+    def test_pending_view_rejects_catalog_tampering_grants_and_lab_records(self):
+        profile = {'source_id': 'test-lab', 'scope': 'GI_RECORDS_ONLY', 'stage': 'LAB',
+                   'rule_id': 'gi:test-lab', 'version': 1, 'grants': [], 'owner_decision': None}
+        catalog = {'schema': 'sd-ecosystem-rights/1', 'version': '1.0-rc.2',
+                   'active_owner_decisions': [], 'gi_profiles': [profile]}
+        raw_catalog = json.dumps(catalog).encode()
+        with self.assertRaisesRegex(ValueError, 'przypiętą sumą'):
+            from_catalog(raw_catalog, '0' * 64)
+        view = from_catalog(raw_catalog, delivery.sha(raw_catalog))
+        packaged_lab = {'events': [{'source_id': 'test-lab'}], CATALOG_PIN: view['view_of'],
+                        'delivery_snapshot': {'gi_generation': 2, 'feed_sha256': 'a' * 64}}
+        with self.assertRaisesRegex(ValueError, 'produkcyjnego profilu'):
+            seal(view, json.dumps(packaged_lab).encode())
+        profile['grants'] = ['editorial_use']
+        raw_granted = json.dumps(catalog).encode()
+        with self.assertRaisesRegex(ValueError, 'zakres źródła'):
+            from_catalog(raw_granted, delivery.sha(raw_granted))
+
     def test_delivery_does_not_create_ticket_until_all_files_read_back(self):
         drive = FixtureDrive()
         parts = {'GI_PAKIET.json': b'json', 'GI_PAKIET.md': b'markdown', 'MANIFEST.json': b'manifest'}

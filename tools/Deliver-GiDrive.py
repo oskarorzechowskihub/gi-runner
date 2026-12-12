@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from CloudGiWindow import planned_window
+from gi_source_rights import CATALOG_PIN, SIDECAR, seal, verify_sidecar
 
 
 FOLDER_MIME = 'application/vnd.google-apps.folder'
@@ -28,11 +29,15 @@ def sha(content):
 
 
 def verify_package(folder, edition):
-    return verify_parts({name: (folder / name).read_bytes() for name in (*NAMES, 'MANIFEST.json')}, edition)
+    names = NAMES | {'MANIFEST.json'}
+    if (folder / SIDECAR).exists():
+        names.add(SIDECAR)
+    return verify_parts({name: (folder / name).read_bytes() for name in names}, edition)
 
 
 def verify_parts(parts, edition):
-    if set(parts) != NAMES | {'MANIFEST.json'} or not all(isinstance(value, bytes) for value in parts.values()):
+    payload_names = NAMES | ({SIDECAR} if SIDECAR in parts else set())
+    if set(parts) != payload_names | {'MANIFEST.json'} or not all(isinstance(value, bytes) for value in parts.values()):
         raise ValueError('Niekompletny zestaw plików pakietu.')
     manifest_raw = parts['MANIFEST.json']
     report = json.loads(manifest_raw)
@@ -43,8 +48,8 @@ def verify_parts(parts, edition):
             or report.get('edition_status') != 'GI_PACKAGE_READY' or report.get('published') is not False
             or report.get('approval_required') is not True):
         raise ValueError('Pakiet GI nie przeszedł bramki cutoffu i prywatności.')
-    if len(report['files']) != 2 or {row['name'] for row in report['files']} != NAMES:
-        raise ValueError('Manifest wymaga dokładnie dwóch formatów i pliku kontrolnego.')
+    if len(report['files']) != len(payload_names) or {row['name'] for row in report['files']} != payload_names:
+        raise ValueError('Manifest nie odpowiada plikom pakietu GI.')
     for row in report['files']:
         data = parts[row['name']]
         if len(data) != row['bytes'] or sha(data) != row['sha256']:
@@ -60,6 +65,10 @@ def verify_parts(parts, edition):
             or not isinstance(feed_sha, str) or not re.fullmatch(r'[a-f0-9]{64}', feed_sha)
             or package.get('delivery_snapshot') != {'gi_generation': generation, 'feed_sha256': feed_sha}):
         raise ValueError('Treść pakietu nie zgadza się z manifestem.')
+    if (CATALOG_PIN in package) != (SIDECAR in parts):
+        raise ValueError('Brak wymaganego widoku praw GI albo jego przypięcia w paczce.')
+    if SIDECAR in parts:
+        verify_sidecar(parts[SIDECAR], parts['GI_PAKIET.json'])
     return parts
 
 
@@ -164,12 +173,18 @@ def validate_window(parts, edition):
         raise ValueError('Okno pakietu różni się od planowanego okna wydania.')
 
 
-def recover_package(snapshot, edition):
+def recover_package(snapshot, edition, rights_sidecar=None):
     # The first uploaded file fixes the complete delivery payload across runner retries.
     from gi_editorial_handoff import render
 
     package = json.loads(snapshot)
     parts = {'GI_PAKIET.json': snapshot, 'GI_PAKIET.md': render(package).encode()}
+    if CATALOG_PIN in package:
+        if rights_sidecar is None:
+            raise ValueError('Nie można odtworzyć przypiętego widoku praw bez jego danych.')
+        parts[SIDECAR] = seal(json.loads(rights_sidecar), snapshot)
+    elif rights_sidecar is not None:
+        raise ValueError('Pakiet historyczny nie zawiera przypięcia widoku praw.')
     validate_window(parts, edition)
     meta = package['delivery_snapshot']
     if type(meta['gi_generation']) is not int or not re.fullmatch(r'[a-f0-9]{64}', meta['feed_sha256']):
@@ -207,7 +222,11 @@ def editorial_ticket(parts, edition):
 
 def deliver(drive, folder, parts, ticket=None):
     receipts = []
-    writes = {name: parts[name] for name in ('GI_PAKIET.json', 'GI_PAKIET.md', 'MANIFEST.json')}
+    names = ['GI_PAKIET.json', 'GI_PAKIET.md']
+    if SIDECAR in parts:
+        names.append(SIDECAR)
+    names.append('MANIFEST.json')
+    writes = {name: parts[name] for name in names}
     if ticket is not None:
         writes[EDITORIAL_READY] = ticket
     for name, data in writes.items():
@@ -219,6 +238,37 @@ def deliver(drive, folder, parts, ticket=None):
             raise ValueError('Odczyt po zapisie jest niezgodny. Nie zastępuję pliku.')
         receipts.append({'name': name, 'sha256': sha(data), 'verified': True, 'created': created})
     return {'pinned_parent_verified': True, 'files': receipts}
+
+
+def resume_delivery(drive, folder, edition, candidate):
+    frozen = read_part(drive, folder, 'GI_PAKIET.json') if folder else None
+    committed = read_part(drive, folder, 'MANIFEST.json') if folder else None
+    rights = read_part(drive, folder, SIDECAR) if folder else None
+    if committed is not None:
+        markdown = read_part(drive, folder, 'GI_PAKIET.md')
+        parts = {'GI_PAKIET.json': frozen, 'GI_PAKIET.md': markdown, 'MANIFEST.json': committed}
+        if rights is not None:
+            parts[SIDECAR] = rights
+        parts = verify_parts(parts, edition)
+        validate_window(parts, edition)
+        return parts
+    if frozen is not None:
+        if rights is not None:
+            verify_sidecar(rights, frozen)
+        elif CATALOG_PIN in json.loads(frozen):
+            if candidate is None:
+                return None
+            rights = candidate.get(SIDECAR)
+        return recover_package(frozen, edition, rights)
+    if rights is not None:
+        raise ValueError('Znaleziono widok praw bez utrwalonej paczki GI.')
+    if candidate is None:
+        return None
+    validate_window(candidate, edition)
+    recovered = recover_package(candidate['GI_PAKIET.json'], edition, candidate.get(SIDECAR))
+    if any(candidate[name] != recovered[name] for name in recovered if name != 'MANIFEST.json'):
+        raise ValueError('Pliki nie dają się odtworzyć z pakietu.')
+    return recovered
 
 
 def main():
@@ -245,22 +295,9 @@ def main():
         name = 'PROBA_CHMUROWA-' + name
     folder = destination(drive, name, create=not args.check_existing)
     if not args.acceptance:
-        frozen = read_part(drive, folder, 'GI_PAKIET.json') if folder else None
-        committed = read_part(drive, folder, 'MANIFEST.json') if folder else None
-        if committed is not None:
-            markdown = read_part(drive, folder, 'GI_PAKIET.md')
-            parts = verify_parts({'GI_PAKIET.json': frozen, 'GI_PAKIET.md': markdown, 'MANIFEST.json': committed}, args.date)
-            validate_window(parts, args.date)
-        elif frozen is not None:
-            parts = recover_package(frozen, args.date)
-        elif args.check_existing:
+        parts = resume_delivery(drive, folder, args.date, parts)
+        if parts is None:
             raise SystemExit(3)
-        else:
-            validate_window(parts, args.date)
-            recovered = recover_package(parts['GI_PAKIET.json'], args.date)
-            if any(parts[k] != recovered[k] for k in NAMES):
-                raise ValueError('Markdown nie daje się odtworzyć z pakietu.')
-            parts = recovered
     ticket = None if args.acceptance else editorial_ticket(parts, args.date)
     receipt = deliver(drive, folder, parts, ticket=ticket)
     if os.environ.get('GITHUB_ACTIONS') == 'true':
