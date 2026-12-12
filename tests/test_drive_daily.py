@@ -352,34 +352,42 @@ class DailyDeliveryTests(unittest.TestCase):
             self.assertNotIn('--rights-catalog', build)
             self.assertIn('--package', deliver)
 
-    def test_december_12_rights_require_signed_off_pins_in_a_separate_environment(self):
+    def test_approved_private_dates_require_exact_pins_in_a_separate_environment(self):
         drive = WORKFLOW['jobs']['drive']
         projection = WORKFLOW['jobs']['portal-projection']
         self.assertEqual(drive['environment'], 'gi-private-editorial-delivery')
         self.assertEqual(projection['environment'], 'gi-portal-projection')
         pin_step = next(step for step in drive['steps'] if step.get('id') == 'rights')
-        self.assertEqual(pin_step['if'], "steps.window.outputs.ready == 'true' && steps.window.outputs.edition == '2026-12-12'")
+        self.assertEqual(pin_step['if'], "steps.window.outputs.ready == 'true'")
+        self.assertEqual(pin_step['env']['SD_GI_EDITION'], '${{ steps.window.outputs.edition }}')
         self.assertIn("steps.rights.outputs.commit != ''", RIGHTS_CATALOG['if'])
         for step in (EXISTING_DELIVERY, RIGHTS_CATALOG, DELIVERY):
             self.assertEqual(step['env']['RIGHTS_CATALOG_SHA256'], '${{ steps.rights.outputs.sha256 }}')
         with TemporaryDirectory() as folder:
             output = Path(folder) / 'output'
             pins = {
+                'SD_GI_EDITION': '2026-12-13',
                 'RIGHTS_CATALOG_COMMIT': '2087af46d8cac0991ccd00a920cdba27701e2b45',
                 'RIGHTS_CATALOG_SHA256': 'e8696c37fee590ed9dd7f23414bb805e797edf275ee57896ea69dbdfa39fe439',
                 'GITHUB_OUTPUT': output.as_posix(),
             }
-            for override in ({'RIGHTS_CATALOG_COMMIT': ''}, {'RIGHTS_CATALOG_SHA256': '0' * 64}):
+            for override in ({'RIGHTS_CATALOG_COMMIT': ''}, {'RIGHTS_CATALOG_SHA256': '0' * 64},
+                             {'SD_GI_EDITION': '20261213'}):
                 with self.subTest(override=override):
                     result = self.shell(pin_step['run'], {**pins, **override})
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse(output.exists())
-            result = self.shell(pin_step['run'], pins)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(output.read_text().splitlines(), [
+                    self.assertEqual(output.read_bytes(), b'')
+            expected = [
                 f"commit={pins['RIGHTS_CATALOG_COMMIT']}",
                 f"sha256={pins['RIGHTS_CATALOG_SHA256']}",
-            ])
+            ]
+            for day, rows in (('2026-12-12', []), ('2026-12-13', expected), ('2026-12-17', expected),
+                              ('2026-12-22', expected), ('2026-12-23', [])):
+                with self.subTest(day=day):
+                    output.write_bytes(b'')
+                    result = self.shell(pin_step['run'], {**pins, 'SD_GI_EDITION': day})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text().splitlines(), rows)
 
     def test_planned_rights_validate_pin_and_pass_exact_sha_before_delivery(self):
         stub = ('python() { printf "%s\\n" "$*"; if [[ "$*" == *--check-existing ]]; '
@@ -393,7 +401,7 @@ class DailyDeliveryTests(unittest.TestCase):
             digest = sha256(raw.encode()).hexdigest()
             env = {'SD_GI_EDITION': '2026-12-02', 'RUNNER_TEMP': Path(folder).as_posix(),
                    'GITHUB_OUTPUT': output.as_posix(), 'RIGHTS_CATALOG_COMMIT': 'a' * 40,
-                   'RIGHTS_CATALOG_SHA256': digest, 'SD_PUBLISHER_REPOSITORY': 'owner/private-repo',
+                   'RIGHTS_CATALOG_SHA256': digest, 'SD_PUBLISHER_REPOSITORY': 'oskarorzechowskihub/swiat-dzisiaj-portal',
                    'HARNESS_PRIVATE': 'true', 'HARNESS_CATALOG': raw}
             for override in ({'RIGHTS_CATALOG_COMMIT': ''}, {'RIGHTS_CATALOG_SHA256': 'wrong'}):
                 result = self.shell(stub + EXISTING_DELIVERY['run'], {**env, **override})
@@ -402,7 +410,8 @@ class DailyDeliveryTests(unittest.TestCase):
             checked = self.shell(stub + EXISTING_DELIVERY['run'], env)
             self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertIn(f'--expected-rights-catalog-sha256 {digest}', checked.stdout)
-            for override in ({'HARNESS_PRIVATE': 'false'}, {'HARNESS_CATALOG': 'different'}):
+            for override in ({'HARNESS_PRIVATE': 'false'}, {'HARNESS_CATALOG': 'different'},
+                             {'SD_PUBLISHER_REPOSITORY': 'owner/other-private-repo'}):
                 result = self.shell(stub + RIGHTS_CATALOG['run'], {**env, **override})
                 self.assertNotEqual(result.returncode, 0)
             fetched = self.shell(stub + RIGHTS_CATALOG['run'], env)
