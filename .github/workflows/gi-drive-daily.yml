@@ -70,6 +70,7 @@ jobs:
          contains(github.event.workflow_run.updated_at, 'T20:1') ||
          contains(github.event.workflow_run.updated_at, 'T20:2'))
       ))
+    environment: gi-private-editorial-delivery
     concurrency:
       group: gi-drive-delivery
       cancel-in-progress: false
@@ -98,6 +99,16 @@ jobs:
           python tools/CloudGiWindow.py >> "$GITHUB_OUTPUT"
       - if: steps.window.outputs.ready == 'true'
         run: python -m pip install --disable-pip-version-check -q -r requirements.txt
+      - name: Sprawdź przypięcia praw dla wydania 12 XII
+        id: rights
+        if: steps.window.outputs.ready == 'true' && steps.window.outputs.edition == '2026-12-12'
+        env:
+          RIGHTS_CATALOG_COMMIT: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_COMMIT }}
+          RIGHTS_CATALOG_SHA256: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_SHA256 }}
+        run: |
+          [[ "$RIGHTS_CATALOG_COMMIT" == 2087af46d8cac0991ccd00a920cdba27701e2b45 ]]
+          [[ "$RIGHTS_CATALOG_SHA256" == e8696c37fee590ed9dd7f23414bb805e797edf275ee57896ea69dbdfa39fe439 ]]
+          printf 'commit=%s\nsha256=%s\n' "$RIGHTS_CATALOG_COMMIT" "$RIGHTS_CATALOG_SHA256" >> "$GITHUB_OUTPUT"
       - name: Potwierdź gotowy pakiet GI
         id: existing_delivery
         if: steps.window.outputs.ready == 'true'
@@ -105,8 +116,8 @@ jobs:
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_DRIVE_FIRST_CLOUD_EDITION: ${{ vars.GI_DRIVE_FIRST_CLOUD_EDITION }}
           SD_GI_EDITION: ${{ steps.window.outputs.edition }}
-          RIGHTS_CATALOG_COMMIT: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_COMMIT }}
-          RIGHTS_CATALOG_SHA256: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_SHA256 }}
+          RIGHTS_CATALOG_COMMIT: ${{ steps.rights.outputs.commit }}
+          RIGHTS_CATALOG_SHA256: ${{ steps.rights.outputs.sha256 }}
           FRESH_GENERATION: ${{ inputs.fresh_projection_generation }}
           FRESH_INPUT_COMMIT: ${{ inputs.fresh_projection_input_commit }}
           FRESH_INPUT_SHA256: ${{ inputs.fresh_projection_input_sha256 }}
@@ -129,12 +140,12 @@ jobs:
           test "$status" = 3
           printf 'needs_package=true\n' >> "$GITHUB_OUTPUT"
       - name: Pobierz przypięty katalog praw z prywatnego repozytorium
-        if: steps.existing_delivery.outputs.needs_package == 'true' && vars.GI_DRIVE_RIGHTS_CATALOG_COMMIT != ''
+        if: steps.existing_delivery.outputs.needs_package == 'true' && steps.rights.outputs.commit != ''
         env:
           GH_TOKEN: ${{ secrets.GI_PORTAL_SOURCE_TOKEN }}
           SD_PUBLISHER_REPOSITORY: ${{ secrets.GI_PORTAL_PUBLISHER_REPOSITORY }}
-          RIGHTS_CATALOG_COMMIT: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_COMMIT }}
-          RIGHTS_CATALOG_SHA256: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_SHA256 }}
+          RIGHTS_CATALOG_COMMIT: ${{ steps.rights.outputs.commit }}
+          RIGHTS_CATALOG_SHA256: ${{ steps.rights.outputs.sha256 }}
         run: |
           [[ "$SD_PUBLISHER_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
           [[ "$RIGHTS_CATALOG_COMMIT" =~ ^[0-9a-f]{40}$ && "$RIGHTS_CATALOG_SHA256" =~ ^[0-9a-f]{64}$ ]]
@@ -151,7 +162,7 @@ jobs:
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_DRIVE_FIRST_CLOUD_EDITION: ${{ vars.GI_DRIVE_FIRST_CLOUD_EDITION }}
           SD_GI_EDITION: ${{ steps.window.outputs.edition }}
-          RIGHTS_CATALOG_SHA256: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_SHA256 }}
+          RIGHTS_CATALOG_SHA256: ${{ steps.rights.outputs.sha256 }}
         run: |
           build_rights=()
           deliver_rights=()

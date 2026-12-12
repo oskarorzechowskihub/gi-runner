@@ -352,6 +352,35 @@ class DailyDeliveryTests(unittest.TestCase):
             self.assertNotIn('--rights-catalog', build)
             self.assertIn('--package', deliver)
 
+    def test_december_12_rights_require_signed_off_pins_in_a_separate_environment(self):
+        drive = WORKFLOW['jobs']['drive']
+        projection = WORKFLOW['jobs']['portal-projection']
+        self.assertEqual(drive['environment'], 'gi-private-editorial-delivery')
+        self.assertEqual(projection['environment'], 'gi-portal-projection')
+        pin_step = next(step for step in drive['steps'] if step.get('id') == 'rights')
+        self.assertEqual(pin_step['if'], "steps.window.outputs.ready == 'true' && steps.window.outputs.edition == '2026-12-12'")
+        self.assertIn("steps.rights.outputs.commit != ''", RIGHTS_CATALOG['if'])
+        for step in (EXISTING_DELIVERY, RIGHTS_CATALOG, DELIVERY):
+            self.assertEqual(step['env']['RIGHTS_CATALOG_SHA256'], '${{ steps.rights.outputs.sha256 }}')
+        with TemporaryDirectory() as folder:
+            output = Path(folder) / 'output'
+            pins = {
+                'RIGHTS_CATALOG_COMMIT': '2087af46d8cac0991ccd00a920cdba27701e2b45',
+                'RIGHTS_CATALOG_SHA256': 'e8696c37fee590ed9dd7f23414bb805e797edf275ee57896ea69dbdfa39fe439',
+                'GITHUB_OUTPUT': output.as_posix(),
+            }
+            for override in ({'RIGHTS_CATALOG_COMMIT': ''}, {'RIGHTS_CATALOG_SHA256': '0' * 64}):
+                with self.subTest(override=override):
+                    result = self.shell(pin_step['run'], {**pins, **override})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+            result = self.shell(pin_step['run'], pins)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_text().splitlines(), [
+                f"commit={pins['RIGHTS_CATALOG_COMMIT']}",
+                f"sha256={pins['RIGHTS_CATALOG_SHA256']}",
+            ])
+
     def test_planned_rights_validate_pin_and_pass_exact_sha_before_delivery(self):
         stub = ('python() { printf "%s\\n" "$*"; if [[ "$*" == *--check-existing ]]; '
                 'then return 3; fi; }\n'
