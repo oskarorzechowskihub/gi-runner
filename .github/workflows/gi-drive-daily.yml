@@ -29,6 +29,18 @@ on:
         description: Generacja do potwierdzenia z już zapisanej migawki
         required: false
         type: string
+      fresh_projection_generation:
+        description: Zatwierdzona świeża generacja zgodna z odebraną dostawą
+        required: false
+        type: string
+      fresh_projection_input_commit:
+        description: Zatwierdzony commit z prywatną kopią dokładnego wejścia świeżej projekcji
+        required: false
+        type: string
+      fresh_projection_input_sha256:
+        description: Zatwierdzony SHA-256 dokładnego wejścia świeżej projekcji
+        required: false
+        type: string
   workflow_run:
     workflows: ['GI — cykl źródeł']
     types: [completed]
@@ -94,7 +106,15 @@ jobs:
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_DRIVE_FIRST_CLOUD_EDITION: ${{ vars.GI_DRIVE_FIRST_CLOUD_EDITION }}
           SD_GI_EDITION: ${{ steps.window.outputs.edition }}
+          FRESH_GENERATION: ${{ inputs.fresh_projection_generation }}
+          FRESH_INPUT_COMMIT: ${{ inputs.fresh_projection_input_commit }}
+          FRESH_INPUT_SHA256: ${{ inputs.fresh_projection_input_sha256 }}
         run: |
+          if [[ -n "${FRESH_GENERATION:-}${FRESH_INPUT_COMMIT:-}${FRESH_INPUT_SHA256:-}" ]]; then
+            [[ "$FRESH_GENERATION" =~ ^[1-9][0-9]{0,15}$ && "$FRESH_INPUT_COMMIT" =~ ^[0-9a-f]{40}$ && "$FRESH_INPUT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --verify-existing-generation "$FRESH_GENERATION"
+            exit 0
+          fi
           if python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --check-existing; then exit 0; else status=$?; fi
           test "$status" = 3
           python tools/Build-CloudGiPackage.py --date "$SD_GI_EDITION" \
@@ -104,11 +124,23 @@ jobs:
     needs: drive
     if: >-
       github.ref == 'refs/heads/main' && needs.drive.outputs.edition != '' &&
-      ((inputs.staged_projection_generation == '' && vars.GI_PUBLIC_PROJECTION_ENABLED == 'true') ||
-      (github.event_name == 'workflow_dispatch' && vars.GI_PUBLIC_PROJECTION_ENABLED == 'false' &&
-       inputs.staged_projection_generation != '' &&
-       inputs.staged_projection_generation == vars.GI_STAGED_PROJECTION_PERMIT &&
-       inputs.projection_recovery_commit == '' && inputs.projection_recovery_sha256 == ''))
+      (
+        (inputs.fresh_projection_generation == '' && inputs.fresh_projection_input_commit == '' &&
+         inputs.fresh_projection_input_sha256 == '' &&
+         ((inputs.staged_projection_generation == '' && vars.GI_PUBLIC_PROJECTION_ENABLED == 'true') ||
+          (github.event_name == 'workflow_dispatch' && vars.GI_PUBLIC_PROJECTION_ENABLED == 'false' &&
+           inputs.staged_projection_generation != '' &&
+           inputs.staged_projection_generation == vars.GI_STAGED_PROJECTION_PERMIT &&
+           inputs.projection_recovery_commit == '' && inputs.projection_recovery_sha256 == '')))
+        ||
+        (github.event_name == 'workflow_dispatch' && vars.GI_PUBLIC_PROJECTION_ENABLED == 'false' &&
+         inputs.edition_date != '' && inputs.fresh_projection_generation != '' &&
+         inputs.fresh_projection_input_commit != '' && inputs.fresh_projection_input_sha256 != '' &&
+         format('{0}:{1}:{2}', inputs.fresh_projection_generation, inputs.fresh_projection_input_commit,
+                inputs.fresh_projection_input_sha256) == vars.GI_FRESH_PROJECTION_PERMIT &&
+         inputs.staged_projection_generation == '' &&
+         inputs.projection_recovery_commit == '' && inputs.projection_recovery_sha256 == '')
+      )
     environment: gi-portal-projection
     concurrency:
       group: gi-portal-projection
@@ -152,6 +184,20 @@ jobs:
           gh api "repos/$SD_PUBLISHER_REPOSITORY/contents/private-gi-recovery/input.json?ref=$RECOVERY_COMMIT" \
             -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/gi-recovery-input.json"
           printf '%s  %s\n' "$RECOVERY_SHA256" "$RUNNER_TEMP/gi-recovery-input.json" | sha256sum --check --status
+      - name: Pobierz przypięte wejście świeżej projekcji z prywatnego repozytorium
+        if: inputs.fresh_projection_generation != ''
+        env:
+          GH_TOKEN: ${{ secrets.GI_PORTAL_SOURCE_TOKEN }}
+          SD_PUBLISHER_REPOSITORY: ${{ secrets.GI_PORTAL_PUBLISHER_REPOSITORY }}
+          FRESH_INPUT_COMMIT: ${{ inputs.fresh_projection_input_commit }}
+          FRESH_INPUT_SHA256: ${{ inputs.fresh_projection_input_sha256 }}
+        run: |
+          [[ "$SD_PUBLISHER_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$FRESH_INPUT_COMMIT" =~ ^[0-9a-f]{40}$ && "$FRESH_INPUT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$(gh api "repos/$SD_PUBLISHER_REPOSITORY" --jq .private)" == true ]]
+          gh api "repos/$SD_PUBLISHER_REPOSITORY/contents/private-gi-recovery/input.json?ref=$FRESH_INPUT_COMMIT" \
+            -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/gi-fresh-input.json"
+          printf '%s  %s\n' "$FRESH_INPUT_SHA256" "$RUNNER_TEMP/gi-fresh-input.json" | sha256sum --check --status
       - name: Odtwórz pokwitowanie i sprawdź potrzebę projekcji
         id: projection
         env:
@@ -160,6 +206,8 @@ jobs:
           GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
           SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
           STAGED_GENERATION: ${{ inputs.staged_projection_generation }}
+          FRESH_GENERATION: ${{ inputs.fresh_projection_generation }}
+          FRESH_INPUT_SHA256: ${{ inputs.fresh_projection_input_sha256 }}
         run: |
           args=(--date "$SD_GI_EDITION" --projection "$RUNNER_TEMP/gi-public")
           if [[ -n "$STAGED_GENERATION" ]]; then
@@ -167,6 +215,9 @@ jobs:
           fi
           if [[ -f "$RUNNER_TEMP/gi-recovery-input.json" ]]; then
             args+=(--recovery-input "$RUNNER_TEMP/gi-recovery-input.json")
+          fi
+          if [[ -n "$FRESH_GENERATION" ]]; then
+            args+=(--fresh-generation "$FRESH_GENERATION" --fresh-input-sha256 "$FRESH_INPUT_SHA256" --fresh-input "$RUNNER_TEMP/gi-fresh-input.json")
           fi
           python tools/Project-GiDrive.py check "${args[@]}" >> "$GITHUB_OUTPUT"
       - if: steps.projection.outputs.required == 'true' && steps.projection.outputs.restored != 'true'
@@ -194,10 +245,15 @@ jobs:
           GI_PROJECTION_LEDGER_ID: ${{ vars.GI_PROJECTION_LEDGER_ID }}
           SD_GI_EDITION: ${{ needs.drive.outputs.edition }}
           STAGED_GENERATION: ${{ inputs.staged_projection_generation }}
+          FRESH_GENERATION: ${{ inputs.fresh_projection_generation }}
+          FRESH_INPUT_SHA256: ${{ inputs.fresh_projection_input_sha256 }}
         run: |
           args=()
           if [[ -n "$STAGED_GENERATION" ]]; then
             args+=(--staged-generation "$STAGED_GENERATION")
+          fi
+          if [[ -n "$FRESH_GENERATION" ]]; then
+            args+=(--fresh-generation "$FRESH_GENERATION" --fresh-input-sha256 "$FRESH_INPUT_SHA256")
           fi
           python tools/Project-GiDrive.py prepare --date "$SD_GI_EDITION" \
             --projection "$RUNNER_TEMP/gi-public" --receipt "$RUNNER_TEMP/gi-projection-validation.json" "${args[@]}"
@@ -206,10 +262,15 @@ jobs:
         env:
           GI_PROJECTION_WRITER_TOKEN: ${{ secrets.GI_PROJECTION_WRITER_TOKEN }}
           STAGED_GENERATION: ${{ inputs.staged_projection_generation }}
+          FRESH_GENERATION: ${{ inputs.fresh_projection_generation }}
+          FRESH_INPUT_SHA256: ${{ inputs.fresh_projection_input_sha256 }}
         run: |
           args=()
           if [[ -n "$STAGED_GENERATION" ]]; then
             args+=(--staged-generation "$STAGED_GENERATION")
+          fi
+          if [[ -n "$FRESH_GENERATION" ]]; then
+            args+=(--fresh-generation "$FRESH_GENERATION" --fresh-input-sha256 "$FRESH_INPUT_SHA256")
           fi
           python tools/ScopedProjectionKv.py --publisher "$RUNNER_TEMP/publish-gi-public-kv.py" \
             --projection "$RUNNER_TEMP/gi-public" "${args[@]}"

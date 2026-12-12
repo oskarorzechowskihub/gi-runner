@@ -119,6 +119,28 @@ class DailyDeliveryTests(unittest.TestCase):
                              '${{ secrets.GI_PROJECTION_WRITER_TOKEN }}')
             self.assertNotIn('CLOUDFLARE_API_TOKEN', steps[index]['env'])
 
+    def test_fresh_projection_accepts_only_a_complete_pin_and_reads_the_existing_delivery(self):
+        pin = {'FRESH_GENERATION': '1158', 'FRESH_INPUT_COMMIT': 'a' * 40, 'FRESH_INPUT_SHA256': 'b' * 64}
+        stub = 'python() { printf "%s\\n" "$*"; [[ "$*" == *--verify-existing-generation\\ 1158 ]]; }\n'
+        ready = self.shell(stub + DELIVERY['run'], {**pin, 'SD_GI_EDITION': '2026-12-11'})
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        self.assertEqual(ready.stdout.splitlines(), [
+            'tools/Deliver-GiDrive.py --date 2026-12-11 --verify-existing-generation 1158',
+        ])
+        for key in pin:
+            with self.subTest(missing=key):
+                incomplete = self.shell(stub + DELIVERY['run'], {**pin, key: '', 'SD_GI_EDITION': '2026-12-11'})
+                self.assertNotEqual(incomplete.returncode, 0)
+                self.assertEqual(incomplete.stdout, '')
+        projection = WORKFLOW['jobs']['portal-projection']
+        self.assertIn("== vars.GI_FRESH_PROJECTION_PERMIT", projection['if'])
+        self.assertIn("== vars.GI_STAGED_PROJECTION_PERMIT", projection['if'])
+        steps = projection['steps']
+        prepare = next(step for step in steps if 'Project-GiDrive.py prepare' in step.get('run', ''))
+        promote = next(step for step in steps if 'tools/ScopedProjectionKv.py --publisher' in step.get('run', ''))
+        for step in (prepare, promote):
+            self.assertIn('--fresh-generation "$FRESH_GENERATION" --fresh-input-sha256 "$FRESH_INPUT_SHA256"', step['run'])
+
     def test_workflow_builds_the_planned_window_without_a_window_secret(self):
         self.assertNotIn(b'GI_DRIVE_WINDOW_START', (ROOT / '.github/workflows/gi-drive-daily.yml').read_bytes())
         builds = [step['run'] for job in WORKFLOW['jobs'].values() for step in job.get('steps', [])

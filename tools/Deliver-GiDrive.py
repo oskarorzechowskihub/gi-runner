@@ -205,6 +205,26 @@ def editorial_ticket(parts, edition):
     return (json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
 
 
+def verify_existing_delivery(drive, folder, edition, expected_generation):
+    if folder is None:
+        raise ValueError('Nie ma zatwierdzonego folderu dostawy dziennej.')
+    names = (*NAMES, 'MANIFEST.json')
+    parts = {name: read_part(drive, folder, name) for name in names}
+    rights_name = 'GI_SOURCE_RIGHTS.json'
+    rights = read_part(drive, folder, rights_name)
+    if rights is not None:
+        parts[rights_name] = rights
+    verify_parts(parts, edition)
+    ticket = editorial_ticket(parts, edition)
+    if read_part(drive, folder, EDITORIAL_READY) != ticket:
+        raise ValueError('Niekompletna dostawa: brak dokładnego pokwitowania.')
+    manifest = json.loads(parts['MANIFEST.json'])
+    if manifest['gi_generation'] != expected_generation:
+        raise ValueError('Generacja dostawy różni się od przypięcia projekcji.')
+    return {'status': 'VERIFIED_EXISTING_DELIVERY', 'generation': expected_generation,
+            'manifest_sha256': sha(parts['MANIFEST.json'])}
+
+
 def deliver(drive, folder, parts, ticket=None):
     receipts = []
     writes = {name: parts[name] for name in ('GI_PAKIET.json', 'GI_PAKIET.md', 'MANIFEST.json')}
@@ -227,10 +247,15 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--package', type=Path)
     mode.add_argument('--check-existing', action='store_true')
+    mode.add_argument('--verify-existing-generation', type=int)
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--acceptance', action='store_true',
                         help='Zapisuje próbę rzeczywistego pakietu w osobnym podfolderze.')
     args = parser.parse_args()
+    if args.verify_existing_generation is not None and (
+        args.verify_existing_generation < 1 or args.acceptance or args.dry_run
+    ):
+        parser.error('Przypięty odczyt wymaga istniejącej dodatniej generacji w zwykłym obiegu.')
     if args.check_existing and (args.acceptance or args.dry_run):
         parser.error('Odczyt gotowej dostawy dotyczy zwykłego obiegu.')
     parts = verify_package(args.package, args.date) if args.package else None
@@ -243,7 +268,11 @@ def main():
     name = args.date.isoformat()
     if args.acceptance:
         name = 'PROBA_CHMUROWA-' + name
-    folder = destination(drive, name, create=not args.check_existing)
+    verify_only = args.verify_existing_generation is not None
+    folder = destination(drive, name, create=not (args.check_existing or verify_only))
+    if verify_only:
+        print(json.dumps(verify_existing_delivery(drive, folder, args.date, args.verify_existing_generation)))
+        return
     if not args.acceptance:
         frozen = read_part(drive, folder, 'GI_PAKIET.json') if folder else None
         committed = read_part(drive, folder, 'MANIFEST.json') if folder else None

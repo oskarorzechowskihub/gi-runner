@@ -17,6 +17,7 @@ from gi_drive_promotion_ledger import DriveLedgerConflict, DrivePromotionLedger,
 from gi_projection_input import input_name, pack_input, restore_input
 from gi_promotion_ledger import encoded
 from ScopedProjectionKv import POINTER, ScopedKv
+import ScopedProjectionKv
 
 DATE = date(2026, 12, 11)
 NOW = datetime(2026, 12, 11, 20, tzinfo=timezone.utc)
@@ -24,6 +25,36 @@ GENERATED = "2026-12-11T19:55:00Z"
 
 
 class WorkerClientTests(unittest.TestCase):
+    def test_scoped_writer_checks_fresh_sha_before_constructing_write_client(self):
+        publisher = (
+            'import json\n'
+            'def read_projection(directory):\n'
+            '    return dict(json.loads((directory / "index.json").read_bytes()), files={}), {}\n'
+            'def publish(store, manifest, files):\n'
+            '    return "POINTER_VERIFIED"\n'
+            'def encoded(manifest):\n'
+            '    return json.dumps(manifest).encode()\n'
+        ).encode()
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            script = root / "publisher.py"
+            script.write_bytes(publisher)
+            (root / "index.json").write_text(json.dumps({
+                "generation": 91, "generated_at": datetime.now(timezone.utc).isoformat(),
+            }), encoding="utf-8")
+            digest = sha256(pack_input(root)).hexdigest()
+            arguments = ["ScopedProjectionKv.py", "--publisher", str(script), "--projection", str(root),
+                         "--fresh-generation", "91", "--fresh-input-sha256"]
+            env = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/main", "GITHUB_JOB": "portal-projection"}
+            with patch.dict(os.environ, env), patch("gi_publisher_gate.EXPECTED_SHA256", sha256(publisher).hexdigest()), \
+                    patch.object(ScopedProjectionKv, "ScopedKv") as client, patch("builtins.print"):
+                with patch.object(sys, "argv", [*arguments, "0" * 64]), self.assertRaisesRegex(SystemExit, "SHA-256"):
+                    ScopedProjectionKv.main()
+                client.assert_not_called()
+                with patch.object(sys, "argv", [*arguments, digest]):
+                    ScopedProjectionKv.main()
+                client.assert_called_once_with(staged_only=False)
+
     def test_worker_requests_identify_the_automation(self):
         response = MagicMock()
         response.__enter__.return_value = response
@@ -176,6 +207,9 @@ class Ledger:
     def pending(self):
         return self.intent
 
+    def records(self):
+        return self.receipts
+
     def prepare(self, intent):
         self.intent = intent
         return "INTENT_RECORDED"
@@ -288,3 +322,47 @@ class SharedProjectionTests(unittest.TestCase):
             job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW,
                            staged_generation="92")
         self.assertEqual(self.ledger.pending(), pending)
+
+    def test_exact_fresh_pin_blocks_all_writes_until_candidate_and_prior_state_match(self):
+        previous_pointer = encoded({"schema": "sd-gi-public-pointer/1", "current": "90", "previous": None}).decode()
+        self.snapshot.active = previous_pointer
+        self.snapshot.kv["90", "index.json"] = json.dumps({
+            "contract": "gi-portal-current/1", "generation": 90, "edition_date": "2026-12-10",
+        }).encode()
+        self.snapshot.kv["90", "v2/current.json"] = json.dumps(self.snapshot.legacy_v2()).encode()
+        self.ledger.receipts.append({"generation": "90", "pointer_sha256": sha256(previous_pointer.encode()).hexdigest()})
+        countries = self.projection / "countries"
+        countries.mkdir()
+        country = countries / "PL.json"
+        country.write_bytes(self.snapshot.public["countries/PL.json"])
+        baseline = self.snapshot.kv.copy()
+        raw = pack_input(self.projection)
+        digest = sha256(raw).hexdigest()
+        preserve = MagicMock(side_effect=lambda intent: self.assertIsNone(self.ledger.pending()))
+        for generation, pin, expected in (("92", digest, "authorized generation"),
+                                          ("91", "0" * 64, "authorized SHA-256")):
+            with self.subTest(generation=generation, pin=pin), self.assertRaisesRegex(ValueError, expected):
+                job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW,
+                               preserve=preserve, fresh_pin=(generation, pin))
+        country.write_bytes(b'changed after approval')
+        with self.assertRaisesRegex(ValueError, "authorized SHA-256"):
+            job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW,
+                           preserve=preserve, fresh_pin=("91", digest))
+        country.write_bytes(self.snapshot.public["countries/PL.json"])
+        pending = {"generation": "91"}
+        self.ledger.intent = pending
+        with self.assertRaisesRegex(ValueError, "without a pending intent"):
+            job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW,
+                           preserve=preserve, fresh_pin=("91", digest))
+        self.assertEqual(self.ledger.intent, pending)
+        self.assertEqual(self.snapshot.kv, baseline)
+        self.assertEqual(self.snapshot.pointer(), previous_pointer)
+        preserve.assert_not_called()
+        self.ledger.intent = None
+        job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW,
+                       preserve=preserve, fresh_pin=("91", digest))
+        preserve.assert_called_once_with(self.ledger.pending())
+        self.assertEqual(self.ledger.pending()["before_pointer"], previous_pointer)
+        self.assertEqual(self.snapshot.pointer(), previous_pointer)
+        self.assertEqual(self.snapshot.kv["90", "v2/current.json"], baseline["90", "v2/current.json"])
+        self.assertIn(("91", "v2/current.json"), self.snapshot.kv)
