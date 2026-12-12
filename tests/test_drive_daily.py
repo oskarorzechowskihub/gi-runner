@@ -23,6 +23,8 @@ from CloudGiWindow import SCHEDULE_CLOCKS, WARSAW, edition_for, warsaw_timestamp
 WORKFLOW = yaml.load((ROOT / '.github/workflows/gi-drive-daily.yml').read_bytes(), Loader=yaml.BaseLoader)
 JOB = WORKFLOW['jobs']['drive']
 WINDOW = next(step for step in JOB['steps'] if step.get('id') == 'window')
+EXISTING_DELIVERY = next(step for step in JOB['steps'] if step.get('id') == 'existing_delivery')
+RIGHTS_CATALOG = JOB['steps'][-2]
 DELIVERY = JOB['steps'][-1]
 FIRST = date(2026, 12, 2)
 _package = importlib.util.spec_from_file_location('build_cloud', ROOT / 'tools/Build-CloudGiPackage.py')
@@ -86,7 +88,8 @@ class DailyDeliveryTests(unittest.TestCase):
         self.assertIn("github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'", candidate['if'])
         self.assertEqual(candidate['uses'], './.github/workflows/gi-drive-tests.yml')
         self.assertNotIn('secrets', candidate)
-        self.assertEqual(DELIVERY['if'], "steps.window.outputs.ready == 'true'")
+        self.assertEqual(EXISTING_DELIVERY['if'], "steps.window.outputs.ready == 'true'")
+        self.assertEqual(DELIVERY['if'], "steps.existing_delivery.outputs.needs_package == 'true'")
         for gate in ("github.ref == 'refs/heads/main'", "conclusion == 'success'",
                      "head_branch == 'main'", 'head_repository.full_name == github.repository'):
             self.assertIn(gate, JOB['if'])
@@ -301,15 +304,57 @@ class DailyDeliveryTests(unittest.TestCase):
     def test_workflow_retries_from_existing_or_builds_once(self):
         stub = ('python() { printf "%s\\n" "$*"; if [[ "$*" == *--check-existing ]]; '
                 'then return "$HARNESS_CHECK"; fi; }\n')
-        for check, expected, code in ((0, 1, 0), (3, 3, 0), (1, 1, 1)):
-            with self.subTest(check=check):
-                result = self.shell(stub + DELIVERY['run'], {
-                    'HARNESS_CHECK': str(check), 'SD_GI_EDITION': '2026-12-02', 'RUNNER_TEMP': '/tmp',
-                })
-                self.assertEqual(result.returncode, code, result.stderr)
-                self.assertEqual(len(result.stdout.splitlines()), expected)
-                self.assertIn('--check-existing', result.stdout.splitlines()[0])
-                if check == 3:
-                    self.assertIn('Build-CloudGiPackage.py', result.stdout.splitlines()[1])
-                    self.assertIn('--planned-window', result.stdout.splitlines()[1])
-                    self.assertIn('--package', result.stdout.splitlines()[2])
+        with TemporaryDirectory() as folder:
+            output = Path(folder) / 'output'
+            environment = {'SD_GI_EDITION': '2026-12-02', 'RUNNER_TEMP': Path(folder).as_posix(),
+                           'GITHUB_OUTPUT': output.as_posix(), 'RIGHTS_CATALOG_COMMIT': '',
+                           'RIGHTS_CATALOG_SHA256': ''}
+            for check, code in ((0, 0), (3, 0), (1, 1)):
+                with self.subTest(check=check):
+                    output.write_text('')
+                    result = self.shell(stub + EXISTING_DELIVERY['run'], {**environment, 'HARNESS_CHECK': str(check)})
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertIn('--check-existing', result.stdout)
+                    self.assertNotIn('--expected-rights-catalog-sha256', result.stdout)
+                    self.assertEqual(output.read_text(), 'needs_package=true\n' if check == 3 else '')
+            result = self.shell(stub + DELIVERY['run'], environment)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            build, deliver = result.stdout.splitlines()
+            self.assertIn('Build-CloudGiPackage.py', build)
+            self.assertIn('--planned-window', build)
+            self.assertNotIn('--rights-catalog', build)
+            self.assertIn('--package', deliver)
+
+    def test_planned_rights_validate_pin_and_pass_exact_sha_before_delivery(self):
+        stub = ('python() { printf "%s\\n" "$*"; if [[ "$*" == *--check-existing ]]; '
+                'then return 3; fi; }\n'
+                'gh() { if [[ "$*" == *"--jq .private"* ]]; then printf "%s\\n" "$HARNESS_PRIVATE"; '
+                'else [[ "$*" == *"private-gi-rights/KATALOG_PRAW.json?ref=$RIGHTS_CATALOG_COMMIT"* ]] && '
+                'printf "%s" "$HARNESS_CATALOG"; fi; }\n')
+        with TemporaryDirectory() as folder:
+            output = Path(folder) / 'output'
+            raw = '{"version":"1.0-rc.2"}'
+            digest = sha256(raw.encode()).hexdigest()
+            env = {'SD_GI_EDITION': '2026-12-02', 'RUNNER_TEMP': Path(folder).as_posix(),
+                   'GITHUB_OUTPUT': output.as_posix(), 'RIGHTS_CATALOG_COMMIT': 'a' * 40,
+                   'RIGHTS_CATALOG_SHA256': digest, 'SD_PUBLISHER_REPOSITORY': 'owner/private-repo',
+                   'HARNESS_PRIVATE': 'true', 'HARNESS_CATALOG': raw}
+            for override in ({'RIGHTS_CATALOG_COMMIT': ''}, {'RIGHTS_CATALOG_SHA256': 'wrong'}):
+                result = self.shell(stub + EXISTING_DELIVERY['run'], {**env, **override})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+            checked = self.shell(stub + EXISTING_DELIVERY['run'], env)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertIn(f'--expected-rights-catalog-sha256 {digest}', checked.stdout)
+            for override in ({'HARNESS_PRIVATE': 'false'}, {'HARNESS_CATALOG': 'different'}):
+                result = self.shell(stub + RIGHTS_CATALOG['run'], {**env, **override})
+                self.assertNotEqual(result.returncode, 0)
+            fetched = self.shell(stub + RIGHTS_CATALOG['run'], env)
+            self.assertEqual(fetched.returncode, 0, fetched.stderr)
+            self.assertEqual((Path(folder) / 'gi-rights-catalog.json').read_text(), raw)
+            result = self.shell(stub + DELIVERY['run'], env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            build, deliver = result.stdout.splitlines()
+            self.assertIn(f'--rights-catalog {Path(folder).as_posix()}/gi-rights-catalog.json', build)
+            self.assertIn(f'--rights-catalog-sha256 {digest}', build)
+            self.assertIn(f'--expected-rights-catalog-sha256 {digest}', deliver)

@@ -45,6 +45,32 @@ class FixtureDrive:
 
 
 class DriveRetryTest(unittest.TestCase):
+    def test_planned_rights_refuses_existing_legacy_or_different_catalog_before_ticket(self):
+        day = date(2026, 12, 2)
+        expected = 'a' * 64
+        different = json.dumps({'view_of': {'sha256_read': 'b' * 64}}).encode()
+        matching = json.dumps({'view_of': {'sha256_read': expected}}).encode()
+        drive = FixtureDrive()
+        with (
+            patch.object(delivery, 'Drive', return_value=drive),
+            patch.object(delivery, 'editorial_ticket', return_value=b'ticket') as ticket,
+            patch.object(delivery, 'deliver', return_value={'pinned_parent_verified': True}) as write,
+            patch.dict(os.environ, {'GI_DRIVE_FIRST_CLOUD_EDITION': day.isoformat(),
+                                    'GI_DRIVE_OAUTH': '{}', 'GITHUB_ACTIONS': 'true'}),
+            patch.object(sys, 'argv', ['Deliver-GiDrive.py', '--date', day.isoformat(), '--check-existing',
+                                       '--expected-rights-catalog-sha256', expected]),
+        ):
+            for parts in ({}, {SIDECAR: different}):
+                with patch.object(delivery, 'resume_delivery', return_value=parts):
+                    with self.assertRaisesRegex(SystemExit, 'przypiętego katalogu'):
+                        delivery.main()
+            ticket.assert_not_called()
+            write.assert_not_called()
+            with patch.object(delivery, 'resume_delivery', return_value={SIDECAR: matching}):
+                delivery.main()
+            ticket.assert_called_once()
+            write.assert_called_once()
+
     def test_rights_transport_recovers_frozen_package_before_issuing_ticket(self):
         day = date(2026, 12, 2)
         bundle = {

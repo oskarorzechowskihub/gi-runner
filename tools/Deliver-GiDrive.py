@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from CloudGiWindow import planned_window
-from gi_source_rights import CATALOG_PIN, SIDECAR, seal, verify_sidecar
+from gi_source_rights import CATALOG_PIN, SHA256, SIDECAR, seal, verify_sidecar
 
 
 FOLDER_MIME = 'application/vnd.google-apps.folder'
@@ -277,13 +277,26 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--package', type=Path)
     mode.add_argument('--check-existing', action='store_true')
+    parser.add_argument('--expected-rights-catalog-sha256')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--acceptance', action='store_true',
                         help='Zapisuje próbę rzeczywistego pakietu w osobnym podfolderze.')
     args = parser.parse_args()
     if args.check_existing and (args.acceptance or args.dry_run):
         parser.error('Odczyt gotowej dostawy dotyczy zwykłego obiegu.')
+    expected_rights = args.expected_rights_catalog_sha256
+    if expected_rights is not None and not SHA256.fullmatch(expected_rights):
+        parser.error('Oczekiwana suma katalogu praw musi mieć 64 znaki SHA-256.')
+
+    def check_rights_pin(parts):
+        if expected_rights is not None and (
+            SIDECAR not in parts or json.loads(parts[SIDECAR])['view_of']['sha256_read'] != expected_rights
+        ):
+            raise SystemExit('Dostawa nie zawiera widoku przypiętego katalogu praw.')
+
     parts = verify_package(args.package, args.date) if args.package else None
+    if parts is not None:
+        check_rights_pin(parts)
     if args.dry_run:
         print(json.dumps({'prepared': {key: sha(data) for key, data in parts.items()}}))
         return
@@ -298,6 +311,7 @@ def main():
         parts = resume_delivery(drive, folder, args.date, parts)
         if parts is None:
             raise SystemExit(3)
+        check_rights_pin(parts)
     ticket = None if args.acceptance else editorial_ticket(parts, args.date)
     receipt = deliver(drive, folder, parts, ticket=ticket)
     if os.environ.get('GITHUB_ACTIONS') == 'true':

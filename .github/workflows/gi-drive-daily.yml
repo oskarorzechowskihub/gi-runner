@@ -86,20 +86,62 @@ jobs:
           python tools/CloudGiWindow.py >> "$GITHUB_OUTPUT"
       - if: steps.window.outputs.ready == 'true'
         run: python -m pip install --disable-pip-version-check -q -r requirements.txt
-      - name: Potwierdź gotowy pakiet lub odbierz bazę GI
+      - name: Potwierdź gotowy pakiet GI
+        id: existing_delivery
         if: steps.window.outputs.ready == 'true'
+        env:
+          GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
+          GI_DRIVE_FIRST_CLOUD_EDITION: ${{ vars.GI_DRIVE_FIRST_CLOUD_EDITION }}
+          SD_GI_EDITION: ${{ steps.window.outputs.edition }}
+          RIGHTS_CATALOG_COMMIT: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_COMMIT }}
+          RIGHTS_CATALOG_SHA256: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_SHA256 }}
+        run: |
+          rights_args=()
+          if [[ -n "${RIGHTS_CATALOG_COMMIT:-}${RIGHTS_CATALOG_SHA256:-}" ]]; then
+            [[ "$RIGHTS_CATALOG_COMMIT" =~ ^[0-9a-f]{40}$ && "$RIGHTS_CATALOG_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            rights_args+=(--expected-rights-catalog-sha256 "$RIGHTS_CATALOG_SHA256")
+          fi
+          if python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --check-existing "${rights_args[@]}"; then
+            exit 0
+          else
+            status=$?
+          fi
+          test "$status" = 3
+          printf 'needs_package=true\n' >> "$GITHUB_OUTPUT"
+      - name: Pobierz przypięty katalog praw z prywatnego repozytorium
+        if: steps.existing_delivery.outputs.needs_package == 'true' && vars.GI_DRIVE_RIGHTS_CATALOG_COMMIT != ''
+        env:
+          GH_TOKEN: ${{ secrets.GI_PORTAL_SOURCE_TOKEN }}
+          SD_PUBLISHER_REPOSITORY: ${{ secrets.GI_PORTAL_PUBLISHER_REPOSITORY }}
+          RIGHTS_CATALOG_COMMIT: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_COMMIT }}
+          RIGHTS_CATALOG_SHA256: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_SHA256 }}
+        run: |
+          [[ "$SD_PUBLISHER_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$RIGHTS_CATALOG_COMMIT" =~ ^[0-9a-f]{40}$ && "$RIGHTS_CATALOG_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$(gh api "repos/$SD_PUBLISHER_REPOSITORY" --jq .private)" == true ]]
+          umask 077
+          gh api "repos/$SD_PUBLISHER_REPOSITORY/contents/private-gi-rights/KATALOG_PRAW.json?ref=$RIGHTS_CATALOG_COMMIT" \
+            -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/gi-rights-catalog.json"
+          printf '%s  %s\n' "$RIGHTS_CATALOG_SHA256" "$RUNNER_TEMP/gi-rights-catalog.json" | sha256sum --check --status
+      - name: Odbierz bazę i dostarcz pakiet redakcyjny
+        if: steps.existing_delivery.outputs.needs_package == 'true'
         env:
           GI_STORE_URL: ${{ secrets.GI_STORE_URL }}
           GI_STORE_TOKEN: ${{ secrets.GI_STORE_TOKEN }}
           GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
           GI_DRIVE_FIRST_CLOUD_EDITION: ${{ vars.GI_DRIVE_FIRST_CLOUD_EDITION }}
           SD_GI_EDITION: ${{ steps.window.outputs.edition }}
+          RIGHTS_CATALOG_SHA256: ${{ vars.GI_DRIVE_RIGHTS_CATALOG_SHA256 }}
         run: |
-          if python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --check-existing; then exit 0; else status=$?; fi
-          test "$status" = 3
+          build_rights=()
+          deliver_rights=()
+          if [[ -n "${RIGHTS_CATALOG_SHA256:-}" ]]; then
+            build_rights+=(--rights-catalog "$RUNNER_TEMP/gi-rights-catalog.json" --rights-catalog-sha256 "$RIGHTS_CATALOG_SHA256")
+            deliver_rights+=(--expected-rights-catalog-sha256 "$RIGHTS_CATALOG_SHA256")
+          fi
           python tools/Build-CloudGiPackage.py --date "$SD_GI_EDITION" \
-            --planned-window --repo . --tools tools --out "$RUNNER_TEMP/gi-drive-package"
-          python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --package "$RUNNER_TEMP/gi-drive-package"
+            --planned-window --repo . --tools tools --out "$RUNNER_TEMP/gi-drive-package" "${build_rights[@]}"
+          python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --package "$RUNNER_TEMP/gi-drive-package" "${deliver_rights[@]}"
   portal-projection:
     needs: drive
     if: >-
