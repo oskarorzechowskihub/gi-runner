@@ -220,6 +220,34 @@ def editorial_ticket(parts, edition):
     return (json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
 
 
+def check_rights_pin(parts, expected_rights):
+    if expected_rights is not None and (
+        SIDECAR not in parts or json.loads(parts[SIDECAR])['view_of']['sha256_read'] != expected_rights
+    ):
+        raise SystemExit('Dostawa nie zawiera widoku przypiętego katalogu praw.')
+
+
+def verify_existing_delivery(drive, folder, edition, expected_generation, expected_rights=None):
+    if folder is None:
+        raise ValueError('Nie ma zatwierdzonego folderu dostawy dziennej.')
+    names = (*NAMES, 'MANIFEST.json')
+    parts = {name: read_part(drive, folder, name) for name in names}
+    rights_name = 'GI_SOURCE_RIGHTS.json'
+    rights = read_part(drive, folder, rights_name)
+    if rights is not None:
+        parts[rights_name] = rights
+    verify_parts(parts, edition)
+    ticket = editorial_ticket(parts, edition)
+    check_rights_pin(parts, expected_rights)
+    if read_part(drive, folder, EDITORIAL_READY) != ticket:
+        raise ValueError('Niekompletna dostawa: brak dokładnego pokwitowania.')
+    manifest = json.loads(parts['MANIFEST.json'])
+    if manifest['gi_generation'] != expected_generation:
+        raise ValueError('Generacja dostawy różni się od przypięcia projekcji.')
+    return {'status': 'VERIFIED_EXISTING_DELIVERY', 'generation': expected_generation,
+            'manifest_sha256': sha(parts['MANIFEST.json'])}
+
+
 def deliver(drive, folder, parts, ticket=None):
     receipts = []
     names = ['GI_PAKIET.json', 'GI_PAKIET.md']
@@ -277,26 +305,25 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--package', type=Path)
     mode.add_argument('--check-existing', action='store_true')
+    mode.add_argument('--verify-existing-generation', type=int)
     parser.add_argument('--expected-rights-catalog-sha256')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--acceptance', action='store_true',
                         help='Zapisuje próbę rzeczywistego pakietu w osobnym podfolderze.')
     args = parser.parse_args()
+    if args.verify_existing_generation is not None and (
+        args.verify_existing_generation < 1 or args.acceptance or args.dry_run
+    ):
+        parser.error('Przypięty odczyt wymaga istniejącej dodatniej generacji w zwykłym obiegu.')
     if args.check_existing and (args.acceptance or args.dry_run):
         parser.error('Odczyt gotowej dostawy dotyczy zwykłego obiegu.')
     expected_rights = args.expected_rights_catalog_sha256
     if expected_rights is not None and not SHA256.fullmatch(expected_rights):
         parser.error('Oczekiwana suma katalogu praw musi mieć 64 znaki SHA-256.')
 
-    def check_rights_pin(parts):
-        if expected_rights is not None and (
-            SIDECAR not in parts or json.loads(parts[SIDECAR])['view_of']['sha256_read'] != expected_rights
-        ):
-            raise SystemExit('Dostawa nie zawiera widoku przypiętego katalogu praw.')
-
     parts = verify_package(args.package, args.date) if args.package else None
     if parts is not None:
-        check_rights_pin(parts)
+        check_rights_pin(parts, expected_rights)
     if args.dry_run:
         print(json.dumps({'prepared': {key: sha(data) for key, data in parts.items()}}))
         return
@@ -306,12 +333,17 @@ def main():
     name = args.date.isoformat()
     if args.acceptance:
         name = 'PROBA_CHMUROWA-' + name
-    folder = destination(drive, name, create=not args.check_existing)
+    verify_only = args.verify_existing_generation is not None
+    folder = destination(drive, name, create=not (args.check_existing or verify_only))
+    if verify_only:
+        receipt = verify_existing_delivery(drive, folder, args.date, args.verify_existing_generation, expected_rights)
+        print(json.dumps(receipt))
+        return
     if not args.acceptance:
         parts = resume_delivery(drive, folder, args.date, parts)
         if parts is None:
             raise SystemExit(3)
-        check_rights_pin(parts)
+        check_rights_pin(parts, expected_rights)
     ticket = None if args.acceptance else editorial_ticket(parts, args.date)
     receipt = deliver(drive, folder, parts, ticket=ticket)
     if os.environ.get('GITHUB_ACTIONS') == 'true':

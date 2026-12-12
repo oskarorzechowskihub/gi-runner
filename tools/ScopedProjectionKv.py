@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from gi_projection_input import verify_fresh_input
 
 ORIGIN = "https://sd-gi-projection-writer.oskarorzechowski02.workers.dev"
 POINTER = "gi-public/v1/current"
@@ -91,7 +92,13 @@ def main():
     parser.add_argument("--publisher", type=Path, required=True)
     parser.add_argument("--projection", type=Path, required=True)
     parser.add_argument("--staged-generation")
+    parser.add_argument("--fresh-generation")
+    parser.add_argument("--fresh-input-sha256")
     args = parser.parse_args()
+    fresh_pin = (args.fresh_generation, args.fresh_input_sha256)
+    fresh = any(value is not None for value in fresh_pin)
+    if fresh and (not all(fresh_pin) or args.staged_generation is not None):
+        parser.error("Fresh GI requires a separate complete pin")
     from gi_publisher_gate import EXPECTED_SHA256
 
     if (os.environ.get("GITHUB_ACTIONS"), os.environ.get("GITHUB_REF"), os.environ.get("GITHUB_JOB")) != (
@@ -100,11 +107,18 @@ def main():
     raw = args.publisher.read_bytes()
     if sha256(raw).hexdigest() != EXPECTED_SHA256:
         raise SystemExit("Publisher bytes differ from the signature gate pin")
+    if fresh:
+        try:
+            verify_fresh_input(args.projection, *fresh_pin)
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
     namespace = {"__name__": "approved_gi_publisher", "__file__": str(args.publisher)}
     exec(compile(raw, str(args.publisher), "exec"), namespace)
     manifest, files = namespace["read_projection"](args.projection)
     if args.staged_generation is not None and str(manifest["generation"]) != args.staged_generation:
         raise SystemExit("Signed projection does not match the authorized staged generation")
+    if args.fresh_generation is not None and str(manifest["generation"]) != args.fresh_generation:
+        raise SystemExit("Signed projection does not match the authorized fresh generation")
     created = datetime.fromisoformat(manifest["generated_at"])
     if not -timedelta(minutes=5) <= datetime.now(timezone.utc) - created <= timedelta(hours=36):
         raise SystemExit("Projection is outside the publication window")

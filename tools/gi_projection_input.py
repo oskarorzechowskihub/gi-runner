@@ -1,6 +1,7 @@
 """Store only the signed publisher's exact, public-candidate input on private Drive."""
 
 from base64 import b64decode, b64encode
+from hashlib import sha256
 import json
 import re
 
@@ -24,6 +25,18 @@ def pack_input(source):
     paths = [source / "index.json", *sorted((source / "countries").glob("*.json"))]
     return encoded({path.relative_to(source).as_posix(): b64encode(path.read_bytes()).decode("ascii")
                     for path in paths})
+
+
+def verify_fresh_input(projection, generation, digest):
+    if not valid_id(generation) or not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+        raise ValueError("A fresh projection requires an exact generation and input SHA-256")
+    packed = pack_input(projection)
+    if sha256(packed).hexdigest() != digest:
+        raise ValueError("Fresh GI input does not match the authorized SHA-256")
+    index = json.loads((projection / "index.json").read_bytes())
+    if type(index.get("generation")) is not int or str(index["generation"]) != generation:
+        raise ValueError("Fresh GI input does not match the authorized generation")
+    return index
 
 
 def restore_input(raw, target):

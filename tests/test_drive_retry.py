@@ -215,3 +215,15 @@ class DriveRetryTest(unittest.TestCase):
         self.assertEqual(ticket['manifest_sha256'], delivery.sha(drive.files['MANIFEST.json']))
         self.assertEqual(ticket['generation'], bundle['delivery_snapshot']['gi_generation'])
         self.assertEqual(ticket['publication'], 'HOLD')
+
+        with patch.object(delivery, 'datetime', FixedClock):
+            proof = delivery.verify_existing_delivery(drive, 'day', day, 2)
+            self.assertEqual(proof['manifest_sha256'], ticket['manifest_sha256'])
+            with self.assertRaisesRegex(ValueError, 'różni się od przypięcia'):
+                delivery.verify_existing_delivery(drive, 'day', day, 3)
+            with self.assertRaisesRegex(SystemExit, 'przypiętego katalogu'):
+                delivery.verify_existing_delivery(drive, 'day', day, 2, '0' * 64)
+            incomplete = {name: data for name, data in drive.files.items() if name != delivery.EDITORIAL_READY}
+            with patch.dict(drive.files, incomplete, clear=True), self.assertRaisesRegex(ValueError, 'brak dokładnego'):
+                delivery.verify_existing_delivery(drive, 'day', day, 2)
+        self.assertEqual(drive.writes, ['GI_PAKIET.md', 'MANIFEST.json', delivery.EDITORIAL_READY])

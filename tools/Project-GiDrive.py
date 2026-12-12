@@ -14,7 +14,8 @@ from urllib.request import Request, urlopen
 
 from gi_drive_promotion_ledger import DrivePromotionLedger, recover_promotion
 from gi_promotion_ledger import SCHEMA
-from gi_projection_input import input_name, pack_input, restore_input, save_input
+from CloudGiWindow import planned_window
+from gi_projection_input import input_name, pack_input, restore_input, save_input, verify_fresh_input
 from gi_retention_plan import pointer_ids
 from ScopedProjectionKv import READBACK_DELAYS, ScopedKv, WORKER_USER_AGENT
 
@@ -143,15 +144,19 @@ def recover(ledger, inspection, pending, pointer, now):
     return ledger.record(receipt)
 
 
-def should_build(ledger, inspection, edition, now):
+def should_build(ledger, inspection, edition, now, *, fresh=False):
     pointer = inspection.pointer()
     pending = ledger.pending()
+    if fresh and pending is not None:
+        raise ValueError("Fresh GI projection requires a ledger without a pending intent")
     if pending and recover(ledger, inspection, pending, pointer, now) is None:
         if pending["edition_date"] != edition.isoformat():
             raise ValueError("A prior edition has an unresolved promotion intent")
         return True
     active = pointer_ids(pointer)
     if not active:
+        if fresh:
+            raise ValueError("Fresh GI projection requires an existing verified public generation")
         legacy = inspection.legacy_v2()
         if (legacy.get("contract") != "gi-portal-current/2"
                 or legacy.get("relations", {}).get("items") != []):
@@ -169,8 +174,16 @@ def should_build(ledger, inspection, edition, now):
     return date.fromisoformat(index["edition_date"]) < edition
 
 
-def prepare(ledger, inspection, edition, projection, receipt, now, *, preserve=None, staged_generation=None):
-    index = json.loads((projection / "index.json").read_bytes())
+def prepare(ledger, inspection, edition, projection, receipt, now, *, preserve=None, staged_generation=None,
+            fresh_pin=None):
+    if fresh_pin is None:
+        index = json.loads((projection / "index.json").read_bytes())
+    else:
+        if preserve is None:
+            raise ValueError("Fresh GI input requires an exact retained copy before publication")
+        index = verify_fresh_input(projection, *fresh_pin)
+        if not should_build(ledger, inspection, edition, now, fresh=True):
+            raise ValueError("The requested GI edition already has a verified public generation")
     if (index.get("contract") != "gi-portal-current/1" or index.get("edition_date") != edition.isoformat()
             or "PL" not in index["countries_available"] or receipt.get("status") != "VALIDATED_ONLY"
             or receipt["generation"] != index["generation"] or receipt["generated_at"] != index["generated_at"]):
@@ -180,6 +193,9 @@ def prepare(ledger, inspection, edition, projection, receipt, now, *, preserve=N
         raise ValueError("Projection candidate is outside its freshness window")
     pointer = inspection.pointer()
     active = pointer_ids(pointer)
+    if fresh_pin is not None and (generated < planned_window(edition)[1]
+                                  or not active or int(index["generation"]) <= int(active[0])):
+        raise ValueError("Fresh GI input must advance the verified pointer and reach the edition cutoff")
     if active:
         previous_v2 = json.loads(inspection.snapshot_file(active[0], V2_FILE))
     else:
@@ -197,6 +213,8 @@ def prepare(ledger, inspection, edition, projection, receipt, now, *, preserve=N
     }
     if preserve is not None or staged_generation is not None:
         pending = ledger.pending()
+        if fresh_pin is not None and pending is not None:
+            raise ValueError("A projection intent appeared after the fresh GI input check")
         if pending is not None and pending != intent:
             raise ValueError("Signed candidate does not match the durable projection intent")
         if staged_generation is not None and (pending is None or generation != staged_generation):
@@ -221,7 +239,16 @@ def main():
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--recovery-input", type=Path)
     parser.add_argument("--staged-generation")
+    parser.add_argument("--fresh-generation")
+    parser.add_argument("--fresh-input-sha256")
+    parser.add_argument("--fresh-input", type=Path)
     args = parser.parse_args()
+    fresh_pin = (args.fresh_generation, args.fresh_input_sha256)
+    fresh = any(value is not None for value in fresh_pin) or args.fresh_input is not None
+    if fresh and (not all(fresh_pin) or args.action == "finalize"
+                  or (args.action == "check") != (args.fresh_input is not None)
+                  or args.projection is None or args.recovery_input is not None or args.staged_generation is not None):
+        parser.error("Fresh GI requires a separate complete pin and cannot use the recovery or staged route")
     try:
         serialized_job()
         ledger, drive, read_part = drive_ledger()
@@ -232,6 +259,16 @@ def main():
                     or pending["generation"] != args.staged_generation):
                 raise ValueError("Staged-only promotion requires the authorized durable intent and stored Drive input")
         if args.action == "check":
+            if fresh:
+                raw = args.fresh_input.read_bytes()
+                if sha256(raw).hexdigest() != args.fresh_input_sha256:
+                    raise ValueError("Fresh GI source bytes do not match the authorized SHA-256")
+                restore_input(raw, args.projection)
+                verify_fresh_input(args.projection, *fresh_pin)
+                if not should_build(ledger, inspection, args.date, now, fresh=True):
+                    raise ValueError("The requested GI edition already has a verified public generation")
+                print("required=true\nrestored=true")
+                return
             seed = args.recovery_input.read_bytes() if args.recovery_input is not None else None
             seeded = seed is not None
             if seeded and ledger.pending() is None:
@@ -261,7 +298,8 @@ def main():
 
             print(prepare(ledger, inspection, args.date, args.projection, receipt, now,
                           preserve=None if args.staged_generation else preserve,
-                          staged_generation=args.staged_generation))
+                          staged_generation=args.staged_generation,
+                          fresh_pin=fresh_pin if fresh else None))
         else:
             pending = ledger.pending()
             if not pending or pending["edition_date"] != args.date.isoformat():
