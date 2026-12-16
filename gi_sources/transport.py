@@ -133,17 +133,20 @@ def parse_retry_after(value: str | None, now: float) -> float | None:
     if value is None:
         return None
     text = value.strip()
-    if text.isdigit():
+    if text.isascii() and text.isdecimal():
         return float(text)
     try:
         moment = email.utils.parsedate_to_datetime(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if moment is None:
         return None
     if moment.tzinfo is None:
         return None
-    return max(moment.timestamp() - now, 0.0)
+    try:
+        return max(moment.timestamp() - now, 0.0)
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def decode_json(body: bytes) -> Any:
@@ -202,7 +205,7 @@ def _read_capped(response: http.client.HTTPResponse, limit: int, deadline: float
         raise TransportError("CONTENT_ENCODING_REJECTED")
     declared = response.getheader("Content-Length")
     if declared is not None:
-        if not declared.strip().isdigit():
+        if not (declared.strip().isascii() and declared.strip().isdigit()):
             raise TransportError("INVALID_CONTENT_LENGTH")
         if int(declared) > limit:
             raise TransportError("RESPONSE_TOO_LARGE")
@@ -235,6 +238,8 @@ def _read_capped(response: http.client.HTTPResponse, limit: int, deadline: float
             tail = decoder.flush()
         except zlib.error as exc:
             raise TransportError("MALFORMED_RESPONSE") from exc
+        if not decoder.eof:
+            raise TransportError("MALFORMED_RESPONSE")
         total += len(tail)
         if total > limit:
             raise TransportError("RESPONSE_TOO_LARGE")
@@ -399,7 +404,8 @@ class HttpClient:
                                          status=wire.status, retry_after=delay, transient=True)
             backoff = self.backoff_base_seconds * (2 ** (attempt - 1))
             wait = max(backoff, delay or 0.0)
-            if attempt >= self.max_attempts or wait > self.max_wait_seconds:
+            unaffordable = self.budget is not None and self.budget.remaining <= 0
+            if attempt >= self.max_attempts or wait > self.max_wait_seconds or unaffordable:
                 failure.attempts = attempt
                 if failure.retry_after is None and delay is not None:
                     failure.retry_after = delay
