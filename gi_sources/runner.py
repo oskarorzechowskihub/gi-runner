@@ -17,11 +17,14 @@ from typing import Any, Callable, Mapping
 
 from . import APP_VERSION
 from .adapter import RunContext, SchemaError, SourceAdapter
-from .store import SourceStore, StoreError, parse_utc, utc_text
+from .store import Observation, SourceStore, StoreError, parse_utc, utc_text
 from .transport import Attempt, HttpClient, RequestBudget, Sender, TransportError, https_sender
 
 COMPONENT = "gi.sources"
 MAX_FAILURE_BACKOFF_SECONDS = 6 * 3600
+# Retry-After (from the source or an adapter's own pause, e.g. ABS: a week after HTTP 429) is honoured up to 30 days,
+# never years (nor an overflow in timedelta).
+MAX_RETRY_AFTER_SECONDS = 30 * 86400
 DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 900
 SUCCESS_STATUSES = frozenset({"OK", "OK_NO_CHANGE", "PARTIAL"})
 FORMAT_ERRORS = frozenset({"MALFORMED_RESPONSE", "CONTENT_ENCODING_REJECTED", "INVALID_CONTENT_LENGTH", "RESPONSE_TOO_LARGE"})
@@ -39,6 +42,22 @@ class RunResult:
     @property
     def ok(self) -> bool:
         return self.status in SUCCESS_STATUSES
+
+
+class _RunContext(RunContext):
+    """Also counts observations the store already had: Counters only counts new and revised ones (GI app babc707)."""
+
+    observations_seen = 0
+
+    def put_observation(self, observation: Observation) -> str:
+        outcome = super().put_observation(observation)
+        self.observations_seen += 1
+        return outcome
+
+    @property
+    def processed(self) -> bool:
+        """At least one record or observation reached the store in this run: new, revised or unchanged."""
+        return bool(self.counters.records_seen or self.observations_seen)
 
 
 def utc_now() -> datetime:
@@ -97,7 +116,7 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
                         clock=lambda: now().timestamp(), timeout_seconds=limits.timeout_seconds,
                         max_response_bytes=limits.max_response_bytes, max_attempts=limits.max_attempts,
                         minimum_interval_seconds=limits.minimum_interval_seconds, observer=observe, budget=budget)
-    ctx = RunContext(store=store, adapter=adapter, run_id=run_id, client=client, budget=budget, now=now)
+    ctx = _RunContext(store=store, adapter=adapter, run_id=run_id, client=client, budget=budget, now=now)
     clock_started = monotonic()
     status = "OK"
     error_code: str | None = None
@@ -116,7 +135,10 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             ctx.flush_series_changes()
             error_code = error.code
             retry_after = error.retry_after
-            if error.code in ("REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED"):
+            if error.code in ("REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED") and not ctx.processed:
+                # A cut window or previous success does not prove data arrived this run.
+                status = "FAILED_SOURCE_UNAVAILABLE"
+            elif error.code in ("REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED"):
                 status = "PARTIAL"
                 ctx.mark_partial(error.code)
             elif error.code == "RATE_LIMITED":
@@ -166,10 +188,11 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         else:
             failures = int(current.get("consecutive_failures") or 0) + 1
             delay = min(interval * (2 ** min(failures - 1, 6)), MAX_FAILURE_BACKOFF_SECONDS)
+            wait = min(retry_after, MAX_RETRY_AFTER_SECONDS) if retry_after else None
             if status == "FAILED_RATE_LIMITED":
-                delay = max(delay, int(retry_after or DEFAULT_RATE_LIMIT_BACKOFF_SECONDS))
-            elif retry_after:
-                delay = max(delay, int(retry_after))
+                delay = max(delay, int(wait or DEFAULT_RATE_LIMIT_BACKOFF_SECONDS))
+            elif wait:
+                delay = max(delay, int(wait))
             next_backoff = utc_text(finished + timedelta(seconds=delay))
         store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
                          error_code=error_code, error_detail=error_detail, notes=notes)
@@ -195,8 +218,10 @@ def freshness(state: Mapping[str, Any] | None, adapter: SourceAdapter, now: date
         return "NEVER_FETCHED"
     age = (now - parse_utc(state["last_success_at"])).total_seconds()
     failing = str(state.get("last_status") or "").startswith("FAILED")
+    if failing:
+        return "UNAVAILABLE"
     if age > adapter.schedule.freshness_seconds:
-        return "UNAVAILABLE" if failing else "STALE"
+        return "STALE"
     return "FRESH"
 
 

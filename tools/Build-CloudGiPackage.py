@@ -50,6 +50,13 @@ def load_consistent(kv, cutoff):
     raise ValueError(reason)
 
 
+def is_source_gap(last, status, backoff, cutoff, freshness_seconds):
+    """Last OK/OK_NO_CHANGE is evidence; failures at cutoff never disappear because old OK is still recent."""
+    stale = last is None or (cutoff - datetime.fromisoformat(last)).total_seconds() > freshness_seconds
+    held = bool(backoff and datetime.fromisoformat(backoff) > cutoff)
+    return stale or held or status == 'PARTIAL' or str(status or '').startswith('FAILED'), held
+
+
 def main():
     parser = argparse.ArgumentParser(description='Buduje prywatny pakiet redakcyjny z autorytatywnej bazy GI w KV.')
     parser.add_argument('--date', type=date.fromisoformat, required=True)
@@ -140,9 +147,8 @@ def main():
     for source, last, status, backoff in clock:
         if source not in adapters:
             continue
-        stale = last is None or (cutoff - datetime.fromisoformat(last)).total_seconds() > adapters[source].schedule.freshness_seconds
-        held = bool(backoff and datetime.fromisoformat(backoff) > cutoff)
-        if stale or held or status in ('PARTIAL', 'FAILED_SOURCE_UNAVAILABLE'):
+        gap, held = is_source_gap(last, status, backoff, cutoff, adapters[source].schedule.freshness_seconds)
+        if gap:
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,
                          'last_status': status, 'in_backoff': held})
     package['source_gaps'] = gaps

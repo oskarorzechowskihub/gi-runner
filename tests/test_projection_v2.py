@@ -286,6 +286,24 @@ class SharedProjectionTests(unittest.TestCase):
         recorded = job["recover"](self.ledger, self.snapshot, prepared, self.snapshot.active, NOW)
         self.assertEqual(recorded["v2_sha256"], prepared["v2_sha256"])
 
+    def test_v2_larger_than_the_public_reader_accepts_is_refused_before_any_intent_or_write(self):
+        item = {"case_id": "c", "title": "T" * 1000, "links": ["https://example.org/a"], "sources": ["TEST"]}
+        index = dict(self.index, overview=[item] * 2100)
+        (self.projection / "index.json").write_text(json.dumps(index), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            job["prepare"](self.ledger, self.snapshot, DATE, self.projection, self.receipt, NOW)
+        self.assertIsNone(self.ledger.intent)
+        self.assertEqual(self.snapshot.kv, {})
+
+    def test_multibyte_v2_rejected_before_intent(self):
+        item={'case_id':'utf8','title':'ą'*1000,'links':['https://example.org/a'],'sources':['TEST']}
+        index=dict(self.index,overview=[item]*1100)
+        body=json.dumps(index,ensure_ascii=False)
+        assert len(body)<2_000_000<len(body.encode('utf-8'))
+        (self.projection/'index.json').write_text(body,encoding='utf-8')
+        with self.assertRaises(ValueError):job['prepare'](self.ledger,self.snapshot,DATE,self.projection,self.receipt,NOW)
+        self.assertIsNone(self.ledger.intent);self.assertEqual(self.snapshot.kv,{})
+
     def test_carry_forward_rejects_erasing_existing_public_relations(self):
         self.snapshot.previous_relations = [{"edition_revision": "2026-11-27/r1"}]
         with self.assertRaisesRegex(ValueError, "explicit carry-forward"):

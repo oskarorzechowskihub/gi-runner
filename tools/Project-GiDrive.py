@@ -27,6 +27,7 @@ PREFIX = "gi-public/v1"
 PUBLIC_ORIGIN = "https://sd-portal.oskarorzechowski02.workers.dev"
 PUBLIC_FILES = ("index.json", "countries/PL.json")
 V2_FILE = "v2/current.json"
+V2_MAX_BYTES = 2_000_000          # the public Worker withholds larger v2 (404); bytes >= its UTF-16 length
 PUBLIC_HEADERS = {"Cache-Control": "no-cache", "User-Agent": WORKER_USER_AGENT}
 
 
@@ -205,6 +206,8 @@ def prepare(ledger, inspection, edition, projection, receipt, now, *, preserve=N
         raise ValueError("Current v2 includes compatibility data requiring carry-forward")
     v2 = upgrade(index, markets=previous_v2["markets"])
     v2_raw = json.dumps(v2, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(v2_raw) > V2_MAX_BYTES:
+        raise ValueError("v2 exceeds what the public v2 reader serves; it would be withheld after promotion")
     generation = str(receipt["generation"])
     intent = {
         "generation": generation, "edition_date": edition.isoformat(),
