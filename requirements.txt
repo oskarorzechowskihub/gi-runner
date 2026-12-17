@@ -1,2 +1,8 @@
 jsonschema==4.26.0
 tzdata==2025.3
+# Zależności przechodnie jsonschema przypięte do zestawu rozwiązanego 16.12.2026 (pusty venv, Python 3.13):
+# bez tego każdy przebieg cyklu instaluje najnowsze wersje i środowisko nie jest odtwarzalne po awarii.
+attrs==26.1.0
+jsonschema-specifications==2025.9.1
+referencing==0.37.0
+rpds-py==2026.9.1

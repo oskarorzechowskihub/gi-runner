@@ -12,6 +12,7 @@ PRODUCTS = "https://www.swpc.noaa.gov/products/alerts-watches-and-warnings"
 TERMS = "https://www.weather.gov/index.php/disclaimer"
 IDENTITY = re.compile(r"^Space Weather Message Code: (WATA20|ALTK0[5-9])\r?\nSerial Number: ([1-9]\d{0,9})\r?$", re.M)
 WATCH = re.compile(r"^WATCH: Geomagnetic Storm Category (G[1-5]) Predicted\s*$", re.M)
+MAX_CONFLICTS = 3  # more conflicting identities than this = the feed itself changed: the whole run fails closed
 OBSERVED = re.compile(r"^NOAA Scale: (G[1-5])(?:\s*[-–]|\s*$)", re.M | re.I)
 
 
@@ -39,6 +40,7 @@ class NoaaSpaceWeather(SourceAdapter):
             raise SchemaError("NOAA_ALERTS_SHAPE", FEED)
         now = ctx.now()
         seen: dict[str, Record] = {}
+        conflicts: set[str] = set()
         for index, row in enumerate(rows):
             product = row.get("product_id")
             if not isinstance(product, str) or not re.fullmatch(r"A20F|K0[5-9]A", product):
@@ -79,8 +81,20 @@ class NoaaSpaceWeather(SourceAdapter):
                 payload={"code": identity[1], "serial": identity[2], "scale": category},
                 response_sha256=receipt.sha256,
             )
+            if identifier in conflicts:
+                ctx.reject(where, "NOAA_ALERT_CONFLICT")
+                continue
             if identifier in seen and seen[identifier] != candidate:
-                raise SchemaError("NOAA_ALERT_CONFLICT", identifier)
+                # Two different bulletins under one NOAA identity: neither version is trusted or stored (the version
+                # already in the store stays untouched), both are reported; the other bulletins still update, so one
+                # inconsistent identity no longer blocks the whole source for the 21-day window.
+                conflicts.add(identifier)
+                del seen[identifier]
+                ctx.reject(where, "NOAA_ALERT_CONFLICT")
+                ctx.reject(f"swpc[{identifier}]", "NOAA_ALERT_CONFLICT")
+                if len(conflicts) > MAX_CONFLICTS:
+                    raise SchemaError("NOAA_ALERT_CONFLICT", identifier)
+                continue
             seen[identifier] = candidate
         with ctx.unit():
             for record in seen.values():

@@ -48,6 +48,13 @@ def main() -> int:
     gen = int(meta.get('generation', 0))
     DATA.mkdir(parents=True, exist_ok=True)
     blob = kv.get(KEY_DB) if dbstore.layout(meta) == 'gzip-legacy' else None  # tylko do kopii prev i przywrócenia przy konflikcie
+    if blob is not None and prev_raw is not None and meta.get('sha256'):
+        try:  # drugi odczyt KV nie jest sprawdzony przez load_consistent (spójność ostateczna): prev = dokładnie zweryfikowana generacja
+            same = hashlib.sha256(gzip.decompress(blob)).hexdigest() == meta['sha256']
+        except (OSError, EOFError):
+            same = False
+        if not same:
+            blob = gzip.compress(prev_raw, 6)
     if prev_raw is not None:
         DB.write_bytes(prev_raw)
     t0 = time.time()
@@ -103,6 +110,7 @@ def main() -> int:
         for key, data in parts:          # części najpierw, do slotu, na który nie wskazuje bieżąca meta
             kv.put(key, data)
         new_meta['store'] = store
+        new_meta.pop('prev', None)      # w xz-ab proweniencję poprzedniej generacji niesie prev_store
         if meta.get('store'):
             new_meta['prev_store'] = {**meta['store'], 'generation': gen, 'sha256': meta.get('sha256'), 'bytes': meta.get('bytes'),
                                       'data_at': meta.get('data_at') or meta.get('at')}
@@ -120,6 +128,13 @@ def main() -> int:
             kv.put(KEY_PREV, blob)
         elif prev_gz is not None:       # powrót z xz-ab: poprzednia generacja jako gzip, czytelnicy legacy znów mają prev
             kv.put(KEY_PREV, prev_gz)
+        written_prev = blob if blob is not None else prev_gz
+        if written_prev is not None and meta.get('sha256'):  # proweniencja prev w meta (jak prev_store w xz-ab)
+            new_meta['prev'] = {'generation': gen, 'sha256': meta['sha256'], 'bytes': meta.get('bytes'),
+                                'gzip_sha256': hashlib.sha256(written_prev).hexdigest(), 'gzip_bytes': len(written_prev),
+                                'data_at': meta.get('data_at') or meta.get('at')}
+        else:
+            new_meta.pop('prev', None)
         kv.put(KEY_DB, gz)
         new_meta.pop('store', None); new_meta.pop('prev_store', None)
         largest = total = len(gz)
