@@ -390,7 +390,8 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
                           "items": [m["series_id"] for m in members], "linked_records": [],
                           "draft": {"status": "DRAFT_FOR_EDITOR", "headline_suggestion": "Nowy odczyt: " + members[0]["name"],
                                     "facts": [m["draft_sentence"] for m in members][:6], "sources": sorted({m["source"] for m in members}),
-                                    "links": [m.get("human_url") or m["official_url"] for m in members][:3], "format_hint": "Ekspres + Koneser"}})
+                                    "links": list(dict.fromkeys(m.get("human_url") or m["official_url"] for m in members))[:3],
+                                    "format_hint": "Ekspres + Koneser"}})
     case_list.sort(key=lambda c: (-c["importance"], c["case_id"]))
     verified = [c for c in case_list if c["verification"] == "VERIFIED"]
     held = [c for c in case_list if c["verification"] != "VERIFIED"]
