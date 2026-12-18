@@ -142,7 +142,9 @@ def main():
         raise ValueError('Generator nie potwierdził okna planowanego.')
     policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
               for sid, adapter in adapters.items()}
-    package = build(feed, policy)
+    production = ({p['source_id'] for p in rights_view['sources'] if p['stage'] == 'PRODUCTION'}
+                  if rights_view is not None else None)
+    package = build(feed, policy, production)
     gaps = []
     for source, last, status, backoff in clock:
         if source not in adapters:
