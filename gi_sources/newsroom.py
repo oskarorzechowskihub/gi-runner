@@ -324,6 +324,14 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     for key, members in grouped.items():
         members.sort(key=lambda e: (-e["importance"], e.get("occurred_at") or ""))
         lead = members[0]
+        # Jeden rekord = jeden wkład. Wersje NOWY i POPRAWIONY tego samego dokumentu w oknie nie sumują się — inaczej korekta
+        # („−1 korekta wcześniejszej informacji”) podnosiła ważność (akt: 3 + 2 = 5 zamiast 3, na szczyt rankingu Ekspresu),
+        # a fakty i odsyłacze się powtarzały.
+        unique: dict[str, dict[str, Any]] = {}
+        for member in members:          # malejąco wg ważności: pierwsza wersja rekordu ma najwyższą
+            unique.setdefault(member["canonical_id"], member)
+        records = list(unique.values())
+        score = sum(m["importance"] for m in records)
         statuses = {m["verification"]["status"] for m in members}
         status = ("BLOCKED_RIGHTS" if statuses == {"BLOCKED_RIGHTS"} else "NEEDS_CHECK" if "NEEDS_CHECK" in statuses or "BLOCKED_RIGHTS" in statuses
                   else "VERIFIED")
@@ -346,17 +354,18 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
         case_list.append({
             "case_id": "gi-case:" + key, "anchor": key,
             "title": (store.record_at(key, effective_until) or {}).get("title") or lead["title"],
-            "topic": lead["topic"], "geo": sorted({m["geo"] for m in members if m.get("geo")}), "importance": sum(m["importance"] for m in members),
+            "topic": lead["topic"], "geo": sorted({m["geo"] for m in members if m.get("geo")}), "importance": score,
             "why": {"lead": lead["title"], "reasons": lead["importance_reasons"], "concerns": {"topic": lead["topic"], "kind": lead["event_kind"],
                     "geo": sorted({m["geo"] for m in members if m.get("geo")}), "sources": sorted({m["source"] for m in members})},
-                    "items_in_window": len(members)},
+                    "items_in_window": len(records)},
             "related_earlier": earlier[:12],
-            "verification": status, "items": [m["canonical_id"] for m in members], "linked_records": linked,
+            "verification": status, "items": [m["canonical_id"] for m in records], "linked_records": linked,
             "draft": {"status": "DRAFT_FOR_EDITOR", "headline_suggestion": lead["title"],
-                      "facts": [m["draft_sentence"] for m in members][:6],
-                      "sources": sorted({m["source"] for m in members}), "links": [m["official_url"] for m in members if m.get("official_url")][:6],
-                      "format_hint": ("Ekspres + Koneser" if sum(m["importance"] for m in members) >= EKSPRES_MIN else
-                                      "Koneser" if sum(m["importance"] for m in members) >= KONESER_MIN else "aplikacja/portal")}})
+                      "facts": list(dict.fromkeys(m["draft_sentence"] for m in records))[:6],
+                      "sources": sorted({m["source"] for m in members}),
+                      "links": list(dict.fromkeys(m["official_url"] for m in records if m.get("official_url")))[:6],
+                      "format_hint": ("Ekspres + Koneser" if score >= EKSPRES_MIN else
+                                      "Koneser" if score >= KONESER_MIN else "aplikacja/portal")}})
     stat_names = Counter(item["name"] for item in found["STAT_RELEASE"])
     for item in found["STAT_RELEASE"]:
         adapter = adapters.get(item["source_id"])
@@ -435,7 +444,7 @@ def render_markdown(feed: Mapping[str, Any]) -> str:
         if c.get("related_earlier"):
             lines.append("- *Wcześniej w tej sprawie:* " + "; ".join("%s (%s)" % (r.get("title") or r["id"], r.get("date") or "?") for r in c["related_earlier"][:4]))
         lines += ["- " + fact for fact in c["draft"]["facts"]]
-        lines += ["- Źródła: " + "; ".join(c["draft"]["sources"])] + ["- [odsyłacz](%s)" % url for url in c["draft"]["links"][:3]] + [""]
+        lines += ["- Źródła: " + "; ".join(src.removeprefix("Źródło: ") for src in c["draft"]["sources"])] + ["- [odsyłacz](%s)" % url for url in c["draft"]["links"][:3]] + [""]
     lines += ["## Wstrzymane do sprawdzenia", ""] + ["- %s — %s" % (h["case_id"], h["verification"]) for h in feed["edition_plan"]["held_for_check"]] + [""]
     stats = feed["statistics"]
     lines += ["## Dane (aneks — nie są wiadomościami dnia)", ""] + ["- " + s["draft_sentence"] for s in stats["releases_for_data_appendix"][:40]]
