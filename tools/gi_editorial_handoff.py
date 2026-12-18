@@ -31,7 +31,8 @@ CONTRACT = "gi-editorial-handoff/1"
 EVENT_KEYS = ("canonical_id", "title", "record_type", "event_kind", "topic", "geo", "importance", "occurred_at", "published_at", "detected_at",
               "official_url", "source", "source_id", "status", "change_kind", "draft_sentence", "importance_reasons")
 STAT_KEYS = ("series_id", "name", "geo", "unit", "period", "value", "status_flag", "previous_period", "previous_value", "official_url",
-             "human_url", "source", "source_id", "draft_sentence", "headline", "before", "after")
+             "human_url", "source", "source_id", "draft_sentence", "headline", "before", "after",
+             "status_before", "status_after", "value_changed")
 AHEAD_KEYS = ("canonical_id", "title", "record_type", "occurred_at", "published_at", "official_url", "source_id", "status")
 RULES = [
     "Pakiet jest wejściem dla redakcji, nie wydaniem. Plan i szkice wymagają zatwierdzenia; niezatwierdzone wydanie pozostaje prywatne (HOLD).",
@@ -208,7 +209,9 @@ def render(pkg: dict) -> str:
     st = pkg["statistics"]
     lines += ["", "## Dane (aneks — nie są wiadomościami dnia, chyba że oznaczono nagłówek)", ""]
     lines += ["- " + s.get("draft_sentence", s.get("name", s["series_id"])) for s in st["releases"][:40]] or ["- brak nowych odczytów"]
-    lines += ["", f"Korekty danych historycznych (nie są wiadomościami): {len(st['revisions_not_news'])}. "
+    same = sum(1 for r in st["revisions_not_news"] if r.get("value_changed") is False)   # tylko oznaczenie u źródła (p → ostateczna)
+    lines += ["", f"Korekty danych historycznych (nie są wiadomościami): {len(st['revisions_not_news'])}"
+                  + (f" (w tym {same} to tylko zmiana oznaczenia u źródła, wartość bez zmian)" if same else "") + ". "
                   f"Uzupełnione starsze okresy: {st['older_periods_backfilled']}.", "", "## Terminy w najbliższych dniach", ""]
     lines += [f"- {a.get('occurred_at', '?')}: {a['title']}" for a in pkg["dates_ahead"][:30]] or ["- brak"]
     ex = pkg["excluded"]

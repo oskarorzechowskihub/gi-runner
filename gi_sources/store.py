@@ -663,6 +663,17 @@ class SourceStore:
         params.append(limit)
         return [dict(row) for row in self.db.execute(sql, params)][::-1]
 
+    def revision_flags(self, series_id: str, period: Any, revision: Any) -> tuple[str | None, str | None]:
+        """Status flags (before, after) of one observation revision, read from the kept revisions. OBSERVATION_REVISED
+        details carry only the value texts, so a revision that changed only the flag (Eurostat 'p' → final, same value)
+        looks like '5.1 → 5.1' without this; reading the rows also explains revisions recorded before this existed."""
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 2 or not isinstance(period, str):
+            return None, None
+        flags = {row[0]: row[1] for row in self.db.execute(
+            "SELECT revision, status_flag FROM observations WHERE series_id=? AND period=? AND revision IN (?,?)",
+            (series_id, period, revision - 1, revision))}
+        return flags.get(revision - 1), flags.get(revision)
+
     def latest_observations(self, series_id: str, count: int = 2, *, until: str | None = None) -> list[dict[str, Any]]:
         if until is not None:
             return [dict(row) for row in self.db.execute(

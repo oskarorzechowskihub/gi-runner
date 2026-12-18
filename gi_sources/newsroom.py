@@ -202,7 +202,12 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                     "frequency": series["frequency"], "measure": series["measure"], "official_url": series["source_url"],
                     "human_url": series["metadata"].get("human_url")}
             if kind == "OBSERVATION_REVISED":
-                out["STAT_REVISION"].append({**item, "period": detail.get("period"), "before": detail.get("before"), "after": detail.get("after")})
+                # status_before/after from the kept revisions: a revision that changed only the flag (Eurostat 'p' → final)
+                # keeps its value — the redakcja must see that, not a "5.1 → 5.1" correction
+                flag_before, flag_after = store.revision_flags(entity, detail.get("period"), detail.get("revision"))
+                out["STAT_REVISION"].append({**item, "period": detail.get("period"), "before": detail.get("before"), "after": detail.get("after"),
+                                             "status_before": flag_before, "status_after": flag_after,
+                                             "value_changed": comparison.value_changed(detail.get("before"), detail.get("after"))})
                 continue
             before = store.db.execute("SELECT MAX(period_start) FROM observations WHERE series_id=? AND recorded_at<=?", (entity, since)).fetchone()[0]
             latest = store.latest_observations(entity, 2, until=until)
@@ -461,6 +466,12 @@ def portal_projection(cases: list[dict[str, Any]], events: list[dict[str, Any]],
             "companies": [], "companies_note": "Brak źródła komunikatów spółek z prawami do automatycznego pobierania (ESPI/EBI bez API; SEC EDGAR wymaga deklarowanego kontaktu)."}
 
 
+def status_only_note(revisions: list[Mapping[str, Any]]) -> str:
+    """' (w tym 13 to tylko zmiana oznaczenia u źródła, wartość bez zmian)' — empty when every revision changed a value."""
+    same = sum(1 for r in revisions if r.get("value_changed") is False)
+    return " (w tym %d to tylko zmiana oznaczenia u źródła, wartość bez zmian)" % same if same else ""
+
+
 def render_markdown(feed: Mapping[str, Any]) -> str:
     lines = ["# GI → redakcja: plan wydania %s (prywatny, wymaga zatwierdzenia)" % feed["edition_date"], "",
              "Okno: %s → %s (UTC), cutoff %s. Stan planu: **%s**. Nic nie zostało opublikowane." % (
@@ -479,8 +490,9 @@ def render_markdown(feed: Mapping[str, Any]) -> str:
     lines += ["## Wstrzymane do sprawdzenia", ""] + ["- %s — %s" % (h["case_id"], h["verification"]) for h in feed["edition_plan"]["held_for_check"]] + [""]
     stats = feed["statistics"]
     lines += ["## Dane (aneks — nie są wiadomościami dnia)", ""] + ["- " + s["draft_sentence"] for s in stats["releases_for_data_appendix"][:40]]
-    lines += ["", "Korekty danych historycznych (nie są wiadomościami): %d. Pierwsze importy pominięte: %d. Po cutoffie (następne wydanie): %d." % (
-        len(stats["revisions_not_news"]), feed["excluded"]["backfill_first_import"], feed["excluded"]["after_cutoff_next_edition"])]
+    lines += ["", "Korekty danych historycznych (nie są wiadomościami): %d%s. Pierwsze importy pominięte: %d. Po cutoffie (następne wydanie): %d." % (
+        len(stats["revisions_not_news"]), status_only_note(stats["revisions_not_news"]),
+        feed["excluded"]["backfill_first_import"], feed["excluded"]["after_cutoff_next_edition"])]
     return "\n".join(lines) + "\n"
 
 

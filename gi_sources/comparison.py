@@ -74,3 +74,26 @@ def unit_after(value: Any, unit: str | None) -> str:
     if whole % 10 in (2, 3, 4) and whole % 100 not in (12, 13, 14):
         return forms[1]
     return forms[2]
+
+
+# Source status flags in plain Polish (the same reading as the product layer's legend). Unknown codes are shown as the source
+# wrote them, never guessed; no flag and the SDMX code "A" (normal value) mean nothing to say.
+_FLAG_PL = {"p": "wstępna", "preliminary": "wstępna", "provisional": "wstępna", "prov": "wstępna", "a:prov": "wstępna",
+            "e": "szacunkowa", "final": "ostateczna", "def": "ostateczna", "a:def": "ostateczna"}
+
+
+def flag_label(flag: Any) -> str:
+    raw = str(flag or "").strip()
+    if not raw or raw == "A":
+        return "bez oznaczenia"
+    if raw.startswith("trading_date="):
+        return "dzień notowania " + raw.split("=", 1)[1][:20]
+    return _FLAG_PL.get(raw.lower()) or "oznaczenie źródła „%s”" % raw[:40]
+
+
+def value_changed(before: Any, after: Any) -> bool:
+    """A revision changed the value (not only its status flag). Numbers compare as numbers ('3.10' = '3.1')."""
+    try:
+        return float(before) != float(after)
+    except (TypeError, ValueError):
+        return before != after
