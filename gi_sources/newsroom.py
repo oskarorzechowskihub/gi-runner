@@ -236,7 +236,9 @@ def _closed(text: Any) -> str:
 def _sentence(item: Mapping[str, Any]) -> str:
     rt, p = item.get("record_type"), item.get("payload") or {}
     if rt == "sejm_voting":
-        return "Sejm głosował: %s — za %s, przeciw %s, wstrzymało się %s." % (item["title"], p.get("yes"), p.get("no"), p.get("abstain"))
+        # Temat głosowania ze źródła bywa zakończony kropką („… — głosowanie nad całością projektu.”): wynik jest osobnym zdaniem,
+        # więc nie powstaje „projektu. — za 419”, a kropki skrótu („2026 r.”) nie trzeba odróżniać od kropki zdania.
+        return "Sejm głosował: %s Wynik: za %s, przeciw %s, wstrzymało się %s." % (_closed(item["title"]), p.get("yes"), p.get("no"), p.get("abstain"))
     if rt == "legal_act":
         return "Opublikowano: %s (%s), wejście w życie: %s." % (item["title"], p.get("display_address") or "adres publikacyjny w źródle",
                                                                p.get("entry_into_force") or "według aktu")
@@ -297,16 +299,22 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     cases = _Cases()
     events = found["EVENT"] + found["EVENT_UPDATE"]
     by_id = {e["canonical_id"]: e for e in events}
-    confirmations: dict[str, int] = {}
-    for event in events:
-        cases.find(event["canonical_id"])
+    # Potwierdzenia = liczba INNYCH źródeł z rekordem tego samego zdarzenia. Lista zdarzeń może mieć ten sam rekord dwa razy
+    # (NOWY i POPRAWIONY w jednym oknie), a jedno źródło może dać kilka kandydatów — liczymy każde źródło raz.
+    confirming: dict[str, set[str]] = {}
+    for canonical_id in dict.fromkeys(event["canonical_id"] for event in events):
+        cases.find(canonical_id)
         for row in store.db.execute(
             "SELECT from_id, relation, to_id FROM links WHERE (from_id=? OR to_id=?) AND first_seen_at<=? AND relation IN (%s)"
-            % ",".join("?" * len(CASE_RELATIONS)), (event["canonical_id"], event["canonical_id"], effective_until, *CASE_RELATIONS)
+            % ",".join("?" * len(CASE_RELATIONS)), (canonical_id, canonical_id, effective_until, *CASE_RELATIONS)
         ):
             cases.join(row["from_id"], row["to_id"])
             if row["relation"] == "SAME_EVENT_AS":
-                confirmations[event["canonical_id"]] = confirmations.get(event["canonical_id"], 0) + 1
+                other = store.record(row["to_id"] if row["from_id"] == canonical_id else row["from_id"])
+                own = by_id[canonical_id]["source_id"]
+                if other is not None and other["source_id"] != own:
+                    confirming.setdefault(canonical_id, set()).add(other["source_id"])
+    confirmations = {canonical_id: len(sources) for canonical_id, sources in confirming.items()}
     for event in events:
         adapter = adapters.get(event["source_id"])
         event["verification"] = verify(event, adapter, store.source_state(event["source_id"]), now, effective_until,
@@ -329,7 +337,9 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
         if event["record_type"] == "us_federal_register" and str(event.get("status")) in ("dokument prezydenta", "przepis"):
             reasons.append(({"dokument prezydenta": 3, "przepis": 1}[str(event.get("status"))], str(event.get("status"))))
         if confirmations.get(event["canonical_id"]):
-            reasons.append((1, "potwierdzone przez %d inne źródło/źródła" % confirmations[event["canonical_id"]]))
+            count = confirmations[event["canonical_id"]]
+            reasons.append((1, "potwierdzone przez %d %s" % (count, "inne źródło" if count == 1 else "inne źródła"
+                                                             if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14) else "innych źródeł")))
         if event["change_kind"] == "REVISED":
             reasons.append((-1, "korekta wcześniejszej informacji"))
         event["importance"] = sum(points for points, _ in reasons)
