@@ -150,6 +150,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                             (since,)).fetchall()
     seen: set[tuple[str, str]] = set()
     ahead: list[tuple[str, str, dict[str, Any]]] = []
+    ahead_ids: set[str] = set()
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
         if change["reader_changed"] and change["record_type"] in EVENT_TYPES and change["detected_at"] <= until:
@@ -178,7 +179,9 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 # Porównanie tekstowe ISO: data bez godziny z dnia wydania jest „mniejsza” od until tego dnia.
                 when = record["effective_from"] or record["occurred_at"] or ""
                 if when > until:
-                    ahead.append((when, entity, item))
+                    if entity not in ahead_ids:   # NOWY i POPRAWIONY w oknie to ten sam stan rekordu na cutoff — jeden termin
+                        ahead_ids.add(entity)
+                        ahead.append((when, entity, item))
                 else:
                     out["BACKFILL"].append({**item, "reason": "posiedzenie w oknie albo wcześniej — nie jest terminem na przyszłość"})
             elif record["record_type"] not in EVENT_TYPES:
