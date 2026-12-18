@@ -198,7 +198,7 @@ def render(pkg: dict) -> str:
         c = cases[case_id]
         lines.append(f"### {c['title']}  \n*{c['topic']} · ważność {c['importance']} · {', '.join(c['geo']) or '—'} · {c['verification']}*")
         lines += ["- " + f for f in c["draft"]["facts"]]
-        lines += ["- Źródła: " + "; ".join(c["draft"]["sources"])] + [f"- [odsyłacz]({u})" for u in c["draft"]["links"][:3]] + [""]
+        lines += ["- Źródła: " + "; ".join(src.removeprefix("Źródło: ") for src in c["draft"]["sources"])] + [f"- [odsyłacz]({u})" for u in c["draft"]["links"][:3]] + [""]
     others = [i for i in pkg["edition_plan"]["koneser_candidates"] if i not in pkg["edition_plan"]["ekspres_candidates"]]
     lines += [f"## Pozostali kandydaci do Konesera ({len(others)})", ""]
     lines += [f"- {cases[i]['title']} ({cases[i]['topic']}, {', '.join(cases[i]['geo']) or '—'}) — {cases[i]['draft']['links'][0] if cases[i]['draft']['links'] else 'bez odsyłacza'}"
