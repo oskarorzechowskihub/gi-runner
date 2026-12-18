@@ -56,6 +56,8 @@ REFERENCE_TYPES = {"sejm_mp", "sejm_club", "sejm_committee", "sejm_voting_votes"
 HEADLINE_SERIES = {"eurostat-eu:hicp:PL", "eurostat-eu:hicp:EU", "eurostat-eu:unemployment:PL", "eurostat-eu:gdp:PL",
                    "eurostat:prc_hicp_minr:EA20:TOTAL:RCH_A", "nbp:A:EUR", "nbp:A:USD", "ecb:KR:DFR", "ecb:KR:MRR_FR"}
 POLICY_RATES = {"ecb:KR:DFR", "ecb:KR:MRR_FR", "ecb:KR:MLFR"}
+# Dz.U./M.P. notices that republish or correct existing law without changing it (title wording of the ELI record).
+_NO_NEW_LAW = re.compile(r"\bo\s+sprostowaniu\s+błęd|\bw\s+sprawie\s+ogłoszenia\s+jednolitego\s+tekstu\b", re.IGNORECASE)
 EKSPRES_MIN, KONESER_MIN = 2, 1          # importance thresholds; below KONESER_MIN = application/portal only
 CASE_RELATIONS = ("DECIDED_IN_VOTING", "INITIATED_BY_PRINT", "PART_OF_PROCESS", "PUBLISHED_AS", "HAS_GOVERNMENT_STAGE", "SAME_EVENT_AS")
 
@@ -339,6 +341,14 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
             reasons.append((2, "głosowanie nad całością ustawy"))
         if event["record_type"] == "press_release" and "monetary" in str(event.get("status") or "").lower():
             reasons.append((2, "decyzja polityki pieniężnej"))
+        if event["record_type"] == "legal_act":
+            # All acts start equal (+3), so a correction notice outranked a new statute on the act number alone
+            # (18 XII: two „sprostowania błędu” and a consolidated text in Ekspres, three statutes outside it).
+            act_title, act_type = str(event.get("title") or ""), str((event.get("payload") or {}).get("type") or "")
+            if _NO_NEW_LAW.search(act_title):
+                reasons.append((-2, "nie zmienia treści prawa (sprostowanie błędu albo tekst jednolity)"))
+            elif act_type.lower() == "ustawa":
+                reasons.append((1, "ustawa"))
         if event["record_type"] == "us_federal_register" and str(event.get("status")) in ("dokument prezydenta", "przepis"):
             reasons.append(({"dokument prezydenta": 3, "przepis": 1}[str(event.get("status"))], str(event.get("status"))))
         if confirmations.get(event["canonical_id"]):
