@@ -1,6 +1,6 @@
 """Zdanie szkicu w pakiecie redakcyjnym kończy się jedną kropką.
 
-Pakiet z 18 XII 2026 (generacja 1837): ponad 40 zdarzeń miało w zdaniu szkicu podwójną kropkę, np. „Druk sejmowy: Uchwała Senatu
+Pakiet z 18 XII 2026 (generacja 1837): 20 zdarzeń miało w zdaniu szkicu podwójną kropkę, np. „Druk sejmowy: Uchwała Senatu
 w sprawie ustawy budżetowej na rok 2027..” albo „…w dniu 14 grudnia 2026 r..”. Tytuły ze źródła (druki Sejmu, Federal Register,
 interpelacje) często same kończą się kropką, a zdanie zawsze dopisywało własną.
 """
