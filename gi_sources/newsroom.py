@@ -220,6 +220,15 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
     return out
 
 
+_FINAL_PUNCTUATION = (".", "!", "?", "…")
+
+
+def _closed(text: Any) -> str:
+    """Tekst zakończony jedną kropką: tytuły ze źródła często same kończą się kropką („… 2026 r.”), wtedy nie dopisujemy drugiej."""
+    text = str(text)
+    return text if text.rstrip().endswith(_FINAL_PUNCTUATION) else text + "."
+
+
 def _sentence(item: Mapping[str, Any]) -> str:
     rt, p = item.get("record_type"), item.get("payload") or {}
     if rt == "sejm_voting":
@@ -233,14 +242,14 @@ def _sentence(item: Mapping[str, Any]) -> str:
     if rt == "press_release":
         return "%s (%s): „%s”." % (p.get("institution") or "Instytucja", item.get("status") or "komunikat", item["title"])
     if rt == "noaa_geomagnetic_bulletin":
-        return "%s. NOAA SWPC, biuletyn %s nr %s, %s UTC." % (
-            item["title"], p["code"], p["serial"], item["occurred_at"][:16].replace("T", " "))
+        return "%s NOAA SWPC, biuletyn %s nr %s, %s UTC." % (
+            _closed(item["title"]), p["code"], p["serial"], item["occurred_at"][:16].replace("T", " "))
     if rt == "worldbank_project_approval":
-        return "Bank Światowy podaje %s jako datę zatwierdzenia projektu %s: %s." % (
-            item["occurred_at"], p["project_id"], item["title"])
+        return _closed("Bank Światowy podaje %s jako datę zatwierdzenia projektu %s: %s" % (
+            item["occurred_at"], p["project_id"], item["title"]))
     if rt == "fcdo_advice_update":
         return "FCDO zmieniło publiczny komunikat podróżny. Zakres zmian podaje oficjalna strona GOV.UK."
-    return "%s: %s." % (EVENT_TYPES.get(rt, ("", "Zdarzenie", 0))[1], item.get("title"))
+    return _closed("%s: %s" % (EVENT_TYPES.get(rt, ("", "Zdarzenie", 0))[1], item.get("title")))
 
 
 _PLAIN_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
