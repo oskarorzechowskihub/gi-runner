@@ -346,10 +346,12 @@ class DailyDeliveryTests(unittest.TestCase):
                     self.assertEqual(output.read_text(), 'needs_package=true\n' if check == 3 else '')
             result = self.shell(stub + DELIVERY['run'], environment)
             self.assertEqual(result.returncode, 0, result.stderr)
-            build, deliver = result.stdout.splitlines()
+            previous, build, deliver = result.stdout.splitlines()
+            self.assertIn('--fetch-previous', previous)        # najpierw odczyt poprzedniego pakietu (tylko odczyt Drive)
             self.assertIn('Build-CloudGiPackage.py', build)
             self.assertIn('--planned-window', build)
             self.assertNotIn('--rights-catalog', build)
+            self.assertNotIn('--previous-package', build)      # bez zweryfikowanego poprzedniego pakietu: budowa bez porównania
             self.assertIn('--package', deliver)
 
     def test_approved_private_dates_require_exact_pins_in_a_separate_environment(self):
@@ -419,7 +421,8 @@ class DailyDeliveryTests(unittest.TestCase):
             self.assertEqual((Path(folder) / 'gi-rights-catalog.json').read_text(), raw)
             result = self.shell(stub + DELIVERY['run'], env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            build, deliver = result.stdout.splitlines()
+            previous, build, deliver = result.stdout.splitlines()
+            self.assertNotIn('--expected-rights-catalog-sha256', previous)
             self.assertIn(f'--rights-catalog {Path(folder).as_posix()}/gi-rights-catalog.json', build)
             self.assertIn(f'--rights-catalog-sha256 {digest}', build)
             self.assertIn(f'--expected-rights-catalog-sha256 {digest}', deliver)

@@ -169,8 +169,14 @@ jobs:
             build_rights+=(--rights-catalog "$RUNNER_TEMP/gi-rights-catalog.json" --rights-catalog-sha256 "$RIGHTS_CATALOG_SHA256")
             deliver_rights+=(--expected-rights-catalog-sha256 "$RIGHTS_CATALOG_SHA256")
           fi
+          # Porównanie z poprzednim pakietem: tylko odczyt Drive; brak lub błąd nie zatrzymuje dostawy (narzędzie kończy się kodem 0).
+          previous=()
+          if python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --fetch-previous "$RUNNER_TEMP/gi-previous/GI_PAKIET.json" \
+              && [[ -s "$RUNNER_TEMP/gi-previous/GI_PAKIET.json" ]]; then
+            previous+=(--previous-package "$RUNNER_TEMP/gi-previous/GI_PAKIET.json")
+          fi
           python tools/Build-CloudGiPackage.py --date "$SD_GI_EDITION" \
-            --planned-window --repo . --tools tools --out "$RUNNER_TEMP/gi-drive-package" "${build_rights[@]}"
+            --planned-window --repo . --tools tools --out "$RUNNER_TEMP/gi-drive-package" "${build_rights[@]}" "${previous[@]}"
           python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --package "$RUNNER_TEMP/gi-drive-package" "${deliver_rights[@]}"
   portal-projection:
     needs: drive
