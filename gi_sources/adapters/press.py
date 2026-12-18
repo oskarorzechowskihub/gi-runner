@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ElementTree
 from email.utils import parsedate_to_datetime
+from xml.parsers import expat
 from urllib.parse import urlsplit
 
 from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text
@@ -21,8 +22,30 @@ from ..store import Record
 SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
 
 
+class _DeclaresDtd(Exception):
+    pass
+
+
+def _declares_dtd(body: bytes) -> bool:
+    """expat reports a DOCTYPE in every encoding it decodes (UTF-16 too, after any amount of comments), before any
+    entity is declared or expanded; the byte search below sees only ASCII-compatible text."""
+    def stop(*_: object) -> None:
+        raise _DeclaresDtd
+
+    probe = expat.ParserCreate()
+    probe.StartDoctypeDeclHandler = stop
+    probe.EntityDeclHandler = stop
+    try:
+        probe.Parse(body, True)
+    except _DeclaresDtd:
+        return True
+    except expat.ExpatError:
+        return False                                                # malformed XML is refused by the parser below
+    return False
+
+
 def rss_items(body: bytes, where: str) -> list[dict[str, str | None]]:
-    if b"<!DOCTYPE" in body[:2000] or b"<!ENTITY" in body:
+    if b"<!DOCTYPE" in body[:2000] or b"<!ENTITY" in body or _declares_dtd(body):
         raise SchemaError("XML_DTD_REFUSED", where)                 # no entity expansion from a feed
     try:
         root = ElementTree.fromstring(body)
