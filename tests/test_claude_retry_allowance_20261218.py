@@ -10,6 +10,10 @@ Drugi błąd: podsumowanie cyklu (log + meta w KV) czytało `records_new` z najw
 --due` drukuje listę RunResult.__dict__ z licznikami w `counters` — 362 z 362 podsumowań 15–18 XII miało records_new = 0,
 a porażki cyklu nie dało się przypisać źródłu. Testy cyklu podstawiały wymyślony kształt {'runs': [{'records_new': …}]}.
 
+Trzeci błąd: przy limicie czasu `run --due` jest zabijany (SIGKILL), więc jego blokady (harmonogram 30 min, źródło
+15 min) zostają w bazie i trafiają do KV. Następny cykl startuje po ~26 min i dostaje SCHEDULER_ALREADY_RUNNING (exit 1,
+nic nie pobrane). Właściciel blokad nie żyje, a cykl jest jedynym zapisującym swojej kopii (CAS generacji): cykl je czyści.
+
 Bez sieci: skryptowany nadawca, kontrolowany zegar, syntetyczne odpowiedzi (kształty jak w adapterach, liczby umowne).
 """
 from __future__ import annotations
@@ -20,6 +24,7 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -30,8 +35,8 @@ sys.path.insert(0, str(ROOT / 'tests'))
 
 from gi_sources.adapter import Limits, Rights, RunContext, SchedulePolicy, SourceAdapter  # noqa: E402
 from gi_sources.adapters.worldbank import WorldBankCoreIndicators  # noqa: E402
-from gi_sources.runner import RunResult  # noqa: E402
-from gi_sources.store import Record  # noqa: E402
+from gi_sources.runner import RunResult, Scheduler  # noqa: E402
+from gi_sources.store import Record, SourceStore  # noqa: E402
 from gi_sources.transport import HttpClient, RequestBudget, TransportError, WireResponse  # noqa: E402
 from runner import cycle  # noqa: E402
 from test_claude_review_sources_20261218 import StoreCase, reply  # noqa: E402
@@ -229,6 +234,45 @@ class CycleSummary(Base):
                                         RunResult('nbp-gold-price', 'PARTIAL', 'r2', 'REQUEST_BUDGET_EXHAUSTED', self.counters(1), 5)], 0)
         self.assertEqual((code, summary['records_new']), (0, 1))
         self.assertNotIn('failed', summary)
+
+
+class DeadLeasesAfterTimeout(Base):
+    """Prawdziwy schemat SourceStore i prawdziwy Scheduler na bazie zapisanej przez cykl po przekroczonym limicie."""
+
+    def killed_run(self, args, timeout=0):
+        store = SourceStore(cycle.DB, data_nature="TEST_FIXTURE")
+        try:
+            now = datetime.now(timezone.utc)
+            self.assertTrue(store.acquire_lease("scheduler", "dead-cycle", now, 1800))
+            self.assertTrue(store.acquire_lease("source:worldbank-wdi-core", "dead-cycle", now, 900))
+        finally:
+            store.close()
+        raise subprocess.TimeoutExpired(['python', '-m', 'gi_sources', *args], timeout)
+
+    def saved_store(self):
+        _meta, raw = self.snapshot()
+        path = Path(self.tmp.name) / 'saved.sqlite3'
+        path.write_bytes(raw)
+        return path
+
+    def test_the_next_cycle_is_not_blocked_by_the_killed_runs_leases(self):
+        with mock.patch.dict(os.environ, {'GI_DB_LAYOUT': 'xz-ab'}), \
+                mock.patch.object(cycle, 'gi', side_effect=lambda *a, timeout=0: self.killed_run(a, timeout)):
+            self.assertEqual(cycle.main(), 1)                       # czerwony przebieg (limit), postęp zapisany
+        path = self.saved_store()
+        store = SourceStore(path, data_nature="TEST_FIXTURE")
+        try:
+            # przed poprawką: obie blokady w zapisanej bazie, a Scheduler następnego cyklu dostaje False przez 30 min
+            self.assertTrue(Scheduler(path, {}).acquire(store))
+            self.assertEqual(store.db.execute("SELECT COUNT(*) FROM leases WHERE name != 'scheduler'").fetchone()[0], 0)
+        finally:
+            store.close()
+        summary = json.loads(self.kv.get('gi/meta.json'))['summary']
+        self.assertEqual((summary['exit'], summary['dead_leases_cleared']), (124, 2))
+
+    def test_a_normal_cycle_does_not_touch_leases(self):
+        self.assertEqual(self.cycle('xz-ab'), 0)
+        self.assertNotIn('dead_leases_cleared', json.loads(self.kv.get('gi/meta.json'))['summary'])
 
 
 if __name__ == "__main__":

@@ -53,6 +53,21 @@ def brief_clock(now=None):
     return local.date().isoformat(), local.strftime('%H:%M') >= (os.environ.get('GI_BRIEF_AFTER_LOCAL') or '20:45')
 
 
+def clear_dead_leases(path) -> int:
+    """Blokady `run --due` zabitego przy limicie czasu (SIGKILL: bez `finally`, bez zwolnienia). Ich właściciel nie żyje,
+    a cykl jest jedynym zapisującym tej prywatnej kopii bazy (CAS generacji w KV). Zapisane do KV kazałyby następnemu
+    cyklowi czekać do wygaśnięcia — harmonogram 30 min > odstęp cykli 15 min: SCHEDULER_ALREADY_RUNNING, exit 1."""
+    con = sqlite3.connect(path)
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leases'").fetchone():
+            return 0
+        cleared = con.execute('DELETE FROM leases').rowcount
+        con.commit()
+        return cleared
+    finally:
+        con.close()
+
+
 def gi(*args, timeout=RUN_TIMEOUT):
     return subprocess.run([sys.executable, '-m', 'gi_sources', '--data-dir', str(DATA), *args], capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=timeout)
@@ -99,6 +114,9 @@ def main() -> int:
     summary = {'exit': r.returncode, 'seconds': round(time.time() - t0, 1)}
     if r.returncode == 124:
         summary['timeout_seconds'] = round(run_timeout)
+        cleared = clear_dead_leases(DB)
+        if cleared:
+            summary['dead_leases_cleared'] = cleared
     if r.returncode:  # komunikat błędu (bez danych rekordów) do diagnozy
         summary['stderr_tail'] = r.stderr.strip()[-300:]
     try:
