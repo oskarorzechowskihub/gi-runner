@@ -45,7 +45,7 @@ class RunResult:
 
 
 class _RunContext(RunContext):
-    """Also counts observations the store already had: Counters only counts new and revised ones (GI app babc707)."""
+    """Also counts observations the store already had: Counters only counts new and revised ones."""
 
     observations_seen = 0
 
@@ -143,18 +143,22 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             ctx.flush_series_changes()
             error_code = error.code
             retry_after = error.retry_after
+            # Our own rolling quota (not the source) left this run fewer requests than one run may use.
+            cut_by_window = window_left < limits.max_requests_per_run
             if error.code in ("REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED") and not ctx.processed:
                 # A cut window or previous success does not prove data arrived this run.
                 status = "FAILED_SOURCE_UNAVAILABLE"
             elif error.code in ("REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED"):
                 status = "PARTIAL"
                 ctx.mark_partial(error.code)
+                if cut_by_window:
+                    ctx.notes["request_window_left"] = window_left
             elif error.code == "RATE_LIMITED":
                 status = "FAILED_RATE_LIMITED"
             elif error.code in FORMAT_ERRORS:
                 status = "FAILED_SOURCE_FORMAT"
             elif error.code in ("URL_NOT_ALLOWED", "URL_PORT_NOT_ALLOWED", "ADDRESS_NOT_PUBLIC", "TOO_MANY_REDIRECTS",
-                                "REDIRECT_WITHOUT_LOCATION", "TLS_VERIFICATION_FAILED"):
+                                "REDIRECT_WITHOUT_LOCATION", "TLS_VERIFICATION_FAILED", "HEADER_NOT_ALLOWED"):
                 status = "FAILED_BLOCKED_BY_POLICY"
             else:
                 status = "FAILED_SOURCE_UNAVAILABLE"

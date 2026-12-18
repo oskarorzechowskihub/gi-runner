@@ -5,17 +5,19 @@ from math import isfinite
 from urllib.parse import urlencode
 
 from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter
-from ..store import Observation, Series
+from ..store import Observation, Series, parse_utc
 from .worldbank import API as WB_API, economies
 
 
 WHO_API = "https://ghoapi.azureedge.net/api/WHOSIS_000002"
 INDICATOR = "https://data.who.int/indicators/i/48D9B0C/C64284D"
 TERMS = "https://data.who.int/about/data/terms-and-conditions"
-ATTRIBUTION = (
-    "World Health Organization, Healthy life expectancy at birth (years) [Indicator], "
-    "data.who.int, CC BY 4.0. Wybór danych: GI."
-)
+# WHO's own citation pattern for data.who.int: organisation, year, site, item [type], address, (Accessed on <date>).
+CITATION = ("World Health Organization%s data.who.int, Healthy life expectancy at birth (years) [Indicator]. "
+            + INDICATOR + "%s. CC BY 4.0. Wybór danych: GI.")
+ATTRIBUTION = CITATION % (",", "")
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+          "December")
 
 
 class WhoHealthyLifeExpectancy(SourceAdapter):
@@ -35,6 +37,12 @@ class WhoHealthyLifeExpectancy(SourceAdapter):
     schedule = SchedulePolicy(interval_seconds=7 * 86400, freshness_seconds=14 * 86400)
     limits = Limits(minimum_interval_seconds=1, timeout_seconds=30, max_requests_per_run=2,
                     max_response_bytes=4_000_000)
+
+    def cite(self, accessed: str | None = None) -> str:
+        if not accessed:
+            return ATTRIBUTION
+        day = parse_utc(accessed)
+        return CITATION % (" %d" % day.year, " (Accessed on %d %s %d)" % (day.day, MONTHS[day.month - 1], day.year))
 
     def run(self, ctx: RunContext) -> None:
         geo_data, _ = ctx.get_json(WB_API + "country?format=json&per_page=400")

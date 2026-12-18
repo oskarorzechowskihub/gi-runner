@@ -81,6 +81,10 @@
           "checked": "2026-11-25"
         },
         {
+          "url": "https://datacatalog.worldbank.org/public-licenses#cc-by",
+          "checked": "2026-12-11"
+        },
+        {
           "url": "https://data.worldbank.org/summary-terms-of-use",
           "checked": "2026-11-25"
         },
@@ -107,7 +111,7 @@
       "sourceType": "OFFICIAL_STRUCTURED_API",
       "technicalDocumentationUrl": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392",
       "termsStatus": "CURRENT",
-      "termsUrl": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets"
+      "termsUrl": "https://datacatalog.worldbank.org/public-licenses#cc-by"
     },
     {
       "adapter": "gi_sources.adapters.gus_bdl.GusBdlRegional",
@@ -731,7 +735,7 @@
       "attribution": {
         "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
         "required": true,
-        "text": "World Health Organization, Healthy life expectancy at birth (years) [Indicator], data.who.int, CC BY 4.0. Wybór danych: GI."
+        "text": "World Health Organization, data.who.int, Healthy life expectancy at birth (years) [Indicator]. https://data.who.int/indicators/i/48D9B0C/C64284D. CC BY 4.0. Wybór danych: GI."
       },
       "checkedAt": "2026-11-26",
       "coverageDomains": [
@@ -800,6 +804,10 @@
           "checked": "2026-11-26"
         },
         {
+          "url": "https://datacatalog.worldbank.org/public-licenses#cc-by",
+          "checked": "2026-12-11"
+        },
+        {
           "url": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
           "checked": "2026-11-26"
         }
@@ -821,7 +829,7 @@
       "sourceType": "OFFICIAL_STRUCTURED_API",
       "technicalDocumentationUrl": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
       "termsStatus": "CURRENT",
-      "termsUrl": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets"
+      "termsUrl": "https://datacatalog.worldbank.org/public-licenses#cc-by"
     },
     {
       "adapter": "gi_sources.adapters.worldbank_sector_indicators.WorldBankResearchActivity",
@@ -851,6 +859,10 @@
         {
           "url": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets",
           "checked": "2026-11-26"
+        },
+        {
+          "url": "https://datacatalog.worldbank.org/public-licenses#cc-by",
+          "checked": "2026-12-11"
         }
       ],
       "permissions": {
@@ -870,7 +882,7 @@
       "sourceType": "OFFICIAL_STRUCTURED_API",
       "technicalDocumentationUrl": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
       "termsStatus": "CURRENT",
-      "termsUrl": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets"
+      "termsUrl": "https://datacatalog.worldbank.org/public-licenses#cc-by"
     },
     {
       "adapter": "gi_sources.adapters.fcdo.FcdoAdviceUpdates",
@@ -948,6 +960,10 @@
           "checked": "2026-11-26"
         },
         {
+          "url": "https://datacatalog.worldbank.org/public-licenses#cc-by",
+          "checked": "2026-12-11"
+        },
+        {
           "url": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
           "checked": "2026-11-26"
         }
@@ -969,7 +985,7 @@
       "sourceType": "OFFICIAL_STRUCTURED_API",
       "technicalDocumentationUrl": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
       "termsStatus": "CURRENT",
-      "termsUrl": "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets"
+      "termsUrl": "https://datacatalog.worldbank.org/public-licenses#cc-by"
     },
     {
       "adapter": "gi_sources.adapters.gleif.GleifIssuedLeiCounts",

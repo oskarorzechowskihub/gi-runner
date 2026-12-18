@@ -4,7 +4,7 @@ from ..adapter import Limits, Rights, SchedulePolicy
 from .worldbank import SUPPLEMENT, WorldBankCoreIndicators
 
 WDI = "https://data.worldbank.org/indicator/"
-TERMS = "https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets"
+TERMS = "https://datacatalog.worldbank.org/public-licenses#cc-by"
 ENERGY = "EG.FEC.RNEW.ZS"
 LOGISTICS = "LP.LPI.OVRL.XQ"
 RESEARCHERS = "SP.POP.SCIE.RD.P6"

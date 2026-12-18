@@ -142,6 +142,12 @@ CREATE INDEX event_log_time ON event_log(occurred_at);
 CREATE TRIGGER event_log_no_update BEFORE UPDATE ON event_log BEGIN SELECT RAISE(ABORT,'APPEND_ONLY'); END;
 """
 
+# 1 for a REVISED change (table changes AS c) recorded when GI read the source with another parser than before:
+# the difference is then no evidence that the source changed the document.
+REREAD_SQL = ("(CASE WHEN c.kind='REVISED' THEN EXISTS(SELECT 1 FROM record_revisions n JOIN record_revisions p "
+              "ON p.canonical_id=n.canonical_id AND p.revision=n.revision-1 WHERE n.canonical_id=c.entity_id "
+              "AND n.revision=json_extract(c.detail_json,'$.revision') AND n.parser_version<>p.parser_version) ELSE 0 END)")
+
 RUN_COUNTERS = ("requests", "bytes_fetched", "records_seen", "records_new", "records_revised",
                 "records_unchanged", "observations_new", "observations_revised", "rejected")
 
@@ -674,7 +680,7 @@ class SourceStore:
             (series_id, count))]
 
     def changes(self, *, since: str | None = None, source_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM changes WHERE 1=1"
+        sql = "SELECT c.*, " + REREAD_SQL + " AS reader_changed FROM changes c WHERE 1=1"
         params: list[Any] = []
         if since:
             sql += " AND detected_at>=?"
@@ -688,6 +694,7 @@ class SourceStore:
         for row in self.db.execute(sql, params):
             item = dict(row)
             item["detail"] = json.loads(item.pop("detail_json"))
+            item["reader_changed"] = bool(item["reader_changed"])
             result.append(item)
         return result
 
