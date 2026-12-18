@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 CONTRACT = "gi-portal-current/2"
 COMPATIBLE_WITH = ["gi-portal-current/1"]
@@ -20,6 +21,7 @@ VALID_FOR = timedelta(hours=2)
 RELATION_KINDS = {"REPORTED_IN", "BASED_ON", "MENTIONS"}
 _ID = re.compile(r"^[a-z][a-z0-9_-]*:[A-Za-z0-9:_/.-]{1,160}$")
 _REV = re.compile(r"^\d{4}-\d{2}-\d{2}/r\d+$")
+_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")      # format, który odbiorcy (Sergio, Worker) przyjmują
 MARKETS = {"eod_state": "SYNTHETIC_SAMPLE", "display_rights": "NO_LICENSE",
            "note": "Rynki pokazują próbkę syntetyczną; prawdziwe notowania EOD wymagają źródła z prawem prezentacji (decyzja właściciela)."}
 
@@ -33,7 +35,7 @@ def validate_relations(relations: list[dict[str, Any]], public_revisions: set[st
     for r in relations:
         if not isinstance(r, dict) or not _ID.match(str(r.get("gi_id", ""))) or r.get("kind") not in RELATION_KINDS \
                 or not _REV.match(str(r.get("edition_revision", ""))) or not re.match(r"^a\d{2}$", str(r.get("article_id", ""))) \
-                or not str(r.get("evidence_url", "")).startswith("https://") \
+                or not _https(r.get("evidence_url")) \
                 or ("format" in r and r["format"] not in ("Ekspres", "Koneser")) \
                 or ("article_key" in r and not re.match(r"^[A-Za-z0-9_-]{1,100}$", str(r["article_key"]))):
             raise ValueError("relacja gi-relations/1 ma nieprawidłowe pola")
@@ -62,4 +64,51 @@ def upgrade(index_v1: dict[str, Any], *, now: datetime | None = None, relations:
                         "rule": "Powiązanie po stałym identyfikatorze rekordu GI i adresie dowodu z weryfikacji tez; tylko wydania publiczne."}}
     if now is not None:
         v2["stale_at_read"] = now > _utc(v2["valid_until"])
-    return v2
+    return validate_v2(v2)
+
+
+def _https(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) > 800 or any(ord(c) <= 32 or ord(c) == 127 for c in value) or "\\" in value:
+        return False
+    try:
+        parts = urlsplit(value)
+        _ = parts.port
+    except ValueError:
+        return False
+    return parts.scheme == "https" and bool(parts.hostname) and not parts.username and not parts.password
+
+
+def validate_v2(doc: Any) -> dict[str, Any]:
+    """Odmowa zapisu v2, którego odbiorca nie przyjmie: lepiej brak v2 (odbiorca czyta v1) niż v2 wadliwe.
+
+    Sprawdza to, na czym opierają się odbiorcy: kontrakt, znaczniki czasu UTC, ważność = wygenerowanie + 2 h, kształt
+    przeglądu (tytuł, odnośniki https bez danych logowania, źródła) i relacje wyłącznie z wydań publicznych."""
+    problems = []
+    if not isinstance(doc, dict):
+        raise ValueError("v2: dokument nie jest obiektem")
+    if doc.get("contract") != CONTRACT or doc.get("compatible_with") != COMPATIBLE_WITH:
+        problems.append("contract")
+    stamps = [doc.get("generated_at"), doc.get("valid_until")]
+    if not all(isinstance(v, str) and _UTC.fullmatch(v) for v in stamps):
+        problems.append("timestamps")
+    elif _utc(stamps[1]) - _utc(stamps[0]) != VALID_FOR:
+        problems.append("valid_until")
+    if "generation" in doc and (type(doc["generation"]) is not int or not 1 <= doc["generation"] < 2**53):
+        problems.append("generation")
+    overview = doc.get("overview", [])     # v1 bez przeglądu (np. sam stan źródeł) jest dozwolony; obecny musi być listą
+    if not isinstance(overview, list):
+        problems.append("overview")
+    else:
+        for item in overview:
+            if not isinstance(item, dict) or ("title" in item and not isinstance(item["title"], str)) \
+                    or not isinstance(item.get("links", []), list) or not isinstance(item.get("sources", []), list) \
+                    or not all(_https(u) for u in item.get("links", [])) \
+                    or not all(isinstance(s, str) for s in item.get("sources") or []):
+                problems.append("overview_item")
+                break
+    relations = doc.get("relations")
+    if not isinstance(relations, dict) or not isinstance(relations.get("items"), list):
+        problems.append("relations")
+    if problems:
+        raise ValueError("v2 odrzucone: " + ",".join(problems))
+    return doc

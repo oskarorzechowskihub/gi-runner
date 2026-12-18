@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -36,7 +37,7 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
     sources = {}
     for sid, adapter in public.items():
         state = store.source_state(sid) or {}
-        sources[sid] = {"title": adapter.title, "attribution": adapter.rights.attribution, "terms_url": adapter.rights.terms_url,
+        sources[sid] = {"title": adapter.title, "attribution": adapter.cite(state.get("last_success_at")), "terms_url": adapter.rights.terms_url,
                         "freshness": freshness(state, adapter, now), "last_success_at": state.get("last_success_at"),
                         "last_run_id": state.get("last_run_id"), "last_status": state.get("last_status")}
     countries: dict[str, dict[str, Any]] = {}
@@ -108,6 +109,7 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
 
 
 def write_export(result: dict[str, Any], out: Path, *, generation: int | None = None) -> dict[str, Any]:
+    """index.json + countries/<ISO>.json (one small file per page)."""
     if generation is not None and (type(generation) is not int or not 1 <= generation < 2**53):
         raise ValueError("Invalid public GI generation")
     generation_field = {} if generation is None else {"generation": generation}
@@ -124,16 +126,19 @@ def write_export(result: dict[str, Any], out: Path, *, generation: int | None = 
     for code, target in targets.items():                  # checked before anything is written
         if target.resolve().parent != root:
             raise ValueError("EXPORT_PATH_OUTSIDE_COUNTRIES:" + code)
-    dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    (out / "index.json").write_text(dump(index), encoding="utf-8")
+    (out / "index.json").write_text(_dump(index), encoding="utf-8")
     sizes = []
     for code, data in countries.items():
-        text = dump({"contract": CONTRACT, "generated_at": result["generated_at"], "country": code, **generation_field, **data})
+        text = _dump({"contract": CONTRACT, "generated_at": result["generated_at"], "country": code, **generation_field, **data})
         targets[code].write_text(text, encoding="utf-8")
         sizes.append(len(text.encode("utf-8")))
-    return {"index_bytes": len(dump(index).encode("utf-8")), "countries": len(sizes),
+    return {"index_bytes": len(_dump(index).encode("utf-8")), "countries": len(sizes),
             "largest_country_bytes": max(sizes or [0]), "overview": len(result["overview"]),
             "sources": len(result["sources"])} | generation_field | ({"countries_refused": refused} if refused else {})
+
+
+def _dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -143,13 +148,41 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--date", type=date.fromisoformat)
     parser.add_argument("--since", type=datetime.fromisoformat, help="ISO timestamp with timezone of an explicit other window start; default the planned window (D-1 20:45, D 20:45]")
+    parser.add_argument("--v2-out", type=Path, help="also write gi-portal-current/2 (superset of v1) as <dir>/current.json; v1 stays unchanged")
+    parser.add_argument("--relations", type=Path, help="gi-relations/1 JSON list (record ↔ newspaper article with evidence)")
+    parser.add_argument("--public-revision", action="append", default=[], help="edition revision YYYY-MM-DD/rN that is public (repeatable)")
     args = parser.parse_args(argv)
     store = SourceStore(store_path(args.data_dir), readonly=True)
     try:
         result = build_export(store, build_adapters(), now=datetime.now(timezone.utc), edition=args.date, since_at=args.since)
     finally:
         store.close()
-    print(json.dumps(write_export(result, args.out)))
+    if args.v2_out:
+        args.v2_out.mkdir(parents=True, exist_ok=True)
+        target = args.v2_out / "current.json"
+        # This is the app's local export, not the runner's shared KV promotion.
+        # Withhold old v2 before updating v1, including interruption/failure cases.
+        target.unlink(missing_ok=True)
+    summary = write_export(result, args.out)
+    if args.v2_out:
+        from .portal_contract_v2 import upgrade
+        try:
+            relations = json.loads(args.relations.read_text(encoding="utf-8")) if args.relations else []
+            v2 = upgrade(json.loads((args.out / "index.json").read_bytes()), relations=relations, public_revisions=set(args.public_revision))
+        except ValueError as error:
+            # v1 tej generacji jest już zapisane. Starsze v2 nie może przy nim zostać (odbiorca wybrałby je zamiast nowszego v1),
+            # więc znika: odbiorca czyta v1, a odmowa jest widoczna w podsumowaniu.
+            target.unlink(missing_ok=True)
+            summary["v2"] = {"status": "REFUSED", "reason": str(error)[:200]}
+        else:
+            staged = args.v2_out / ".current.json.tmp"       # odbiorca widzi stary albo nowy plik, nigdy połowę
+            try:
+                staged.write_text(_dump(v2), encoding="utf-8")
+                os.replace(staged, target)
+            finally:
+                staged.unlink(missing_ok=True)
+            summary["v2"] = {"status": "WRITTEN", "relations_public": len(v2["relations"]["items"]), "valid_until": v2["valid_until"]}
+    print(json.dumps(summary))
     return 0
 
 

@@ -27,7 +27,7 @@ SCHEMA_PINS = {
     "audit-event.v1.json": "c177a2cd45b1ca7c455beb95d0027fbd9f152180654bbb5a3d803d58e90dbcaa",
     "module-status.v1.json": "380d0f39d93fa3c9cd0415e9bb425697e4abaefcd1db52894af093a2d269b1fe",
 }
-SCHEMA_ORIGIN = "swiat-dzisiaj-portal:packages/ecosystem-contracts/schemas/"
+SCHEMA_ORIGIN = "oskarorzechowskihub/swiat-dzisiaj-portal@3b179a3b1c69b682ad1255a595ad71c4562de820:packages/ecosystem-contracts/schemas/"
 _CODE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 RUN_STATUS = {"OK": "PASS", "OK_NO_CHANGE": "PASS", "PARTIAL": "PASS", "RUNNING": "RUNNING", "INTERRUPTED": "NOT_RUN",
               "FAILED_RATE_LIMITED": "BLOCKED"}

@@ -147,7 +147,7 @@ class Api:
         return {"source_id": source_id, "title": adapter.title, "publisher": adapter.publisher,
                 "freshness": freshness(state, adapter, now), "last_success_at": state.get("last_success_at"),
                 "last_attempt_at": state.get("last_attempt_at"), "last_status": state.get("last_status"),
-                "attribution": adapter.rights.attribution, "terms_url": adapter.rights.terms_url,
+                "attribution": adapter.cite(state.get("last_success_at")), "terms_url": adapter.rights.terms_url,
                 "public_projection": adapter.rights.public_projection}
 
     @staticmethod
@@ -306,7 +306,9 @@ class Api:
     def editorial_brief(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         """Private newsroom package, computed on request; nothing is published or stored."""
         from .briefing import build_brief
-        since = query.get("since") or utc_text(self.now() - timedelta(hours=24))
+        from .newsroom import edition_window
+        # Default start = the previous edition's cutoff, the same as in the edition plan (not "24 hours ago").
+        since = query.get("since") or edition_window(self._edition({}))[0]
         try:
             return build_brief(store, self.adapters, since=since, now=self.now()), tuple(self.adapters)
         except ValueError as error:
@@ -375,12 +377,29 @@ class Api:
             "WHERE record_type='sejm_voting' AND substr(json_extract(payload_json,'$.date_local'),1,10)<=?", (day,)).fetchone()[0]
         committees = [self._committee_brief(record) for record in store.records(
             "sejm_committee_sitting", where="effective_from=?", params=(day,), order="occurred_at", limit=80)]
-        stage_events = []
+        # One entry per PROCESS. `stages` is the source's flattened tree (depth 0 = stage, depth 1+ = sub-stage, e.g. a
+        # referral to each committee), so a process with several stages on one day used to come back once per stage and
+        # was listed as several projects (GI-02A). Grouped by canonical_id, in source order; nothing is dropped.
+        stage_events: list[dict[str, Any]] = []
+        by_process: dict[str, dict[str, Any]] = {}
         for row in store.db.execute(
-                "SELECT r.canonical_id,r.title,r.status,r.document_url,json_extract(s.value,'$.name') AS stage,"
-                "json_extract(s.value,'$.decision') AS decision FROM records r, json_each(r.payload_json,'$.stages') s "
-                "WHERE r.record_type='sejm_process' AND json_extract(s.value,'$.date')=? LIMIT 200", (day,)):
-            stage_events.append(dict(row))
+                "SELECT r.canonical_id,r.title,r.status,r.document_url,CAST(s.key AS INTEGER) AS position,"
+                "json_extract(s.value,'$.name') AS stage,json_extract(s.value,'$.decision') AS decision,"
+                "coalesce(json_extract(s.value,'$.depth'),0) AS depth,json_extract(s.value,'$.committee_code') AS committee_code "
+                "FROM records r, json_each(r.payload_json,'$.stages') s "
+                "WHERE r.record_type='sejm_process' AND json_extract(s.value,'$.date')=? "
+                "ORDER BY r.canonical_id, position LIMIT 400", (day,)):
+            item = by_process.get(row["canonical_id"])
+            if item is None:
+                item = by_process[row["canonical_id"]] = {
+                    "canonical_id": row["canonical_id"], "title": row["title"], "status": row["status"],
+                    "document_url": row["document_url"], "stage": row["stage"], "decision": row["decision"], "stages": []}
+                stage_events.append(item)
+            item["stages"].append({"name": row["stage"], "decision": row["decision"], "depth": row["depth"],
+                                   "committee_code": row["committee_code"]})
+        for item in stage_events:                                          # headline = the first top-level stage of the day
+            head = next((stage for stage in item["stages"] if stage["depth"] == 0), item["stages"][0])
+            item["stage"], item["decision"] = head["name"], head["decision"]
         upcoming = []
         for record in store.records("sejm_sitting", where="effective_from>?", params=(day,), order="effective_from", limit=12):
             if self._still_listed(store, record):

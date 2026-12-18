@@ -88,12 +88,14 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
                        "published_at, json_extract(payload_json,'$.position')")
     acts_ahead = records("legal_act", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from")
 
-    changes = store.changes(since=since, limit=CHANGES_LIMIT)
+    read = store.changes(since=since, limit=CHANGES_LIMIT)
     # rows of the window up to the newest one read (a run may add rows meanwhile): more than read = the oldest were cut
     in_window = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>=? AND change_id<=?",
-                                 (since, changes[0]["change_id"])).fetchone()[0] if changes else 0
-    truncated = in_window > len(changes)
-    oldest_read = changes[-1]["detected_at"] if truncated else None
+                                 (since, read[0]["change_id"])).fetchone()[0] if read else 0
+    truncated = in_window > len(read)
+    oldest_read = read[-1]["detected_at"] if truncated else None
+    # a document GI only read differently is not a correction at the source
+    changes = [change for change in read if not change["reader_changed"]]
     by_kind: dict[str, list[dict[str, Any]]] = {}
     for change in changes:
         by_kind.setdefault(change["kind"], []).append(change)
@@ -178,7 +180,7 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
 
     to_verify: list[dict[str, Any]] = []
     if truncated:
-        to_verify.append({"what": "Pakiet niepełny: odczytano %d najnowszych z %d zmian w oknie" % (len(changes), in_window),
+        to_verify.append({"what": "Pakiet niepełny: odczytano %d najnowszych z %d zmian w oknie" % (len(read), in_window),
                           "why": "Zmiany wykryte przed %s (UTC), w tym ewentualne korekty u źródła, nie są ujęte w listach "
                                  "tego pakietu. Sprawdź je w strumieniu zmian aplikacji GI." % oldest_read,
                           "official_url": None})
@@ -212,7 +214,7 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
         "contract": CONTRACT, "app_version": APP_VERSION, "generated_at": until, "window": {"since": since, "until": until},
         "nature": "PRIVATE_EDITORIAL_SUPPORT", "publishes_nothing": True,
         "notice": ("Pakiet wspiera redakcję i nie zastępuje niezależnej weryfikacji faktów. Zawiera wyłącznie dane z publicznych, "
-                   "oficjalnych źródeł. Zdarzenia po cutoffie wydania trafiają do następnego wydania albo osobnej aktualizacji."),
+                   "oficjalnych źródeł. Zdarzenia po zamknięciu wydania trafiają do następnego wydania albo osobnej aktualizacji."),
         "sources": sources,
         "sejm": {"sittings": [_item(record, adapters, dates=record["payload"]["dates"]) for record in sittings],
                  "votings_total": len(votings),

@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 
 from .adapter import WARSAW, SourceAdapter
 from .runner import freshness
-from .store import SourceStore, parse_utc, utc_text
+from .store import REREAD_SQL, SourceStore, parse_utc, utc_text
 
 CONTRACT = "gi-newsroom-feed/1"
 # Editorial information cutoff 20:45 Europe/Warsaw (GI package hand-off 20:46, editing afterwards — owner's rule 26.11.2026).
@@ -146,11 +146,16 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                                                              "STAT_BACKFILL", "STAT_REVISION", "AFTER_CUTOFF")}
     # Okno półotwarte (since, until]: zmiana wykryta dokładnie o `since` należy do poprzedniego zamknięcia (tam until jest włącznie),
     # więc sąsiednie pakiety nie dzielą ani jednej sekundy i nie zostawiają luki (znaczniki mają dokładność 1 s).
-    rows = store.db.execute("SELECT * FROM changes WHERE detected_at>? ORDER BY change_id", (since,)).fetchall()
+    rows = store.db.execute("SELECT c.*, " + REREAD_SQL + " AS reader_changed FROM changes c WHERE detected_at>? ORDER BY change_id",
+                            (since,)).fetchall()
     seen: set[tuple[str, str]] = set()
     ahead: list[tuple[str, str, dict[str, Any]]] = []
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
+        if change["reader_changed"] and change["record_type"] in EVENT_TYPES and change["detected_at"] <= until:
+            # before `seen`: a later real change of the same document in this window still counts
+            out["BACKFILL"].append({"canonical_id": entity, "reason": "zmiana sposobu odczytu w GI — brak dowodu zmiany u źródła"})
+            continue
         if (kind, entity) in seen:
             continue
         seen.add((kind, entity))
@@ -370,7 +375,8 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     for item in found["STAT_RELEASE"]:
         adapter = adapters.get(item["source_id"])
         item["verification"] = verify(item, adapter, store.source_state(item["source_id"]), now, effective_until, 0)
-        item["source"] = adapter.rights.attribution if adapter else item["source_id"]
+        item["source"] = (adapter.cite((store.source_state(item["source_id"]) or {}).get("last_success_at")) if adapter
+                          else item["source_id"])
         item["draft_sentence"] = _stat_sentence(item, with_geo=stat_names[item["name"]] > 1)
     headline_stats = [s for s in found["STAT_RELEASE"] if s.get("headline")]
     families: dict[str, list[dict[str, Any]]] = {}

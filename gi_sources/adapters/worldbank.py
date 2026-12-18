@@ -1,8 +1,9 @@
 """World Bank Open Data (API v2): core national-accounts and population indicators for every economy.
 
 Rights: World Bank datasets are CC BY 4.0 unless labelled otherwise, with an extra condition that users must not suggest the
-World Bank endorses their use (https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets). Only indicators produced
-from World Bank national-accounts and population data are taken; third-party indicators (e.g. IMF IFS consumer prices) are not.
+World Bank endorses their use (https://datacatalog.worldbank.org/public-licenses#cc-by; the former page of the dataset terms
+redirects to the general site terms since 2026-12). Only indicators produced from World Bank national-accounts and population
+data are taken; third-party indicators (e.g. IMF IFS consumer prices) are not.
 
 Coverage: economies only — the country list marks regional/income aggregates with region.id == "NA"; those are excluded so the
 coverage matrix counts countries, not groups. Values are annual, stored exactly as published; a missing value is never zero.
@@ -22,7 +23,7 @@ SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
 WB_RIGHTS = Rights(
     ref=SUPPLEMENT + "worldbank-wdi-core",
     attribution="Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Bank Światowy nie popiera tego zastosowania.",
-    terms_url="https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets",
+    terms_url="https://datacatalog.worldbank.org/public-licenses#cc-by",
     public_projection="ALLOW",
     note="CC BY 4.0 default for World Bank datasets; no endorsement may be implied; only WB-produced national accounts and population.",
 )

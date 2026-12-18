@@ -84,6 +84,11 @@ class SourceAdapter:
     def run(self, ctx: "RunContext") -> None:
         raise NotImplementedError
 
+    def cite(self, accessed: str | None = None) -> str:
+        """The notice to show with the data. `accessed` = UTC time of the fetch behind it, for the sources whose required
+        citation names the day of access; without it the notice stands as it is, never with an invented date."""
+        return self.rights.attribution
+
     def descriptor(self) -> dict[str, Any]:
         return {
             "source_id": self.source_id, "title": self.title, "publisher": self.publisher,
