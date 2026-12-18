@@ -16,9 +16,10 @@ from datetime import datetime, timedelta
 from typing import Any, Mapping
 from urllib.parse import quote
 
-from ..adapter import (WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text,
-                       date_text, html_agenda, html_to_lines, https_url, optional, require, warsaw_local_to_utc)
+from ..adapter import (_LOCAL_DATETIME, WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter,
+                       clean_text, date_text, html_agenda, html_to_lines, https_url, optional, require, warsaw_local_to_utc)
 from ..store import Link, Record
+from ..transport import TransportError
 
 API = "https://api.sejm.gov.pl/sejm"
 LINK_HOSTS = ("sejm.gov.pl", "eli.gov.pl", "rcl.gov.pl", "gov.pl")
@@ -26,6 +27,8 @@ VOTE_VALUES = frozenset({"YES", "NO", "ABSTAIN", "NO_VOTE", "ABSENT", "VOTE_VALI
 _NUMBER = re.compile(r"^[0-9A-Za-z][0-9A-Za-z-]{0,15}$")
 _ELI = re.compile(r"^(DU|MP)/\d{4}/\d{1,5}$")
 _CODE = re.compile(r"^[A-Za-z0-9ĄĆĘŁŃÓŚŹŻąćęłńóśźż_.-]{1,24}$")
+# Errors of the run or of the whole source, not of one voting's detail: they still end the run.
+_RUN_WIDE_TRANSPORT_ERRORS = frozenset({"REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED", "RATE_LIMITED"})
 
 _CATALOG = "reference/pinned/system/source_policy/SOURCE_INGESTION_CATALOG_V4.json#sejm-legislative-processes:ALLOW"
 PROCESS_RIGHTS = Rights(
@@ -155,6 +158,7 @@ class SejmVotings(_SejmBase):
     initial_sittings = 2
     max_details_per_run = 40
     max_pending = 600
+    max_detail_attempts = 3              # failed fetches of one voting's detail before it is given up
 
     def run(self, ctx: RunContext) -> None:
         term = current_term(ctx)
@@ -226,21 +230,62 @@ class SejmVotings(_SejmBase):
             from_priority = bool(priority)
             sitting, number = (priority if from_priority else pending)[0][:2]
             url = "%s/term%d/votings/%d/%d" % (API, term, int(sitting), int(number))
-            data, response = ctx.get_json(url, ok_statuses=(200, 404))
+            key = [int(sitting), int(number)]
+            try:
+                data, response = ctx.get_json(url, ok_statuses=(200, 404))
+            except TransportError as error:
+                if error.code in _RUN_WIDE_TRANSPORT_ERRORS:
+                    raise
+                # This voting's detail fails, not the source: it goes to the back of the queue and is given up after
+                # max_detail_attempts, so one bad voting never blocks the votes of all the others.
+                self._park(ctx, key, error.code)
+                break
             with ctx.unit():
                 if response.status == 200:
                     try:
+                        if not isinstance(data, dict):
+                            raise SchemaError("ROOT_TYPE", "voting")
                         self._store_details(ctx, term, data, response.sha256)
                     except SchemaError as error:
                         ctx.reject("votings/%s/%s" % (sitting, number), error.code)
                 else:
                     ctx.reject("votings/%s/%s" % (sitting, number), "NOT_FOUND")
-                key = [int(sitting), int(number)]
-                ctx.set_checkpoint("priority_details", [entry for entry in priority if entry[:2] != key])
-                ctx.set_checkpoint("pending_details", [entry for entry in pending if entry[:2] != key])
+                # Re-read inside the write transaction: a "fetch votes" request the server queued while this detail
+                # was being fetched must survive; only the key fetched here leaves the queues.
+                self._dequeue(ctx, key)
             done += 1
         if (ctx.checkpoint("pending_details") or []) or (ctx.checkpoint("priority_details") or []):
             ctx.mark_partial("VOTE_DETAILS_PENDING")
+
+    @staticmethod
+    def _dequeue(ctx: RunContext, key: list[int]) -> None:
+        """Remove one voting from both queues and from the failure counts, as they are now in the store."""
+        for name in ("priority_details", "pending_details"):
+            ctx.set_checkpoint(name, [entry for entry in ctx.checkpoint(name) or [] if entry[:2] != key])
+        failures = ctx.checkpoint("detail_failures") or {}
+        if "%d/%d" % tuple(key) in failures:
+            failures.pop("%d/%d" % tuple(key))
+            ctx.set_checkpoint("detail_failures", failures)
+
+    def _park(self, ctx: RunContext, key: list[int], code: str) -> None:
+        """A failed detail fetch: back of the pending queue with one more attempt counted, or given up (and reported
+        as a rejection) once it has failed max_detail_attempts times."""
+        name = "%d/%d" % tuple(key)
+        with ctx.unit():
+            failures = ctx.checkpoint("detail_failures") or {}
+            attempts = int(failures.get(name) or 0) + 1
+            self._dequeue(ctx, key)
+            if attempts >= self.max_detail_attempts:
+                ctx.reject("votings/" + name, code + ":GIVEN_UP")
+                return
+            queued = (ctx.checkpoint("pending_details") or []) + [key]
+            ctx.set_checkpoint("pending_details", queued)
+            # counts only for votings still queued (the listing may have cut the tail of the queue since)
+            names = {"%d/%d" % (int(entry[0]), int(entry[1])) for entry in queued + (ctx.checkpoint("priority_details") or [])}
+            failures = {other: count for other, count in (ctx.checkpoint("detail_failures") or {}).items() if other in names}
+            failures[name] = attempts
+            ctx.set_checkpoint("detail_failures", failures)
+            ctx.notes.setdefault("details_parked", []).append({"voting": name, "error": code[:60], "attempt": attempts})
 
     @staticmethod
     def _store_details(ctx: RunContext, term: int, data: Any, response_sha256: str) -> None:
@@ -719,29 +764,45 @@ class SejmInterpellations(_SejmBase):
 
     def run(self, ctx: RunContext) -> None:
         term = current_term(ctx)
+        # A cursor mark must be a Warsaw wall time no later than now (+1 h of clock skew): a future-dated item would move
+        # the cursor past every real change, a malformed one would break the next URL.
+        ceiling = local_stamp(ctx.now() + timedelta(hours=1))
         since = ctx.checkpoint("modified_since") or local_stamp(ctx.now() - timedelta(days=self.initial_days))
         offset = int(ctx.checkpoint("modified_offset") or 0)
+        if not (isinstance(since, str) and _LOCAL_DATETIME.match(since) and since <= ceiling):
+            ctx.notes["cursor_reset"] = True                   # a cursor stored before marks were validated
+            since, offset = local_stamp(ctx.now() - timedelta(days=self.initial_days)), 0
+            ctx.set_checkpoint("modified_since", since)
+            ctx.set_checkpoint("modified_offset", 0)
         while True:
             if not ctx.can_fetch():
                 ctx.mark_partial("REQUEST_BUDGET")
                 return
             url = "%s/term%d/interpellations?modifiedSince=%s&limit=%d&offset=%d&sort_by=lastModified" % (
-                API, term, since, self.page_size, offset)
+                API, term, quote(since, safe=":"), self.page_size, offset)
             page, response = ctx.get_json(url)
             if not isinstance(page, list):
                 raise SchemaError("ROOT_TYPE", "interpellations")
-            marks = []
+            listed: list[str] = []
+            marks = []                                         # marks of accepted items only: the next cursor
             with ctx.unit():
                 for position, item in enumerate(page):
                     where = "interpellations[%d]" % position
                     mark = require(item, "lastModified", str, where)
-                    if marks and mark < marks[-1]:
+                    if not _LOCAL_DATETIME.match(mark):
+                        ctx.reject(where, "CURSOR_VALUE")
+                        continue
+                    if listed and mark < listed[-1]:
                         raise SchemaError("SORT_ORDER", where)
-                    marks.append(mark)
+                    listed.append(mark)
                     try:
+                        if mark > ceiling:
+                            raise SchemaError("CURSOR_VALUE", where + ".lastModified")
                         ctx.put_record(self._record(term, item, response.sha256, where))
                     except SchemaError as error:
                         ctx.reject(where, error.code)
+                        continue
+                    marks.append(mark)
                 # Anything other than exactly one full page means the listing is exhausted
                 # (a server that ignores the limit has, by definition, returned everything).
                 last_page = len(page) != self.page_size
@@ -749,7 +810,7 @@ class SejmInterpellations(_SejmBase):
                     if marks:
                         ctx.set_checkpoint("modified_since", marks[-1])
                     ctx.set_checkpoint("modified_offset", 0)
-                elif marks[-1] > since:
+                elif marks and marks[-1] > since:
                     since, offset = marks[-1], 0
                     ctx.set_checkpoint("modified_since", since)
                     ctx.set_checkpoint("modified_offset", 0)

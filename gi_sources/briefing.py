@@ -26,6 +26,7 @@ from .store import SourceStore, parse_utc, utc_text
 CONTRACT = "gi-editorial-brief/1"
 HEADLINE_SERIES = frozenset({"nbp:A:EUR", "nbp:A:USD", "nbp:A:CHF", "nbp:A:GBP", "nbp:gold"})
 _STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+CHANGES_LIMIT = 3000            # change rows read per window, newest first; a cut is stated in the package, never silent
 REUSE = {"ALLOW": "można wykorzystać z podaniem źródła",
          "LINK_ONLY": "tylko tytuł, data i odsyłacz",
          "DENY_PENDING_REVIEW": "przed publikacją potrzebna decyzja o prawach do danych"}
@@ -87,7 +88,12 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
                        "published_at, json_extract(payload_json,'$.position')")
     acts_ahead = records("legal_act", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from")
 
-    changes = store.changes(since=since, limit=3000)
+    changes = store.changes(since=since, limit=CHANGES_LIMIT)
+    # rows of the window up to the newest one read (a run may add rows meanwhile): more than read = the oldest were cut
+    in_window = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>=? AND change_id<=?",
+                                 (since, changes[0]["change_id"])).fetchone()[0] if changes else 0
+    truncated = in_window > len(changes)
+    oldest_read = changes[-1]["detected_at"] if truncated else None
     by_kind: dict[str, list[dict[str, Any]]] = {}
     for change in changes:
         by_kind.setdefault(change["kind"], []).append(change)
@@ -171,6 +177,11 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
     ahead = sorted(unique.values(), key=lambda entry: (entry["date"], entry["kind"]))
 
     to_verify: list[dict[str, Any]] = []
+    if truncated:
+        to_verify.append({"what": "Pakiet niepełny: odczytano %d najnowszych z %d zmian w oknie" % (len(changes), in_window),
+                          "why": "Zmiany wykryte przed %s (UTC), w tym ewentualne korekty u źródła, nie są ujęte w listach "
+                                 "tego pakietu. Sprawdź je w strumieniu zmian aplikacji GI." % oldest_read,
+                          "official_url": None})
     for source_id in unavailable:
         to_verify.append({"what": "Źródło nie jest aktualne: " + adapters[source_id].title,
                           "why": "Brak pozycji z tego źródła nie oznacza, że nic się nie wydarzyło. Sprawdź u instytucji.",
@@ -213,7 +224,8 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
                                                  entry_into_force=a["effective_from"], act_type=a["payload"].get("type")) for a in acts_new]},
         "government": government, "indicators": indicators, "corrections_since_previous_edition": corrections,
         "dates_ahead": ahead, "needs_verification": to_verify,
-        "counts": {"changes_in_window": len(changes), "new_records": len(by_kind.get("NEW", [])),
+        "truncated": truncated, "oldest_change_read": oldest_read,
+        "counts": {"changes_in_window": len(changes), "changes_in_window_total": in_window, "new_records": len(by_kind.get("NEW", [])),
                    "revised_records": len(by_kind.get("REVISED", [])), "other_series_updated": other_series},
     }
 
@@ -233,6 +245,8 @@ def render_markdown(brief: Mapping[str, Any]) -> str:
 
     lines = ["# Pakiet źródłowy dla redakcji (prywatny)", "",
              "Okno: **%s → %s** (UTC). %s" % (brief["window"]["since"], brief["window"]["until"], brief["notice"]), "",
+             *(["**Pakiet niepełny:** zmiany wykryte przed %s nie są ujęte — zob. „Do dalszej weryfikacji”." % brief["oldest_change_read"], ""]
+               if brief.get("truncated") else []),
              "## Stan źródeł", ""]
     for source in brief["sources"]:
         lines.append("- %s — **%s**, ostatnie udane pobranie: %s; %s" % (

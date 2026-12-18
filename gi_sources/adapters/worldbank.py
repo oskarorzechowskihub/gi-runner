@@ -10,6 +10,7 @@ One request for the economy list + one per indicator (all economies, last ~6 yea
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text
@@ -37,7 +38,9 @@ def economies(data: Any) -> dict[str, dict[str, str]]:
             raise SchemaError("ROW_TYPE", "worldbank.country[%d]" % index)
         region = (row.get("region") or {}).get("id")
         iso3, iso2 = row.get("id"), row.get("iso2Code")
-        if region in (None, "", "NA") or not (isinstance(iso3, str) and len(iso3) == 3 and isinstance(iso2, str) and len(iso2) == 2):
+        # iso2 becomes series.geo and, in the portal export, a file name: ISO 3166-1 alpha-2 letters only
+        if region in (None, "", "NA") or not (isinstance(iso3, str) and len(iso3) == 3 and isinstance(iso2, str)
+                                              and re.fullmatch(r"[A-Z]{2}", iso2)):
             continue
         out[iso3] = {"iso2": iso2, "name": clean_text(row.get("name"), 120) or iso3,
                      "region": clean_text((row.get("region") or {}).get("value"), 80) or "",
