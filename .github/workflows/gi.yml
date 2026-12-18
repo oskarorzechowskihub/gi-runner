@@ -15,8 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 — SHA rozwiązany przez GitHub w przebiegach produkcyjnych 17 XII 2026
+        with:
+          persist-credentials: false  # cykl nie używa git; poświadczenia potrzebne tylko w keepalive
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 — SHA rozwiązany przez GitHub w przebiegach produkcyjnych 17 XII 2026
         with:
           python-version: '3.13'
       - run: pip install --disable-pip-version-check -q -r requirements.txt
@@ -43,7 +45,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 — SHA rozwiązany przez GitHub w przebiegach produkcyjnych 17 XII 2026
       - run: |
           date -u +%FT%TZ > .keepalive
           git config user.name gi-runner && git config user.email gi-runner@users.noreply.github.com
