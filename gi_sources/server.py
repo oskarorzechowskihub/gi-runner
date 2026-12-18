@@ -286,7 +286,9 @@ class Handler(BaseHTTPRequestHandler):
             sitting, number = data["sitting"], data["number"]
             if any(isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 9999 for value in (sitting, number)):
                 raise HttpError(400, "INVALID_VOTING")
-            with SourceStore(self.server.store_path) as store:
+            with SourceStore(self.server.store_path) as store, store.unit():
+                # Read and write in one BEGIN IMMEDIATE unit: a concurrent request or the worker's
+                # _dequeue cannot slip between them, so no queued voting is lost or resurrected.
                 wanted = store.checkpoint("sejm-votings", "priority_details") or []
                 if [sitting, number] not in wanted:
                     store.set_checkpoint("sejm-votings", "priority_details", ([[sitting, number]] + wanted)[:20], utc_text(utc_now()))
