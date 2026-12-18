@@ -116,7 +116,10 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
     indicators = []
     seen_series: set[str] = set()
     other_series = 0
-    corrected_ids = {item["entity_id"] for item in changes if item["kind"] == "OBSERVATION_REVISED"}
+    # A correction = the value changed. A revision that only changed the source's status flag (Eurostat 'p' → final,
+    # same value) is listed among the source changes, but it does not mark a series as corrected.
+    corrected_ids = {item["entity_id"] for item in changes if item["kind"] == "OBSERVATION_REVISED"
+                     and comparison.value_changed(item["detail"].get("before"), item["detail"].get("after"))}
     for change in changes:
         if change["entity_kind"] != "series" or change["entity_id"] in seen_series:
             continue
@@ -141,8 +144,7 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
             "evidence": {"response_sha256": latest[0]["response_sha256"], "fetched_at": latest[0]["recorded_at"]},
             "source": adapter.rights.attribution if adapter else series["source_id"],
             "reuse": REUSE.get(adapter.rights.public_projection) if adapter else "nieokreślone",
-            "corrected_in_window": any(item["kind"] == "OBSERVATION_REVISED" and item["entity_id"] == series["series_id"]
-                                       for item in changes)})
+            "corrected_in_window": series["series_id"] in corrected_ids})
 
     corrections = []
     for change in by_kind.get("REVISED", []):
@@ -154,10 +156,16 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
                                      detected_at=change["detected_at"]))
     for change in by_kind.get("OBSERVATION_REVISED", []):
         series = store.series(change["entity_id"])
+        detail = change["detail"]
+        flag_before, flag_after = store.revision_flags(change["entity_id"], detail.get("period"), detail.get("revision"))
+        changed = [{"field": detail.get("period"), "before": detail.get("before"), "after": detail.get("after")}]
+        if flag_before != flag_after:
+            changed.append({"field": "%s — oznaczenie źródła" % detail.get("period"), "before": comparison.flag_label(flag_before),
+                            "after": comparison.flag_label(flag_after)})
         corrections.append({"canonical_id": change["entity_id"], "title": series["name"] if series else change["entity_id"],
                             "official_url": series["source_url"] if series else None, "detected_at": change["detected_at"],
-                            "changed": [{"field": change["detail"].get("period"), "before": change["detail"].get("before"),
-                                         "after": change["detail"].get("after")}]})
+                            "value_unchanged": not comparison.value_changed(detail.get("before"), detail.get("after")),
+                            "status_before": flag_before, "status_after": flag_after, "changed": changed})
 
     ahead = []
     for record in records("sejm_sitting", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from"):
@@ -293,7 +301,15 @@ def render_markdown(brief: Mapping[str, Any]) -> str:
         lines.append("- Pozostałe zaktualizowane szeregi (bez listy): %d — do wglądu w aplikacji GI." % brief["counts"]["other_series_updated"])
     lines += ["", "## Zmiany względem poprzedniego wydania (korekty u źródła)", ""]
     for correction in brief["corrections_since_previous_edition"]:
-        fields = "; ".join("%s: %s → %s" % (item.get("field"), item.get("before"), item.get("after")) for item in correction["changed"][:4])
+        changed = correction["changed"][:4]
+        if correction.get("value_unchanged") and changed:
+            # the same value again: say so instead of "5.1 → 5.1"; the flag change (if any) follows
+            first = changed[0]
+            same = ("%s: wartość bez zmian (%s)" % (first.get("field"), first.get("after")) if first.get("before") == first.get("after")
+                    else "%s: zmiana zapisu u źródła (%s → %s), wartość ta sama" % (first.get("field"), first.get("before"), first.get("after")))
+            fields = "; ".join([same] + ["%s: %s → %s" % (item.get("field"), item.get("before"), item.get("after")) for item in changed[1:]])
+        else:
+            fields = "; ".join("%s: %s → %s" % (item.get("field"), item.get("before"), item.get("after")) for item in changed)
         lines.append("- %s — %s%s" % (correction["title"], fields, link(correction)))
     if not brief["corrections_since_previous_edition"]:
         lines.append("- Źródła nie zmieniły wcześniej pobranych rekordów.")

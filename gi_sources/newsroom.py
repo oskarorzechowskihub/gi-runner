@@ -56,6 +56,8 @@ REFERENCE_TYPES = {"sejm_mp", "sejm_club", "sejm_committee", "sejm_voting_votes"
 HEADLINE_SERIES = {"eurostat-eu:hicp:PL", "eurostat-eu:hicp:EU", "eurostat-eu:unemployment:PL", "eurostat-eu:gdp:PL",
                    "eurostat:prc_hicp_minr:EA20:TOTAL:RCH_A", "nbp:A:EUR", "nbp:A:USD", "ecb:KR:DFR", "ecb:KR:MRR_FR"}
 POLICY_RATES = {"ecb:KR:DFR", "ecb:KR:MRR_FR", "ecb:KR:MLFR"}
+# Dz.U./M.P. notices that republish or correct existing law without changing it (title wording of the ELI record).
+_NO_NEW_LAW = re.compile(r"\bo\s+sprostowaniu\s+błęd|\bw\s+sprawie\s+ogłoszenia\s+jednolitego\s+tekstu\b", re.IGNORECASE)
 EKSPRES_MIN, KONESER_MIN = 2, 1          # importance thresholds; below KONESER_MIN = application/portal only
 CASE_RELATIONS = ("DECIDED_IN_VOTING", "INITIATED_BY_PRINT", "PART_OF_PROCESS", "PUBLISHED_AS", "HAS_GOVERNMENT_STAGE", "SAME_EVENT_AS")
 
@@ -202,7 +204,12 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                     "frequency": series["frequency"], "measure": series["measure"], "official_url": series["source_url"],
                     "human_url": series["metadata"].get("human_url")}
             if kind == "OBSERVATION_REVISED":
-                out["STAT_REVISION"].append({**item, "period": detail.get("period"), "before": detail.get("before"), "after": detail.get("after")})
+                # status_before/after from the kept revisions: a revision that changed only the flag (Eurostat 'p' → final)
+                # keeps its value — the redakcja must see that, not a "5.1 → 5.1" correction
+                flag_before, flag_after = store.revision_flags(entity, detail.get("period"), detail.get("revision"))
+                out["STAT_REVISION"].append({**item, "period": detail.get("period"), "before": detail.get("before"), "after": detail.get("after"),
+                                             "status_before": flag_before, "status_after": flag_after,
+                                             "value_changed": comparison.value_changed(detail.get("before"), detail.get("after"))})
                 continue
             before = store.db.execute("SELECT MAX(period_start) FROM observations WHERE series_id=? AND recorded_at<=?", (entity, since)).fetchone()[0]
             latest = store.latest_observations(entity, 2, until=until)
@@ -334,6 +341,14 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
             reasons.append((2, "głosowanie nad całością ustawy"))
         if event["record_type"] == "press_release" and "monetary" in str(event.get("status") or "").lower():
             reasons.append((2, "decyzja polityki pieniężnej"))
+        if event["record_type"] == "legal_act":
+            # All acts start equal (+3), so a correction notice outranked a new statute on the act number alone
+            # (18 XII: two „sprostowania błędu” and a consolidated text in Ekspres, three statutes outside it).
+            act_title, act_type = str(event.get("title") or ""), str((event.get("payload") or {}).get("type") or "")
+            if _NO_NEW_LAW.search(act_title):
+                reasons.append((-2, "nie zmienia treści prawa (sprostowanie błędu albo tekst jednolity)"))
+            elif act_type.lower() == "ustawa":
+                reasons.append((1, "ustawa"))
         if event["record_type"] == "us_federal_register" and str(event.get("status")) in ("dokument prezydenta", "przepis"):
             reasons.append(({"dokument prezydenta": 3, "przepis": 1}[str(event.get("status"))], str(event.get("status"))))
         if confirmations.get(event["canonical_id"]):
@@ -461,6 +476,12 @@ def portal_projection(cases: list[dict[str, Any]], events: list[dict[str, Any]],
             "companies": [], "companies_note": "Brak źródła komunikatów spółek z prawami do automatycznego pobierania (ESPI/EBI bez API; SEC EDGAR wymaga deklarowanego kontaktu)."}
 
 
+def status_only_note(revisions: list[Mapping[str, Any]]) -> str:
+    """' (w tym 13 to tylko zmiana oznaczenia u źródła, wartość bez zmian)' — empty when every revision changed a value."""
+    same = sum(1 for r in revisions if r.get("value_changed") is False)
+    return " (w tym %d to tylko zmiana oznaczenia u źródła, wartość bez zmian)" % same if same else ""
+
+
 def render_markdown(feed: Mapping[str, Any]) -> str:
     lines = ["# GI → redakcja: plan wydania %s (prywatny, wymaga zatwierdzenia)" % feed["edition_date"], "",
              "Okno: %s → %s (UTC), cutoff %s. Stan planu: **%s**. Nic nie zostało opublikowane." % (
@@ -479,8 +500,9 @@ def render_markdown(feed: Mapping[str, Any]) -> str:
     lines += ["## Wstrzymane do sprawdzenia", ""] + ["- %s — %s" % (h["case_id"], h["verification"]) for h in feed["edition_plan"]["held_for_check"]] + [""]
     stats = feed["statistics"]
     lines += ["## Dane (aneks — nie są wiadomościami dnia)", ""] + ["- " + s["draft_sentence"] for s in stats["releases_for_data_appendix"][:40]]
-    lines += ["", "Korekty danych historycznych (nie są wiadomościami): %d. Pierwsze importy pominięte: %d. Po cutoffie (następne wydanie): %d." % (
-        len(stats["revisions_not_news"]), feed["excluded"]["backfill_first_import"], feed["excluded"]["after_cutoff_next_edition"])]
+    lines += ["", "Korekty danych historycznych (nie są wiadomościami): %d%s. Pierwsze importy pominięte: %d. Po cutoffie (następne wydanie): %d." % (
+        len(stats["revisions_not_news"]), status_only_note(stats["revisions_not_news"]),
+        feed["excluded"]["backfill_first_import"], feed["excluded"]["after_cutoff_next_edition"])]
     return "\n".join(lines) + "\n"
 
 
