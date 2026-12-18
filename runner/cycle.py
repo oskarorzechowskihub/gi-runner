@@ -53,6 +53,21 @@ def brief_clock(now=None):
     return local.date().isoformat(), local.strftime('%H:%M') >= (os.environ.get('GI_BRIEF_AFTER_LOCAL') or '20:45')
 
 
+def clear_dead_leases(path) -> int:
+    """Blokady `run --due` zabitego przy limicie czasu (SIGKILL: bez `finally`, bez zwolnienia). Ich właściciel nie żyje,
+    a cykl jest jedynym zapisującym tej prywatnej kopii bazy (CAS generacji w KV). Zapisane do KV kazałyby następnemu
+    cyklowi czekać do wygaśnięcia — harmonogram 30 min > odstęp cykli 15 min: SCHEDULER_ALREADY_RUNNING, exit 1."""
+    con = sqlite3.connect(path)
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leases'").fetchone():
+            return 0
+        cleared = con.execute('DELETE FROM leases').rowcount
+        con.commit()
+        return cleared
+    finally:
+        con.close()
+
+
 def gi(*args, timeout=RUN_TIMEOUT):
     return subprocess.run([sys.executable, '-m', 'gi_sources', '--data-dir', str(DATA), *args], capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=timeout)
@@ -99,13 +114,24 @@ def main() -> int:
     summary = {'exit': r.returncode, 'seconds': round(time.time() - t0, 1)}
     if r.returncode == 124:
         summary['timeout_seconds'] = round(run_timeout)
+        cleared = clear_dead_leases(DB)
+        if cleared:
+            summary['dead_leases_cleared'] = cleared
     if r.returncode:  # komunikat błędu (bez danych rekordów) do diagnozy
         summary['stderr_tail'] = r.stderr.strip()[-300:]
     try:
         out = json.loads(r.stdout)
         runs = [x for x in (out if isinstance(out, list) else out.get('runs', [out])) if isinstance(x, dict)]
-        summary.update(sources=len(runs), records_new=sum(int(x.get('records_new') or 0) for x in runs),
+        # `gi_sources run --due` drukuje listę RunResult.__dict__: liczniki są w `counters` (None przy pominięciu)
+        counted = lambda key: sum(int((x.get('counters') or {}).get(key) or 0) for x in runs)  # noqa: E731
+        summary.update(sources=len(runs), records_new=counted('records_new'), records_revised=counted('records_revised'),
+                       observations_new=counted('observations_new'), observations_revised=counted('observations_revised'),
                        statuses={s: sum(1 for x in runs if x.get('status') == s) for s in {x.get('status') for x in runs}})
+        # które źródło i z jakim kodem — bez tego porażki cyklu nie da się przypisać źródłu z samego logu (tylko kody)
+        failed = {str(x.get('source_id') or '(cykl)'): str(x.get('error_code') or x.get('status')) for x in runs
+                  if x.get('status') not in ('OK', 'OK_NO_CHANGE', 'PARTIAL')}
+        if failed:
+            summary['failed'] = dict(sorted(failed.items()))
     except Exception:  # noqa: BLE001
         summary['stdout_bytes'] = len(r.stdout)
     # pakiet dzienny (raz na datę warszawską, po zamknięciu dnia redakcyjnego)

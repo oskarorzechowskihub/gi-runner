@@ -10,6 +10,14 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tools'))  # Build-CloudGiPackage po scaleniu z PR #5 importuje CloudGiWindow
 from runner import cycle, dbstore  # noqa: E402
 from runner.kv import KV  # noqa: E402
+from gi_sources.runner import RunResult  # noqa: E402
+
+
+def cli_run_output(records_new):
+    """Wyjście `gi_sources run --due` w rzeczywistym kształcie: lista RunResult.__dict__ (liczniki w `counters`)."""
+    counters = {'records_seen': records_new, 'records_new': records_new, 'records_revised': 0, 'records_unchanged': 0,
+                'observations_new': 0, 'observations_revised': 0, 'rejected': 0, 'requests': 1, 'bytes_fetched': 10}
+    return json.dumps([RunResult('test-source', 'OK', 'run-1', None, counters, 5).__dict__], ensure_ascii=False, indent=1)
 
 REAL_WRITERS_STOPPED = dbstore.writers_stopped
 
@@ -57,7 +65,7 @@ class Base(unittest.TestCase):
             con.execute('CREATE TABLE IF NOT EXISTS runs (run_id TEXT, finished_at TEXT)')  # czas danych (jak gi_sources)
             con.execute('INSERT INTO runs VALUES (?, ?)', (str(self.rows), f'2026-12-05T10:{self.rows // 20 % 60:02d}:00Z'))
             con.commit(); con.close()
-            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'runs': [{'status': 'OK', 'records_new': 20}]}), stderr='')
+            return subprocess.CompletedProcess(args, 0, stdout=cli_run_output(20), stderr='')
         return mock.patch.object(cycle, 'gi', side_effect=run)
 
     def cycle(self, layout='gzip-legacy', **kw):

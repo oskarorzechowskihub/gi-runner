@@ -85,17 +85,30 @@ Sender = Callable[[str, Mapping[str, str], float, int], WireResponse]
 
 
 class RequestBudget:
-    """Per-run ceiling on wire requests and downloaded bytes."""
+    """Per-run ceiling on wire requests and downloaded bytes.
 
-    def __init__(self, max_requests: int, max_bytes: int) -> None:
+    ``max_requests`` bounds the run's own requests (first attempts and their redirect hops). ``max_retries`` is a separate,
+    small allowance for repeating a request after a transient failure (5xx, 429 within the wait cap, timeout, reset).
+    Without it a run whose ceiling equals the requests it needs (one feed; a list + N indicators) could never retry, so
+    every single 502 or timeout became a source failure although the transport allows ``max_attempts``. A retry beyond the
+    allowance is paid from ``max_requests`` while that has room, as before. ``requests`` counts every wire request."""
+
+    def __init__(self, max_requests: int, max_bytes: int, max_retries: int = 0) -> None:
         self.max_requests = max_requests
         self.max_bytes = max_bytes
-        self.requests = 0
+        self.max_retries = max(0, max_retries)
+        self.requests = 0          # every wire request of the run
+        self.charged = 0           # requests paid from max_requests
+        self.retries = 0           # requests paid from the retry allowance
         self.bytes = 0
 
-    def take(self) -> None:
-        if self.requests >= self.max_requests:
+    def take(self, retry: bool = False) -> None:
+        if retry and self.retries < self.max_retries:
+            self.retries += 1
+        elif self.charged >= self.max_requests:
             raise TransportError("REQUEST_BUDGET_EXHAUSTED")
+        else:
+            self.charged += 1
         self.requests += 1
 
     def add_bytes(self, count: int) -> None:
@@ -105,7 +118,11 @@ class RequestBudget:
 
     @property
     def remaining(self) -> int:
-        return max(self.max_requests - self.requests, 0)
+        return max(self.max_requests - self.charged, 0)
+
+    @property
+    def can_retry(self) -> bool:
+        return self.retries < self.max_retries or self.remaining > 0
 
 
 def validate_url(url: str, allowed_hosts: Iterable[str]) -> str:
@@ -324,7 +341,7 @@ class HttpClient:
         for _hop in range(self.max_redirects + 1):
             validate_url(current, self.allowed_hosts)
             if self.budget is not None:
-                self.budget.take()
+                self.budget.take(retry=attempt > 1)   # every hop of a repeated attempt is a retry
             self._pace()
             requested_at = self.clock()
             started = self.monotonic()
@@ -404,7 +421,10 @@ class HttpClient:
                                          status=wire.status, retry_after=delay, transient=True)
             backoff = self.backoff_base_seconds * (2 ** (attempt - 1))
             wait = max(backoff, delay or 0.0)
-            unaffordable = self.budget is not None and self.budget.remaining <= 0
+            # A retry the budget cannot pay for (no retry allowance and no request left) is not attempted: the source's own
+            # failure is reported instead of REQUEST_BUDGET_EXHAUSTED. A new request or a first-attempt redirect hop with no
+            # request left still raises REQUEST_BUDGET_EXHAUSTED.
+            unaffordable = self.budget is not None and not self.budget.can_retry
             if attempt >= self.max_attempts or wait > self.max_wait_seconds or unaffordable:
                 failure.attempts = attempt
                 if failure.retry_after is None and delay is not None:
