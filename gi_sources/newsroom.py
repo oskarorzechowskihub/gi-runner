@@ -146,6 +146,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
     # więc sąsiednie pakiety nie dzielą ani jednej sekundy i nie zostawiają luki (znaczniki mają dokładność 1 s).
     rows = store.db.execute("SELECT * FROM changes WHERE detected_at>? ORDER BY change_id", (since,)).fetchall()
     seen: set[tuple[str, str]] = set()
+    ahead: list[tuple[str, str, dict[str, Any]]] = []
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
         if (kind, entity) in seen:
@@ -165,7 +166,14 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                     "official_url": record["document_url"], "payload": record["payload"],
                     "evidence": {"response_sha256": record["response_sha256"], "revision": record["revision"]}}
             if record["record_type"] in AHEAD_TYPES:
-                out["AHEAD" if (record["effective_from"] or record["occurred_at"] or "") >= since[:10] else "BACKFILL"].append(item)
+                # „Terminy w najbliższych dniach” = po zamknięciu wydania (until), jak w briefing.py. Posiedzenie z okna
+                # (zakończone albo „PLANNED” z minioną godziną) już się odbyło — nie jest terminem na przyszłość.
+                # Porównanie tekstowe ISO: data bez godziny z dnia wydania jest „mniejsza” od until tego dnia.
+                when = record["effective_from"] or record["occurred_at"] or ""
+                if when > until:
+                    ahead.append((when, entity, item))
+                else:
+                    out["BACKFILL"].append({**item, "reason": "posiedzenie w oknie albo wcześniej — nie jest terminem na przyszłość"})
             elif record["record_type"] not in EVENT_TYPES:
                 out["BACKFILL"].append({**item, "reason": "typ rekordu poza katalogiem wydarzeń"})
             elif kind == "REVISED":
@@ -201,6 +209,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 out["STAT_RELEASE"].append(item)
             else:
                 out["STAT_BACKFILL"].append(item)
+    out["AHEAD"] = [item for _, _, item in sorted(ahead, key=lambda entry: entry[:2])]   # chronologicznie (limit 60 bierze najbliższe)
     return out
 
 
