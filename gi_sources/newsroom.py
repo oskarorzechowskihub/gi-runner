@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from . import comparison
 from .adapter import WARSAW, SourceAdapter
 from .runner import freshness
 from .store import REREAD_SQL, SourceStore, parse_utc, utc_text
@@ -277,7 +278,8 @@ def _stat_sentence(item: Mapping[str, Any], *, with_geo: bool = False) -> str:
     prev = (" (poprzednio %s za %s)" % (_pl_number(item["previous_value"]), item["previous_period"])
             if item.get("previous_value") is not None else "")
     flag = " — dane wstępne" if item.get("status_flag") == "p" else ""
-    return "%s: %s %s za %s%s%s." % (name, _pl_number(item["value"]), item["unit"], item["period"], prev, flag)
+    return "%s: %s %s za %s%s%s." % (name, _pl_number(item["value"]), comparison.unit_after(item["value"], item["unit"]),
+                                     item["period"], prev, flag)
 
 
 def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edition: date, now: datetime, top: int = 8,

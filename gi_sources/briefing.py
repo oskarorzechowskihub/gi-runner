@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
 
-from . import APP_VERSION
+from . import APP_VERSION, comparison
 from .adapter import WARSAW, SourceAdapter
 from .runner import freshness
 from .store import SourceStore, parse_utc, utc_text
@@ -283,7 +283,8 @@ def render_markdown(brief: Mapping[str, Any]) -> str:
     lines += ["", "## Nowe wartości wskaźników", ""]
     for indicator in brief["indicators"]:
         lines.append("- %s: **%s** %s za %s (poprzednio %s za %s)%s — %s%s%s" % (
-            indicator["name"], indicator["latest_value"], indicator["unit"], indicator["latest_period"],
+            indicator["name"], indicator["latest_value"], comparison.unit_after(indicator["latest_value"], indicator["unit"]),
+            indicator["latest_period"],
             indicator["previous_value"] or "—", indicator["previous_period"] or "—",
             " — KOREKTA w oknie" if indicator["corrected_in_window"] else "", indicator["reuse"], link(indicator), proof(indicator)))
     if not brief["indicators"]:
