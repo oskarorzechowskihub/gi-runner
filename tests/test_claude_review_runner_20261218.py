@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT / 'tests'))
 from runner import cycle, dbstore  # noqa: E402
 from runner.kv import KV  # noqa: E402
-from test_dbstore import Base  # noqa: E402
+from test_dbstore import Base, cli_run_output  # noqa: E402
 
 import gi_editorial_handoff  # noqa: E402
 import gi_source_rights  # noqa: E402
@@ -73,7 +73,7 @@ class Timeouts(Base):
                 con.commit(); con.close()
                 if run:
                     return run(args, timeout)
-                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'runs': [{'status': 'OK', 'records_new': 1}]}), stderr='')
+                return subprocess.CompletedProcess(args, 0, stdout=cli_run_output(1), stderr='')
             return brief(args, timeout)
         return calls, mock.patch.object(cycle, 'gi', side_effect=fake)
 

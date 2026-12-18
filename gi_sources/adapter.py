@@ -51,6 +51,9 @@ class Limits:
     max_requests_per_run: int = 60
     max_bytes_per_run: int = 30_000_000
     max_attempts: int = 3
+    # repeats after transient failures, on top of max_requests_per_run (never beyond a rolling window below): without them
+    # a run that needs exactly max_requests_per_run requests could not retry at all
+    max_retries_per_run: int = 2
     max_run_seconds: int = 900
     window_seconds: int = 0        # optional rolling request ceiling across runs
     window_max_requests: int = 0

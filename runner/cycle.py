@@ -104,8 +104,16 @@ def main() -> int:
     try:
         out = json.loads(r.stdout)
         runs = [x for x in (out if isinstance(out, list) else out.get('runs', [out])) if isinstance(x, dict)]
-        summary.update(sources=len(runs), records_new=sum(int(x.get('records_new') or 0) for x in runs),
+        # `gi_sources run --due` drukuje listę RunResult.__dict__: liczniki są w `counters` (None przy pominięciu)
+        counted = lambda key: sum(int((x.get('counters') or {}).get(key) or 0) for x in runs)  # noqa: E731
+        summary.update(sources=len(runs), records_new=counted('records_new'), records_revised=counted('records_revised'),
+                       observations_new=counted('observations_new'), observations_revised=counted('observations_revised'),
                        statuses={s: sum(1 for x in runs if x.get('status') == s) for s in {x.get('status') for x in runs}})
+        # które źródło i z jakim kodem — bez tego porażki cyklu nie da się przypisać źródłu z samego logu (tylko kody)
+        failed = {str(x.get('source_id') or '(cykl)'): str(x.get('error_code') or x.get('status')) for x in runs
+                  if x.get('status') not in ('OK', 'OK_NO_CHANGE', 'PARTIAL')}
+        if failed:
+            summary['failed'] = dict(sorted(failed.items()))
     except Exception:  # noqa: BLE001
         summary['stdout_bytes'] = len(r.stdout)
     # pakiet dzienny (raz na datę warszawską, po zamknięciu dnia redakcyjnego)

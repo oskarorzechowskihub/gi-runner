@@ -98,19 +98,22 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
     # Every rolling quota of the provider is checked; the run gets what is left in the tightest one.
     windows = ([(limits.window_seconds, limits.window_max_requests)] if limits.window_seconds and limits.window_max_requests else [])
     windows += [w for w in limits.extra_windows if w[0] > 0 and w[1] > 0]
-    window_left = limits.max_requests_per_run
+    window_room: int | None = None     # requests left in the tightest rolling window (fetch receipts count every retry)
     for seconds, ceiling in windows:
         used = store.requests_since(source_id, utc_text(started - timedelta(seconds=seconds)))
         if used >= ceiling:
             return RunResult(source_id, "SKIPPED_REQUEST_WINDOW")
-        window_left = min(window_left, ceiling - used)
+        window_room = ceiling - used if window_room is None else min(window_room, ceiling - used)
+    window_left = limits.max_requests_per_run if window_room is None else min(limits.max_requests_per_run, window_room)
+    # retries never take a provider's rolling quota beyond its ceiling
+    retries = limits.max_retries_per_run if window_room is None else min(limits.max_retries_per_run, window_room - window_left)
     holder = holder or "%d-%s" % (os.getpid(), uuid.uuid4().hex[:12])
     lease_name = "source:" + source_id
     if not store.acquire_lease(lease_name, holder, started, limits.max_run_seconds):
         return RunResult(source_id, "SKIPPED_ALREADY_RUNNING")
     run_id = uuid.uuid4().hex
     correlation = correlation_id or run_id
-    budget = RequestBudget(min(limits.max_requests_per_run, window_left), limits.max_bytes_per_run)
+    budget = RequestBudget(window_left, limits.max_bytes_per_run, max_retries=retries)
 
     def observe(attempt: Attempt) -> None:
         store.record_fetch(run_id=run_id, source_id=source_id, url=attempt.url,
