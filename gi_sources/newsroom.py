@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -146,6 +148,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
     # więc sąsiednie pakiety nie dzielą ani jednej sekundy i nie zostawiają luki (znaczniki mają dokładność 1 s).
     rows = store.db.execute("SELECT * FROM changes WHERE detected_at>? ORDER BY change_id", (since,)).fetchall()
     seen: set[tuple[str, str]] = set()
+    ahead: list[tuple[str, str, dict[str, Any]]] = []
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
         if (kind, entity) in seen:
@@ -165,7 +168,14 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                     "official_url": record["document_url"], "payload": record["payload"],
                     "evidence": {"response_sha256": record["response_sha256"], "revision": record["revision"]}}
             if record["record_type"] in AHEAD_TYPES:
-                out["AHEAD" if (record["effective_from"] or record["occurred_at"] or "") >= since[:10] else "BACKFILL"].append(item)
+                # „Terminy w najbliższych dniach” = po zamknięciu wydania (until), jak w briefing.py. Posiedzenie z okna
+                # (zakończone albo „PLANNED” z minioną godziną) już się odbyło — nie jest terminem na przyszłość.
+                # Porównanie tekstowe ISO: data bez godziny z dnia wydania jest „mniejsza” od until tego dnia.
+                when = record["effective_from"] or record["occurred_at"] or ""
+                if when > until:
+                    ahead.append((when, entity, item))
+                else:
+                    out["BACKFILL"].append({**item, "reason": "posiedzenie w oknie albo wcześniej — nie jest terminem na przyszłość"})
             elif record["record_type"] not in EVENT_TYPES:
                 out["BACKFILL"].append({**item, "reason": "typ rekordu poza katalogiem wydarzeń"})
             elif kind == "REVISED":
@@ -201,6 +211,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 out["STAT_RELEASE"].append(item)
             else:
                 out["STAT_BACKFILL"].append(item)
+    out["AHEAD"] = [item for _, _, item in sorted(ahead, key=lambda entry: entry[:2])]   # chronologicznie (limit 60 bierze najbliższe)
     return out
 
 
@@ -227,10 +238,29 @@ def _sentence(item: Mapping[str, Any]) -> str:
     return "%s: %s." % (EVENT_TYPES.get(rt, ("", "Zdarzenie", 0))[1], item.get("title"))
 
 
-def _stat_sentence(item: Mapping[str, Any]) -> str:
-    prev = " (poprzednio %s za %s)" % (item["previous_value"], item["previous_period"]) if item.get("previous_value") is not None else ""
+_PLAIN_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _pl_number(text: Any) -> str:
+    """Liczba ze źródła w polskim zapisie, bez zaokrąglania: przecinek dziesiętny, od 10 000 grupy po 3 cyfry (twarda spacja).
+    Tekst, który nie jest zwykłą liczbą dziesiętną, zostaje bez zmian (wartość w JSON pozostaje surowa)."""
+    raw = str(text)
+    if not _PLAIN_NUMBER.fullmatch(raw):
+        return raw
+    sign, digits = ("-", raw[1:]) if raw.startswith("-") else ("", raw)
+    whole, _, fraction = digits.partition(".")
+    if len(whole) > 4:
+        whole = "\u00a0".join(whole[max(0, end - 3):end] for end in range(len(whole) % 3 or 3, len(whole) + 1, 3))
+    return sign + whole + ("," + fraction if fraction else "")
+
+
+def _stat_sentence(item: Mapping[str, Any], *, with_geo: bool = False) -> str:
+    """with_geo: kilka serii o tej samej nazwie (np. LEI w 11 krajach) — bez kodu kraju zdania byłyby nierozróżnialne."""
+    name = "%s (%s)" % (item["name"], item["geo"]) if with_geo and item.get("geo") else item["name"]
+    prev = (" (poprzednio %s za %s)" % (_pl_number(item["previous_value"]), item["previous_period"])
+            if item.get("previous_value") is not None else "")
     flag = " — dane wstępne" if item.get("status_flag") == "p" else ""
-    return "%s: %s %s za %s%s%s." % (item["name"], item["value"], item["unit"], item["period"], prev, flag)
+    return "%s: %s %s za %s%s%s." % (name, _pl_number(item["value"]), item["unit"], item["period"], prev, flag)
 
 
 def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edition: date, now: datetime, top: int = 8,
@@ -327,11 +357,12 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
                       "sources": sorted({m["source"] for m in members}), "links": [m["official_url"] for m in members if m.get("official_url")][:6],
                       "format_hint": ("Ekspres + Koneser" if sum(m["importance"] for m in members) >= EKSPRES_MIN else
                                       "Koneser" if sum(m["importance"] for m in members) >= KONESER_MIN else "aplikacja/portal")}})
+    stat_names = Counter(item["name"] for item in found["STAT_RELEASE"])
     for item in found["STAT_RELEASE"]:
         adapter = adapters.get(item["source_id"])
         item["verification"] = verify(item, adapter, store.source_state(item["source_id"]), now, effective_until, 0)
         item["source"] = adapter.rights.attribution if adapter else item["source_id"]
-        item["draft_sentence"] = _stat_sentence(item)
+        item["draft_sentence"] = _stat_sentence(item, with_geo=stat_names[item["name"]] > 1)
     headline_stats = [s for s in found["STAT_RELEASE"] if s.get("headline")]
     families: dict[str, list[dict[str, Any]]] = {}
     for item in headline_stats:
