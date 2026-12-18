@@ -7,7 +7,13 @@ Kroki i zabezpieczenia:
   deduplikacji (stałe identyfikatory rekordów) i ponowień z odstępem po błędach źródeł;
 - przed zapisem PRAGMA integrity_check; poprzednia baza zostaje jako gi/db.prev.sqlite3.gz; meta zapisywana warunkowo
   (If-Generation = generacja z początku cyklu; inny zapisujący → 409 → nic nie nadpisuje);
-- po 19:45 UTC (20:45 czasu polskiego zimą) raz dziennie pakiet `gi_sources brief` od końca poprzedniego pakietu → gi/brief/<data>.json/.md.
+- po 20:45 Europe/Warsaw (z czasem letnim; data warszawska, jak w tools/Check-GiRunner24h.py) raz dziennie pakiet
+  `gi_sources brief` od końca okna poprzedniego pakietu → gi/brief/<data>.json/.md (okna ciągłe: since = poprzednie until);
+  jawne GI_BRIEF_AFTER_UTC=HH:MM zachowuje dawny zegar UTC;
+- budżet czasu (gi.yml: timeout-minutes 30): run i pakiet dostają limity, które zostawiają czas na zapis; przekroczenie limitu
+  `run --due` nie przepada — gi_sources zatwierdza każdą zakończoną jednostkę, więc postęp jest sprawdzany i zapisywany (kod 1);
+- zapis do prawdziwego KV poza GitHub Actions tylko z GI_CYCLE_LOCAL_WRITER=1 (przy wstrzymanym harmonogramie): dwóch
+  zapisujących współdzieli klucze danych, a CAS chroni wyłącznie meta;
 Format bazy w KV (DEC-17): runner.dbstore. Odczyt rozpoznaje układ po meta (gzip-legacy albo xz-ab). Zapis wg GI_DB_LAYOUT:
 `gzip-legacy` (domyślnie — zachowanie sprzed DEC-17) albo `xz-ab` (części xz w slocie A/B, meta jako manifest zapisywany na końcu).
 Powrót: GI_DB_LAYOUT=gzip-legacy — następny cykl czyta bazę z xz i zapisuje ją znów jako gi/db.sqlite3.gz — tylko gdy gzip
@@ -19,7 +25,9 @@ xz-ab — ::warning:: od 75 %, ::error:: i kod 6 od 90 % pułapu MAX_PARTS × PA
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
 """
 import gzip, hashlib, json, os, sqlite3, subprocess, sys, tempfile, time
+from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from . import dbstore
 from .kv import KV, Conflict
@@ -28,16 +36,37 @@ from .kv import KV, Conflict
 DATA = Path(os.environ.get('GI_DATA_DIR') or Path(tempfile.gettempdir()) / 'gi-runner-data').resolve()
 DB = DATA / 'gi_sources.sqlite3'
 KEY_DB, KEY_PREV, KEY_META = 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/meta.json'
-BRIEF_AFTER = os.environ.get('GI_BRIEF_AFTER_UTC', '19:45')
+WARSAW = ZoneInfo('Europe/Warsaw')
+# Budżet od startu main(): gi.yml daje zadaniu 30 min, z czego ~1 min zajmują checkout, Python i zależności.
+CYCLE_BUDGET, SAVE_RESERVE, RUN_TIMEOUT, BRIEF_TIMEOUT, BRIEF_MIN = 1500, 240, 1500, 600, 120
 
 
-def gi(*args, timeout=1500):
+def brief_clock(now=None):
+    """(klucz daty pakietu, czy minęło zamknięcie dnia redakcyjnego). Domyślnie 20:45 Europe/Warsaw przez cały rok i data
+    warszawska; GI_BRIEF_AFTER_UTC (jawnie ustawione) przywraca dawny zegar i datę UTC."""
+    now = now or datetime.now(timezone.utc)
+    after_utc = os.environ.get('GI_BRIEF_AFTER_UTC')
+    if after_utc:
+        now = now.astimezone(timezone.utc)
+        return now.strftime('%Y-%m-%d'), now.strftime('%H:%M') >= after_utc
+    local = now.astimezone(WARSAW)
+    return local.date().isoformat(), local.strftime('%H:%M') >= (os.environ.get('GI_BRIEF_AFTER_LOCAL') or '20:45')
+
+
+def gi(*args, timeout=RUN_TIMEOUT):
     return subprocess.run([sys.executable, '-m', 'gi_sources', '--data-dir', str(DATA), *args], capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=timeout)
 
 
 def main() -> int:
+    started = time.monotonic()
+    budget = float(os.environ.get('GI_CYCLE_BUDGET_SECONDS') or CYCLE_BUDGET)
+    left = lambda: budget - (time.monotonic() - started)  # noqa: E731
     kv = KV.from_env()
+    if kv.mock is None and os.environ.get('GITHUB_ACTIONS') != 'true' and os.environ.get('GI_CYCLE_LOCAL_WRITER') != '1':
+        print(json.dumps({'error': 'cykl poza GitHub Actions zapisywałby do produkcyjnego KV równolegle z harmonogramem — '
+                                   'wstrzymaj workflow „GI — cykl źródeł” i ustaw GI_CYCLE_LOCAL_WRITER=1; nic nie zapisuję'}))
+        return 2
     want_layout = os.environ.get('GI_DB_LAYOUT') or 'gzip-legacy'   # pusta zmienna = domyślnie
     if want_layout not in ('gzip-legacy', 'xz-ab'):
         print(json.dumps({'error': f'nieznany GI_DB_LAYOUT={want_layout}'})); return 2
@@ -57,9 +86,19 @@ def main() -> int:
             blob = gzip.compress(prev_raw, 6)
     if prev_raw is not None:
         DB.write_bytes(prev_raw)
+    today, brief_due = brief_clock()
+    want_brief = brief_due and meta.get('last_brief_date') != today and os.environ.get('GI_BRIEF', '1') == '1'
+    run_timeout = max(60.0, min(RUN_TIMEOUT, left() - SAVE_RESERVE - (BRIEF_TIMEOUT if want_brief else 0)))
+    run_args = os.environ.get('GI_RUN_ARGS', 'run --due').split()
     t0 = time.time()
-    r = gi(*os.environ.get('GI_RUN_ARGS', 'run --due').split())
+    try:
+        r = gi(*run_args, timeout=run_timeout)
+    except subprocess.TimeoutExpired:
+        # zakończone jednostki są już zatwierdzone w lokalnej bazie: sprawdzić (integrity_check) i zapisać, nie wyrzucać
+        r = subprocess.CompletedProcess(run_args, 124, stdout='', stderr=f'przekroczony limit {round(run_timeout)} s')
     summary = {'exit': r.returncode, 'seconds': round(time.time() - t0, 1)}
+    if r.returncode == 124:
+        summary['timeout_seconds'] = round(run_timeout)
     if r.returncode:  # komunikat błędu (bez danych rekordów) do diagnozy
         summary['stderr_tail'] = r.stderr.strip()[-300:]
     try:
@@ -69,21 +108,34 @@ def main() -> int:
                        statuses={s: sum(1 for x in runs if x.get('status') == s) for s in {x.get('status') for x in runs}})
     except Exception:  # noqa: BLE001
         summary['stdout_bytes'] = len(r.stdout)
-    # pakiet dzienny (raz na datę UTC, po godzinie zamknięcia)
-    today, now_hm = time.strftime('%Y-%m-%d', time.gmtime()), time.strftime('%H:%M', time.gmtime())
+    # pakiet dzienny (raz na datę warszawską, po zamknięciu dnia redakcyjnego)
+    today, brief_due = brief_clock()
     brief_key = f'gi/brief/{today}.json'
-    if now_hm >= BRIEF_AFTER and meta.get('last_brief_date') != today and os.environ.get('GI_BRIEF', '1') == '1':
+    if brief_due and meta.get('last_brief_date') != today and os.environ.get('GI_BRIEF', '1') == '1':
         since = meta.get('last_brief_until') or os.environ.get('GI_BRIEF_SINCE', '')
-        if since:
+        brief_timeout = min(BRIEF_TIMEOUT, left() - SAVE_RESERVE)
+        if since and brief_timeout < BRIEF_MIN:
+            summary['brief_deferred'] = 'za mało czasu w tym cyklu — następny cykl'
+        elif since:
             outdir = DATA / 'brief'
-            b = gi('brief', '--since', since, '--out', str(outdir), timeout=600)
-            if b.returncode == 0:
-                info = json.loads(b.stdout)
-                kv.put(brief_key, Path(info['json']).read_bytes())
-                kv.put(f'gi/brief/{today}.md', Path(info['markdown']).read_bytes())
-                meta['last_brief_date'], meta['last_brief_until'] = today, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-                summary['brief'] = info.get('counts')
-            else:
+            try:
+                b = gi('brief', '--since', since, '--out', str(outdir), timeout=brief_timeout)
+            except subprocess.TimeoutExpired:
+                b = None
+                summary['brief_error'] = 'timeout'
+            if b is not None and b.returncode == 0:
+                try:
+                    info = json.loads(b.stdout)
+                    brief_json, brief_md = Path(info['json']).read_bytes(), Path(info['markdown']).read_bytes()
+                    until = json.loads(brief_json)['window']['until']    # następne okno zaczyna się dokładnie tu
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    summary['brief_error'] = type(e).__name__
+                else:
+                    kv.put(brief_key, brief_json)
+                    kv.put(f'gi/brief/{today}.md', brief_md)
+                    meta['last_brief_date'], meta['last_brief_until'] = today, until
+                    summary['brief'] = info.get('counts')
+            elif b is not None:
                 summary['brief_error'] = b.returncode
     con = sqlite3.connect(DB)
     con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
@@ -143,8 +195,12 @@ def main() -> int:
     try:
         kv.put(KEY_META, json.dumps(new_meta).encode(), if_generation=gen)
     except Conflict:
-        if want_layout == 'gzip-legacy' and blob is not None:
-            kv.put(KEY_DB, blob)  # przywróć bazę zgodną z cudzą meta (w xz-ab części w drugim slocie nie są przez nikogo wskazane)
+        current = json.loads(kv.get(KEY_META) or b'{}')
+        # przywróć bazę tylko wtedy, gdy cudza meta nadal opisuje NASZĄ bazę startową (obca zmiana samej meta); jeśli inny
+        # zapisujący zatwierdził własną bazę, gi/db.sqlite3.gz jest jego — nadpisanie zniszczyłoby spójny stan
+        # (w xz-ab części w drugim slocie nie są przez nikogo wskazane)
+        if want_layout == 'gzip-legacy' and blob is not None and current.get('sha256') == meta.get('sha256'):
+            kv.put(KEY_DB, blob)
         print(json.dumps({**summary, 'error': 'konflikt generacji przy zapisie meta — bieżąca baza nienaruszona'})); return 4
     print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw), 'layout': want_layout, 'stored_bytes': total,
                       'largest_value': largest, 'kv_writes': writes, 'size_state': state}))

@@ -101,7 +101,9 @@ def pick(item: dict, keys) -> dict:
     return {k: item[k] for k in keys if k in item and item[k] is not None}
 
 
-def build(feed: dict, rights: dict[str, dict]) -> dict:
+def build(feed: dict, rights: dict[str, dict], production: set[str] | None = None) -> dict:
+    """production: źródła z profilem PRODUCTION w przypiętym katalogu praw (None = bez katalogu). Korekty danych spoza
+    katalogu są wyłączane i liczone — pieczęć (gi_source_rights.seal) sprawdza je tak samo jak odczyty i zdarzenia."""
     ok = lambda sid: bool(rights.get(sid, {}).get("public"))  # noqa: E731 — unknown source = not allowed
     events = {e["canonical_id"]: e for e in feed["events"]}
     releases = feed["statistics"]["releases"]
@@ -137,7 +139,13 @@ def build(feed: dict, rights: dict[str, dict]) -> dict:
             ahead.append(pick(a, AHEAD_KEYS))
         else:
             excluded["dates_ahead_without_rights"] += 1
-    used_sources = sorted({e["source_id"] for e in kept_events} | {s["source_id"] for s in releases if ok(s["source_id"])} | {a["source_id"] for a in ahead})
+    revisions = feed["statistics"]["revisions_not_news"]
+    if production is not None:
+        excluded["revisions_without_production_profile"] = sum(1 for s in revisions if s["source_id"] not in production)
+        revisions = [s for s in revisions if s["source_id"] in production]
+    kept_revisions = stats(revisions)
+    used_sources = sorted({e["source_id"] for e in kept_events} | {s["source_id"] for s in releases if ok(s["source_id"])}
+                          | {s["source_id"] for s in kept_revisions} | {a["source_id"] for a in ahead})
     return {
         "contract": CONTRACT, "role": "Wejście GI dla redakcji Świata Dzisiaj (właściciel + Claude, czat „gazety”; cutoff 20:45 Europe/Warsaw). Nie jest wydaniem ani pełnym researchem.",
         "edition_date": feed["edition_date"], "feed_generated_at": feed["generated_at"], "window": feed["window"], "plan_status": feed["plan_status"],
@@ -151,7 +159,7 @@ def build(feed: dict, rights: dict[str, dict]) -> dict:
         "research_coverage_seed": coverage_seed(),
         "research_coverage_note": "Siatka startowa redakcji. Rekordy GI zawierają daty z dostawcy i wykrycie przez GI. Żadna komórka nie jest przez to odebrana.",
         "cases": kept_cases, "events": kept_events,
-        "statistics": {"releases": stats(releases), "revisions_not_news": stats(feed["statistics"]["revisions_not_news"]),
+        "statistics": {"releases": stats(releases), "revisions_not_news": kept_revisions,
                        "older_periods_backfilled": feed["statistics"]["older_periods_backfilled"]},
         "dates_ahead": ahead,
         "excluded": {**excluded, **feed["excluded"]},
@@ -206,7 +214,9 @@ def render(pkg: dict) -> str:
     ex = pkg["excluded"]
     lines += ["", "## Wyłączone z pakietu", "",
               f"- bez prawa publicznej projekcji: zdarzenia {ex['events_without_rights']}, sprawy {ex['cases_with_restricted_items']}, "
-              f"statystyki {ex['statistics_without_rights']}, terminy {ex['dates_ahead_without_rights']}",
+              f"statystyki {ex['statistics_without_rights']}, terminy {ex['dates_ahead_without_rights']}"
+              + (f", korekty danych bez profilu produkcyjnego w katalogu praw {ex['revisions_without_production_profile']}"
+                 if 'revisions_without_production_profile' in ex else ""),
               f"- pierwszy import (nie wiadomość): {ex.get('backfill_first_import', 0)}; po cutoffie (następne wydanie): {ex.get('after_cutoff_next_edition', 0)}",
               "", "## Źródła i atrybucje", ""]
     lines += [f"- `{s['source_id']}` — {s['attribution']}" for s in pkg["sources"]]

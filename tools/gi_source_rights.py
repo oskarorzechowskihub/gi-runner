@@ -59,8 +59,9 @@ def seal(view, payload):
         raise ValueError("Paczka GI wskazuje inną wersję wspólnego katalogu praw.")
     snapshot = package["delivery_snapshot"]
     allowed_sources = {profile["source_id"] for profile in view["sources"] if profile["stage"] == "PRODUCTION"}
-    release_rows = package.get("statistics", {}).get("releases", [])
-    record_sources = {row["source_id"] for rows in (package.get("events", []), package.get("dates_ahead", []), release_rows)
+    statistics = package.get("statistics", {})
+    record_sources = {row["source_id"] for rows in (package.get("events", []), package.get("dates_ahead", []),
+                                                    statistics.get("releases", []), statistics.get("revisions_not_news", []))
                       for row in rows}
     if not record_sources <= allowed_sources:
         raise ValueError("Paczka GI zawiera rekord bez zgodnego produkcyjnego profilu praw.")
