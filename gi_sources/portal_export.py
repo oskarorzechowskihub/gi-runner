@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -26,6 +27,7 @@ from .store import SourceStore, utc_text
 
 CONTRACT = "gi-portal-current/1"
 LEGISLATION_LIMIT = 40          # most recently changed Sejm processes in the portal file (index stays small)
+_COUNTRY_FILE = re.compile(r"[A-Z0-9-]{2,10}")
 
 
 def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, now: datetime, edition: date | None = None,
@@ -109,20 +111,29 @@ def write_export(result: dict[str, Any], out: Path, *, generation: int | None = 
     if generation is not None and (type(generation) is not int or not 1 <= generation < 2**53):
         raise ValueError("Invalid public GI generation")
     generation_field = {} if generation is None else {"generation": generation}
-    (out / "countries").mkdir(parents=True, exist_ok=True)
+    folder = out / "countries"
+    folder.mkdir(parents=True, exist_ok=True)
+    # A country code names a file: one that is not a plain code (upstream data) is refused, never written elsewhere.
+    countries = {code: data for code, data in result["countries"].items() if isinstance(code, str) and _COUNTRY_FILE.fullmatch(code)}
+    refused = sorted(str(code) for code in result["countries"] if code not in countries)
     index = {k: v for k, v in result.items() if k not in ("countries", "areas")} | generation_field
-    index["countries_available"] = sorted(result["countries"])
+    index["countries_available"] = sorted(countries)
     index["areas"] = result["areas"]
+    root = folder.resolve()
+    targets = {code: folder / (code + ".json") for code in countries}
+    for code, target in targets.items():                  # checked before anything is written
+        if target.resolve().parent != root:
+            raise ValueError("EXPORT_PATH_OUTSIDE_COUNTRIES:" + code)
     dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     (out / "index.json").write_text(dump(index), encoding="utf-8")
     sizes = []
-    for code, data in result["countries"].items():
+    for code, data in countries.items():
         text = dump({"contract": CONTRACT, "generated_at": result["generated_at"], "country": code, **generation_field, **data})
-        (out / "countries" / (code + ".json")).write_text(text, encoding="utf-8")
+        targets[code].write_text(text, encoding="utf-8")
         sizes.append(len(text.encode("utf-8")))
     return {"index_bytes": len(dump(index).encode("utf-8")), "countries": len(sizes),
             "largest_country_bytes": max(sizes or [0]), "overview": len(result["overview"]),
-            "sources": len(result["sources"])} | generation_field
+            "sources": len(result["sources"])} | generation_field | ({"countries_refused": refused} if refused else {})
 
 
 def main(argv: list[str] | None = None) -> int:

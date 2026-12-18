@@ -18,14 +18,15 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text
-from ..store import Record
+from ..store import Record, utc_text
 from .press import rss_items
 
 SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
+_ISO_ZONED = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$")
 
 
 class GovUkPressReleases(SourceAdapter):
@@ -52,6 +53,7 @@ class GovUkPressReleases(SourceAdapter):
         if not isinstance(rows, list) or not rows:
             raise SchemaError("ROOT_TYPE", "govuk")
         now = ctx.now_text()
+        accepted = 0
         with ctx.unit():
             for index, row in enumerate(rows):
                 where = "govuk[%d]" % index
@@ -59,7 +61,8 @@ class GovUkPressReleases(SourceAdapter):
                 if not (isinstance(link, str) and link.startswith("/government/news/")):
                     ctx.reject(where, "LINK")
                     continue
-                if not (isinstance(when, str) and len(when) >= 20 and when.endswith("Z")) or when[:19] + "Z" > now:
+                published = _utc_timestamp(when)                   # any ISO 8601 time with a zone ("Z" or "+01:00"), as UTC
+                if published is None or published > now:
                     ctx.reject(where, "DATE")
                     continue
                 title = clean_text(row.get("title"), 300)
@@ -68,13 +71,26 @@ class GovUkPressReleases(SourceAdapter):
                     continue
                 slug = link.rsplit("/", 1)[-1]
                 orgs = [clean_text(o.get("acronym") or o.get("title"), 60) for o in row.get("organisations") or [] if isinstance(o, dict)]
-                published = when[:19] + "Z"
+                accepted += 1
                 ctx.put_record(Record(canonical_id="govuk:news:" + slug, record_type="gov_press_release", source_id=self.source_id,
                                       source_record_id=slug, payload={"institution": "Rząd Wielkiej Brytanii", "geo": "GB",
                                                                       "organisations": [o for o in orgs if o][:6],
                                                                       "excerpt": clean_text(row.get("description"), 400)},
                                       response_sha256=response.sha256, title=title, document_url="https://www.gov.uk" + link,
                                       api_url=self.API, published_at=published, occurred_at=published, status="komunikat prasowy"))
+        if not accepted:
+            ctx.mark_partial("ALL_ROWS_REJECTED")               # a page of nothing usable is not "no news"
+
+
+def _utc_timestamp(value: object) -> str | None:
+    """An ISO 8601 date-time that states its zone ('Z' or an offset), as canonical UTC text; anything else None."""
+    if not isinstance(value, str) or not _ISO_ZONED.match(value):
+        return None
+    try:
+        moment = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return None
+    return utc_text(moment) if moment.tzinfo is not None else None
 
 
 class FederalRegisterDocuments(SourceAdapter):
@@ -100,6 +116,19 @@ class FederalRegisterDocuments(SourceAdapter):
         params = [("per_page", "100"), ("order", "newest"), ("conditions[publication_date][gte]", since)] + \
                  [("fields[]", f) for f in ("title", "type", "document_number", "html_url", "publication_date", "agencies", "abstract")]
         url, pages, today = self.API + "?" + urlencode(params), 0, ctx.today_warsaw().isoformat()
+        # Resume point of an unfinished pass (newest first: later inserts only shift older documents further back, so
+        # continuing on the next page re-reads some, never skips). Consumed here, so a resume page that keeps failing
+        # is not retried forever; rewritten after every page; None once the pass reaches its last page. A pass whose
+        # window began long before the current one (the app was closed for days) starts over instead.
+        resume = ctx.checkpoint("next_page_url")
+        if resume is not None:
+            ctx.set_checkpoint("next_page_url", None)
+            oldest = (ctx.today_warsaw() - timedelta(days=2 * self.DAYS)).isoformat()
+            if self._page_url(resume) and self._window_start(resume) >= oldest:
+                url = resume
+                ctx.notes["resumed"] = True
+            else:
+                ctx.notes["resume_dropped"] = True
         while url and pages < self.limits.max_requests_per_run:
             data, response = ctx.get_json(url)
             pages += 1
@@ -130,9 +159,31 @@ class FederalRegisterDocuments(SourceAdapter):
                                           response_sha256=response.sha256, title=clean_text(row.get("title"), 400), document_url=link,
                                           api_url=self.API, published_at=day, occurred_at=day, status=self.TYPES[kind]))
             nxt = data.get("next_page_url")
-            url = nxt if isinstance(nxt, str) and urlsplit(nxt).hostname == "www.federalregister.gov" else None
+            url = nxt if self._page_url(nxt) else None
+            if nxt and url is None:
+                ctx.reject("fr.next_page_url", "URL")              # not followed and not stored; reported, not silent
+            ctx.set_checkpoint("next_page_url", url)
         if url:
             ctx.mark_partial("MORE_PAGES")                       # continues next run; never skips silently
+
+    @staticmethod
+    def _window_start(url: str) -> str:
+        values = parse_qs(urlsplit(url).query).get("conditions[publication_date][gte]") or [""]
+        return values[0] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", values[0]) else ""
+
+    @staticmethod
+    def _page_url(value: object) -> bool:
+        """A next-page link of this API on its own host: https, no credentials, port or fragment, documents path only."""
+        if not isinstance(value, str) or len(value) > 2000 or any(ord(c) < 0x21 or ord(c) > 0x7E for c in value):
+            return False
+        try:
+            parts = urlsplit(value)
+            port = parts.port
+        except ValueError:
+            return False
+        return (parts.scheme == "https" and parts.hostname == "www.federalregister.gov" and port in (None, 443)
+                and not parts.username and not parts.password and not parts.fragment
+                and parts.path.startswith("/api/v1/documents"))
 
 
 AU_MONTHS = {m: i for i, m in enumerate(("january", "february", "march", "april", "may", "june", "july", "august", "september",

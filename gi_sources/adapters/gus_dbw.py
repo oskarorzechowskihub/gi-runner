@@ -286,6 +286,11 @@ class GusDbwIndicators(SourceAdapter):
             url = ("%s/variable/variable-data-section?id-zmienna=%d&id-przekroj=%d&id-rok=%d&id-okres=%d&ile-na-stronie=5000&numer-strony=0&lang=pl"
                    % (API, indicator.variable, indicator.section, year, dictionary[symbol]))
             data, response = ctx.get_json(url, ok_statuses=(200, 404))
+            if response.status == 200:
+                # Network and the presentations cache stay outside the write transaction below: no HTTP request
+                # holds the store's write lock, and a unit that rolls back cannot erase the receipt of a request.
+                for presentation_id in _presentation_ids(indicator, positions, data):
+                    self._presentation(ctx, presentation_id)
             with ctx.unit():
                 if response.status == 404:
                     if label not in state["missing"]:
@@ -308,6 +313,7 @@ class GusDbwIndicators(SourceAdapter):
         if isinstance(data.get("page-count"), int) and data["page-count"] > 1:
             raise SchemaError("SECTION_TOO_LARGE", "%d/%d" % (indicator.variable, indicator.section))
         period, start, end = period_bounds(indicator.frequency, year, index)
+        presentations = ctx.checkpoint("presentations") or {}       # resolved by _indicator before the unit opened
         seen: set[int] = set()
         for position, row in enumerate(rows):
             where = "data[%d]" % position
@@ -331,7 +337,9 @@ class GusDbwIndicators(SourceAdapter):
             seen.add(presentation_id)
             if row.get("wartosc") is None:
                 continue                                           # the source marks "no value"; nothing is invented
-            facts = self._presentation(ctx, presentation_id)
+            facts = presentations.get(str(presentation_id))
+            if facts is None:
+                raise SchemaError("PRESENTATION_UNKNOWN", str(presentation_id))
             series_id = "gus:dbw:%d:%d:%d" % (indicator.variable, indicator.section, presentation_id)
             metadata: dict[str, Any] = {
                 "variable": indicator.variable, "section": indicator.section, "presentation": presentation_id,
@@ -355,6 +363,36 @@ class GusDbwIndicators(SourceAdapter):
                 published_at=None, source_ref="DBW %d/%d" % (indicator.variable, indicator.section),
                 status_flag=";".join(flags) or None))
         return len(seen)
+
+
+def _presentation_ids(indicator: Indicator, positions: Mapping[int, int], data: Any) -> list[int]:
+    """The presentation ids _store_period will look up, in its order: the same row walk, stopping where it refuses
+    the period, so exactly the dictionary requests it used to make are made, only before the write transaction."""
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or (isinstance(data.get("page-count"), int) and data["page-count"] > 1):
+        return []
+    found: list[int] = []
+    seen: set[int] = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("id-zmienna") != indicator.variable or row.get("id-przekroj") != indicator.section:
+            break
+        matches = True
+        for number in range(1, 9):
+            dimension = row.get("id-wymiar-%d" % number)
+            if dimension is None:
+                break
+            if positions.get(dimension) != row.get("id-pozycja-%d" % number):
+                matches = False
+                break
+        if not matches:
+            continue
+        presentation_id = row.get("id-sposob-prezentacji-miara")
+        if not isinstance(presentation_id, int) or isinstance(presentation_id, bool) or presentation_id in seen:
+            break
+        seen.add(presentation_id)
+        if row.get("wartosc") is not None:
+            found.append(presentation_id)
+    return found
 
 
 def _plain(value: Any) -> list[str]:

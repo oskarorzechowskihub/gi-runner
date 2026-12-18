@@ -27,6 +27,7 @@ from .sejm import local_stamp, tid
 API = "https://api.sejm.gov.pl/eli"
 PUBLISHERS = ("DU", "MP")
 _ELI = re.compile(r"^(DU|MP)/\d{4}/\d{1,5}$")
+_STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")         # sejm.local_stamp: Warsaw wall time
 _ADDRESS = re.compile(r"^W(DU|MP)\d{11}$")
 _FILE = re.compile(r"^[0-9A-Za-z._-]{1,60}$")
 IN_FORCE = frozenset({"IN_FORCE", "NOT_IN_FORCE", "UNKNOWN"})
@@ -172,9 +173,22 @@ class EliLegalActs(SourceAdapter):
 
     def _changes(self, ctx: RunContext) -> None:
         floor = local_stamp(ctx.now() - timedelta(days=self.max_change_lookback_days))
-        since = max(ctx.checkpoint("changes_since") or floor, floor)
-        started = local_stamp(ctx.now())
-        offset = 0
+        unfinished = ctx.checkpoint("changes_pass")
+        if _valid_pass(unfinished) and unfinished["pass_started"] >= floor:
+            # A pass the budget cut short continues where it stopped, with its own `since`: re-deriving it from the
+            # floor and restarting at offset 0 would re-read the same oldest entries every run and never reach the rest.
+            since, started, offset = unfinished["pass_since"], unfinished["pass_started"], unfinished["offset"]
+        else:
+            last = ctx.checkpoint("changes_since")
+            if _valid_pass(unfinished):
+                # The floor overtook an unfinished pass: what it had not read before the floor is not read any more.
+                ctx.notes["changes_gap"] = {"pass_since": unfinished["pass_since"], "offset": unfinished["offset"],
+                                            "restarted_from": floor}
+            elif last and last < floor:
+                ctx.notes["changes_gap"] = {"changes_since": last, "restarted_from": floor}
+            since = max(last or floor, floor)
+            started = local_stamp(ctx.now())
+            offset = 0
         skipped = 0
         while True:
             if not ctx.can_fetch():
@@ -186,12 +200,16 @@ class EliLegalActs(SourceAdapter):
             items = self._items(data, "changes")
             with ctx.unit():
                 skipped += self._store(ctx, items, response.sha256, "changes", track_all=False)
+                ctx.set_checkpoint("changes_pass", {"pass_since": since, "pass_started": started,
+                                                    "offset": offset + len(items)})
             offset += len(items)
             total = data.get("totalCount") if isinstance(data.get("totalCount"), int) else offset
             if not items or offset >= total:
                 break
         ctx.notes["changes_out_of_scope"] = skipped
-        ctx.set_checkpoint("changes_since", started)
+        with ctx.unit():
+            ctx.set_checkpoint("changes_since", started)
+            ctx.set_checkpoint("changes_pass", None)
 
     @staticmethod
     def _items(data: Any, where: str) -> list[Any]:
@@ -223,3 +241,10 @@ class EliLegalActs(SourceAdapter):
 
 def _date(text: str) -> date:
     return date.fromisoformat(text)
+
+
+def _valid_pass(value: Any) -> bool:
+    """The `changes_pass` checkpoint of an unfinished change-feed pass, as _changes writes it."""
+    return (isinstance(value, dict) and isinstance(value.get("pass_since"), str) and isinstance(value.get("pass_started"), str)
+            and _STAMP.match(value["pass_since"]) is not None and _STAMP.match(value["pass_started"]) is not None
+            and type(value.get("offset")) is int and value["offset"] >= 0)

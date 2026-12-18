@@ -54,6 +54,13 @@ class _RunContext(RunContext):
         self.observations_seen += 1
         return outcome
 
+    def _tallies(self) -> Any:
+        return super()._tallies(), self.observations_seen
+
+    def _restore_tallies(self, saved: Any) -> None:
+        base, self.observations_seen = saved
+        super()._restore_tallies(base)
+
     @property
     def processed(self) -> bool:
         """At least one record or observation reached the store in this run: new, revised or unchanged."""
@@ -116,7 +123,8 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
                         clock=lambda: now().timestamp(), timeout_seconds=limits.timeout_seconds,
                         max_response_bytes=limits.max_response_bytes, max_attempts=limits.max_attempts,
                         minimum_interval_seconds=limits.minimum_interval_seconds, observer=observe, budget=budget)
-    ctx = _RunContext(store=store, adapter=adapter, run_id=run_id, client=client, budget=budget, now=now)
+    ctx = _RunContext(store=store, adapter=adapter, run_id=run_id, client=client, budget=budget, now=now,
+                      lease=(lease_name, holder, limits.max_run_seconds))
     clock_started = monotonic()
     status = "OK"
     error_code: str | None = None

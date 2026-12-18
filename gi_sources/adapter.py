@@ -7,13 +7,14 @@ world through RunContext, which enforces the limits and records provenance.
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
-from .store import Link, Observation, Record, Series, SourceStore, utc_text
+from .store import Link, Observation, Record, Series, SourceStore, StoreError, utc_text
 from .transport import HttpClient, RequestBudget, Response, TransportError
 
 WARSAW = ZoneInfo("Europe/Warsaw")
@@ -118,7 +119,8 @@ class RunContext:
     """Everything an adapter may do during one run."""
 
     def __init__(self, *, store: SourceStore, adapter: SourceAdapter, run_id: str, client: HttpClient,
-                 budget: RequestBudget, now: Callable[[], datetime]) -> None:
+                 budget: RequestBudget, now: Callable[[], datetime],
+                 lease: tuple[str, str, int] | None = None) -> None:
         self.store = store
         self.adapter = adapter
         self.run_id = run_id
@@ -130,6 +132,9 @@ class RunContext:
         self.rejections: list[dict[str, str]] = []
         self.partial_reason: str | None = None
         self._series_updates: dict[str, tuple[str, str]] = {}
+        # (name, holder, ttl_seconds) of the source lease the runner took for this run; renewed while the run works
+        self._lease = lease
+        self._lease_renewed = now() if lease else None
 
     # ---------------------------------------------------------------- clock
 
@@ -146,20 +151,64 @@ class RunContext:
 
     def get_json(self, url: str, *, max_response_bytes: int | None = None,
                  ok_statuses: Iterable[int] = (200,)) -> tuple[Any, Response]:
+        self._keep_lease()
         return self.client.get_json(url, max_response_bytes=max_response_bytes, ok_statuses=ok_statuses)
 
     def get_bytes(self, url: str, *, accept: str, max_response_bytes: int | None = None,
                   conditional: Mapping[str, str | None] | None = None) -> Response:
+        self._keep_lease()
         return self.client.get(url, accept=accept, max_response_bytes=max_response_bytes, conditional=conditional,
                                encoding=getattr(self.adapter, "accept_encoding", "gzip"))
 
     def can_fetch(self, reserve: int = 0) -> bool:
         return self.budget.remaining > reserve
 
+    def _keep_lease(self) -> None:
+        """Extend the source lease while the run is working (a third of its TTL at most between renewals), so a run
+        that outlives one TTL is never taken over by another process. A lease already taken over stops this run.
+        Only outside a unit: a renewal inside one would be undone by its rollback."""
+        if self._lease is None or self._lease_renewed is None or self.store._depth:
+            return
+        name, holder, ttl_seconds = self._lease
+        moment = self._now()
+        if (moment - self._lease_renewed).total_seconds() < ttl_seconds / 3:
+            return
+        if not self.store.acquire_lease(name, holder, moment, ttl_seconds):
+            raise StoreError("LEASE_LOST")
+        self._lease_renewed = moment
+
     # ---------------------------------------------------------------- writes
 
-    def unit(self):
-        return self.store.unit()
+    _UNIT_COUNTERS = ("records_seen", "records_new", "records_revised", "records_unchanged",
+                      "observations_new", "observations_revised")
+
+    @contextmanager
+    def unit(self) -> Iterator[None]:
+        """store.unit(). When the outermost unit rolls back, the run's in-memory tallies of what it stored roll back
+        with it: no counter and no change-feed entry is left for data that never reached the store. Inner units have
+        no savepoints (they join the outer transaction), so only the outermost one restores. `rejected` stays: a
+        rejection was reported whatever happened to the unit."""
+        if self.store._depth:
+            with self.store.unit():
+                yield
+            return
+        self._keep_lease()
+        saved = self._tallies()
+        try:
+            with self.store.unit():
+                yield
+        except BaseException:
+            self._restore_tallies(saved)
+            raise
+
+    def _tallies(self) -> Any:
+        return {name: getattr(self.counters, name) for name in self._UNIT_COUNTERS}, dict(self._series_updates)
+
+    def _restore_tallies(self, saved: Any) -> None:
+        counters, series_updates = saved
+        for name, value in counters.items():
+            setattr(self.counters, name, value)
+        self._series_updates = series_updates
 
     def put_record(self, record: Record) -> str:
         outcome = self.store.put_record(record, run_id=self.run_id, now=self.now_text(),
