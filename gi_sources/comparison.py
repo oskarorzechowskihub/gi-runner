@@ -7,12 +7,18 @@ A publication date the source does not give is reported as missing, never filled
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 
 CONTRACT = "gi-series-comparison/1"
 PCT_MEASURES = {"RATE_PCT", "SHARE_OF_POPULATION_PCT", "SHARE_OF_GDP_PCT", "YOY_CHANGE_PCT", "QOQ_CHANGE_PCT", "MOM_CHANGE_PCT"}
 BASE100 = {"INDEX_PREVIOUS_PERIOD_100": "poprzedni okres = 100",
            "INDEX_SAME_PERIOD_PREVIOUS_YEAR_100": "analogiczny okres roku poprzedniego = 100"}
+# Jednostki będące rzeczownikiem policzalnym: forma przy liczbie 1, 2–4 (bez 12–14), pozostałych całkowitych i przy ułamku.
+_COUNT_NOUNS = {"identyfikatory": ("identyfikator", "identyfikatory", "identyfikatorów", "identyfikatora"),
+                "lata": ("rok", "lata", "lat", "roku"),
+                "osób": ("osoba", "osoby", "osób", "osoby")}
+_DECIMAL = re.compile(r"-?(\d+)(\.\d+)?")
 
 
 def rule(measure: str | None, unit: str | None) -> dict[str, Any]:
@@ -50,3 +56,21 @@ def publication(row: Mapping[str, Any]) -> dict[str, Any]:
     if row.get("published_at"):
         return {"published_at": row["published_at"], "published_at_status": "FROM_SOURCE"}
     return {"published_at": None, "published_at_status": "NOT_PROVIDED_BY_SOURCE", "first_seen_by_gi_at": row.get("recorded_at")}
+
+
+def unit_after(value: Any, unit: str | None) -> str:
+    """Jednostka w formie zgodnej z liczbą, po której stoi w tekście: „97 identyfikatorów”, „1 identyfikator”, „64,2 roku”.
+    Zapisana jednostka szeregu się nie zmienia; nieodmienne („% PKB”, „USD”) i wartości niebędące liczbą zostają bez zmian."""
+    unit = unit or ""
+    forms = _COUNT_NOUNS.get(unit)
+    match = _DECIMAL.fullmatch(str(value))
+    if forms is None or match is None:
+        return unit
+    if match.group(2):
+        return forms[3]
+    whole = int(match.group(1))
+    if whole == 1:
+        return forms[0]
+    if whole % 10 in (2, 3, 4) and whole % 100 not in (12, 13, 14):
+        return forms[1]
+    return forms[2]

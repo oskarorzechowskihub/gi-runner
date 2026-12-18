@@ -81,7 +81,7 @@ class StatSentenceTests(unittest.TestCase):
                                  entity_id=series_id, record_type=None, title=None, detail={'period_start': '2026-12-16'})
             feed = build_feed(store, {}, edition=date(2026, 12, 17), now=NOW)
         sentences = {s['series_id']: s['draft_sentence'] for s in feed['statistics']['releases']}
-        self.assertEqual(sentences['lei:BD'], 'Aktywne podmioty z ważnym LEI (BD): 97 identyfikatory za 2026-12-16 (poprzednio 96 za 2026-12-15).')
+        self.assertEqual(sentences['lei:BD'], 'Aktywne podmioty z ważnym LEI (BD): 97 identyfikatorów za 2026-12-16 (poprzednio 96 za 2026-12-15).')
         self.assertTrue(sentences['lei:GH'].startswith('Aktywne podmioty z ważnym LEI (GH): 67 '))
         self.assertEqual(sentences['debt:US'], 'Dług publiczny USA ogółem: 40\u00a0888\u00a0775\u00a0757\u00a0971,03 USD za 2026-12-16 '
                                                '(poprzednio 40\u00a0813\u00a0138\u00a0718\u00a0473,76 za 2026-12-15).')

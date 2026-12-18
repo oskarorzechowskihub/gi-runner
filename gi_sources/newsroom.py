@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from . import comparison
 from .adapter import WARSAW, SourceAdapter
 from .runner import freshness
 from .store import REREAD_SQL, SourceStore, parse_utc, utc_text
@@ -150,6 +151,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                             (since,)).fetchall()
     seen: set[tuple[str, str]] = set()
     ahead: list[tuple[str, str, dict[str, Any]]] = []
+    ahead_ids: set[str] = set()
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
         if change["reader_changed"] and change["record_type"] in EVENT_TYPES and change["detected_at"] <= until:
@@ -178,7 +180,9 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 # Porównanie tekstowe ISO: data bez godziny z dnia wydania jest „mniejsza” od until tego dnia.
                 when = record["effective_from"] or record["occurred_at"] or ""
                 if when > until:
-                    ahead.append((when, entity, item))
+                    if entity not in ahead_ids:   # NOWY i POPRAWIONY w oknie to ten sam stan rekordu na cutoff — jeden termin
+                        ahead_ids.add(entity)
+                        ahead.append((when, entity, item))
                 else:
                     out["BACKFILL"].append({**item, "reason": "posiedzenie w oknie albo wcześniej — nie jest terminem na przyszłość"})
             elif record["record_type"] not in EVENT_TYPES:
@@ -220,6 +224,15 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
     return out
 
 
+_FINAL_PUNCTUATION = (".", "!", "?", "…")
+
+
+def _closed(text: Any) -> str:
+    """Tekst zakończony jedną kropką: tytuły ze źródła często same kończą się kropką („… 2026 r.”), wtedy nie dopisujemy drugiej."""
+    text = str(text)
+    return text if text.rstrip().endswith(_FINAL_PUNCTUATION) else text + "."
+
+
 def _sentence(item: Mapping[str, Any]) -> str:
     rt, p = item.get("record_type"), item.get("payload") or {}
     if rt == "sejm_voting":
@@ -233,14 +246,14 @@ def _sentence(item: Mapping[str, Any]) -> str:
     if rt == "press_release":
         return "%s (%s): „%s”." % (p.get("institution") or "Instytucja", item.get("status") or "komunikat", item["title"])
     if rt == "noaa_geomagnetic_bulletin":
-        return "%s. NOAA SWPC, biuletyn %s nr %s, %s UTC." % (
-            item["title"], p["code"], p["serial"], item["occurred_at"][:16].replace("T", " "))
+        return "%s NOAA SWPC, biuletyn %s nr %s, %s UTC." % (
+            _closed(item["title"]), p["code"], p["serial"], item["occurred_at"][:16].replace("T", " "))
     if rt == "worldbank_project_approval":
-        return "Bank Światowy podaje %s jako datę zatwierdzenia projektu %s: %s." % (
-            item["occurred_at"], p["project_id"], item["title"])
+        return _closed("Bank Światowy podaje %s jako datę zatwierdzenia projektu %s: %s" % (
+            item["occurred_at"], p["project_id"], item["title"]))
     if rt == "fcdo_advice_update":
         return "FCDO zmieniło publiczny komunikat podróżny. Zakres zmian podaje oficjalna strona GOV.UK."
-    return "%s: %s." % (EVENT_TYPES.get(rt, ("", "Zdarzenie", 0))[1], item.get("title"))
+    return _closed("%s: %s" % (EVENT_TYPES.get(rt, ("", "Zdarzenie", 0))[1], item.get("title")))
 
 
 _PLAIN_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
@@ -265,7 +278,8 @@ def _stat_sentence(item: Mapping[str, Any], *, with_geo: bool = False) -> str:
     prev = (" (poprzednio %s za %s)" % (_pl_number(item["previous_value"]), item["previous_period"])
             if item.get("previous_value") is not None else "")
     flag = " — dane wstępne" if item.get("status_flag") == "p" else ""
-    return "%s: %s %s za %s%s%s." % (name, _pl_number(item["value"]), item["unit"], item["period"], prev, flag)
+    return "%s: %s %s za %s%s%s." % (name, _pl_number(item["value"]), comparison.unit_after(item["value"], item["unit"]),
+                                     item["period"], prev, flag)
 
 
 def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edition: date, now: datetime, top: int = 8,
