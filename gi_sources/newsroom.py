@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-from . import comparison
+from . import comparison, country_names
 from .adapter import WARSAW, SourceAdapter
 from .runner import freshness
 from .store import REREAD_SQL, SourceStore, parse_utc, utc_text
@@ -281,9 +281,30 @@ def _pl_number(text: Any) -> str:
     return sign + whole + ("," + fraction if fraction else "")
 
 
+# Adaptery, w których człon po ostatnim „ — ” w nazwie serii to z budowy nazwa gospodarki ze źródła (po angielsku).
+_ECONOMY_NAME_SUFFIX = ("worldbank-",)
+
+
+def _display_name(item: Mapping[str, Any], *, with_geo: bool = False) -> str:
+    """Nazwa serii w zdaniach pakietu: kraj po polsku („— Czechy”, „— Trynidad i Tobago”, „(Bangladesz)”).
+
+    Zamieniany jest tylko człon, który z budowy nazwy oznacza kraj serii: kod ISO (Eurostat: „— CZ”) albo angielska nazwa
+    gospodarki (Bank Światowy). Inne człony po „ — ” (np. GUS: województwo, opis) zostają. Kod bez polskiej nazwy
+    (agregaty jak UE-27 czy strefa euro, kody spoza ISO) zostaje w postaci źródła. Pole `name` w pakiecie pozostaje surowe.
+    with_geo: kilka serii o tej samej nazwie (np. LEI w 11 krajach) — bez kraju zdania byłyby nierozróżnialne."""
+    name, geo = item["name"], item.get("geo")
+    country = country_names.pl_name(geo)
+    if country and " — " in name:
+        head, _, tail = name.rpartition(" — ")
+        if tail == geo or str(item.get("source_id") or "").startswith(_ECONOMY_NAME_SUFFIX):
+            return "%s — %s" % (head, country)
+    if with_geo and geo:
+        return "%s (%s)" % (name, country or geo)
+    return name
+
+
 def _stat_sentence(item: Mapping[str, Any], *, with_geo: bool = False) -> str:
-    """with_geo: kilka serii o tej samej nazwie (np. LEI w 11 krajach) — bez kodu kraju zdania byłyby nierozróżnialne."""
-    name = "%s (%s)" % (item["name"], item["geo"]) if with_geo and item.get("geo") else item["name"]
+    name = _display_name(item, with_geo=with_geo)
     prev = (" (poprzednio %s za %s)" % (_pl_number(item["previous_value"]), item["previous_period"])
             if item.get("previous_value") is not None else "")
     flag = " — dane wstępne" if item.get("status_flag") == "p" else ""
@@ -424,10 +445,10 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     for family, members in families.items():
         status = "VERIFIED" if all(m["verification"]["status"].startswith("VERIFIED") for m in members) else \
             "BLOCKED_RIGHTS" if any(m["verification"]["status"] == "BLOCKED_RIGHTS" for m in members) else "NEEDS_CHECK"
-        case_list.append({"case_id": "gi-case:stat:" + family, "anchor": family, "title": "Nowy odczyt: " + members[0]["name"],
+        case_list.append({"case_id": "gi-case:stat:" + family, "anchor": family, "title": "Nowy odczyt: " + _display_name(members[0]),
                           "topic": "dane-gospodarcze", "geo": sorted({m["geo"] for m in members}), "importance": 2, "verification": status,
                           "items": [m["series_id"] for m in members], "linked_records": [],
-                          "draft": {"status": "DRAFT_FOR_EDITOR", "headline_suggestion": "Nowy odczyt: " + members[0]["name"],
+                          "draft": {"status": "DRAFT_FOR_EDITOR", "headline_suggestion": "Nowy odczyt: " + _display_name(members[0]),
                                     "facts": [m["draft_sentence"] for m in members][:6], "sources": sorted({m["source"] for m in members}),
                                     "links": list(dict.fromkeys(m.get("human_url") or m["official_url"] for m in members))[:3],
                                     "format_hint": "Ekspres + Koneser"}})
