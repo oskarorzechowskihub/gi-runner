@@ -1,4 +1,4 @@
-name: diag — interpelacje Sejmu HTTP 500 (jednorazowy pomiar, gałąź diagnostyczna)
+name: diag — interpelacje Sejmu HTTP 500, szczegóły po numerze (jednorazowy pomiar, gałąź diagnostyczna)
 on:
   push:
     branches: ['claude/diag-sejm-adresy-20261219']
@@ -12,4 +12,4 @@ jobs:
         with:
           persist-credentials: false
       - name: Pomiar
-        run: python3 -I -B tools/diag/sejm_interpellations.py
+        run: python3 -I -B tools/diag/sejm_interpellations_numer.py
