@@ -244,11 +244,12 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             if wait:
                 # źródło samo podało, kiedy wrócić: sukces innego źródła z tego hosta nie skraca tej przerwy
                 notes["retry_after_seconds"] = int(wait)
-        if status != "PARTIAL":
-            # PARTIAL ma zaległą pracę (partial_retry_seconds); rytm wydłuża tylko odpytywanie o nowe dane
-            delay = quiet_delay(store, adapter, finished, delay, notes)
-        if not success:
             next_backoff = utc_text(finished + timedelta(seconds=delay))
+        if status in ("OK", "OK_NO_CHANGE"):
+            # rytm wydłuża tylko odpytywanie o nowe dane po pełnym sukcesie: PARTIAL ma zaległą pracę
+            # (partial_retry_seconds), a porażka wraca dotychczasowym backoffem — źródło w stanie FAILED w chwili
+            # zamknięcia wydania jest luką w pakiecie, więc powrót po porażce nie może czekać na rytm
+            delay = quiet_delay(store, adapter, finished, delay, notes)
         store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
                          error_code=error_code, error_detail=error_detail, notes=notes)
         store.update_state_after_run(source_id, status=status, now=finished_text, success=success, changed=changed,
@@ -267,9 +268,9 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
 
 def quiet_delay(store: SourceStore, adapter: SourceAdapter, moment: datetime, delay: int, notes: dict[str, Any]) -> int:
     """Odstęp do następnego przebiegu z rytmem źródła: schedule.quiet_interval_seconds zamiast `delay`, gdy jest dłuższy,
-    a adapter potwierdza ciszę w całym oknie aż do tego terminu. Porażka nadal jest porażką (status, kod wyjścia,
-    powiadomienia bez zmian) — rytm zmienia tylko to, kiedy źródło zostanie zapytane ponownie. Błąd odczytu kalendarza
-    nie zmienia przebiegu: zostaje zwykły odstęp i ślad w notatkach (`quiet_error`)."""
+    a adapter potwierdza ciszę w całym oknie aż do tego terminu. Tylko po pełnym sukcesie: porażki, ich backoff, statusy,
+    kod wyjścia i powiadomienia bez zmian — rytm zmienia tylko to, kiedy działające źródło zostanie zapytane ponownie.
+    Błąd odczytu kalendarza nie zmienia przebiegu: zostaje zwykły odstęp i ślad w notatkach (`quiet_error`)."""
     quiet = int(adapter.schedule.quiet_interval_seconds or 0)
     if quiet <= delay:
         return delay

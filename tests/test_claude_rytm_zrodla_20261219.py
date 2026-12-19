@@ -9,12 +9,13 @@ wypadło 14 z 17 porażek transportowych; procesy legislacyjne: 0 zmian w 96 prz
 Odpytywanie co 30 min w dni, w których głosowań być nie może, dokładało tylko czerwonych cykli.
 
 Poprawka: ogólny mechanizm runnera (SchedulePolicy.quiet_interval_seconds + SourceAdapter.quiet, runner.quiet_delay) —
-gdy kalendarz źródła wyklucza nowe dane w całym oknie, następne zapytanie po quiet_interval_seconds (3 h) zamiast po
-zwykłym odstępie. Głosowania: poza dniami posiedzeń (kalendarz z API Sejmu, źródło sejm-proceedings, i dni głosowań z
+gdy kalendarz źródła wyklucza nowe dane w całym oknie, następne zapytanie po pełnym sukcesie po quiet_interval_seconds
+(3 h) zamiast po zwykłym odstępie. Głosowania: poza dniami posiedzeń (kalendarz z API Sejmu, źródło sejm-proceedings, i dni głosowań z
 indeksu; dzień po posiedzeniu do 06:00). Procesy legislacyjne: dni wolne od pracy (sobota, niedziela, święta ustawowe), bez
 dnia posiedzenia. Kalendarz niepewny (brak, starszy niż 2 doby, bez przyszłych dat), zaległa praca źródła, PARTIAL albo
-błąd odczytu = zwykły odstęp. Porażka nadal jest porażką: status, kod wyjścia i powiadomienia bez zmian; rytm decyduje tylko
-o tym, kiedy źródło zostanie zapytane ponownie. Podsumowanie cyklu: `quiet`.
+błąd odczytu = zwykły odstęp. Porażki bez zmian: status, kod wyjścia, powiadomienia i backoff (źródło w stanie FAILED w
+chwili zamknięcia wydania jest luką w pakiecie, więc powrót po porażce nie czeka na rytm); rytm decyduje tylko o tym,
+kiedy działające źródło zostanie zapytane ponownie. Podsumowanie cyklu: `quiet`.
 
 Bez sieci: skryptowany nadawca, kontrolowany zegar.
 """
@@ -33,7 +34,7 @@ sys.path.insert(0, str(ROOT / 'tests'))
 from gi_sources.adapter import Limits, Rights, RunContext, SchedulePolicy, SourceAdapter  # noqa: E402
 from gi_sources.adapters.sejm import (SejmLegislation, SejmProceedings, SejmVotings, easter_sunday,  # noqa: E402
                                       poland_day_off)
-from gi_sources.runner import BACKOFF_RELEASE_ACTION, Scheduler  # noqa: E402
+from gi_sources.runner import Scheduler  # noqa: E402
 from gi_sources.store import Record, parse_utc, utc_text  # noqa: E402
 from gi_sources.transport import WireResponse  # noqa: E402
 from runner import cycle  # noqa: E402
@@ -106,15 +107,18 @@ class SejmRhythm(StoreCase):
         self.assertEqual(self.due_in("sejm-votings"), 3.0)
         self.assertEqual(self.notes("sejm-votings")["quiet_interval_seconds"], 3 * HOUR)
 
-    def test_a_failure_on_a_quiet_day_is_still_a_failure_and_waits_3_h(self) -> None:
+    def test_a_failure_on_a_quiet_day_is_still_a_failure_and_comes_back_on_the_usual_backoff(self) -> None:
         self.jump(SATURDAY)
         result = self.go("sejm-votings", SEJM + r"/term10/votings$", timed_out)
         self.assertEqual((result.status, result.error_code), ("FAILED_SOURCE_UNAVAILABLE", "TIMEOUT"))
         state = self.store.source_state("sejm-votings")
         self.assertEqual((state["last_status"], state["consecutive_failures"]), ("FAILED_SOURCE_UNAVAILABLE", 1))
-        self.assertEqual(self.due_in("sejm-votings"), 3.0)          # przed poprawką: backoff 0,5 h i kolejna porażka
-        self.assertEqual(state["backoff_until"], state["next_due_at"])
-        self.assertIn("TIMEOUT", self.store.runs("sejm-votings", 1)[0]["error_code"])
+        # porażka wraca jak dotąd (30 min): źródło w stanie FAILED w chwili zamknięcia wydania byłoby luką w pakiecie
+        self.assertEqual(self.due_in("sejm-votings"), 0.5)
+        self.assertNotIn("quiet_interval_seconds", self.notes("sejm-votings"))
+        self.jump(SATURDAY + timedelta(minutes=31))
+        self.assertEqual(self.go("sejm-votings", SEJM + r"/term10/votings$", reply([])).status, "OK_NO_CHANGE")
+        self.assertEqual(self.due_in("sejm-votings"), 3.0)          # po powrocie: rytm źródła
 
     def test_legislative_processes_on_a_saturday_are_asked_every_3_h(self) -> None:
         self.jump(SATURDAY)
@@ -311,38 +315,15 @@ class RunnerRhythm(StoreCase):
         self.run_feed(adapter)
         self.assertEqual((self.delay("a"), called), (6 * HOUR, []))
 
-    def test_retry_after_longer_than_the_quiet_interval_wins(self) -> None:
-        result = self.run_feed(feed("a"), WireResponse(503, {"retry-after": "14400"}, b"busy"))
-        self.assertEqual(result.status, "FAILED_SOURCE_UNAVAILABLE")
-        self.assertEqual(self.delay("a"), 4 * HOUR)
-        self.assertNotIn("quiet_interval_seconds", self.notes("a"))
-
-    def test_a_long_failure_backoff_is_not_shortened(self) -> None:
-        adapter = feed("a", interval=HOUR)
-        self.store.ensure_source("a", HOUR)
-        self.store.db.execute("UPDATE source_state SET consecutive_failures=3 WHERE source_id='a'")
-        self.store.db.commit()
-        self.run_feed(adapter, timed_out)
-        self.assertEqual(self.delay("a"), 6 * HOUR)                 # 1 h × 2³ = 8 h, limit 6 h > 3 h rytmu
-
-    def test_a_sibling_success_still_releases_a_quiet_backoff(self) -> None:
-        quiet, other = feed("quiet"), feed("other", quiet=lambda *_: False)
-        adapters = {"quiet": quiet, "other": other}
-        for source_id in adapters:
-            self.source.on(r"/%s$" % source_id, reply({"items": [1]}))
-        scheduler = Scheduler(self.path, adapters, sender=self.source, now=self.clock.now,
-                              sleeper=self.clock.sleep, monotonic=self.clock.monotonic)
-        scheduler.register(self.store)
-        self.source.on(r"/quiet$", timed_out)
-        self.assertEqual(scheduler.run_one(self.store, "quiet", "schedule").status, "FAILED_SOURCE_UNAVAILABLE")
-        self.assertEqual(self.delay("quiet"), 3 * HOUR)
-        self.clock.advance(900)
-        self.source.on(r"/quiet$", reply({"items": [1]}))
-        scheduler.run_one(self.store, "other", "schedule")
-        self.assertIn("quiet", scheduler.due(self.store))           # #55: host znów odpowiada — próba w następnym cyklu
-        events = self.store.db.execute("SELECT COUNT(*) FROM event_log WHERE action=? AND subject='quiet'",
-                                       (BACKOFF_RELEASE_ACTION,)).fetchone()[0]
-        self.assertEqual(events, 1)
+    def test_failures_keep_their_backoff_and_retry_after_without_asking_the_calendar(self) -> None:
+        called = []
+        quiet = lambda *_: called.append(1) or True  # noqa: E731
+        result = self.run_feed(feed("a", quiet=quiet), timed_out)
+        self.assertEqual((result.status, self.delay("a"), called), ("FAILED_SOURCE_UNAVAILABLE", 1800, []))
+        self.assertEqual(self.store.source_state("a")["backoff_until"], self.store.source_state("a")["next_due_at"])
+        result = self.run_feed(feed("b", quiet=quiet), WireResponse(503, {"retry-after": "14400"}, b"busy"))
+        self.assertEqual((result.status, self.delay("b"), called), ("FAILED_SOURCE_UNAVAILABLE", 4 * HOUR, []))
+        self.assertNotIn("quiet_interval_seconds", self.notes("a") | self.notes("b"))
 
     def test_the_cycle_summary_names_quiet_sources_and_calendar_errors(self) -> None:
         def broken(*_):
