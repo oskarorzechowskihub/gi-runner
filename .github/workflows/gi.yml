@@ -3,6 +3,18 @@ on:
   schedule:
     - cron: '4,19,34,49 * * * *'   # co 15 min poza pełnymi kwadransami (GitHub przy obciążeniu pomija zadania z :00/:15/:30/:45)
     - cron: '17 3 * * 1'     # raz w tygodniu: podtrzymanie harmonogramu (keepalive)
+    # Osiem osobnych linii dobowych co 3 h: zapas niezależny od zewnętrznego dyspozytora (cykl + dispatcher-watch).
+    # W tym repozytorium GitHub odpala każdą linię najwyżej raz na kilka godzin, z opóźnieniem 2–14 h: linia co 15 min
+    # dała od 12 do 19 XII 2026 tylko 1–5 przebiegów na dobę (przerwy między alarmami do 18 h), a każda z 5 linii
+    # dobowych gi-drive-daily.yml odpaliła codziennie. Linie poza pełnymi kwadransami i innymi minutami tego pliku.
+    - cron: '38 1 * * *'
+    - cron: '38 4 * * *'
+    - cron: '38 7 * * *'
+    - cron: '38 10 * * *'
+    - cron: '38 13 * * *'
+    - cron: '38 16 * * *'
+    - cron: '38 19 * * *'
+    - cron: '38 22 * * *'
   workflow_dispatch: {}
 # Współbieżność na poziomie zadań, nie całego workflow: GitHub trzyma w grupie najwyżej jeden oczekujący przebieg i kasuje go,
 # gdy przychodzi nowszy — keepalive (poniedziałek 03:17) czekający za cyklem byłby kasowany przez cykl z 03:19/03:34.
