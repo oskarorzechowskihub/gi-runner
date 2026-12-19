@@ -235,6 +235,12 @@ def main() -> int:
         summary.update(sources=len(runs), records_new=counted('records_new'), records_revised=counted('records_revised'),
                        observations_new=counted('observations_new'), observations_revised=counted('observations_revised'),
                        statuses={s: sum(1 for x in runs if x.get('status') == s) for s in {x.get('status') for x in runs}})
+        # które źródła przebiegły bez wady: bez nazw brak źródła w failed/partial/rejected nie odróżnia poprawnego
+        # przebiegu od takiego, który się w tym cyklu nie odbył (kontrole po scaleniu i po powrocie źródła z backoffu)
+        ok = {str(x['source_id']): str(x['status']) for x in runs
+              if x.get('source_id') and x.get('status') in ('OK', 'OK_NO_CHANGE')}
+        if ok:
+            summary['ok'] = dict(sorted(ok.items()))
         # które źródło i z jakim kodem — bez tego porażki cyklu nie da się przypisać źródłu z samego logu (tylko kody)
         failed = {str(x.get('source_id') or '(cykl)'): str(x.get('error_code') or x.get('status')) for x in runs
                   if x.get('status') not in ('OK', 'OK_NO_CHANGE', 'PARTIAL', DEFERRED_STATUS)}
