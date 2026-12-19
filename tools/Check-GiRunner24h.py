@@ -84,6 +84,25 @@ def gaps(times, start, end, maximum):
             for left, right in zip(points, points[1:]) if right - left > maximum]
 
 
+def scheduled_delay(notes, interval):
+    """Odstęp, który udany przebieg sam sobie wyznaczył. Rytm źródła (gi_sources.runner.quiet_delay, gi-runner #56)
+    zapisuje w notatkach przebiegu `quiet_interval_seconds`, gdy kalendarz źródła wydłużył odstęp (np. głosowania Sejmu
+    poza dniami posiedzeń co 3 h zamiast co 30 min); bez tego zapisu obowiązuje interval_seconds źródła."""
+    try:
+        quiet = json.loads(notes or '{}').get('quiet_interval_seconds')
+    except (ValueError, AttributeError):
+        quiet = None
+    return max(interval, quiet) if isinstance(quiet, int) and not isinstance(quiet, bool) and quiet > 0 else interval
+
+
+def late_gaps(successes, anchor, start, end, interval):
+    """Przerwy między udanymi przebiegami dłuższe niż 2 × odstęp wyznaczony przez sukces na początku przerwy.
+    successes i anchor: (chwila, odstęp w sekundach); bez sukcesu przed oknem przerwę od początku okna mierzy interval."""
+    timeline = [anchor or (start, interval), *sorted(successes), (end, 0)]
+    return [{'from': iso(left), 'to': iso(right), 'minutes': round((right - left).total_seconds() / 60, 2)}
+            for (left, delay), (right, _next) in zip(timeline, timeline[1:]) if right - left > timedelta(seconds=2 * delay)]
+
+
 def action_report(rows, receipts, start, end):
     ticks = {int(row['run_id']): timestamp(row['scheduled_at']) for row in receipts
              if row.get('source') == 'cloudflare_cron'}
@@ -122,30 +141,32 @@ def database_report(raw, start, end):
         with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as con:
             integrity = con.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
             active = con.execute('SELECT source_id, interval_seconds FROM source_state WHERE enabled=1').fetchall()
-            rows = con.execute('SELECT source_id, finished_at, status, records_new FROM runs '
+            rows = con.execute('SELECT source_id, finished_at, status, records_new, notes_json FROM runs '
                                'WHERE finished_at IS NOT NULL AND finished_at<=? ORDER BY finished_at', (iso(end),)).fetchall()
+    intervals = dict(active)
     successes, last_before = defaultdict(list), {}
     statuses = Counter()
     records_new = 0
-    for source, finished_at, status, new in rows:
+    for source, finished_at, status, new, notes in rows:
         finished = timestamp(finished_at)
         if finished >= start:
             statuses[status] += 1
             records_new += new
         if status in SUCCESS:
+            point = (finished, scheduled_delay(notes, intervals.get(source) or 0))
             if finished < start:
-                last_before[source] = finished
+                last_before[source] = point
             else:
-                successes[source].append(finished)
+                successes[source].append(point)
     sources = []
     for source, interval in active:
-        times = successes[source]
+        points = successes[source]
         anchor = last_before.get(source)
-        maximum = timedelta(seconds=2 * interval)
-        late = gaps(times, anchor or start, end, maximum) if interval > 0 else []
-        sources.append({'source_id': source, 'interval_seconds': interval, 'successful_runs': len(times),
-                        'last_success_before_window': iso(anchor) if anchor else None, 'late_gaps': late,
-                        'ok': interval > 0 and bool(anchor or times) and not late})
+        late = late_gaps(points, anchor, start, end, interval) if interval > 0 else []
+        sources.append({'source_id': source, 'interval_seconds': interval, 'successful_runs': len(points),
+                        'quiet_successes': sum(1 for _at, delay in points if delay > interval),
+                        'last_success_before_window': iso(anchor[0]) if anchor else None, 'late_gaps': late,
+                        'ok': interval > 0 and bool(anchor or points) and not late})
     return {'integrity_ok': integrity, 'source_status_counts': dict(statuses), 'records_new': records_new,
             'active_sources': len(active), 'sources': sources, 'all_active_sources_ok': bool(sources) and all(x['ok'] for x in sources)}
 
