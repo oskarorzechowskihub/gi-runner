@@ -24,8 +24,9 @@ WORKFLOW = yaml.load((ROOT / '.github/workflows/gi-drive-daily.yml').read_bytes(
 JOB = WORKFLOW['jobs']['drive']
 WINDOW = next(step for step in JOB['steps'] if step.get('id') == 'window')
 EXISTING_DELIVERY = next(step for step in JOB['steps'] if step.get('id') == 'existing_delivery')
-RIGHTS_CATALOG = JOB['steps'][-2]
-DELIVERY = JOB['steps'][-1]
+# po nazwie, nie po pozycji: po dostawie jest jeszcze krok samokontroli jakości pakietu (raport)
+RIGHTS_CATALOG = next(step for step in JOB['steps'] if step.get('name') == 'Pobierz przypięty katalog praw z prywatnego repozytorium')
+DELIVERY = next(step for step in JOB['steps'] if step.get('name') == 'Odbierz bazę i dostarcz pakiet redakcyjny')
 FIRST = date(2026, 12, 2)
 _package = importlib.util.spec_from_file_location('build_cloud', ROOT / 'tools/Build-CloudGiPackage.py')
 build_cloud = importlib.util.module_from_spec(_package)
