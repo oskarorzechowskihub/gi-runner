@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 from ..adapter import (_LOCAL_DATETIME, WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter,
                        clean_text, date_text, html_agenda, html_to_lines, https_url, optional, require, warsaw_local_to_utc)
-from ..store import Link, Record
+from ..store import Link, Record, utc_text
 from ..transport import TransportError
 
 API = "https://api.sejm.gov.pl/sejm"
@@ -570,6 +570,15 @@ class SejmLegislation(_SejmBase):
     page_size = 200
     prints_every_hours = 6
     prints_keep_days = 45
+    # One process whose detail the server keeps failing (19 XII 2026 09:22Z and 12:46Z: listing 200 in 3 s, then the
+    # newest detail hung past the gateway three times) must not fail the whole source, hold back every other change and
+    # be retried first in every run. It is deferred: tried again after 15 min, 30 min, 1 h... (at most 6 h), and given
+    # up, reported as a rejection, after max_detail_attempts failed fetches; a later change of the process brings it
+    # back. Errors of the run itself (budgets, rate limit) still end the run.
+    max_detail_attempts = 6
+    defer_first_seconds = 900
+    defer_max_seconds = 6 * 3600
+    max_deferred = 200
 
     def run(self, ctx: RunContext) -> None:
         term = current_term(ctx)
@@ -608,29 +617,127 @@ class SejmLegislation(_SejmBase):
         pending.sort(reverse=True)   # newest change first: what the reader most likely wants to see
         ctx.notes["changed_listed"] = listed
         ctx.notes["details_needed"] = len(pending)
+        work = self._work(ctx, term, pending)
         complete = True
-        for mark, number in pending:
+        answered = 0
+        failed: TransportError | None = None
+        failed_count = 0
+        for mark, number in work:
             if not ctx.can_fetch(reserve=1):
                 ctx.mark_partial("PROCESS_DETAILS_PENDING")
                 complete = False
                 break
-            detail, response = ctx.get_json("%s/term%d/processes/%s" % (API, term, quote(number, safe="")),
-                                            ok_statuses=(200, 404))
-            if response.status != 200:
-                ctx.reject("process/" + number, "NOT_FOUND")
-                continue
             try:
-                record, links = process_record(term, detail, response.sha256, "process", header_mark=mark)
-            except SchemaError as error:
-                ctx.reject("process/" + number, error.code)
+                detail, response = ctx.get_json("%s/term%d/processes/%s" % (API, term, quote(number, safe="")),
+                                                ok_statuses=(200, 404))
+            except TransportError as error:
+                if error.code in _RUN_WIDE_TRANSPORT_ERRORS:
+                    raise
+                self._defer(ctx, number, mark, error.code)
+                failed, failed_count = error, failed_count + 1
                 continue
+            answered += 1
             with ctx.unit():
-                ctx.put_record(record)
-                for link in links:
-                    ctx.put_link(link)
+                if response.status != 200:
+                    ctx.reject("process/" + number, "NOT_FOUND")
+                else:
+                    try:
+                        record, links = process_record(term, detail, response.sha256, "process", header_mark=mark)
+                    except SchemaError as error:
+                        ctx.reject("process/" + number, error.code)
+                    else:
+                        ctx.put_record(record)
+                        for link in links:
+                            ctx.put_link(link)
+                self._settle(ctx, number)
+        if failed is not None and failed_count >= 2 and not answered:
+            # Not one bad process but the details as a whole: the source failed (the deferrals are kept, so the
+            # next run does not start with the same detail again).
+            raise failed
+        # Deferred details are kept apart from the cursor: it moves on, they are fetched when due.
         if complete:
             ctx.set_checkpoint("modified_since", pass_started)
         self._prints(ctx, term)
+
+    def _work(self, ctx: RunContext, term: int, pending: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """The details to fetch in this run: listed changes newest first, then deferred details that are due.
+        A deferred detail still waiting is skipped (counted in the notes); one given up is skipped until the process
+        changes again (a new change mark gives it a fresh start)."""
+        deferred = ctx.checkpoint("deferred_details") or {}
+        if not isinstance(deferred, dict):
+            deferred = {}
+        now = ctx.now_text()
+        fresh: list[tuple[str, str]] = []
+        due: list[tuple[str, str]] = []
+        waiting = given_up = 0
+        listed = set()
+        changed = False
+        for mark, number in pending:
+            listed.add(number)
+            entry = deferred.get(number)
+            if not isinstance(entry, dict):
+                fresh.append((mark, number))
+                continue
+            if entry.get("mark") != mark:            # the process changed since it was deferred
+                entry["mark"] = mark
+                changed = True
+                if entry.get("next") is None:        # given up for the old mark: a fresh start
+                    entry.update(attempts=0, next=now)
+            if entry.get("next") is None:
+                given_up += 1
+            elif str(entry.get("next")) <= now:
+                due.append((mark, number))
+            else:
+                waiting += 1
+        for number, entry in sorted(deferred.items()):
+            if number in listed or not isinstance(entry, dict):
+                continue
+            stored = ctx.store.record(tid(term, "process", number))
+            if entry.get("next") is None or (stored and stored["payload"].get("source_change_local") == entry.get("mark")):
+                deferred.pop(number)                 # given up and no longer listed, or stored meanwhile
+                changed = True
+            elif str(entry.get("next")) <= now:
+                due.append((str(entry.get("mark") or ""), number))
+            else:
+                waiting += 1
+        if changed:
+            with ctx.unit():
+                ctx.set_checkpoint("deferred_details", deferred)
+        if waiting:
+            ctx.notes["details_deferred_waiting"] = waiting
+        if given_up:
+            ctx.notes["details_given_up_unchanged"] = given_up
+        return fresh + due
+
+    def _defer(self, ctx: RunContext, number: str, mark: str, code: str) -> None:
+        """A failed detail fetch: tried again later with a growing delay, or given up (and reported as a rejection)
+        after max_detail_attempts failures. The run goes on with the other details."""
+        with ctx.unit():
+            deferred = ctx.checkpoint("deferred_details") or {}
+            if not isinstance(deferred, dict):
+                deferred = {}
+            entry = deferred.get(number) if isinstance(deferred.get(number), dict) else {}
+            attempts = int(entry.get("attempts") or 0) + 1
+            if attempts >= self.max_detail_attempts or (number not in deferred and len(deferred) >= self.max_deferred):
+                ctx.reject("process/" + number, code[:48] + ":GIVEN_UP")
+                deferred[number] = {"mark": mark, "attempts": attempts, "next": None, "error": code[:60]}
+            else:
+                delay = min(self.defer_first_seconds * 2 ** (attempts - 1), self.defer_max_seconds)
+                deferred[number] = {"mark": mark, "attempts": attempts, "error": code[:60],
+                                    "next": utc_text(ctx.now() + timedelta(seconds=delay))}
+            ctx.set_checkpoint("deferred_details", deferred)
+        ctx.mark_partial("PROCESS_DETAILS_DEFERRED")
+        notes = ctx.notes.setdefault("details_deferred", [])
+        if len(notes) < 25:
+            notes.append({"process": number, "error": code[:60], "attempt": attempts})
+
+    @staticmethod
+    def _settle(ctx: RunContext, number: str) -> None:
+        """The detail was answered (stored or rejected): it leaves the deferred list. Inside the caller's unit."""
+        deferred = ctx.checkpoint("deferred_details") or {}
+        if isinstance(deferred, dict) and number in deferred:
+            deferred.pop(number)
+            ctx.set_checkpoint("deferred_details", deferred)
 
     def _prints(self, ctx: RunContext, term: int) -> None:
         now = ctx.now()
