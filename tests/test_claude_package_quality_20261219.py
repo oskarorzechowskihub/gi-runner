@@ -210,12 +210,14 @@ class DetectsGeneratorDefects(unittest.TestCase):
         pkg, md, prev = fresh()
         ahead = pkg['dates_ahead']
         ahead.append(dict(ahead[-1]))          # ten sam rekord drugi raz, kolejność dni zachowana
+        md = handoff.render(pkg)               # generator renderuje Markdown z tego samego pakietu (listy zgodne, #47)
         self.assertFinds('dates_ahead_duplicate_record', pkg, md, prev)
         pkg, md, prev = fresh()
         pkg['dates_ahead'][0]['occurred_at'] = pkg['window']['until']
         self.assertFinds('dates_ahead_not_after_until', pkg, md, prev)
         pkg, md, prev = fresh()
         pkg['dates_ahead'].insert(0, {**pkg['dates_ahead'][0], 'canonical_id': 'sejm:sitting:10:52', 'occurred_at': '2026-12-22T09:00:00Z'})
+        md = handoff.render(pkg)
         self.assertFinds('dates_ahead_not_chronological', pkg, md, prev)
 
     def test_chronology_is_by_local_day_like_the_generator(self):
@@ -359,6 +361,7 @@ class CommandLine(unittest.TestCase):
             e['draft_sentence'] = e['draft_sentence'].rstrip('.') + ' 2026 r..'
         pkg['dates_ahead'].append(dict(pkg['dates_ahead'][-1]))
         pkg['cases'][0]['draft']['links'].append(pkg['cases'][0]['draft']['links'][0])
+        md = handoff.render(pkg)               # jak generator: Markdown z tego samego pakietu (#47)
         with TemporaryDirectory() as temp:
             write_package(Path(temp), pkg, md)
             out = io.StringIO()

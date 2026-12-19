@@ -103,6 +103,46 @@ def expected_label(r: dict, pl: dict, with_geo: bool) -> str:
     return name
 
 
+OMITTED = re.compile(r"- … pominięto tu: (\d+) z (\d+) ")
+EMPTY_ITEMS = {"- brak", "- brak nowych odczytów"}
+
+
+def md_list(md: str, heading: str) -> list[str] | None:
+    """Wiersze listy („- …”) zaraz pod nagłówkiem zaczynającym się od `heading`; None, gdy nagłówka nie ma."""
+    lines = md.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.startswith(heading)), None)
+    if start is None:
+        return None
+    items, i = [], start + 1
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    while i < len(lines) and lines[i].startswith("- "):
+        items.append(lines[i])
+        i += 1
+    return items
+
+
+def md_list_findings(pkg: dict, md: str) -> list[dict]:
+    """Lista w Markdownie krótsza niż w JSON bez podanej liczby pominiętych (gi-runner #47; 17 XII: 40 z 65 odczytów
+    i 30 z 42 terminów bez słowa o reszcie)."""
+    plan = pkg.get("edition_plan") or {}
+    others = [i for i in plan.get("koneser_candidates", []) if i not in plan.get("ekspres_candidates", [])]
+    out = []
+    for heading, total, name in (("## Dane (aneks", len((pkg.get("statistics") or {}).get("releases", [])), "statistics.releases"),
+                                 ("## Terminy w najbliższych dniach", len(pkg.get("dates_ahead", [])), "dates_ahead"),
+                                 ("## Pozostali kandydaci do Konesera", len(others), "edition_plan.koneser_candidates")):
+        items = md_list(md, heading)
+        if items is None:
+            out.append({"list": name, "total": total, "section": "missing"})
+            continue
+        notes = [OMITTED.match(item) for item in items if item.startswith("- … pominięto tu:")]
+        listed = sum(1 for item in items if not item.startswith("- … pominięto tu:") and item not in EMPTY_ITEMS)
+        omitted = sum(int(m.group(1)) for m in notes if m and int(m.group(2)) == total)
+        if listed + omitted != total or len(notes) > 1 or (notes and not all(notes)):
+            out.append({"list": name, "total": total, "listed": listed, "omitted_stated": omitted})
+    return out
+
+
 def check(pkg: dict, md: str, module_https=None, pl=None, previous=None) -> dict:
     """Niezależne przeliczenie niezmienników pakietu (kopia kontroli odbioru odbior_3bc v7.1, bez porównania z 17 XII)."""
     findings: dict[str, list] = collections.defaultdict(list)
@@ -210,6 +250,9 @@ def check(pkg: dict, md: str, module_https=None, pl=None, previous=None) -> dict
                         findings["stat_country_not_polish"].append({"case": c["case_id"], "label": text})
     if "Źródła: Źródło:" in md:
         findings["md_duplicated_source_prefix"].append(md.count("Źródła: Źródło:"))
+    # v8 (19 XII): listy w Markdownie obcinane po cichu — każde pominięcie ma być podane z liczbą (gi-runner #47)
+    for problem in md_list_findings(pkg, md):
+        findings["md_list_incomplete_without_note"].append(problem)
 
     # --- v7: porównanie z poprzednim pakietem (gi-runner #32)
     comparison = None

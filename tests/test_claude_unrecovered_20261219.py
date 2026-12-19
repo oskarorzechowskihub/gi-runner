@@ -166,7 +166,7 @@ class PackageSection(unittest.TestCase):
                      deferred=[{'id': '205', 'reason': 'TIMEOUT', 'attempts': 2, 'next': '2026-12-19T03:00:00Z'}], deferred_total=1)
         text = '\n'.join(handoff.unrecovered_lines({'unrecovered_details': [entry]}))
         self.assertIn('## Szczegóły niepobrane mimo ponowień (uzupełnić researchem)', text)
-        self.assertIn('(`%s`): porzucone w oknie: 3 — votings/48/12 (HTTP_503) i 2 kolejnych' % VOTINGS, text)
+        self.assertIn('(`%s`): porzucone w oknie: 3 — votings/48/12 (HTTP_503) (pominięto tu: 2)' % VOTINGS, text)
         self.assertIn('odłożone, czekają na ponowienie: 1 — 205 (TIMEOUT, próba 2)', text)
         self.assertIn(ADAPTERS[VOTINGS].title, text)
 
