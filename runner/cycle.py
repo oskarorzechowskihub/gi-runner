@@ -35,6 +35,8 @@ profil czasu odpowiedzi tego źródła — bez adresów; sam kod TIMEOUT nie odr
 Odrzucone rekordy w podsumowaniu (`rejected`): {źródło: {rejected, seen, codes}} — przebieg, który odrzuca rekordy (np. po
 zmianie formatu u źródła), kończy się OK albo OK_NO_CHANGE i bez tego pola nie zostawia śladu w logu ani w pakiecie.
 Tylko liczby i kody (do 25 odrzuceń na przebieg w notatkach); exit i statusy bez zmian.
+Zwolnione z backoffu w podsumowaniu (`backoff_released`): {źródło: źródło, którego sukces na tym samym hoście je zwolnił} —
+po awarii hostu źródło dostaje jedną próbę w następnym cyklu zamiast czekać do 6 h (gi_sources.runner); tylko nazwy źródeł.
 """
 import gzip, hashlib, json, math, os, sqlite3, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
@@ -149,6 +151,27 @@ def partial_detail(path, partial) -> dict:
         con.close()
 
 
+def backoff_released(path, since: str) -> dict:
+    """Źródła, którym w tym cyklu zwolniono backoff po sukcesie innego źródła z tego samego hostu (zdarzenia
+    `source.backoff.released` w dzienniku od `since`): {źródło: źródło, którego sukces je zwolnił}. Tylko odczyt, tylko
+    nazwy źródeł. Bez tego nie widać z logu, czy źródło po awarii hostu wraca przed zamknięciem wydania."""
+    con = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True, timeout=5)
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_log'").fetchone():
+            return {}
+        released = {}
+        for subject, detail in con.execute("SELECT subject, detail_json FROM event_log WHERE action='source.backoff.released' "
+                                           "AND status='OK' AND occurred_at>=? ORDER BY occurred_at", (since,)):
+            try:
+                by = json.loads(detail or '{}').get('by')
+            except (ValueError, AttributeError):
+                by = None
+            released[str(subject)] = str(by or '?')
+        return dict(sorted(released.items()))
+    finally:
+        con.close()
+
+
 def rejection_codes(path, rejected) -> dict:
     """Dla każdego (źródło, run_id) przebiegu z odrzuconymi rekordami: {kod: liczba} z runs.notes_json (`rejections`, do 25
     na przebieg) — tylko do odczytu, tylko kody (bez `where`: identyfikatory rekordów zostają w bazie)."""
@@ -214,6 +237,7 @@ def main() -> int:
     if '--due' in run_args and '--deadline-seconds' not in run_args:
         run_args += ['--deadline-seconds', str(max(0, int(run_timeout) - RUN_MARGIN))]
     t0 = time.time()
+    run_since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t0 - 1))
     try:
         r = gi(*run_args, timeout=run_timeout)
     except subprocess.TimeoutExpired:
@@ -253,6 +277,13 @@ def main() -> int:
             summary['deferred'] = deferred
             print('::warning::Cykl GI: źródła przesunięte do następnego cyklu (brak czasu w tym) — %d: %s'
                   % (len(deferred), ', '.join(deferred)))
+        # źródła zwolnione z backoffu po sukcesie innego źródła z tego hostu: dostaną próbę w następnym cyklu
+        try:  # diagnoza nie może zmienić wyniku cyklu ani zapisu
+            released = backoff_released(DB, run_since)
+            if released:
+                summary['backoff_released'] = released
+        except Exception as error:  # noqa: BLE001
+            summary['backoff_released_error'] = type(error).__name__
         # PARTIAL nie jest porażką, ale musi być widać które źródło i dlaczego (nadrabianie po TIME_BUDGET, odłożone szczegóły)
         partial = sorted((str(x['source_id']), str(x['run_id']), str(x.get('error_code') or 'PARTIAL')) for x in runs
                          if x.get('source_id') and x.get('run_id') and x.get('status') == 'PARTIAL')

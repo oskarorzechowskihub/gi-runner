@@ -383,6 +383,24 @@ class SourceStore:
                     "UPDATE source_state SET last_status=?,consecutive_failures=consecutive_failures+1,backoff_until=?,"
                     "next_due_at=? WHERE source_id=?", (status, backoff_until, next_due_at, source_id))
 
+    def release_backoff(self, source_id: str, *, expected_backoff_until: str, now: str) -> bool:
+        """Make a source in failure backoff due now. Only while its state is still the one read (same backoff_until, a
+        failure streak): a run that finished meanwhile wins. consecutive_failures stays, so a further failure continues
+        the backoff sequence instead of starting it over."""
+        with self.unit():
+            cursor = self.db.execute("UPDATE source_state SET backoff_until=NULL,next_due_at=? WHERE source_id=? "
+                                     "AND backoff_until=? AND consecutive_failures>0", (now, source_id, expected_backoff_until))
+        return cursor.rowcount == 1
+
+    def event_since(self, action: str, subject: str, since: str, *, status: str | None = None) -> bool:
+        """Whether the journal has `action` for `subject` after `since` (UTC text)."""
+        sql = "SELECT 1 FROM event_log WHERE action=? AND subject=? AND occurred_at>?"
+        params: list[Any] = [action, subject, since]
+        if status is not None:
+            sql += " AND status=?"
+            params.append(status)
+        return self.db.execute(sql + " LIMIT 1", params).fetchone() is not None
+
     def runs(self, source_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
         if source_id:
             rows = self.db.execute("SELECT * FROM runs WHERE source_id=? ORDER BY started_at DESC,rowid DESC LIMIT ?", (source_id, limit))

@@ -6,6 +6,8 @@ because the root scheduler is bound to the gated GEOFON runtime.
 """
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import sqlite3
 import time
@@ -33,6 +35,18 @@ SUCCESS_STATUSES = frozenset({"OK", "OK_NO_CHANGE", "PARTIAL"})
 # A source the invocation did not start because its worst case would end after the invocation's deadline: not a run
 # and not a failure. Its state is untouched, so it stays due and, being the most overdue, goes first next time.
 DEFERRED_STATUS = "DEFERRED_CYCLE_TIME"
+# Każde źródło ma własny backoff po porażce (do 6 h), choć kilka źródeł bije w ten sam host. Po awarii hosta (np. API Sejmu
+# przeciążone 19 XII 2026) udany przebieg jednego źródła dowodzi, że host znów odpowiada, a pozostałe czekały do końca
+# swojego backoffu: wydanie 19 XII miało luki posiedzeń (backoff do 23:52Z) i głosowań (do 19:52Z), choć procesy
+# legislacyjne z tego hosta przeszły o 18:07Z, przed zamknięciem 19:45Z; tak samo 25.11, 27.11, 6.12 i 12.12.
+# Dlatego pełny sukces (OK, OK_NO_CHANGE) źródła zwalnia backoff innych źródeł z tym samym hostem, których ostatni
+# przebieg zawiódł transportowo (FAILED_SOURCE_UNAVAILABLE: timeout, sieć, 5xx) przed tym sukcesem: dostają jedną próbę
+# w następnym cyklu. Najwyżej raz na serię porażek (zdarzenie w dzienniku), więc źródło z własną awarią przy zdrowym
+# hoście nie jest odpytywane częściej niż raz ponad backoff; kolejna porażka liczy backoff dalej jak dotąd. Bez 429,
+# Retry-After, błędów formatu i polityki: tam czekanie jest właściwe.
+RELEASABLE_FAILURES = frozenset({"FAILED_SOURCE_UNAVAILABLE"})
+RELEASING_SUCCESSES = frozenset({"OK", "OK_NO_CHANGE"})
+BACKOFF_RELEASE_ACTION = "source.backoff.released"
 
 
 def worst_run_seconds(limits: Limits, *, max_wait_seconds: float = 30.0) -> float:
@@ -227,6 +241,9 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
                 delay = max(delay, int(wait or DEFAULT_RATE_LIMIT_BACKOFF_SECONDS))
             elif wait:
                 delay = max(delay, int(wait))
+            if wait:
+                # źródło samo podało, kiedy wrócić: sukces innego źródła z tego hosta nie skraca tej przerwy
+                notes["retry_after_seconds"] = int(wait)
             next_backoff = utc_text(finished + timedelta(seconds=delay))
         store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
                          error_code=error_code, error_detail=error_detail, notes=notes)
@@ -308,8 +325,57 @@ class Scheduler:
         adapter = self.adapters.get(source_id)
         if adapter is None:
             return RunResult(source_id, "UNKNOWN_SOURCE")
-        return run_source(store, adapter, trigger=trigger, sender=self.sender, now=self.now, sleeper=self.sleeper,
-                          monotonic=self.monotonic, correlation_id=correlation_id)
+        started = utc_text(self.now())
+        result = run_source(store, adapter, trigger=trigger, sender=self.sender, now=self.now, sleeper=self.sleeper,
+                            monotonic=self.monotonic, correlation_id=correlation_id)
+        if result.status in RELEASING_SUCCESSES:
+            try:  # zwolnienie backoffu innych źródeł nie może zmienić wyniku tego przebiegu
+                self.release_host_backoffs(store, adapter, started, correlation_id=correlation_id)
+            except Exception as error:  # noqa: BLE001
+                with contextlib.suppress(Exception):
+                    store.log_event(now=utc_text(self.now()), log_class="operational", component=COMPONENT,
+                                    action=BACKOFF_RELEASE_ACTION, status="ERROR", correlation_id=correlation_id or uuid.uuid4().hex,
+                                    subject=source_id, error_code=type(error).__name__, app_version=APP_VERSION)
+        return result
+
+    def release_host_backoffs(self, store: SourceStore, adapter: SourceAdapter, started: str, *,
+                              correlation_id: str | None = None) -> list[str]:
+        """After a complete success of `adapter` (its run started at `started`): every other enabled source sharing one of
+        its hosts, in backoff after a transport failure (RELEASABLE_FAILURES) that ended by `started`, without Retry-After
+        and not yet released in its current failure streak, becomes due now. Returns the released source ids."""
+        hosts = set(adapter.allowed_hosts)
+        if not hosts:
+            return []
+        stamp = utc_text(self.now())
+        released = []
+        for state in store.source_states():
+            other = self.adapters.get(state["source_id"])
+            if other is None or other.source_id == adapter.source_id or not state["enabled"]:
+                continue
+            shared = sorted(hosts & set(other.allowed_hosts))
+            backoff = state["backoff_until"]
+            if not shared or state["last_status"] not in RELEASABLE_FAILURES or not backoff or backoff <= stamp:
+                continue
+            last = store.runs(other.source_id, 1)
+            if (not last or last[0]["status"] not in RELEASABLE_FAILURES or not last[0]["finished_at"]
+                    or last[0]["finished_at"] > started):
+                continue
+            try:
+                notes = json.loads(last[0]["notes_json"] or "{}")
+            except ValueError:
+                notes = {}
+            if not isinstance(notes, dict) or notes.get("retry_after_seconds"):
+                continue
+            if store.event_since(BACKOFF_RELEASE_ACTION, other.source_id, state["last_success_at"] or "", status="OK"):
+                continue          # już zwolnione w tej serii porażek: dalej zwykły backoff
+            if store.release_backoff(other.source_id, expected_backoff_until=backoff, now=stamp):
+                store.log_event(now=stamp, log_class="operational", component=COMPONENT, action=BACKOFF_RELEASE_ACTION,
+                                status="OK", correlation_id=correlation_id or uuid.uuid4().hex, subject=other.source_id,
+                                app_version=APP_VERSION,
+                                detail={"by": adapter.source_id, "hosts": shared, "backoff_until": backoff,
+                                        "failed_run_id": last[0]["run_id"], "error_code": last[0]["error_code"]})
+                released.append(other.source_id)
+        return released
 
     def run_due(self, store: SourceStore, *, max_runs: int = 0, deadline_seconds: float | None = None) -> list[RunResult]:
         """Run the due sources one after another (the caller holds the scheduler lease). With deadline_seconds, a source
