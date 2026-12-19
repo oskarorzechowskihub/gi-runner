@@ -6,6 +6,11 @@ w gi.yml odpala się w praktyce tylko kilka razy na dobę, więc gdy dyspozytor 
 token), zbieranie zwalnia do kilku cykli dziennie, a dostawa redakcyjna przychodzi z wielogodzinnym
 opóźnieniem. Do tej pory nic o tym nie informowało.
 
+GitHub odpala tu każdą linię harmonogramu najwyżej raz na kilka godzin (opóźnienia 2–14 h), więc sama linia co 15 min
+dawała 1–5 sprawdzeń na dobę i przerwy do 18 h (12–19 XII 2026). Dlatego gi.yml ma też osiem osobnych linii dobowych
+co 3 h (test_claude_watch_schedule_20261219.py): każda z nich to dodatkowa, niezależna od dyspozytora okazja na cykl
+i na to sprawdzenie.
+
 To narzędzie uruchamia zadanie `dispatcher-watch` w gi.yml, wyłącznie z harmonogramu GitHuba, czyli
 niezależnie od dyspozytora. Czyta przebiegi gi.yml tokenem GITHUB_TOKEN (`actions: read`) i utrzymuje
 jedno zgłoszenie (`issues: write`) o stałym tytule:
