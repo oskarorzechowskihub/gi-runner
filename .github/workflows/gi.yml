@@ -29,6 +29,9 @@ jobs:
           GI_STORE_URL: ${{ secrets.GI_STORE_URL }}
           GI_STORE_TOKEN: ${{ secrets.GI_STORE_TOKEN }}
           GI_DB_LAYOUT: ${{ vars.GI_DB_LAYOUT || 'xz-ab' }}  # DEC-17 krok 0 (zgoda właściciela 17 XII 2026): domyślnie xz-ab; powrót = zmienna repozytorium GI_DB_LAYOUT=gzip-legacy albo revert
+          # DEC-17 krok 2 (runner/retention.py) — przygotowany, NIEAKTYWNY: aktywacja wyłącznie decyzją właściciela przez zmienne repozytorium
+          GI_DB_COMPACT: ${{ vars.GI_DB_COMPACT || '0' }}        # 1 = baza po VACUUM INTO, xz preset 9 (te same dane, mniej bajtów)
+          GI_DB_RETENTION: ${{ vars.GI_DB_RETENTION || 'off' }}  # off | plan (tylko liczby) | apply (archiwum w KV + odczyt zwrotny, potem DELETE; wymaga GI_DB_COMPACT=1)
         run: python -m runner.cycle
   drive-acceptance:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/gi-drive-personal-20261202'

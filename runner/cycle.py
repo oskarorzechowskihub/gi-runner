@@ -20,6 +20,9 @@ Powrót: GI_DB_LAYOUT=gzip-legacy — następny cykl czyta bazę z xz i zapisuje
 (i odtwarzany prev) mieści się w limicie wartości KV; inaczej nic nie zapisuje (kod 7), a meta zostaje na xz-ab.
 Zwykła generacja usuwa z meta pola przywrócenia (restored_generation, restored_from, data_at).
 Przełącznik w chmurze: zmienna repozytorium GI_DB_LAYOUT, przekazywana do kroku cyklu w .github/workflows/gi.yml.
+DEC-17 krok 2 (runner.retention), domyślnie wyłączony: GI_DB_COMPACT=1 — przy xz-ab zapisywana jest baza po VACUUM INTO,
+skompresowana presetem 9 (te same dane, mniej bajtów); GI_DB_RETENTION=plan — raz na dobę liczba wierszy operacyjnych do
+archiwizacji, bez zmian; GI_DB_RETENTION=apply (tylko z GI_DB_COMPACT=1) — raz na dobę archiwum w KV, odczyt zwrotny, DELETE.
 Alarm rozmiaru w chmurze (po udanym zapisie — dane są bezpieczne): gzip-legacy — ::warning:: od 15 MiB, ::error:: i kod 6 od 20 MiB;
 xz-ab — ::warning:: od 75 %, ::error:: i kod 6 od 90 % pułapu MAX_PARTS × PART_BYTES.
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
@@ -29,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import dbstore
+from . import dbstore, retention
 from .kv import KV, Conflict
 
 # gi_sources odmawia katalogu danych wewnątrz swojego kodu — domyślnie katalog tymczasowy poza repozytorium
@@ -163,6 +166,16 @@ def main() -> int:
                     summary['brief'] = info.get('counts')
             elif b is not None:
                 summary['brief_error'] = b.returncode
+    compact = os.environ.get('GI_DB_COMPACT') == '1'
+    kept = retention.run(DB, os.environ.get('GI_DB_RETENTION') or 'off', compact_enabled=compact, layout=want_layout,
+                         now=retention.now_utc(), put=kv.put, get=kv.get, generation=gen + 1,
+                         last_date=meta.get('last_retention_date'))
+    if kept is not None:                 # przed integrity_check: zmiana retencji przechodzi tę samą kontrolę co cykl
+        if kept.get('date'):
+            meta['last_retention_date'] = kept['date']
+        summary['retention'] = {k: v for k, v in kept.items() if k != 'date'}
+        if str(kept.get('status', '')).startswith('HOLD_'):
+            print(f"::warning::Retencja bazy GI (DEC-17 krok 2): {kept['status']} — nic nie usunięto")
     con = sqlite3.connect(DB)
     con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     check = con.execute('PRAGMA integrity_check').fetchone()[0]
@@ -174,14 +187,20 @@ def main() -> int:
         print(json.dumps({**summary, 'note': 'błąd cyklu bez zmian w bazie — nic nie zapisuję'})); return 1
     if int(json.loads(kv.get(KEY_META) or b'{}').get('generation', 0)) != gen:
         print(json.dumps({**summary, 'error': 'ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'})); return 4
+    if compact and want_layout == 'xz-ab':   # po sprawdzeniu „bez zmian” (porównuje bajty bazy, nie kopii po VACUUM)
+        try:
+            raw = retention.compact(DB)
+            summary['compacted'] = True
+        except (sqlite3.Error, ValueError, OSError) as e:
+            summary['compact_error'] = type(e).__name__     # zapis bazy bez kompakcji, jak dotąd
     new_meta = {**meta, 'generation': gen + 1, 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
                 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'run': os.environ.get('GITHUB_RUN_ID', 'local'), 'summary': summary}
     for k in ('restored_generation', 'restored_from', 'data_at'):   # zwykła generacja = dane bieżące, nie przywrócone
         new_meta.pop(k, None)
-    writes = 2 if 'brief' in summary else 0
+    writes = (2 if 'brief' in summary else 0) + (1 if (summary.get('retention') or {}).get('archive') else 0)
     if want_layout == 'xz-ab':
         try:
-            store, parts = dbstore.stage_xz(raw, meta)
+            store, parts = dbstore.stage_xz(raw, meta, preset=retention.COMPACT_PRESET if summary.get('compacted') else 6)
         except dbstore.TooLarge as e:
             print(f'::error::Baza GI za duża na budżet części KV ({e}) — nic nie zapisano; potrzebny krok 2 magazynu')
             print(json.dumps({**summary, 'error': 'baza za duża na budżet części — nic nie zapisano'})); return 7

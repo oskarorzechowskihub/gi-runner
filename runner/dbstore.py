@@ -95,15 +95,16 @@ def load_consistent(get, tries=4, wait=20.0, sleep=time.sleep):
     raise last
 
 
-def compress(raw, encoding):
+def compress(raw, encoding, preset=6):
     if encoding == 'gzip':
         return gzip.compress(raw, 6)
-    return lzma.compress(raw, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=6)
+    return lzma.compress(raw, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=preset)
 
 
-def stage_xz(raw, meta, part_bytes=PART_BYTES, max_parts=MAX_PARTS):
-    """Przygotowuje zapis xz-ab: (store, [(key, data)]). Nic nie zapisuje."""
-    comp = compress(raw, 'xz')
+def stage_xz(raw, meta, part_bytes=PART_BYTES, max_parts=MAX_PARTS, preset=6):
+    """Przygotowuje zapis xz-ab: (store, [(key, data)]). Nic nie zapisuje. preset 9 (DEC-17 krok 2, kompakcja): słownik
+    64 MiB zamiast 8 MiB — czytelnik bez zmian, lzma.decompress bierze parametry ze strumienia."""
+    comp = compress(raw, 'xz', preset)
     n = max(1, -(-len(comp) // part_bytes))
     if n > max_parts:
         raise TooLarge(f'{len(comp)} B po xz = {n} części > {max_parts}')
