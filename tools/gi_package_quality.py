@@ -59,13 +59,26 @@ def https_ok(value) -> bool:
 
 
 def pl_number(raw: str) -> str:
+    """Zapis liczby w zdaniu: więcej niż 2 cyfry po kropce → 2 miejsca, połówki od zera (decyzja właściciela 19 XII 2026);
+    zero bez minusa. Liczone niezależnie od newsroom._pl_number: cyfry dodawane ręcznie zamiast decimal.quantize."""
     if not PLAIN_NUMBER.fullmatch(raw):
         return raw
+    whole, _, fraction = raw.partition(".")
+    if len(fraction) > 2:
+        sign, digits = ("-", whole[1:]) if whole.startswith("-") else ("", whole)
+        cents = int(digits + fraction[:2]) + (1 if fraction[2] >= "5" else 0)
+        text = str(cents).rjust(3, "0")
+        raw = ("" if cents == 0 else sign) + text[:-2] + "." + text[-2:]
     sign, digits = ("-", raw[1:]) if raw.startswith("-") else ("", raw)
     whole, _, fraction = digits.partition(".")
     if len(whole) > 4:
         whole = "\u00a0".join(whole[max(0, end - 3):end] for end in range(len(whole) % 3 or 3, len(whole) + 1, 3))
     return sign + whole + ("," + fraction if fraction else "")
+
+
+def number_in(sentence: str, number: str, after: str = "") -> bool:
+    """Cała liczba w zdaniu, nie jej fragment: „209,33” nie znajduje się w „209,3333”, „2,00 roku” nie w „12,00 roku”."""
+    return re.search(r"(?<![-\d,\u00a0])" + re.escape(number + after) + (r"(?![\d,])" if not after else ""), sentence) is not None
 
 
 def ahead_day(value) -> str:
@@ -236,10 +249,10 @@ def check(pkg: dict, md: str, module_https=None, pl=None, previous=None) -> dict
             if raw is None:
                 continue
             raw = str(raw)
-            if pl_number(raw) not in sentence:
+            if not number_in(sentence, pl_number(raw)):
                 findings["stat_sentence_not_polish_number"].append({"series": r["series_id"], "field": field})
         expected_unit = unit_form(str(r.get("value")), r.get("unit") or "")
-        if expected_unit and f"{pl_number(str(r['value']))} {expected_unit} " not in sentence:
+        if expected_unit and not number_in(sentence, pl_number(str(r["value"])), f" {expected_unit} "):
             findings["stat_sentence_unit_not_agreeing"].append({"series": r["series_id"], "expected": f"{r['value']} {expected_unit}"})
     if pl is not None:
         for c in pkg.get("cases", []):

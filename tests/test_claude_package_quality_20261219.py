@@ -141,7 +141,7 @@ class GeneratorOutputPasses(unittest.TestCase):
         self.assertEqual([a['occurred_at'] for a in pkg['dates_ahead']],
                          ['2026-12-20T13:00:00Z', '2026-12-20T07:30:00Z', '2026-12-20T09:00:00Z', '2026-12-20T23:30:00Z'])
         annex = [r['draft_sentence'] for r in pkg['statistics']['releases']]
-        for expected in ('Inflacja HICP r/r — Czechy: 2,0 %', 'Nakłady na badania i rozwój — Trynidad i Tobago: 0,0857',
+        for expected in ('Inflacja HICP r/r — Czechy: 2,0 %', 'Nakłady na badania i rozwój — Trynidad i Tobago: 0,09 % PKB za 2026-11 (poprzednio 0,07 za',
                          'Aktywne podmioty z ważnym LEI (Bangladesz): 97 identyfikatorów',
                          'Aktywne podmioty z ważnym LEI (Polska): 123\u00a0460 identyfikatorów', 'Przeciętne dalsze trwanie życia: 64,2 roku',
                          'EBC: stopa depozytu na koniec dnia: 1,75 %'):

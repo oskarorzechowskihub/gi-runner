@@ -106,7 +106,7 @@ class FeedSentences(unittest.TestCase):
         releases = {s['series_id']: s for s in feed['statistics']['releases']}
         self.assertEqual(releases['eurostat-eu:hicp:CZ']['draft_sentence'],
                          'Inflacja HICP r/r — Czechy: 2,0 % r/r za 2026-11 (poprzednio 2,1 za 2026-10).')
-        self.assertTrue(releases['worldbank:rd:TTO']['draft_sentence'].startswith('Nakłady na badania i rozwój — Trynidad i Tobago: 0,0857 '))
+        self.assertTrue(releases['worldbank:rd:TTO']['draft_sentence'].startswith('Nakłady na badania i rozwój — Trynidad i Tobago: 0,09 '))  # 0.0857 → 2 miejsca (19 XII)
         self.assertEqual(releases['eurostat-eu:hicp:CZ']['name'], 'Inflacja HICP r/r — CZ')   # surowa nazwa źródła w JSON
 
 
