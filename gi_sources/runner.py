@@ -40,8 +40,9 @@ DEFERRED_STATUS = "DEFERRED_CYCLE_TIME"
 # swojego backoffu: wydanie 19 XII miało luki posiedzeń (backoff do 23:52Z) i głosowań (do 19:52Z), choć procesy
 # legislacyjne z tego hosta przeszły o 18:07Z, przed zamknięciem 19:45Z; tak samo 25.11, 27.11, 6.12 i 12.12.
 # Dlatego pełny sukces (OK, OK_NO_CHANGE) źródła zwalnia backoff innych źródeł z tym samym hostem, których ostatni
-# przebieg zawiódł transportowo (FAILED_SOURCE_UNAVAILABLE: timeout, sieć, 5xx) przed tym sukcesem: dostają jedną próbę
-# w następnym cyklu. Najwyżej raz na serię porażek (zdarzenie w dzienniku), więc źródło z własną awarią przy zdrowym
+# przebieg zawiódł transportowo (FAILED_SOURCE_UNAVAILABLE: timeout, sieć, 5xx, strona HTML dostawcy zamiast JSON-u)
+# przed tym sukcesem: dostają jedną próbę w następnym cyklu. Najwyżej raz na serię porażek (zdarzenie w dzienniku),
+# więc źródło z własną awarią przy zdrowym
 # hoście nie jest odpytywane częściej niż raz ponad backoff; kolejna porażka liczy backoff dalej jak dotąd. Bez 429,
 # Retry-After, błędów formatu i polityki: tam czekanie jest właściwe.
 RELEASABLE_FAILURES = frozenset({"FAILED_SOURCE_UNAVAILABLE"})

@@ -181,6 +181,18 @@ def parse_retry_after(value: str | None, now: float) -> float | None:
         return None
 
 
+def is_markup(body: bytes) -> bool:
+    """Treść zaczynająca się (po BOM i białych znakach) od „<” nie jest JSON-em: to strona HTML/XML dostawcy, np. strona
+    blokady zapory przed API (8–10 XII 2026: API Sejmu odpowiedziało 36 razy HTTP 200 z 244-bajtową stroną z numerem
+    zgłoszenia, całymi cyklami jednego runnera). To odmowa dostępu, nie zmiana formatu źródła: MARKUP_INSTEAD_OF_JSON
+    daje FAILED_SOURCE_UNAVAILABLE (CHECK_PROVIDER, zwalnialne po sukcesie sąsiada z tego hostu), a nie
+    FAILED_SOURCE_FORMAT (REVIEW_PARSER). Bez ponowienia: blokada obejmowała runner, nie pojedyncze zapytanie."""
+    head = body[:64]
+    if head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:]
+    return head.lstrip(b" \t\r\n").startswith(b"<")
+
+
 def decode_json(body: bytes) -> Any:
     """Strict JSON decoding of an external payload; never evaluates content."""
     def reject(_value: str) -> None:
@@ -468,4 +480,6 @@ class HttpClient:
         response = self.get(url, **kwargs)
         if response.status in (204, 304, 404) or not response.body:
             return None, response
+        if is_markup(response.body):
+            raise TransportError("MARKUP_INSTEAD_OF_JSON", status=response.status, attempts=response.attempts)
         return decode_json(response.body), response
