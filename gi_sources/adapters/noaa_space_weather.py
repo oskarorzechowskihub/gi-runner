@@ -14,6 +14,13 @@ IDENTITY = re.compile(r"^Space Weather Message Code: (WATA20|ALTK0[5-9])\r?\nSer
 WATCH = re.compile(r"^WATCH: Geomagnetic Storm Category (G[1-5]) Predicted\s*$", re.M)
 MAX_CONFLICTS = 3  # more conflicting identities than this = the feed itself changed: the whole run fails closed
 OBSERVED = re.compile(r"^NOAA Scale: (G[1-5])(?:\s*[-–]|\s*$)", re.M | re.I)
+# NOAA re-issues a corrected bulletin under the same code and serial with a line "CORRECTED" (WATA20:1143, 17 XII 2026:
+# 08:36 original, 08:37 corrected; the later cancellation 1144 gives "Original Issue Time: 2026 Dec 17 0837 UTC").
+CORRECTED = re.compile(r"^CORRECTED\s*$", re.M)
+# A watch withdrawn or superseded (WATA20:1144 cancels 1143): its own message type, not a watch without a scale.
+CANCEL = re.compile(r"^CANCEL WATCH: Geomagnetic Storm Category (G[1-5]) Predicted\s*$", re.M)
+CANCEL_SERIAL = re.compile(r"^Cancel Serial Number: ([1-9]\d{0,9})\s*$", re.M)
+NOTE_LIMIT = 25
 
 
 class NoaaSpaceWeather(SourceAdapter):
@@ -39,8 +46,7 @@ class NoaaSpaceWeather(SourceAdapter):
         if not isinstance(rows, list) or len(rows) > 250 or any(not isinstance(row, dict) for row in rows):
             raise SchemaError("NOAA_ALERTS_SHAPE", FEED)
         now = ctx.now()
-        seen: dict[str, Record] = {}
-        conflicts: set[str] = set()
+        versions: dict[str, list[tuple[datetime, bool, Record, str]]] = {}
         for index, row in enumerate(rows):
             product = row.get("product_id")
             if not isinstance(product, str) or not re.fullmatch(r"A20F|K0[5-9]A", product):
@@ -67,6 +73,13 @@ class NoaaSpaceWeather(SourceAdapter):
             identity = IDENTITY.search(message)
             scale = (WATCH if watch else OBSERVED).search(message)
             expected_code = "WATA20" if watch else "ALT" + product[:3]
+            if watch and identity and identity[1] == expected_code and not scale and CANCEL.search(message):
+                # Not a defect of the row: a cancellation is counted, not stored (the cancelled watch stays as issued).
+                cancelled = CANCEL_SERIAL.search(message)
+                notes = ctx.notes.setdefault("watch_cancellations", [])
+                if len(notes) < NOTE_LIMIT:
+                    notes.append({"serial": identity[2], "cancels": cancelled[1] if cancelled else None})
+                continue
             if not identity or identity[1] != expected_code or not scale:
                 ctx.reject(where, "NOAA_ALERT_ID_OR_SCALE")
                 continue
@@ -81,21 +94,34 @@ class NoaaSpaceWeather(SourceAdapter):
                 payload={"code": identity[1], "serial": identity[2], "scale": category},
                 response_sha256=receipt.sha256,
             )
-            if identifier in conflicts:
-                ctx.reject(where, "NOAA_ALERT_CONFLICT")
+            versions.setdefault(identifier, []).append((moment, bool(CORRECTED.search(message)), candidate, where))
+        seen: dict[str, Record] = {}
+        conflicts = 0
+        for identifier, group in versions.items():
+            first = group[0][2]
+            differing = [position for position, (_, _, candidate, _) in enumerate(group) if candidate != first]
+            if not differing:
+                seen[identifier] = first
                 continue
-            if identifier in seen and seen[identifier] != candidate:
-                # Two different bulletins under one NOAA identity: neither version is trusted or stored (the version
-                # already in the store stays untouched), both are reported; the other bulletins still update, so one
-                # inconsistent identity no longer blocks the whole source for the 21-day window.
-                conflicts.add(identifier)
-                del seen[identifier]
-                ctx.reject(where, "NOAA_ALERT_CONFLICT")
-                ctx.reject(f"swpc[{identifier}]", "NOAA_ALERT_CONFLICT")
-                if len(conflicts) > MAX_CONFLICTS:
-                    raise SchemaError("NOAA_ALERT_CONFLICT", identifier)
+            latest = max(group, key=lambda version: version[0])
+            if latest[1] and all(moment < latest[0] for moment, _, candidate, _ in group if candidate != latest[2]):
+                # The latest version is NOAA's own correction of the earlier ones: it supersedes them (a stored earlier
+                # version becomes a revision of the same bulletin), nothing is rejected.
+                seen[identifier] = latest[2]
+                notes = ctx.notes.setdefault("superseded_by_correction", [])
+                if len(notes) < NOTE_LIMIT:
+                    notes.append(identifier)
                 continue
-            seen[identifier] = candidate
+            # Two different bulletins under one NOAA identity and no correction that settles them: neither version is
+            # trusted or stored (the version already in the store stays untouched), both are reported; the other
+            # bulletins still update, so one inconsistent identity no longer blocks the whole source for the 21-day window.
+            for position, (_, _, _, where) in enumerate(group[differing[0]:]):
+                ctx.reject(where, "NOAA_ALERT_CONFLICT")
+                if position == 0:
+                    ctx.reject(f"swpc[{identifier}]", "NOAA_ALERT_CONFLICT")
+            conflicts += 1
+            if conflicts > MAX_CONFLICTS:
+                raise SchemaError("NOAA_ALERT_CONFLICT", identifier)
         with ctx.unit():
             for record in seen.values():
                 ctx.put_record(record)
