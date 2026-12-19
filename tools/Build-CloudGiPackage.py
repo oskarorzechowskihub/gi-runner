@@ -57,11 +57,16 @@ def is_source_gap(last, status, backoff, cutoff, freshness_seconds):
     return stale or held or status == 'PARTIAL' or str(status or '').startswith('FAILED'), held
 
 
-def previous_changes(package, path, edition, compare):
+# Stan odczytu poprzedniej dostawy (Deliver-GiDrive.py --fetch-previous), gdy pliku do porównania nie ma.
+PREVIOUS_STATUS_NOTES = {'NO_PREVIOUS_DELIVERY': 'brak poprzedniej dostawy w ostatnich 7 dniach',
+                         'PREVIOUS_UNAVAILABLE': 'poprzedniej dostawy nie udało się odczytać z Drive'}
+
+
+def previous_changes(package, path, edition, compare, status=None):
     """Porównanie z poprzednim dostarczonym pakietem. Brak albo nieczytelny poprzedni pakiet nigdy nie zatrzymuje dostawy:
-    wtedy pakiet mówi o tym wprost, a sekcja porównania w GI_PAKIET.md się nie pojawia."""
+    wtedy pakiet mówi o tym wprost (`note`, także w GI_PAKIET.md), zamiast po cichu pominąć porównanie."""
     if path is None:
-        return None
+        return None if status is None else {'previous_date': None, 'note': PREVIOUS_STATUS_NOTES[status]}
     try:
         previous = json.loads(path.read_bytes())
         previous_date = date.fromisoformat(previous['edition_date'])
@@ -90,8 +95,12 @@ def main():
     parser.add_argument('--rights-catalog', type=Path)
     parser.add_argument('--previous-package', type=Path,
                         help='Zweryfikowany GI_PAKIET.json poprzedniego wydania (Deliver-GiDrive.py --fetch-previous); tylko do porównania.')
+    parser.add_argument('--previous-status', choices=sorted(PREVIOUS_STATUS_NOTES),
+                        help='Wynik --fetch-previous bez pliku do porównania; pakiet podaje powód braku porównania.')
     parser.add_argument('--rights-catalog-sha256')
     args = parser.parse_args()
+    if args.previous_package and args.previous_status:
+        parser.error('Poprzedni pakiet i stan jego braku wykluczają się.')
     if bool(args.rights_catalog) != bool(args.rights_catalog_sha256):
         parser.error('Katalog praw i jego dokładna suma SHA-256 są wymagane razem.')
     rights_view = (
@@ -171,7 +180,8 @@ def main():
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,
                          'last_status': status, 'in_backoff': held})
     package['source_gaps'] = gaps
-    package['changes_vs_previous'] = previous_changes(package, args.previous_package, args.date, compare_packages)
+    package['changes_vs_previous'] = previous_changes(package, args.previous_package, args.date, compare_packages,
+                                                     args.previous_status)
     if args.acceptance:
         package['delivery_label'] = 'CLOUD_ACCEPTANCE'
     package['delivery_snapshot'] = {

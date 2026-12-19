@@ -129,6 +129,30 @@ class BuildSide(unittest.TestCase):
         self.assertEqual(result['previous_date'], '2026-12-04')
         self.assertNotIn('ended_top', result)
 
+    def test_missing_previous_package_is_stated_with_its_reason(self):
+        for status, words in (('NO_PREVIOUS_DELIVERY', 'brak poprzedniej dostawy'), ('PREVIOUS_UNAVAILABLE', 'nie udało się odczytać')):
+            with self.subTest(status=status):
+                result = build_cloud.previous_changes({'cases': NEW}, None, EDITION, compare_packages, status)
+                self.assertEqual(result['previous_date'], None)
+                self.assertIn(words, result['note'])
+
+    def test_markdown_says_when_there_is_no_comparison(self):
+        import gi_editorial_handoff
+        base = {'edition_date': EDITION.isoformat(), 'plan_status': 'CUTOFF_REACHED', 'rules': [], 'cases': [],
+                'window': {'since': 's', 'until': 'u', 'cutoff_local': '20:45'}, 'source_gaps': [],
+                'edition_plan': {'ekspres_candidates': [], 'koneser_candidates': []}, 'dates_ahead': [], 'sources': [],
+                'statistics': {'releases': [], 'revisions_not_news': [], 'older_periods_backfilled': 0},
+                'excluded': {'events_without_rights': 0, 'cases_with_restricted_items': 0, 'statistics_without_rights': 0,
+                             'dates_ahead_without_rights': 0}}
+        for changes, present, text in ((None, False, None),
+                                       ({'previous_date': None, 'note': 'brak poprzedniej dostawy w ostatnich 7 dniach'}, True,
+                                        'Porównanie niedostępne: brak poprzedniej dostawy w ostatnich 7 dniach.')):
+            with self.subTest(changes=changes):
+                markdown = gi_editorial_handoff.render({**base, 'changes_vs_previous': changes})
+                self.assertEqual('## Zmiany względem poprzedniego pakietu' in markdown, present)
+                if text:
+                    self.assertIn(text, markdown)
+
     def test_unusable_previous_package_is_reported_not_fatal(self):
         for data in (b'{', package(EDITION, OLD), package(date(2026, 12, 6), OLD), {'edition_date': '2026-12-04'}):
             with self.subTest(data=str(data)[:40]), TemporaryDirectory() as folder:
@@ -210,18 +234,30 @@ class WorkflowStep(unittest.TestCase):
         return subprocess.run([os.environ.get('GI_TEST_BASH', 'bash'), '-e', '-o', 'pipefail', '-c', stub + self.step],
                               cwd=ROOT, text=True, capture_output=True, env=env, check=False)
 
-    def test_previous_package_is_passed_to_the_build_only_when_present(self):
-        writes = ('python() { printf "%s\\n" "$*"; if [[ "$1" == tools/Deliver-GiDrive.py && "$*" == *--fetch-previous* ]]; '
-                  'then mkdir -p "$RUNNER_TEMP/gi-previous"; printf "{}" > "$RUNNER_TEMP/gi-previous/GI_PAKIET.json"; fi; }\n')
-        fails = 'python() { printf "%s\\n" "$*"; if [[ "$*" == *--fetch-previous* ]]; then return 1; fi; }\n'
-        for stub, expected in ((writes, True), (fails, False)):
-            with self.subTest(expected=expected), TemporaryDirectory() as folder:
-                result = self.shell(stub, folder)
+    def stub(self, status, write):
+        """Narzędzie odczytu: wypisuje wywołanie i (jak write_previous) jeden wiersz stanu; opcjonalnie zapisuje plik."""
+        body = 'mkdir -p "$RUNNER_TEMP/gi-previous"; printf "{}" > "$RUNNER_TEMP/gi-previous/GI_PAKIET.json"; ' if write else ''
+        line = 'printf "%%s\\n" \'{"previous_date": null, "status": "%s"}\'; ' % status if status else 'return 1; '
+        return ('python() { printf "%s\\n" "$*"; if [[ "$1" == tools/Deliver-GiDrive.py && "$*" == *--fetch-previous* ]]; '
+                'then ' + body + line + 'fi; }\n')
+
+    def test_build_gets_the_previous_package_or_the_reason_it_is_missing(self):
+        for status, write, expected in (('PREVIOUS_VERIFIED', True, '--previous-package'),
+                                         ('NO_PREVIOUS_DELIVERY', False, '--previous-status NO_PREVIOUS_DELIVERY'),
+                                         ('PREVIOUS_UNAVAILABLE', False, '--previous-status PREVIOUS_UNAVAILABLE'),
+                                         (None, False, '--previous-status PREVIOUS_UNAVAILABLE'),      # narzędzie padło
+                                         ('PREVIOUS_VERIFIED', False, '--previous-status PREVIOUS_UNAVAILABLE')):  # bez pliku
+            with self.subTest(status=status, write=write), TemporaryDirectory() as folder:
+                result = self.shell(self.stub(status, write), folder)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                fetch, build, deliver = result.stdout.splitlines()
-                self.assertIn('--fetch-previous', fetch)
-                self.assertEqual('--previous-package' in build, expected)
-                self.assertIn('--package', deliver)
+                lines = result.stdout.splitlines()
+                self.assertIn('--fetch-previous', lines[0])
+                build = next(line for line in lines if 'Build-CloudGiPackage.py' in line)
+                self.assertIn(expected, build)
+                self.assertEqual(build.count('--previous-'), 1)
+                self.assertIn('--package', lines[-1])
+                if status:
+                    self.assertIn(status, result.stdout)        # stan odczytu widoczny w logu dostawy
 
 
 if __name__ == '__main__':
