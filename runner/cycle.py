@@ -37,6 +37,9 @@ zmianie formatu u źródła), kończy się OK albo OK_NO_CHANGE i bez tego pola 
 Tylko liczby i kody (do 25 odrzuceń na przebieg w notatkach); exit i statusy bez zmian.
 Zwolnione z backoffu w podsumowaniu (`backoff_released`): {źródło: źródło, którego sukces na tym samym hoście je zwolnił} —
 po awarii hostu źródło dostaje jedną próbę w następnym cyklu zamiast czekać do 6 h (gi_sources.runner); tylko nazwy źródeł.
+Rytm źródła w podsumowaniu (`quiet`): {źródło: sekundy do następnego zapytania} dla przebiegów, po których kalendarz źródła
+wydłużył odstęp (np. głosowania Sejmu poza dniami posiedzeń; gi_sources.runner.quiet_delay); `quiet_error`: błąd odczytu
+kalendarza (został zwykły odstęp). Statusy, porażki i exit bez zmian.
 """
 import gzip, hashlib, json, math, os, sqlite3, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
@@ -172,6 +175,34 @@ def backoff_released(path, since: str) -> dict:
         con.close()
 
 
+def quiet_detail(path, run_ids) -> tuple[dict, dict]:
+    """({źródło: quiet_interval_seconds}, {źródło: quiet_error}) z runs.notes_json przebiegów tego cyklu — tylko odczyt,
+    tylko nazwy źródeł, liczby i nazwy wyjątków. Bez tego z logu nie widać, czemu źródło nie było pytane co 30 min."""
+    quiet, errors = {}, {}
+    if not run_ids:
+        return quiet, errors
+    con = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True, timeout=5)
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
+            return quiet, errors
+        marks = ','.join('?' * len(run_ids))
+        for source_id, notes in con.execute('SELECT source_id, notes_json FROM runs WHERE run_id IN (%s)' % marks,
+                                            list(run_ids)):
+            try:
+                data = json.loads(notes or '{}')
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if isinstance(data.get('quiet_interval_seconds'), int):
+                quiet[str(source_id)] = data['quiet_interval_seconds']
+            if data.get('quiet_error'):
+                errors[str(source_id)] = str(data['quiet_error'])[:60]
+        return dict(sorted(quiet.items())), dict(sorted(errors.items()))
+    finally:
+        con.close()
+
+
 def rejection_codes(path, rejected) -> dict:
     """Dla każdego (źródło, run_id) przebiegu z odrzuconymi rekordami: {kod: liczba} z runs.notes_json (`rejections`, do 25
     na przebieg) — tylko do odczytu, tylko kody (bez `where`: identyfikatory rekordów zostają w bazie)."""
@@ -284,6 +315,15 @@ def main() -> int:
                 summary['backoff_released'] = released
         except Exception as error:  # noqa: BLE001
             summary['backoff_released_error'] = type(error).__name__
+        # rytm źródła: które przebiegi wydłużyły odstęp według kalendarza źródła (i czy kalendarz dało się odczytać)
+        try:  # diagnoza nie może zmienić wyniku cyklu ani zapisu
+            quiet, quiet_errors = quiet_detail(DB, [str(x['run_id']) for x in runs if x.get('run_id')])
+            if quiet:
+                summary['quiet'] = quiet
+            if quiet_errors:
+                summary['quiet_error'] = quiet_errors
+        except Exception as error:  # noqa: BLE001
+            summary['quiet_detail_error'] = type(error).__name__
         # PARTIAL nie jest porażką, ale musi być widać które źródło i dlaczego (nadrabianie po TIME_BUDGET, odłożone szczegóły)
         partial = sorted((str(x['source_id']), str(x['run_id']), str(x.get('error_code') or 'PARTIAL')) for x in runs
                          if x.get('source_id') and x.get('run_id') and x.get('status') == 'PARTIAL')

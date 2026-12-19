@@ -12,13 +12,13 @@ a bill comes from the legislative process record published by the Sejm.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Mapping
 from urllib.parse import quote
 
 from ..adapter import (_LOCAL_DATETIME, WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter,
                        clean_text, date_text, html_agenda, html_to_lines, https_url, optional, require, warsaw_local_to_utc)
-from ..store import Link, Record, utc_text
+from ..store import Link, Record, SourceStore, parse_utc, utc_text
 from ..transport import TransportError
 
 API = "https://api.sejm.gov.pl/sejm"
@@ -94,6 +94,78 @@ def links_by_rel(item: Mapping[str, Any]) -> dict[str, str]:
     return result
 
 
+# --------------------------------------------------------------------------- rytm źródeł (kalendarz Sejmu)
+#
+# Każde zapytanie do api.sejm.gov.pl może zawisnąć po stronie serwera (19 XII 2026: 20 czerwonych cykli, prawie
+# wyłącznie TIMEOUT pierwszego zapytania listowego). Historia 26 XI – 17 XII (baza gen1739): głosowania zmieniały się
+# tylko w dni posiedzeń (12 z 166 przebiegów), 0 zmian w 509 przebiegach poza nimi, a tam 14 z 17 porażek
+# transportowych; procesy legislacyjne: 0 zmian w 96 przebiegach w soboty i niedziele, 6 porażek. Odpytywanie, które
+# nie może przynieść danych, dokłada tylko porażek. Kalendarz pochodzi z samego API (źródło sejm-proceedings).
+
+SITTING_TAIL = time(6, 0)        # głosowania nocne: dzień po dniu posiedzenia liczy się do 06:00 czasu warszawskiego
+CALENDAR_SOURCE = "sejm-proceedings"
+CALENDAR_MAX_AGE_SECONDS = 2 * 86400
+
+
+def easter_sunday(year: int) -> date:
+    """Wielkanoc w kalendarzu gregoriańskim (algorytm Meeusa/Jonesa/Butchera)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return date(year, month, day + 1)
+
+
+def poland_day_off(day: date) -> bool:
+    """Sobota, niedziela albo dzień wolny od pracy z ustawy z 18 I 1951 (od 2025 także 24 XII)."""
+    if day.weekday() >= 5:
+        return True
+    if (day.month, day.day) in {(1, 1), (1, 6), (5, 1), (5, 3), (8, 15), (11, 1), (11, 11), (12, 25), (12, 26)}:
+        return True
+    if (day.month, day.day) == (12, 24) and day.year >= 2025:
+        return True
+    easter = easter_sunday(day.year)
+    return day in (easter + timedelta(days=1), easter + timedelta(days=60))   # poniedziałek wielkanocny, Boże Ciało
+
+
+def sitting_days(store: SourceStore, term: Any, moment: datetime) -> set[date] | None:
+    """Dni posiedzeń kadencji z kalendarza sejm-proceedings albo None, gdy kalendarz jest niepewny: brak kadencji,
+    źródło kalendarza bez sukcesu w ostatnich 2 dobach albo bez żadnego dnia posiedzenia od dziś naprzód."""
+    if not isinstance(term, int) or isinstance(term, bool):
+        return None
+    state = store.source_state(CALENDAR_SOURCE)
+    if not state or not state.get("last_success_at"):
+        return None
+    if (moment - parse_utc(state["last_success_at"])).total_seconds() > CALENDAR_MAX_AGE_SECONDS:
+        return None
+    days: set[date] = set()
+    for record in store.records("sejm_sitting", where="canonical_id LIKE ?", params=("sejm:%d:proceeding:%%" % term,),
+                                limit=5000):
+        for value in record["payload"].get("dates") or []:
+            days.add(date.fromisoformat(value))
+    if not days or max(days) < moment.astimezone(WARSAW).date():
+        return None
+    return days
+
+
+def sitting_touches(days: set[date], start: datetime, end: datetime) -> bool:
+    """Czy okno [start, end] zahacza o dzień posiedzenia: od północy do 06:00 dnia następnego (czas warszawski)."""
+    first = start.astimezone(WARSAW).date() - timedelta(days=1)
+    last = end.astimezone(WARSAW).date()
+    for day in days:
+        if first <= day <= last:
+            opens = datetime.combine(day, time(0, 0), WARSAW)
+            closes = datetime.combine(day + timedelta(days=1), SITTING_TAIL, WARSAW)
+            if opens < end and closes > start:
+                return True
+    return False
+
+
 class _SejmBase(SourceAdapter):
     publisher = "Kancelaria Sejmu"
     homepage = "https://www.sejm.gov.pl/"
@@ -155,11 +227,25 @@ class SejmVotings(_SejmBase):
     source_id = "sejm-votings"
     title = "Sejm RP — głosowania i głosy posłów"
     parser_version = "sejm-votings/1"
-    schedule = SchedulePolicy(interval_seconds=1800, freshness_seconds=3 * 86400, partial_retry_seconds=300)
+    schedule = SchedulePolicy(interval_seconds=1800, freshness_seconds=3 * 86400, partial_retry_seconds=300,
+                              quiet_interval_seconds=3 * 3600)
     initial_sittings = 2
     max_details_per_run = 40
     max_pending = 600
     max_detail_attempts = 3              # failed fetches of one voting's detail before it is given up
+
+    def quiet(self, store: SourceStore, start: datetime, end: datetime) -> bool:
+        """Cisza = żaden dzień posiedzenia (z kalendarza Sejmu ani z dni głosowań już zapisanych w indeksie) nie
+        zahacza o okno i nie czekają szczegóły głosowań. W dni posiedzeń zostaje odstęp 30 min."""
+        if any(store.checkpoint(self.source_id, name) for name in ("pending_details", "priority_details")):
+            return False
+        term = store.checkpoint(self.source_id, "term")
+        days = sitting_days(store, term.get("num") if isinstance(term, dict) else None, start)
+        if days is None:
+            return False
+        for key in store.checkpoint(self.source_id, "day_counts") or {}:
+            days.add(date.fromisoformat(str(key).split("|", 1)[1]))
+        return not sitting_touches(days, start, end)
 
     def run(self, ctx: RunContext) -> None:
         term = current_term(ctx)
@@ -563,7 +649,8 @@ class SejmLegislation(_SejmBase):
     parser_version = "sejm-legislation/1"
     rights = PROCESS_RIGHTS
     domain = "poland-legislation"
-    schedule = SchedulePolicy(interval_seconds=3600, freshness_seconds=2 * 86400, partial_retry_seconds=300)
+    schedule = SchedulePolicy(interval_seconds=3600, freshness_seconds=2 * 86400, partial_retry_seconds=300,
+                              quiet_interval_seconds=3 * 3600)
     limits = Limits(minimum_interval_seconds=1.0, max_requests_per_run=60, max_response_bytes=4_000_000,
                     max_bytes_per_run=20_000_000)
     initial_days = 21
@@ -579,6 +666,22 @@ class SejmLegislation(_SejmBase):
     defer_first_seconds = 900
     defer_max_seconds = 6 * 3600
     max_deferred = 200
+
+    def quiet(self, store: SourceStore, start: datetime, end: datetime) -> bool:
+        """Cisza = każdy dzień okna (czas warszawski) jest wolny od pracy, żaden dzień posiedzenia o nie nie zahacza
+        i nie czeka żaden odłożony szczegół procesu. W dni robocze zostaje odstęp 1 h."""
+        deferred = store.checkpoint(self.source_id, "deferred_details") or {}
+        if not isinstance(deferred, dict) or any(isinstance(entry, dict) and entry.get("next") is not None
+                                                 for entry in deferred.values()):
+            return False
+        day, last = start.astimezone(WARSAW).date(), end.astimezone(WARSAW).date()
+        while day <= last:
+            if not poland_day_off(day):
+                return False
+            day += timedelta(days=1)
+        term = store.checkpoint(self.source_id, "term")
+        days = sitting_days(store, term.get("num") if isinstance(term, dict) else None, start)
+        return days is not None and not sitting_touches(days, start, end)
 
     def run(self, ctx: RunContext) -> None:
         term = current_term(ctx)

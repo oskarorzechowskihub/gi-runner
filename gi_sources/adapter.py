@@ -71,6 +71,10 @@ class SchedulePolicy:
     freshness_seconds: int         # older than this without success => STALE
     partial_retry_seconds: int = 300
     dispatch_grace_seconds: int = 0  # eligible slightly early after a complete success
+    # Rytm źródła: odstęp na czas, w którym własny kalendarz źródła wyklucza publikację (SourceAdapter.quiet), np.
+    # głosowania Sejmu poza dniami posiedzeń. Każde zapytanie może zawisnąć po stronie serwera, więc odpytywanie, które
+    # nie może przynieść danych, dokłada tylko porażek. 0 = źródło bez rytmu; nigdy nie skraca odstępu.
+    quiet_interval_seconds: int = 0
 
 
 class SourceAdapter:
@@ -90,6 +94,11 @@ class SourceAdapter:
 
     def run(self, ctx: "RunContext") -> None:
         raise NotImplementedError
+
+    def quiet(self, store: SourceStore, start: datetime, end: datetime) -> bool:
+        """True tylko, gdy kalendarz źródła wyklucza nowe dane w całym oknie [start, end] i źródło nie ma zaległej
+        pracy; wtedy runner odpytuje je co schedule.quiet_interval_seconds. Brak pewności = False (zwykły odstęp)."""
+        return False
 
     def cite(self, accessed: str | None = None) -> str:
         """The notice to show with the data. `accessed` = UTC time of the fetch behind it, for the sources whose required
