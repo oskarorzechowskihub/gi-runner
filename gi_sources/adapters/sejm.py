@@ -28,7 +28,8 @@ _NUMBER = re.compile(r"^[0-9A-Za-z][0-9A-Za-z-]{0,15}$")
 _ELI = re.compile(r"^(DU|MP)/\d{4}/\d{1,5}$")
 _CODE = re.compile(r"^[A-Za-z0-9ĄĆĘŁŃÓŚŹŻąćęłńóśźż_.-]{1,24}$")
 # Errors of the run or of the whole source, not of one voting's detail: they still end the run.
-_RUN_WIDE_TRANSPORT_ERRORS = frozenset({"REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED", "RATE_LIMITED"})
+_RUN_WIDE_TRANSPORT_ERRORS = frozenset({"REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED", "TIME_BUDGET_EXHAUSTED",
+                                        "RATE_LIMITED"})
 
 _CATALOG = "reference/pinned/system/source_policy/SOURCE_INGESTION_CATALOG_V4.json#sejm-legislative-processes:ALLOW"
 PROCESS_RIGHTS = Rights(

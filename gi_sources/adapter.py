@@ -55,6 +55,10 @@ class Limits:
     # a run that needs exactly max_requests_per_run requests could not retry at all
     max_retries_per_run: int = 2
     max_run_seconds: int = 900
+    # Run time budget: after this many seconds the run starts no new request and ends PARTIAL (checkpoints hold the
+    # position, the source is due again after partial_retry_seconds). A request already started may still finish
+    # with its retries (HttpClient: at most ~2 min). Keeps one slow source from taking the whole cycle.
+    max_fetch_seconds: int = 240
     window_seconds: int = 0        # optional rolling request ceiling across runs
     window_max_requests: int = 0
     # further rolling ceilings across runs, e.g. ((43200, 900), (604800, 9000)) for documented 12 h / 7 day quotas
@@ -256,6 +260,8 @@ class RunContext:
 
     def mark_partial(self, reason: str) -> None:
         """More work is pending (limits reached); checkpoints already hold the position."""
+        if reason == "REQUEST_BUDGET" and self.budget.expired:
+            reason = "TIME_BUDGET"     # can_fetch() said no because the run's time is up, not its request count
         self.partial_reason = reason
 
     def checkpoint(self, name: str, default: Any = None) -> Any:

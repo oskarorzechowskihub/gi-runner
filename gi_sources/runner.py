@@ -22,6 +22,8 @@ from .transport import Attempt, HttpClient, RequestBudget, Sender, TransportErro
 
 COMPONENT = "gi.sources"
 MAX_FAILURE_BACKOFF_SECONDS = 6 * 3600
+# The run's own ceilings (requests, bytes, time), not the source's failure: PARTIAL once something was stored.
+RUN_BUDGET_ERRORS = frozenset({"REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED", "TIME_BUDGET_EXHAUSTED"})
 # Retry-After (from the source or an adapter's own pause, e.g. ABS: a week after HTTP 429) is honoured up to 30 days,
 # never years (nor an overflow in timedelta).
 MAX_RETRY_AFTER_SECONDS = 30 * 86400
@@ -113,7 +115,8 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         return RunResult(source_id, "SKIPPED_ALREADY_RUNNING")
     run_id = uuid.uuid4().hex
     correlation = correlation_id or run_id
-    budget = RequestBudget(window_left, limits.max_bytes_per_run, max_retries=retries)
+    budget = RequestBudget(window_left, limits.max_bytes_per_run, max_retries=retries,
+                           deadline=monotonic() + limits.max_fetch_seconds, monotonic=monotonic)
 
     def observe(attempt: Attempt) -> None:
         store.record_fetch(run_id=run_id, source_id=source_id, url=attempt.url,
@@ -148,10 +151,10 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             retry_after = error.retry_after
             # Our own rolling quota (not the source) left this run fewer requests than one run may use.
             cut_by_window = window_left < limits.max_requests_per_run
-            if error.code in ("REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED") and not ctx.processed:
+            if error.code in RUN_BUDGET_ERRORS and not ctx.processed:
                 # A cut window or previous success does not prove data arrived this run.
                 status = "FAILED_SOURCE_UNAVAILABLE"
-            elif error.code in ("REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED"):
+            elif error.code in RUN_BUDGET_ERRORS:
                 status = "PARTIAL"
                 ctx.mark_partial(error.code)
                 if cut_by_window:
@@ -190,6 +193,8 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         finished_text = utc_text(finished)
         duration_ms = int((monotonic() - clock_started) * 1000)
         notes = dict(ctx.notes)
+        if budget.expired:
+            notes["time_budget_seconds"] = limits.max_fetch_seconds
         if ctx.partial_reason:
             notes["partial_reason"] = ctx.partial_reason
         if ctx.rejections:

@@ -28,6 +28,8 @@ from urllib.parse import urljoin, urlsplit
 
 USER_AGENT = "GlobalIntelligenceSources/0.1 (local reader of official open data)"
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+# Longest wait for an attempt after a timeout (HttpClient.retry_timeout); a source's own longer limit is kept.
+SLOW_RETRY_CEILING_SECONDS = 65.0
 REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 MAX_URL_LENGTH = 2000
 
@@ -93,7 +95,8 @@ class RequestBudget:
     every single 502 or timeout became a source failure although the transport allows ``max_attempts``. A retry beyond the
     allowance is paid from ``max_requests`` while that has room, as before. ``requests`` counts every wire request."""
 
-    def __init__(self, max_requests: int, max_bytes: int, max_retries: int = 0) -> None:
+    def __init__(self, max_requests: int, max_bytes: int, max_retries: int = 0, *, deadline: float | None = None,
+                 monotonic: Callable[[], float] = time.monotonic) -> None:
         self.max_requests = max_requests
         self.max_bytes = max_bytes
         self.max_retries = max(0, max_retries)
@@ -101,8 +104,19 @@ class RequestBudget:
         self.charged = 0           # requests paid from max_requests
         self.retries = 0           # requests paid from the retry allowance
         self.bytes = 0
+        # Run time budget (monotonic seconds): past it the run starts no new request, so a source that answers slowly
+        # but successfully cannot stretch one run until the cycle is killed. A request already started still gets
+        # its retries: the deadline never turns a request that would have been retried into a failure.
+        self.deadline = deadline
+        self.monotonic = monotonic
+
+    @property
+    def expired(self) -> bool:
+        return self.deadline is not None and self.monotonic() >= self.deadline
 
     def take(self, retry: bool = False) -> None:
+        if not retry and self.expired:
+            raise TransportError("TIME_BUDGET_EXHAUSTED")
         if retry and self.retries < self.max_retries:
             self.retries += 1
         elif self.charged >= self.max_requests:
@@ -118,11 +132,12 @@ class RequestBudget:
 
     @property
     def remaining(self) -> int:
-        return max(self.max_requests - self.charged, 0)
+        """Requests the run may still start (0 once the time budget is spent: adapters then stop and mark PARTIAL)."""
+        return 0 if self.expired else max(self.max_requests - self.charged, 0)
 
     @property
     def can_retry(self) -> bool:
-        return self.retries < self.max_retries or self.remaining > 0
+        return self.retries < self.max_retries or self.charged < self.max_requests
 
 
 def validate_url(url: str, allowed_hosts: Iterable[str]) -> str:
@@ -295,7 +310,7 @@ class HttpClient:
                  backoff_base_seconds: float = 2.0, max_wait_seconds: float = 30.0,
                  max_redirects: int = 3, user_agent: str = USER_AGENT,
                  observer: Callable[[Attempt], None] | None = None,
-                 budget: RequestBudget | None = None) -> None:
+                 budget: RequestBudget | None = None, slow_retry_ceiling_seconds: float = SLOW_RETRY_CEILING_SECONDS) -> None:
         self.allowed_hosts = tuple(sorted({host.lower() for host in allowed_hosts}))
         if not self.allowed_hosts:
             raise ValueError("allowed_hosts must not be empty")
@@ -315,6 +330,7 @@ class HttpClient:
         self.user_agent = user_agent
         self.observer = observer
         self.budget = budget
+        self.slow_retry_ceiling_seconds = max(timeout_seconds, slow_retry_ceiling_seconds)
         self._last_request: float | None = None
 
     def _pace(self) -> None:
@@ -335,8 +351,21 @@ class HttpClient:
             sha256=hashlib.sha256(body).hexdigest() if body is not None else None,
             etag=headers.get("etag"), last_modified=headers.get("last-modified")))
 
-    def _send_once(self, url: str, headers: Mapping[str, str], limit: int, attempt: int) -> tuple[str, WireResponse, float, float]:
+    def retry_timeout(self, attempt: int) -> float:
+        """Time limit for attempt ``attempt`` (2, 3, ...) after the previous attempt timed out.
+
+        A timeout shows the server is slow right now, not that it will not answer: measured from the GitHub runner on
+        19 XII 2026 (10:32-11:02Z), the Sejm API answered 26% of requests within 20 s, 41% within 40 s and 44% within
+        60 s; its own gateway gave up with 502 at ~60.6 s. Three fresh 20 s attempts abort three requests the server
+        keeps working on; a retry that waits longer asks it less and gets more answers. Grows with the attempt
+        (20, 40, 60 s for a 20 s source) up to the ceiling (65 s, just past the gateway's ~60.6 s); a source whose own
+        limit is longer keeps it."""
+        return min(self.timeout_seconds * attempt, self.slow_retry_ceiling_seconds)
+
+    def _send_once(self, url: str, headers: Mapping[str, str], limit: int, attempt: int,
+                   timeout_seconds: float | None = None) -> tuple[str, WireResponse, float, float]:
         """One logical attempt: follows validated redirects, each hop charged and reported."""
+        timeout_seconds = timeout_seconds or self.timeout_seconds
         current = url
         for _hop in range(self.max_redirects + 1):
             validate_url(current, self.allowed_hosts)
@@ -346,7 +375,7 @@ class HttpClient:
             requested_at = self.clock()
             started = self.monotonic()
             try:
-                wire = self.sender(current, headers, self.timeout_seconds, limit)
+                wire = self.sender(current, headers, timeout_seconds, limit)
             except TransportError as exc:
                 self._last_request = self.monotonic()
                 self._report(current, requested_at, attempt, started, status=exc.status, outcome=exc.code)
@@ -398,12 +427,13 @@ class HttpClient:
                 headers["If-Modified-Since"] = str(conditional["last_modified"])
                 accepted.add(304)
         attempt = 0
+        timeout_seconds = self.timeout_seconds
         while True:
             attempt += 1
             delay: float | None = None
             failure: TransportError | None = None
             try:
-                final_url, wire, requested_at, started = self._send_once(url, headers, limit, attempt)
+                final_url, wire, requested_at, started = self._send_once(url, headers, limit, attempt, timeout_seconds)
             except TransportError as exc:
                 if not exc.transient:
                     exc.attempts = attempt
@@ -430,6 +460,8 @@ class HttpClient:
                 if failure.retry_after is None and delay is not None:
                     failure.retry_after = delay
                 raise failure
+            # after a timeout the next attempt waits longer; after any other transient failure the usual limit
+            timeout_seconds = self.retry_timeout(attempt + 1) if failure.code == "TIMEOUT" else self.timeout_seconds
             self.sleeper(wait)
 
     def get_json(self, url: str, **kwargs: Any) -> tuple[Any, Response]:

@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote
@@ -467,6 +468,12 @@ class F6FederalRegisterResumes(StoreCase):
         self.assertIn('"resume_dropped"', self.notes("us-federal-register"))
 
 
+class _LongFederalRegister(FederalRegisterDocuments):
+    """Run time budget (Limits.max_fetch_seconds, 240 s) raised past the lease TTL: since 19 XII 2026 a default run stops
+    starting requests long before 900 s, so only a source that may run that long exercises the lease renewal."""
+    limits = replace(FederalRegisterDocuments.limits, max_fetch_seconds=3600)
+
+
 class F8SourceLease(StoreCase):
     def script(self, on_page) -> None:
         def page(url, _match):
@@ -486,11 +493,11 @@ class F8SourceLease(StoreCase):
             if number == 5:
                 with SourceStore(self.path, data_nature="TEST_FIXTURE") as other_store:
                     other = FakeSource(self.clock).on(r"federalregister", reply({"results": [], "next_page_url": None}))
-                    second["result"] = run_source(other_store, FederalRegisterDocuments(), trigger="manual", sender=other,
+                    second["result"] = run_source(other_store, _LongFederalRegister(), trigger="manual", sender=other,
                                                   now=self.clock.now, sleeper=self.clock.sleep, monotonic=self.clock.monotonic)
 
         self.script(on_page)
-        first = self.run_adapter(FederalRegisterDocuments())
+        first = self.run_adapter(_LongFederalRegister())
         self.assertGreater(self.clock.now(), START + timedelta(seconds=FederalRegisterDocuments.limits.max_run_seconds))
         self.assertEqual(second["result"].status, "SKIPPED_ALREADY_RUNNING")
         self.assertEqual(first.status, "PARTIAL")
