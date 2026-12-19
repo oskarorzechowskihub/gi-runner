@@ -36,6 +36,13 @@ Trzecie zgłoszenie dotyczy magazynu bazy (DEC-17):
   kodem 6. Zgłoszenie przy `warn` daje wyprzedzenie na decyzję właściciela o kroku 2 DEC-17, zanim cykle zaczną kończyć
   się kodem 6.
 
+Czwarte zgłoszenie dotyczy jakości pakietu redakcyjnego:
+
+- PACKAGE_QUALITY: krok „Samokontrola jakości pakietu” najnowszej dostawy, która zbudowała pakiet (30 h), wypisał
+  znaleziska (tools/gi_package_quality.py: kontrole odbioru ręcznego, liczone niezależnie od generatora). Każdy kod to
+  wada generatora powtarzająca się przy danych tego rodzaju, nie pojedynczego wydania; PACKAGE_QUALITY_UNCHECKED —
+  samokontrola się nie wykonała. Zgłoszenie zamyka następny pakiet bez znalezisk.
+
 Powiadomienie daje samo zgłoszenie (GitHub powiadamia obserwujących repozytorium). Otwarcie zgłoszenia
 i jego zamknięcie po powrocie do normy to dwa powiadomienia; w trakcie trwania alarmu treść jest tylko
 aktualizowana, bez kolejnych powiadomień. Zgłoszenia działają niezależnie, a błąd jednego sprawdzenia
@@ -78,6 +85,12 @@ MAX_RUN_PAGES = 5              # okno wydania (ok. 25 h) to zwykle 2 strony po 1
 STORAGE_TITLE = 'Alarm: magazyn bazy GI zbliża się do pułapu (DEC-17)'
 STORAGE_STATES = ('warn', 'alarm')      # runner/dbstore.size_alarm: 'ok' | 'warn' | 'alarm'
 MAX_LOG_LOOKUPS = 3                     # cykl przerwany przed zapisem nie ma wiersza podsumowania — wtedy poprzedni
+QUALITY_TITLE = 'Alarm: jakość pakietu redakcyjnego GI'
+QUALITY_STEP = 'Samokontrola jakości pakietu'    # prefiks nazwy kroku w gi-drive-daily.yml
+QUALITY_LOOKBACK = timedelta(hours=30)          # dostawa budująca pakiet jest raz na dobę; 30 h obejmuje poprzednią
+# Przebiegi tylko potwierdzające gotowy pakiet nie mają kroku samokontroli. Rzeczywiście 18–19 XII: 14 niepominiętych
+# przebiegów w 30 h (9 z harmonogramu, 5 z cykli w oknie wydania), a przebieg budujący pakiet był 7. od końca już o 02:00 UTC.
+MAX_QUALITY_LOOKUPS = 40
 FAILED_LOOKBACK = timedelta(hours=24)
 FAILED_JOB = ('failure', 'timed_out')   # 'cancelled' to ręczne przerwanie, nie awaria
 
@@ -183,6 +196,72 @@ def evaluate_delivery(github, now, first_edition):
                                       f'od {start_local} (Europe/Warsaw); sprawdzonych przebiegów: '
                                       f'{min(len(candidates), MAX_JOB_LOOKUPS)}'})
     return state
+
+
+def quality_summary(log_text):
+    """Ostatni wiersz {"package_quality": …} z logu joba drive (tools/gi_package_quality.py), albo None."""
+    found = None
+    for line in log_text.splitlines():
+        start = line.find('{"package_quality"')
+        if start < 0:
+            continue
+        try:
+            item = json.loads(line[start:])
+        except ValueError:
+            continue
+        if isinstance(item, dict) and isinstance(item.get('package_quality'), dict):
+            found = item['package_quality']
+    return found
+
+
+def evaluate_quality(github, now):
+    """Wynik samokontroli najnowszej dostawy, która zbudowała pakiet (krok samokontroli wykonany), z ostatnich 30 h."""
+    state = {'checked_at': iso(now), 'checked': False, 'run': None, 'edition': None, 'generation': None,
+             'finding_counts': {}, 'alarms': []}
+    since = now - QUALITY_LOOKBACK
+    candidates = []
+    for item in github.delivery_runs(since, now):
+        created = parse_time(item['created_at'])
+        if since < created <= now and item.get('status') == 'completed' and item.get('conclusion') != 'skipped':
+            candidates.append((created, item))
+    looked = 0
+    for _created, item in sorted(candidates, key=lambda pair: pair[0], reverse=True):
+        if looked >= MAX_QUALITY_LOOKUPS:
+            break
+        looked += 1
+        job = next((j for j in github.jobs(item['id']) if j.get('name') == DELIVERY_JOB), None)
+        ran = job is not None and any(str(step.get('name') or '').startswith(QUALITY_STEP) and
+                                      step.get('conclusion') not in (None, 'skipped') for step in job.get('steps') or [])
+        if not ran:
+            continue
+        summary = quality_summary(github.job_log(job['id']))
+        state.update(checked=True, run=item.get('id'))
+        if summary is None or 'error' in summary:
+            reason = 'brak wiersza wyniku' if summary is None else f'błąd {summary.get("error")}'
+            state['alarms'].append({'code': 'PACKAGE_QUALITY_UNCHECKED',
+                                    'detail': f'samokontrola w przebiegu dostawy {item.get("id")} się nie wykonała ({reason})'})
+            return state
+        counts = {str(k): int(v) for k, v in (summary.get('finding_counts') or {}).items()}
+        state.update(edition=summary.get('edition_date'), generation=summary.get('gi_generation'), finding_counts=counts)
+        if counts:
+            listed = ', '.join(f'{code} × {count}' for code, count in sorted(counts.items()))
+            state['alarms'].append({'code': 'PACKAGE_QUALITY',
+                                    'detail': f'pakiet wydania {state["edition"]} (generacja {state["generation"]}, przebieg '
+                                              f'{item.get("id")}): {listed}'})
+        return state
+    return state
+
+
+def quality_issue_body(state):
+    lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml).', '']
+    for alarm in state['alarms']:
+        lines.append(f'- **{alarm["code"]}**: {alarm["detail"]}')
+    lines += ['', 'Kody i reguły: tools/gi_package_quality.py (te same kontrole co odbiór ręczny odbior_3bc v7.1, liczone '
+                  'niezależnie od generatora). Szczegóły (identyfikatory spraw) tylko z oryginału pakietu w prywatnym folderze '
+                  'redakcji — log jest publiczny i niesie same liczby.', '',
+              'Co zrobić: każdy kod to wada generatora (gi-runner), powtarzalna przy danych tego rodzaju — przyczyna i poprawka '
+              'w kodzie z testem, nie ręczna poprawka wydania. Zgłoszenie zamknie się samo po pakiecie bez znalezisk.']
+    return '\n'.join(lines)
 
 
 def drive_job_conclusion(jobs):
@@ -366,6 +445,9 @@ def resolved_text(title, state):
                 f'przebieg {state["delivered_by_run"]}.' if state['delivered_by_run'] else
                 f'Stan dostawy w normie ({state["checked_at"]}).' if state.get('enabled') else
                 f'Sprawdzenie dostawy nieaktywne ({state["checked_at"]}): brak zmiennej pierwszego wydania.')
+    if title == QUALITY_TITLE:
+        return (f'Pakiet wydania {state["edition"]} bez znalezisk samokontroli ({state["checked_at"]}): '
+                f'przebieg {state["run"]}, generacja {state["generation"]}.')
     if title == STORAGE_TITLE:
         return (f'Magazyn w normie ({state["checked_at"]}): size_state {state["size_state"]}, '
                 f'razem {state["stored_bytes"]} B (generacja {state["generation"]}).')
@@ -375,7 +457,8 @@ def resolved_text(title, state):
 
 def act(state, github, dry_run=False, title=TITLE):
     """Jedno zgłoszenie na tytuł: otwórz przy nowym alarmie, aktualizuj w trakcie, zamknij po powrocie do normy."""
-    body = {DELIVERY_TITLE: delivery_issue_body, STORAGE_TITLE: storage_issue_body}.get(title, issue_body)
+    body = {DELIVERY_TITLE: delivery_issue_body, STORAGE_TITLE: storage_issue_body,
+            QUALITY_TITLE: quality_issue_body}.get(title, issue_body)
     current = github.open_alarm(title)
     if state['alarms']:
         if current is None:
@@ -452,6 +535,21 @@ def main(argv=None, now=None, github=None, out=None):
             print('::warning::Alarm magazynu: brak wiersza podsumowania w ostatnich cyklach', file=out)
         summary.append(storage_issue_body(storage) if storage['alarms'] else
                        f'\nMagazyn: size_state {storage["size_state"]}, {storage["stored_bytes"]} B; działanie: {storage["action"]}.\n')
+    # Jakość pakietu: tylko przy włączonej dostawie; zamknięcie zgłoszenia tylko po faktycznym odczycie wyniku.
+    if os.environ.get('GI_DRIVE_FIRST_CLOUD_EDITION', '').strip():
+        try:
+            quality = evaluate_quality(github, now)
+            quality['action'] = act(quality, github, dry_run=args.dry_run, title=QUALITY_TITLE) if quality['checked'] else 'none'
+        except Exception as error:  # noqa: BLE001 — alarm nigdy nie przerywa przebiegu; typ błędu trafia do logu
+            print(f'::warning::Alarm jakości pakietu nie wykonał sprawdzenia: {type(error).__name__}', file=out)
+            print(json.dumps({'checked_at': iso(now), 'quality_error': type(error).__name__}), file=out)
+        else:
+            print(json.dumps({'quality': quality}, ensure_ascii=False), file=out)
+            for alarm in quality['alarms']:
+                print(f'::warning::{alarm["code"]}: {alarm["detail"]}', file=out)
+            summary.append(quality_issue_body(quality) if quality['alarms'] else
+                           f'\nJakość pakietu: {"bez znalezisk, wydanie " + str(quality["edition"]) if quality["checked"] else "brak samokontroli w ostatnich 30 h"}'
+                           f'; działanie: {quality["action"]}.\n')
     path = os.environ.get('GITHUB_STEP_SUMMARY')
     if path and summary:
         with open(path, 'a', encoding='utf-8') as handle:

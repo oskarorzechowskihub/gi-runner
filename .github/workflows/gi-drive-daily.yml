@@ -182,6 +182,14 @@ jobs:
           python tools/Build-CloudGiPackage.py --date "$SD_GI_EDITION" \
             --planned-window --repo . --tools tools --out "$RUNNER_TEMP/gi-drive-package" "${build_rights[@]}" "${previous[@]}"
           python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --package "$RUNNER_TEMP/gi-drive-package" "${deliver_rights[@]}"
+      # Po zakończonej dostawie: tylko raport (liczby znalezisk według kodu, bez treści pakietu — log jest publiczny).
+      # Nie jest bramką: continue-on-error i krótki limit; zgłoszenie przy znaleziskach otwiera dispatcher-watch (PACKAGE_QUALITY).
+      - name: Samokontrola jakości pakietu (raport po dostawie)
+        if: steps.existing_delivery.outputs.needs_package == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          python tools/gi_package_quality.py --dir "$RUNNER_TEMP/gi-drive-package" --previous "$RUNNER_TEMP/gi-previous/GI_PAKIET.json"
   portal-projection:
     needs: drive
     if: >-

@@ -227,7 +227,8 @@ class WorkflowStep(unittest.TestCase):
     def setUp(self):
         import yaml
         flow = yaml.safe_load((ROOT / '.github/workflows/gi-drive-daily.yml').read_text(encoding='utf-8'))
-        self.step = flow['jobs']['drive']['steps'][-1]['run']
+        self.step = next(step for step in flow['jobs']['drive']['steps']
+                         if step.get('name') == 'Odbierz bazę i dostarcz pakiet redakcyjny')['run']
 
     def shell(self, stub, folder):
         env = {**os.environ, 'SD_GI_EDITION': '2026-12-05', 'RUNNER_TEMP': folder, 'RIGHTS_CATALOG_SHA256': ''}
