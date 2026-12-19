@@ -13,8 +13,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from gi_sources.adapters import noaa_space_weather as m  # noqa: E402
 from gi_sources.store import utc_text  # noqa: E402
 
-HEAD = ("Space Weather Message Code", "Serial Number", "Issue Time", "WATCH", "CANCEL", "ALERT", "EXTENDED", "WARNING",
-        "SUMMARY", "NOAA Scale", "Highest Storm Level", "Comment")
+HEAD = ("CORRECTED", "CORRECTION", "Cancel Serial Number", "Original Issue Time", "Cancelled Level", "Dec ", "Jan ", "Space Weather Message Code", "Serial Number", "Issue Time", "WATCH", "CANCEL", "ALERT", "EXTENDED", "WARNING",
+        "SUMMARY", "NOAA Scale", "Highest Storm Level", "THIS SUPERSEDES", "This watch is superseded")
 
 
 def labels(message):
@@ -22,7 +22,7 @@ def labels(message):
 
 
 def header_lines(message):
-    return [line.strip()[:110] for line in message.splitlines() if line.strip().upper().startswith(tuple(h.upper() for h in HEAD))][:10]
+    return [line.strip()[:110] for line in message.splitlines() if line.strip().upper().startswith(tuple(h.upper() for h in HEAD))][:16]
 
 
 request = urllib.request.Request(m.FEED, headers={"User-Agent": "gi-runner-diag/1", "Accept": "application/json"})
@@ -75,4 +75,6 @@ for identifier, items in by_identity.items():
         report["diff_labels"] = [sorted({line.split(":", 1)[0].strip()[:40] for line in set(other) ^ set(first) if line.strip()})
                                  for other in messages[1:]]
         report["headers"] = [header_lines(rows[x["i"]]["message"]) for x in items]
+        report["line_counts"] = [len(rows[x["i"]]["message"].splitlines()) for x in items]
+        report["corrected_lines"] = [[(n, line[:110]) for n, line in enumerate(rows[x["i"]]["message"].splitlines()) if "CORRECT" in line.upper()] for x in items]
     print(json.dumps({"same_identity": report}, ensure_ascii=False))
