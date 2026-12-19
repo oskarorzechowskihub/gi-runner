@@ -233,17 +233,28 @@ def changes_vs_previous(pkg: dict, packages_root: Path, date_text: str) -> dict:
     if not earlier:
         return {"previous_date": None, "note": "brak wcześniejszego pakietu"}
     prev = json.loads((earlier[-1] / "GI_PAKIET.json").read_text(encoding="utf-8"))
+    return compare_packages(pkg, prev, earlier[-1].name)
+
+
+def compare_packages(pkg: dict, prev: dict, previous_date: str, *, ended_titles: bool = True) -> dict:
+    """Porównanie z poprzednim pakietem po stałych case_id. ended_titles=False: bez tytułów spraw z poprzedniego pakietu
+    (dostawa chmurowa — tamte tytuły przeszły bramkę praw poprzedniego dnia, nie dzisiejszą); zostają liczby, kody krajów i tematy."""
     cur_cases, prev_cases = {c["case_id"]: c for c in pkg["cases"]}, {c["case_id"]: c for c in prev.get("cases", [])}
     geo = lambda cases: {g for c in cases.values() for g in c.get("geo") or []}  # noqa: E731
     topics = lambda cases: {c.get("topic") for c in cases.values() if c.get("topic")}  # noqa: E731
-    new = sorted(set(cur_cases) - set(prev_cases), key=lambda i: -cur_cases[i].get("importance", 0))
-    cont = sorted(set(cur_cases) & set(prev_cases), key=lambda i: -cur_cases[i].get("importance", 0))
-    ended = sorted(set(prev_cases) - set(cur_cases), key=lambda i: -prev_cases[i].get("importance", 0))
-    return {"previous_date": earlier[-1].name, "new_cases": len(new), "continuing_cases": len(cont), "ended_cases": len(ended),
-            "new_top": [cur_cases[i]["title"] for i in new[:10]], "continuing_top": [cur_cases[i]["title"] for i in cont[:5]],
-            "ended_top": [prev_cases[i]["title"] for i in ended[:5]],
-            "countries_gone": sorted(geo(prev_cases) - geo(cur_cases)), "countries_new": sorted(geo(cur_cases) - geo(prev_cases)),
-            "topics_gone": sorted(topics(prev_cases) - topics(cur_cases))}
+    # Klucz z case_id: przy równej wadze kolejność zbioru zależy od PYTHONHASHSEED, a ponowienie musi dać ten sam pakiet.
+    rank = lambda cases: lambda i: (-cases[i].get("importance", 0), i)  # noqa: E731
+    new = sorted(set(cur_cases) - set(prev_cases), key=rank(cur_cases))
+    cont = sorted(set(cur_cases) & set(prev_cases), key=rank(cur_cases))
+    ended = sorted(set(prev_cases) - set(cur_cases), key=rank(prev_cases))
+    result = {"previous_date": previous_date, "new_cases": len(new), "continuing_cases": len(cont), "ended_cases": len(ended),
+              "new_top": [cur_cases[i]["title"] for i in new[:10]], "continuing_top": [cur_cases[i]["title"] for i in cont[:5]],
+              "ended_top": [prev_cases[i]["title"] for i in ended[:5]],
+              "countries_gone": sorted(geo(prev_cases) - geo(cur_cases)), "countries_new": sorted(geo(cur_cases) - geo(prev_cases)),
+              "topics_gone": sorted(topics(prev_cases) - topics(cur_cases))}
+    if not ended_titles:
+        del result["ended_top"]
+    return result
 
 
 def write_atomic(path: Path, data: bytes) -> None:

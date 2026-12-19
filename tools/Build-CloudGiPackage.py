@@ -57,6 +57,21 @@ def is_source_gap(last, status, backoff, cutoff, freshness_seconds):
     return stale or held or status == 'PARTIAL' or str(status or '').startswith('FAILED'), held
 
 
+def previous_changes(package, path, edition, compare):
+    """Porównanie z poprzednim dostarczonym pakietem. Brak albo nieczytelny poprzedni pakiet nigdy nie zatrzymuje dostawy:
+    wtedy pakiet mówi o tym wprost, a sekcja porównania w GI_PAKIET.md się nie pojawia."""
+    if path is None:
+        return None
+    try:
+        previous = json.loads(path.read_bytes())
+        previous_date = date.fromisoformat(previous['edition_date'])
+        if not previous_date < edition or not isinstance(previous.get('cases'), list):
+            raise ValueError('Poprzedni pakiet nie poprzedza wydania.')
+        return compare(package, previous, previous_date.isoformat(), ended_titles=False)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return {'previous_date': None, 'note': 'poprzedni pakiet nieczytelny (%s)' % type(error).__name__}
+
+
 def main():
     parser = argparse.ArgumentParser(description='Buduje prywatny pakiet redakcyjny z autorytatywnej bazy GI w KV.')
     parser.add_argument('--date', type=date.fromisoformat, required=True)
@@ -73,6 +88,8 @@ def main():
     parser.add_argument('--acceptance', action='store_true',
                         help='Dopuszcza odtworzenie wczorajszego okna wyłącznie do próby dostawy.')
     parser.add_argument('--rights-catalog', type=Path)
+    parser.add_argument('--previous-package', type=Path,
+                        help='Zweryfikowany GI_PAKIET.json poprzedniego wydania (Deliver-GiDrive.py --fetch-previous); tylko do porównania.')
     parser.add_argument('--rights-catalog-sha256')
     args = parser.parse_args()
     if bool(args.rights_catalog) != bool(args.rights_catalog_sha256):
@@ -98,7 +115,7 @@ def main():
     from gi_sources.newsroom import build_feed
     from gi_sources.registry import build_adapters
     from gi_sources.store import SourceStore
-    from gi_editorial_handoff import _LOCAL_PATH, build, deliver, render
+    from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render
 
     meta, raw = load_consistent(KV.from_env(), cutoff)
     public_result = None
@@ -154,7 +171,7 @@ def main():
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,
                          'last_status': status, 'in_backoff': held})
     package['source_gaps'] = gaps
-    package['changes_vs_previous'] = None
+    package['changes_vs_previous'] = previous_changes(package, args.previous_package, args.date, compare_packages)
     if args.acceptance:
         package['delivery_label'] = 'CLOUD_ACCEPTANCE'
     package['delivery_snapshot'] = {

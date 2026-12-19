@@ -1,5 +1,5 @@
 import argparse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import json
 import os
@@ -299,6 +299,47 @@ def resume_delivery(drive, folder, edition, candidate):
     return recovered
 
 
+def fetch_previous(drive, edition, first_edition, lookback=7):
+    """Ostatni dostarczony pakiet sprzed wydania, tylko do odczytu, zweryfikowany jak każda dostawa (manifest, sumy, okno,
+    przypięcie praw). Folder bez kompletu plików (dostawa tego dnia się nie udała) jest pomijany; pakiet niezgodny
+    z manifestem zatrzymuje szukanie — porównanie z nim albo ze starszym byłoby mylące."""
+    for back in range(1, lookback + 1):
+        day = edition - timedelta(days=back)
+        if day < first_edition:
+            break
+        folder = destination(drive, day.isoformat())
+        if folder is None:
+            continue
+        parts = {name: read_part(drive, folder, name) for name in (*sorted(NAMES), 'MANIFEST.json')}
+        if any(value is None for value in parts.values()):
+            continue
+        rights = read_part(drive, folder, SIDECAR)
+        if rights is not None:
+            parts[SIDECAR] = rights
+        verify_parts(parts, day)
+        validate_window(parts, day)
+        return day, parts['GI_PAKIET.json']
+    return None, None
+
+
+def write_previous(path, edition):
+    """--fetch-previous: zawsze kod 0. Porównanie jest pomocą dla redakcji, nie warunkiem dostawy."""
+    try:
+        drive = Drive(json.loads(os.environ['GI_DRIVE_OAUTH']))
+        day, raw = fetch_previous(drive, edition, date.fromisoformat(os.environ['GI_DRIVE_FIRST_CLOUD_EDITION']))
+    except Exception as error:  # noqa: BLE001 — każdy błąd odczytu oznacza tylko brak porównania
+        print(json.dumps({'previous_date': None, 'status': 'PREVIOUS_UNAVAILABLE', 'reason': type(error).__name__}))
+        return
+    if raw is None:
+        print(json.dumps({'previous_date': None, 'status': 'NO_PREVIOUS_DELIVERY'}))
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name('.' + path.name + '.tmp')
+    temp.write_bytes(raw)
+    os.replace(temp, path)
+    print(json.dumps({'previous_date': day.isoformat(), 'status': 'PREVIOUS_VERIFIED'}))
+
+
 def main():
     parser = argparse.ArgumentParser(description='Wysłanie i odczyt zwrotny ukończonego pakietu GI.')
     parser.add_argument('--date', required=True, type=date.fromisoformat)
@@ -306,11 +347,18 @@ def main():
     mode.add_argument('--package', type=Path)
     mode.add_argument('--check-existing', action='store_true')
     mode.add_argument('--verify-existing-generation', type=int)
+    mode.add_argument('--fetch-previous', type=Path, metavar='PLIK',
+                      help='Zapisuje zweryfikowany GI_PAKIET.json ostatniego wcześniejszego wydania (tylko odczyt Drive).')
     parser.add_argument('--expected-rights-catalog-sha256')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--acceptance', action='store_true',
                         help='Zapisuje próbę rzeczywistego pakietu w osobnym podfolderze.')
     args = parser.parse_args()
+    if args.fetch_previous is not None:
+        if args.acceptance or args.dry_run or args.expected_rights_catalog_sha256:
+            parser.error('Odczyt poprzedniego pakietu dotyczy zwykłego obiegu i nie przyjmuje innych opcji.')
+        write_previous(args.fetch_previous, args.date)
+        return
     if args.verify_existing_generation is not None and (
         args.verify_existing_generation < 1 or args.acceptance or args.dry_run
     ):
