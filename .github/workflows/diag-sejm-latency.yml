@@ -1,4 +1,4 @@
-name: diag — opóźnienia API Sejmu (jednorazowy pomiar, gałąź diagnostyczna)
+name: diag — opóźnienia API Sejmu (jednorazowy pomiar, gałąź diagnostyczna; szczegóły procesów)
 on:
   push:
     branches: ['claude/diag-sejm-latencja-20261219']
@@ -6,10 +6,10 @@ permissions: {}
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Pomiar
-        run: python3 -I -B tools/diag/sejm_latency.py
+        run: python3 -I -B tools/diag/sejm_processes.py
