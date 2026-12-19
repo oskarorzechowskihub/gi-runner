@@ -26,9 +26,11 @@ archiwizacji, bez zmian; GI_DB_RETENTION=apply (tylko z GI_DB_COMPACT=1) — raz
 Alarm rozmiaru w chmurze (po udanym zapisie — dane są bezpieczne): gzip-legacy — ::warning:: od 15 MiB, ::error:: i kod 6 od 20 MiB;
 xz-ab — ::warning:: od 75 %, ::error:: i kod 6 od 90 % pułapu MAX_PARTS × PART_BYTES.
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
+Porażka źródła w podsumowaniu (`failed_detail`): ostatnie próby z dziennika pobrań (numer, wynik, status HTTP, ms) i dobowy
+profil czasu odpowiedzi tego źródła — bez adresów; sam kod TIMEOUT nie odróżnia zawieszenia od zbyt wolnej odpowiedzi.
 """
-import gzip, hashlib, json, os, sqlite3, subprocess, sys, tempfile, time
-from datetime import datetime, timezone
+import gzip, hashlib, json, math, os, sqlite3, subprocess, sys, tempfile, time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -67,6 +69,37 @@ def clear_dead_leases(path) -> int:
         cleared = con.execute('DELETE FROM leases').rowcount
         con.commit()
         return cleared
+    finally:
+        con.close()
+
+
+def _rank(values, share):
+    """Percentyl metodą najbliższej rangi (values posortowane rosnąco, niepuste)."""
+    return values[max(0, math.ceil(share * len(values)) - 1)]
+
+
+def failure_detail(path, failed, now=None, last=4) -> dict:
+    """Dla każdego (źródło, run_id) z porażką: ostatnie próby tego przebiegu i profil źródła z 24 h, z dziennika pobrań
+    (fetch_receipts) — tylko do odczytu. Udane próby blisko limitu czasu = serwer wolny (limit za ciasny); udane szybkie,
+    a porażki równo na limicie = serwer się zawiesza (awaria źródła). Tylko liczby i kody: logi repozytorium są publiczne."""
+    now = now or datetime.now(timezone.utc)
+    since = (now - timedelta(hours=24)).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    con = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True, timeout=5)
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fetch_receipts'").fetchone():
+            return {}
+        detail = {}
+        for source_id, run_id in failed:
+            day = con.execute('SELECT run_id, attempt, outcome, status, elapsed_ms FROM fetch_receipts '
+                              'WHERE source_id=? AND requested_at>=? ORDER BY fetch_id', (source_id, since)).fetchall()
+            mine = [[attempt, outcome, status, ms] for run, attempt, outcome, status, ms in day if run == run_id]
+            answered = sorted(ms for _run, _attempt, outcome, _status, ms in day if str(outcome).startswith('HTTP_'))
+            profile = {'requests': len(day), 'timeouts': sum(1 for row in day if row[2] == 'TIMEOUT'),
+                       'answered': len(answered)}
+            if answered:
+                profile.update(ms_p50=_rank(answered, 0.5), ms_p90=_rank(answered, 0.9), ms_max=answered[-1])
+            detail[source_id] = {'last_attempts': mine[-last:], 'day': profile}
+        return detail
     finally:
         con.close()
 
@@ -135,6 +168,13 @@ def main() -> int:
                   if x.get('status') not in ('OK', 'OK_NO_CHANGE', 'PARTIAL')}
         if failed:
             summary['failed'] = dict(sorted(failed.items()))
+        broken = sorted((str(x['source_id']), str(x['run_id'])) for x in runs
+                        if x.get('source_id') and x.get('run_id') and str(x.get('status') or '').startswith('FAILED'))
+        if broken:
+            try:  # diagnoza nie może zmienić wyniku cyklu ani zapisu
+                summary['failed_detail'] = failure_detail(DB, broken)
+            except Exception as error:  # noqa: BLE001
+                summary['failed_detail_error'] = type(error).__name__
     except Exception:  # noqa: BLE001
         summary['stdout_bytes'] = len(r.stdout)
     # pakiet dzienny (raz na datę warszawską, po zamknięciu dnia redakcyjnego)
