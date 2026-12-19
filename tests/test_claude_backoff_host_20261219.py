@@ -89,7 +89,7 @@ class HostRecovery(StoreCase):
             self.source.on(r"/%s$" % source_id, *answers)
         return self.scheduler.run_one(self.store, source_id, "schedule")
 
-    def fail(self, source_id: str):
+    def fail_source(self, source_id: str):
         result = self.go(source_id, timed_out)
         self.assertEqual((result.status, result.error_code), ("FAILED_SOURCE_UNAVAILABLE", "TIMEOUT"))
         self.source.on(r"/%s$" % source_id, reply({"items": [1]}))
@@ -112,7 +112,7 @@ class HostRecovery(StoreCase):
         for source_id in self.adapters:
             self.go(source_id)
         self.later(180)
-        self.fail("proceedings")                                    # 17:52Z: TIMEOUT ×3
+        self.fail_source("proceedings")                                    # 17:52Z: TIMEOUT ×3
         backoff = self.state("proceedings")["backoff_until"]
         self.assertGreater(backoff, utc_text(self.clock.now() + timedelta(hours=2)))
         self.later(15)
@@ -134,7 +134,7 @@ class HostRecovery(StoreCase):
             self.go(source_id)
         self.later(30)
         for wait in (31, 61, 0):                                    # trzy porażki z rzędu, backoff 30 → 60 → 120 min
-            self.fail("votings")
+            self.fail_source("votings")
             self.later(wait)
         self.assertEqual(self.state("votings")["consecutive_failures"], 3)
         self.assertGreater(self.state("votings")["backoff_until"], utc_text(self.clock.now() + timedelta(minutes=100)))
@@ -150,11 +150,11 @@ class HostRecovery(StoreCase):
         for source_id in self.adapters:
             self.go(source_id)
         self.later(60)
-        self.fail("proceedings")
+        self.fail_source("proceedings")
         self.later(15)
         self.go("legislative")
         self.later(15)
-        self.fail("proceedings")                                    # zwolniona próba znowu zawodzi: własna awaria źródła
+        self.fail_source("proceedings")                                    # zwolniona próba znowu zawodzi: własna awaria źródła
         self.assertEqual(self.state("proceedings")["consecutive_failures"], 2)
         backoff = self.state("proceedings")["backoff_until"]
         self.assertEqual(backoff, utc_text(self.clock.now() + timedelta(hours=6)))   # backoff liczony dalej, nie od nowa
@@ -167,7 +167,7 @@ class HostRecovery(StoreCase):
         self.later(6 * 60)                                          # koniec backoffu, źródło wraca, seria się kończy
         self.assertEqual(self.go("proceedings").status, "OK_NO_CHANGE")
         self.later(60)
-        self.fail("proceedings")                                    # nowa seria porażek
+        self.fail_source("proceedings")                                    # nowa seria porażek
         self.later(15)
         self.go("votings")
         self.assertIn("proceedings", self.scheduler.due(self.store))
@@ -177,7 +177,7 @@ class HostRecovery(StoreCase):
         for source_id in self.adapters:
             self.go(source_id)
         self.later(60)
-        self.fail("elsewhere")
+        self.fail_source("elsewhere")
         self.later(15)
         self.go("legislative")
         self.assertNotIn("elsewhere", self.scheduler.due(self.store))
@@ -213,7 +213,7 @@ class HostRecovery(StoreCase):
         for source_id in self.adapters:
             self.go(source_id)
         self.later(60)
-        self.fail("proceedings")
+        self.fail_source("proceedings")
         self.later(15)
         self.adapters["legislative"].partial = True                 # PARTIAL (np. TIME_BUDGET) to wolny host, nie dowód
         self.assertEqual(self.go("legislative").status, "PARTIAL")
@@ -224,7 +224,7 @@ class HostRecovery(StoreCase):
             self.go(source_id)
         before = utc_text(self.clock.now())
         self.later(60)
-        self.fail("proceedings")
+        self.fail_source("proceedings")
         released = self.scheduler.release_host_backoffs(self.store, self.adapters["legislative"], before)
         self.assertEqual(released, [])
         self.assertEqual(self.scheduler.release_host_backoffs(self.store, self.adapters["legislative"], utc_text(self.clock.now())),
@@ -234,7 +234,7 @@ class HostRecovery(StoreCase):
         for source_id in self.adapters:
             self.go(source_id)
         self.later(60)
-        self.fail("proceedings")
+        self.fail_source("proceedings")
         self.store.configure_source("proceedings", enabled=False)
         backoff = self.state("proceedings")["backoff_until"]
         self.later(15)
@@ -245,7 +245,7 @@ class HostRecovery(StoreCase):
         for source_id in self.adapters:
             self.go(source_id)
         self.later(60)
-        self.fail("proceedings")
+        self.fail_source("proceedings")
         self.assertFalse(self.store.release_backoff("proceedings", expected_backoff_until="2000-01-01T00:00:00Z",
                                                     now=utc_text(self.clock.now())))
         self.assertIsNotNone(self.state("proceedings")["backoff_until"])
@@ -254,7 +254,7 @@ class HostRecovery(StoreCase):
         for source_id in self.adapters:
             self.go(source_id)
         self.later(60)
-        self.fail("proceedings")
+        self.fail_source("proceedings")
         self.later(15)
         with mock.patch.object(type(self.store), "release_backoff", side_effect=sqlite3.OperationalError("database is locked")):
             result = self.go("legislative")
@@ -270,8 +270,8 @@ class HostRecovery(StoreCase):
         for source_id in self.adapters:
             self.go(source_id)
         self.later(60)
-        self.fail("proceedings")
-        self.fail("votings")
+        self.fail_source("proceedings")
+        self.fail_source("votings")
         self.later(15)
         since = utc_text(self.clock.now())
         self.go("legislative")
