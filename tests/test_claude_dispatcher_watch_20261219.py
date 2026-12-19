@@ -81,10 +81,10 @@ class FakeGitHub:
     def runs(self):
         return self._runs
 
-    def open_alarm(self):
-        return self._open
+    def open_alarm(self, title=watch.TITLE):
+        return self._open if title == watch.TITLE else None
 
-    def create(self, body):
+    def create(self, body, title=watch.TITLE):
         self.calls.append(('create', body))
 
     def update(self, number, body):

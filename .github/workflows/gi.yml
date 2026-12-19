@@ -47,8 +47,8 @@ jobs:
       GI_STORE_TOKEN: ${{ secrets.GI_STORE_TOKEN }}
       GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
   dispatcher-watch:
-    # Alarm dyspozytora (tools/gi_dispatcher_watch.py): tylko z harmonogramu GitHuba, czyli niezależnie od zewnętrznego
-    # dyspozytora. Bez sekretów; jedno publiczne zgłoszenie (czasy i identyfikatory przebiegów), zamykane samo po powrocie do normy.
+    # Alarm dyspozytora i dostawy (tools/gi_dispatcher_watch.py): tylko z harmonogramu GitHuba, czyli niezależnie od zewnętrznego
+    # dyspozytora. Bez sekretów; dwa publiczne zgłoszenia (cykle, dostawa; czasy i identyfikatory przebiegów), zamykane same po powrocie do normy.
     # continue-on-error i krótki limit: wynik tego przebiegu decyduje o dostawie (workflow_run), alarm nie może jej zablokować ani opóźnić.
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
     continue-on-error: true
@@ -61,9 +61,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 — SHA rozwiązany przez GitHub w przebiegach produkcyjnych 17 XII 2026
         with:
           persist-credentials: false
-      - name: Sprawdź dyspozytora i ostatnie cykle
+      - name: Sprawdź dyspozytora, ostatnie cykle i dostawę redakcyjną
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # Pusta zmienna = dostawa wyłączona, więc i jej alarm (tylko data, nie sekret).
+          GI_DRIVE_FIRST_CLOUD_EDITION: ${{ vars.GI_DRIVE_FIRST_CLOUD_EDITION }}
         run: python3 tools/gi_dispatcher_watch.py
   keepalive:
     # GitHub wyłącza harmonogram po 60 dniach bez zmian w repozytorium — raz w tygodniu pusty commit stanu
