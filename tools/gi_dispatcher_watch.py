@@ -15,9 +15,19 @@ jedno zgłoszenie (`issues: write`) o stałym tytule:
 - NO_SUCCESSFUL_CYCLE: ostatni udany cykl jest starszy niż SUCCESS_STALE
   (od 12 XII 2026 najdłuższa przerwa między udanymi cyklami: 37 min, najwyżej jedna porażka z rzędu).
 
+Drugie, osobne zgłoszenie dotyczy dostawy redakcyjnej (gi-drive-daily.yml):
+
+- DELIVERY_MISSING: dla wydania D, którego dostawa powinna już być (po D 22:30 Europe/Warsaw, czyli po zapasowym
+  przebiegu 22:12 i jego limicie 18 min), nie ma przebiegu dostawy na `main` utworzonego w oknie wydania
+  (D 20:45, D+1 20:45], w którym job `drive` zakończył się sukcesem, a krok „Potwierdź gotowy pakiet…” się wykonał.
+  Taki job albo wysłał i odczytał zwrotnie pakiet, albo potwierdził istniejący kompletny pakiet (CloudGiWindow.py:
+  w danej chwili otwarte jest tylko jedno wydanie). Bez zmiennej GI_DRIVE_FIRST_CLOUD_EDITION dostawa jest wyłączona,
+  więc sprawdzenie też.
+
 Powiadomienie daje samo zgłoszenie (GitHub powiadamia obserwujących repozytorium). Otwarcie zgłoszenia
 i jego zamknięcie po powrocie do normy to dwa powiadomienia; w trakcie trwania alarmu treść jest tylko
-aktualizowana, bez kolejnych powiadomień.
+aktualizowana, bez kolejnych powiadomień. Oba zgłoszenia działają niezależnie, a błąd jednego sprawdzenia
+nie zatrzymuje drugiego.
 
 Zgłoszenie jest publiczne, więc zawiera wyłącznie czasy, identyfikatory przebiegów i kody — bez adresów
 usług, sekretów i danych osobowych.
@@ -25,16 +35,18 @@ usług, sekretów i danych osobowych.
 Kod wyjścia jest zawsze 0 (także przy błędzie API): wynik przebiegu cyklu decyduje o dostawie
 (`workflow_run`), więc alarm nie może jej zablokować. Błąd samego alarmu trafia do logu jako ostrzeżenie.
 
-Lokalnie: `python tools/gi_dispatcher_watch.py --dry-run` (bez tokenu czyta publiczne API, nic nie zapisuje).
+Lokalnie: `GI_DRIVE_FIRST_CLOUD_EDITION=RRRR-MM-DD python tools/gi_dispatcher_watch.py --dry-run` (bez tokenu czyta publiczne API, nic nie zapisuje).
 """
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import json
 import os
 import sys
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 
 DISPATCH_STALE = timedelta(minutes=60)
@@ -42,6 +54,17 @@ SUCCESS_STALE = timedelta(hours=2)
 TITLE = 'Alarm: cykle GI nie są uruchamiane albo nie kończą się sukcesem'
 WORKFLOW = 'gi.yml'
 BOT = 'github-actions[bot]'
+
+DELIVERY_TITLE = 'Alarm: brak dostawy redakcyjnej GI'
+DELIVERY_WORKFLOW = 'gi-drive-daily.yml'
+DELIVERY_JOB = 'drive'
+DELIVERY_PROOF_STEP = 'Potwierdź gotowy pakiet'   # początek nazwy kroku (do 11 XII: „… lub odbierz bazę GI”)
+WARSAW = ZoneInfo('Europe/Warsaw')
+CUTOFF = time(20, 45)          # CloudGiWindow.CUTOFF
+DELIVERY_DUE = time(22, 30)    # po przebiegu zapasowym 22:12 (timeout-minutes 18 joba drive)
+MAX_JOB_LOOKUPS = 12           # limit zapytań: zadanie ma 2 min, niepominiętych przebiegów dostawy w oknie jest zwykle 5–8
+MAX_RUN_PAGES = 5              # okno wydania (ok. 25 h) to zwykle 2 strony po 100 przebiegów
+ERRORS = (HTTPError, URLError, TimeoutError, OSError, ValueError, KeyError, TypeError)
 
 
 def parse_time(value):
@@ -93,6 +116,72 @@ def evaluate(runs, now, dispatch_stale=DISPATCH_STALE, success_stale=SUCCESS_STA
     }
 
 
+def due_edition(now):
+    """Ostatnie wydanie, którego dostawa powinna już być: D, jeśli w Warszawie jest po D 22:30, inaczej D−1."""
+    local = now.astimezone(WARSAW)
+    day = local.date()
+    if local < datetime.combine(day, DELIVERY_DUE, WARSAW):
+        day -= timedelta(days=1)
+    return day
+
+
+def edition_window(day):
+    """Okno, w którym CloudGiWindow uznaje wydanie D za otwarte: (D 20:45, D+1 20:45] Europe/Warsaw."""
+    return (datetime.combine(day, CUTOFF, WARSAW).astimezone(timezone.utc),
+            datetime.combine(day + timedelta(days=1), CUTOFF, WARSAW).astimezone(timezone.utc))
+
+
+def delivered_by(jobs):
+    """Job drive zakończony sukcesem z wykonanym krokiem potwierdzenia pakietu (nowa dostawa albo istniejący pakiet)."""
+    for job in jobs:
+        if job.get('name') == DELIVERY_JOB and job.get('conclusion') == 'success' and any(
+                str(step.get('name') or '').startswith(DELIVERY_PROOF_STEP) and step.get('conclusion') == 'success'
+                for step in job.get('steps') or []):
+            return True
+    return False
+
+
+def evaluate_delivery(github, now, first_edition):
+    """Stan dostawy wydania, które powinno już być dostarczone. first_edition None: dostawa wyłączona, bez sprawdzenia."""
+    edition = due_edition(now)
+    state = {'checked_at': iso(now), 'edition': edition.isoformat(), 'checked': False, 'delivered_by_run': None,
+             'runs': [], 'alarms': []}
+    if first_edition is None or edition < first_edition:
+        return state
+    start, end = edition_window(edition)
+    candidates = []
+    for item in github.delivery_runs(start, min(end, now)):
+        created = parse_time(item['created_at'])
+        if start < created <= min(end, now) and item.get('status') == 'completed' and item.get('conclusion') != 'skipped':
+            candidates.append((created, item))
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    state['checked'] = True
+    state['runs'] = [{'id': item.get('id'), 'event': item.get('event'), 'conclusion': item.get('conclusion'),
+                      'created_at': item.get('created_at')} for _, item in candidates[:8]]
+    for _, item in candidates[:MAX_JOB_LOOKUPS]:
+        if delivered_by(github.jobs(item['id'])):
+            state['delivered_by_run'] = item['id']
+            return state
+    start_local = start.astimezone(WARSAW).strftime('%Y-%m-%d %H:%M')
+    state['alarms'].append({'code': 'DELIVERY_MISSING',
+                            'detail': f'wydanie {edition.isoformat()}: brak przebiegu dostawy z potwierdzonym pakietem '
+                                      f'od {start_local} (Europe/Warsaw); sprawdzonych przebiegów: '
+                                      f'{min(len(candidates), MAX_JOB_LOOKUPS)}'})
+    return state
+
+
+def delivery_issue_body(state):
+    lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml).', '']
+    for alarm in state['alarms']:
+        lines.append(f'- **{alarm["code"]}**: {alarm["detail"]}')
+    lines += ['', f'Przebiegi dostawy ({DELIVERY_WORKFLOW}) w oknie wydania, od najnowszego:', '']
+    lines += [f'- {r["created_at"]} {r["event"]} → {r["conclusion"]} (przebieg {r["id"]})' for r in state['runs']] or ['- brak']
+    lines += ['', 'Co sprawdzić: log ostatniego przebiegu dostawy (krok odbioru bazy i wysłania pakietu, ważność '
+              'poświadczenia Drive); przebiegi zapasowe 00:12 i 08:12 albo ręczne uruchomienie z datą wydania. '
+              'Zgłoszenie zamknie się samo po potwierdzonej dostawie.']
+    return '\n'.join(lines)
+
+
 def issue_body(state):
     lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml).', '']
     for alarm in state['alarms']:
@@ -127,14 +216,32 @@ class GitHub:
         result = self.call('GET', f'/repos/{self.repo}/actions/workflows/{WORKFLOW}/runs?branch=main&per_page=100')
         return result.get('workflow_runs') or []
 
-    def open_alarm(self):
+    def delivery_runs(self, since, until):
+        """Przebiegi dostawy z zakresu czasu, wszystkie strony: każdy cykl tworzy przebieg dostawy (zwykle pominięty),
+        więc w oknie wydania jest ich ok. 100–110, a pierwsza strona to tylko najnowsze."""
+        created = quote(f'{iso(since)}..{iso(until)}', safe='')
+        found = []
+        for page in range(1, MAX_RUN_PAGES + 1):
+            result = self.call('GET', f'/repos/{self.repo}/actions/workflows/{DELIVERY_WORKFLOW}/runs'
+                                      f'?branch=main&created={created}&per_page=100&page={page}')
+            items = result.get('workflow_runs') or []
+            found += items
+            if len(items) < 100:
+                return found
+        raise ValueError('Za dużo przebiegów dostawy w oknie wydania')
+
+    def jobs(self, run_id):
+        result = self.call('GET', f'/repos/{self.repo}/actions/runs/{int(run_id)}/jobs?per_page=100')
+        return result.get('jobs') or []
+
+    def open_alarm(self, title=TITLE):
         items = self.call('GET', f'/repos/{self.repo}/issues?state=open&creator={BOT.replace("[", "%5B").replace("]", "%5D")}&per_page=100')
-        found = [i for i in items or [] if 'pull_request' not in i and i.get('title') == TITLE
+        found = [i for i in items or [] if 'pull_request' not in i and i.get('title') == title
                  and (i.get('user') or {}).get('login') == BOT]
         return min(found, key=lambda i: i['number']) if found else None
 
-    def create(self, body):
-        return self.call('POST', f'/repos/{self.repo}/issues', {'title': TITLE, 'body': body})
+    def create(self, body, title=TITLE):
+        return self.call('POST', f'/repos/{self.repo}/issues', {'title': title, 'body': body})
 
     def update(self, number, body):
         return self.call('PATCH', f'/repos/{self.repo}/issues/{number}', {'body': body})
@@ -144,23 +251,31 @@ class GitHub:
         return self.call('PATCH', f'/repos/{self.repo}/issues/{number}', {'state': 'closed', 'state_reason': 'completed'})
 
 
-def act(state, github, dry_run=False):
-    """Jedno zgłoszenie na raz: otwórz przy nowym alarmie, aktualizuj w trakcie, zamknij po powrocie do normy."""
-    current = github.open_alarm()
+def act(state, github, dry_run=False, title=TITLE):
+    """Jedno zgłoszenie na tytuł: otwórz przy nowym alarmie, aktualizuj w trakcie, zamknij po powrocie do normy."""
+    delivery = title == DELIVERY_TITLE
+    body = delivery_issue_body if delivery else issue_body
+    current = github.open_alarm(title)
     if state['alarms']:
         if current is None:
             action = 'opened'
             if not dry_run:
-                github.create(issue_body(state))
+                github.create(body(state), title)
         else:
             action = 'updated'
             if not dry_run:
-                github.update(current['number'], issue_body(state))
+                github.update(current['number'], body(state))
     elif current is not None:
         action = 'resolved'
         if not dry_run:
-            github.resolve(current['number'], f'Stan wrócił do normy ({state["checked_at"]}): ostatnia dyspozycja '
-                                              f'{state["last_dispatch"]}, ostatni udany cykl {state["last_success"]}.')
+            if delivery:
+                text = (f'Dostawa wydania {state["edition"]} potwierdzona ({state["checked_at"]}): '
+                        f'przebieg {state["delivered_by_run"]}.' if state['delivered_by_run'] else
+                        f'Sprawdzenie dostawy nieaktywne ({state["checked_at"]}): brak zmiennej pierwszego wydania.')
+            else:
+                text = (f'Stan wrócił do normy ({state["checked_at"]}): ostatnia dyspozycja '
+                        f'{state["last_dispatch"]}, ostatni udany cykl {state["last_success"]}.')
+            github.resolve(current['number'], text)
     else:
         action = 'none'
     return action
@@ -172,23 +287,41 @@ def main(argv=None, now=None, github=None, out=None):
     parser.add_argument('--dry-run', action='store_true', help='tylko ocena, bez zapisu zgłoszenia')
     args = parser.parse_args(argv)
     now = now or datetime.now(timezone.utc)
+    github = github or GitHub(os.environ['GITHUB_REPOSITORY'] if 'GITHUB_REPOSITORY' in os.environ
+                              else 'oskarorzechowskihub/gi-runner', os.environ.get('GITHUB_TOKEN'))
+    summary = []
     try:
-        github = github or GitHub(os.environ['GITHUB_REPOSITORY'] if 'GITHUB_REPOSITORY' in os.environ
-                                  else 'oskarorzechowskihub/gi-runner', os.environ.get('GITHUB_TOKEN'))
         state = evaluate(github.runs(), now)
         state['action'] = act(state, github, dry_run=args.dry_run)
-    except (HTTPError, URLError, TimeoutError, OSError, ValueError, KeyError, TypeError) as error:
+    except ERRORS as error:
         print(f'::warning::Alarm dyspozytora nie wykonał sprawdzenia: {type(error).__name__}', file=out)
         print(json.dumps({'checked_at': iso(now), 'error': type(error).__name__}), file=out)
-        return 0
-    print(json.dumps(state, ensure_ascii=False), file=out)
-    for alarm in state['alarms']:
-        print(f'::warning::{alarm["code"]}: {alarm["detail"]}', file=out)
-    summary = os.environ.get('GITHUB_STEP_SUMMARY')
-    if summary:
-        with open(summary, 'a', encoding='utf-8') as handle:
-            handle.write(issue_body(state) if state['alarms'] else
-                         f'Dyspozytor i cykle w normie ({state["checked_at"]}); działanie: {state["action"]}.\n')
+    else:
+        print(json.dumps(state, ensure_ascii=False), file=out)
+        for alarm in state['alarms']:
+            print(f'::warning::{alarm["code"]}: {alarm["detail"]}', file=out)
+        summary.append(issue_body(state) if state['alarms'] else
+                       f'Dyspozytor i cykle w normie ({state["checked_at"]}); działanie: {state["action"]}.\n')
+    # Dostawa: niezależnie od wyniku sprawdzenia cykli (osobne zgłoszenie, osobny błąd).
+    try:
+        first = os.environ.get('GI_DRIVE_FIRST_CLOUD_EDITION', '').strip()
+        delivery = evaluate_delivery(github, now, date.fromisoformat(first) if first else None)
+        delivery['action'] = act(delivery, github, dry_run=args.dry_run, title=DELIVERY_TITLE)
+    except ERRORS as error:
+        print(f'::warning::Alarm dostawy nie wykonał sprawdzenia: {type(error).__name__}', file=out)
+        print(json.dumps({'checked_at': iso(now), 'delivery_error': type(error).__name__}), file=out)
+    else:
+        print(json.dumps({'delivery': delivery}, ensure_ascii=False), file=out)
+        for alarm in delivery['alarms']:
+            print(f'::warning::{alarm["code"]}: {alarm["detail"]}', file=out)
+        summary.append(delivery_issue_body(delivery) if delivery['alarms'] else
+                       f'\nDostawa wydania {delivery["edition"]}: '
+                       f'{"potwierdzona, przebieg " + str(delivery["delivered_by_run"]) if delivery["delivered_by_run"] else "bez sprawdzenia (dostawa wyłączona albo przed pierwszym wydaniem)"}'
+                       f'; działanie: {delivery["action"]}.\n')
+    path = os.environ.get('GITHUB_STEP_SUMMARY')
+    if path and summary:
+        with open(path, 'a', encoding='utf-8') as handle:
+            handle.write('\n'.join(summary))
     return 0
 
 
