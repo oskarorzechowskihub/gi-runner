@@ -10,8 +10,10 @@ Kroki i zabezpieczenia:
 - po 20:45 Europe/Warsaw (z czasem letnim; data warszawska, jak w tools/Check-GiRunner24h.py) raz dziennie pakiet
   `gi_sources brief` od końca okna poprzedniego pakietu → gi/brief/<data>.json/.md (okna ciągłe: since = poprzednie until);
   jawne GI_BRIEF_AFTER_UTC=HH:MM zachowuje dawny zegar UTC;
-- budżet czasu (gi.yml: timeout-minutes 30): run i pakiet dostają limity, które zostawiają czas na zapis; przekroczenie limitu
-  `run --due` nie przepada — gi_sources zatwierdza każdą zakończoną jednostkę, więc postęp jest sprawdzany i zapisywany (kod 1);
+- budżet czasu (gi.yml: timeout-minutes 30): run i pakiet dostają limity, które zostawiają czas na zapis; `run --due` dostaje
+  termin (--deadline-seconds) i nie zaczyna źródła, które by się w nim nie zmieściło (summary.deferred, zostaje należne);
+  przekroczenie limitu `run --due` nie przepada — gi_sources zatwierdza każdą zakończoną jednostkę, więc postęp jest
+  sprawdzany i zapisywany (kod 1);
 - zapis do prawdziwego KV poza GitHub Actions tylko z GI_CYCLE_LOCAL_WRITER=1 (przy wstrzymanym harmonogramie): dwóch
   zapisujących współdzieli klucze danych, a CAS chroni wyłącznie meta;
 Format bazy w KV (DEC-17): runner.dbstore. Odczyt rozpoznaje układ po meta (gzip-legacy albo xz-ab). Zapis wg GI_DB_LAYOUT:
@@ -44,6 +46,11 @@ KEY_DB, KEY_PREV, KEY_META = 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/me
 WARSAW = ZoneInfo('Europe/Warsaw')
 # Budżet od startu main(): gi.yml daje zadaniu 30 min, z czego ~1 min zajmują checkout, Python i zależności.
 CYCLE_BUDGET, SAVE_RESERVE, RUN_TIMEOUT, BRIEF_TIMEOUT, BRIEF_MIN = 1500, 240, 1500, 600, 120
+# `run --due` dostaje termin o RUN_MARGIN s krótszy od limitu procesu (start Pythona, otwarcie bazy, wydruk wyników) i sam
+# nie zaczyna źródła, którego najgorszy przypadek by go przekroczył — limit procesu zabija go tylko wtedy, gdy pojedyncze
+# zapytanie wyjdzie poza własne granice (wynik takiego zabicia: brak statusów źródeł i czerwony cykl bez wskazania źródła)
+RUN_MARGIN = 30
+DEFERRED_STATUS = 'DEFERRED_CYCLE_TIME'
 
 
 def brief_clock(now=None):
@@ -141,6 +148,8 @@ def main() -> int:
     want_brief = brief_due and meta.get('last_brief_date') != today and os.environ.get('GI_BRIEF', '1') == '1'
     run_timeout = max(60.0, min(RUN_TIMEOUT, left() - SAVE_RESERVE - (BRIEF_TIMEOUT if want_brief else 0)))
     run_args = os.environ.get('GI_RUN_ARGS', 'run --due').split()
+    if '--due' in run_args and '--deadline-seconds' not in run_args:
+        run_args += ['--deadline-seconds', str(max(0, int(run_timeout) - RUN_MARGIN))]
     t0 = time.time()
     try:
         r = gi(*run_args, timeout=run_timeout)
@@ -165,9 +174,16 @@ def main() -> int:
                        statuses={s: sum(1 for x in runs if x.get('status') == s) for s in {x.get('status') for x in runs}})
         # które źródło i z jakim kodem — bez tego porażki cyklu nie da się przypisać źródłu z samego logu (tylko kody)
         failed = {str(x.get('source_id') or '(cykl)'): str(x.get('error_code') or x.get('status')) for x in runs
-                  if x.get('status') not in ('OK', 'OK_NO_CHANGE', 'PARTIAL')}
+                  if x.get('status') not in ('OK', 'OK_NO_CHANGE', 'PARTIAL', DEFERRED_STATUS)}
         if failed:
             summary['failed'] = dict(sorted(failed.items()))
+        # nie uruchomione, bo nie zmieściłyby się w czasie tego cyklu: nie porażka źródła, ale widoczne — zostają należne
+        # i jako najbardziej zaległe idą pierwsze w następnym cyklu
+        deferred = sorted(str(x.get('source_id')) for x in runs if x.get('status') == DEFERRED_STATUS)
+        if deferred:
+            summary['deferred'] = deferred
+            print('::warning::Cykl GI: źródła przesunięte do następnego cyklu (brak czasu w tym) — %d: %s'
+                  % (len(deferred), ', '.join(deferred)))
         broken = sorted((str(x['source_id']), str(x['run_id'])) for x in runs
                         if x.get('source_id') and x.get('run_id') and str(x.get('status') or '').startswith('FAILED'))
         if broken:

@@ -3,6 +3,7 @@
   status                      state of every source
   run --source ID             one manual run of one source
   run --due [--max N]         run sources that are due, sequentially (N defaults to all)
+      [--deadline-seconds S]  ... and start none that could still be running S seconds from now
   schedule [--tick S]         stay in the foreground and run due sources until stopped
   serve [--port P]            local application (API + UI); add --no-auto for manual refresh only
   brief --since T --out DIR   private source package for the newsroom (changes since the previous cutoff)
@@ -18,7 +19,7 @@ import sys
 import time
 
 from .registry import build_adapters, store_path
-from .runner import Scheduler, freshness, utc_now
+from .runner import DEFERRED_STATUS, Scheduler, freshness, utc_now
 from .store import SourceStore
 
 
@@ -38,6 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--source")
     run.add_argument("--due", action="store_true")
     run.add_argument("--max", type=int, default=0)
+    run.add_argument("--deadline-seconds", type=float, default=0.0)
     schedule = commands.add_parser("schedule")
     schedule.add_argument("--tick", type=float, default=30.0)
     brief = commands.add_parser("brief")
@@ -99,13 +101,12 @@ def main(argv: list[str] | None = None) -> int:
                 _print({"status": "SCHEDULER_ALREADY_RUNNING"})
                 return 1
             try:
-                due = scheduler.due(store)
-                results = [scheduler.run_one(store, source_id, "schedule").__dict__
-                           for source_id in (due[: args.max] if args.max else due)]
+                results = [result.__dict__ for result in
+                           scheduler.run_due(store, max_runs=args.max, deadline_seconds=args.deadline_seconds or None)]
             finally:
                 scheduler.release(store)
             _print(results)
-            return 0 if all(item["status"] in ("OK", "OK_NO_CHANGE", "PARTIAL") for item in results) else 1
+            return 0 if all(item["status"] in ("OK", "OK_NO_CHANGE", "PARTIAL", DEFERRED_STATUS) for item in results) else 1
         if args.command == "schedule":
             if not scheduler.acquire(store):
                 _print({"status": "SCHEDULER_ALREADY_RUNNING"})

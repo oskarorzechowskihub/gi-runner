@@ -16,9 +16,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
 from . import APP_VERSION
-from .adapter import RunContext, SchemaError, SourceAdapter
+from .adapter import Limits, RunContext, SchemaError, SourceAdapter
 from .store import Observation, SourceStore, StoreError, parse_utc, utc_text
-from .transport import Attempt, HttpClient, RequestBudget, Sender, TransportError, https_sender
+from .transport import (SLOW_RETRY_CEILING_SECONDS, Attempt, HttpClient, RequestBudget, Sender, TransportError,
+                        https_sender)
 
 COMPONENT = "gi.sources"
 MAX_FAILURE_BACKOFF_SECONDS = 6 * 3600
@@ -29,6 +30,19 @@ RUN_BUDGET_ERRORS = frozenset({"REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTE
 MAX_RETRY_AFTER_SECONDS = 30 * 86400
 DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 900
 SUCCESS_STATUSES = frozenset({"OK", "OK_NO_CHANGE", "PARTIAL"})
+# A source the invocation did not start because its worst case would end after the invocation's deadline: not a run
+# and not a failure. Its state is untouched, so it stays due and, being the most overdue, goes first next time.
+DEFERRED_STATUS = "DEFERRED_CYCLE_TIME"
+
+
+def worst_run_seconds(limits: Limits, *, max_wait_seconds: float = 30.0) -> float:
+    """The longest one run of a source can take: its fetch budget (no new request after it), then one request started
+    just before the end of that budget with every attempt at its longest limit (HttpClient.retry_timeout: longer after a
+    timeout, up to the ceiling) and the longest wait between attempts (Retry-After is honoured up to max_wait_seconds)."""
+    ceiling = max(limits.timeout_seconds, SLOW_RETRY_CEILING_SECONDS)
+    attempts = [limits.timeout_seconds] + [min(limits.timeout_seconds * attempt, ceiling)
+                                           for attempt in range(2, limits.max_attempts + 1)]
+    return limits.max_fetch_seconds + sum(attempts) + max_wait_seconds * (limits.max_attempts - 1)
 FORMAT_ERRORS = frozenset({"MALFORMED_RESPONSE", "CONTENT_ENCODING_REJECTED", "INVALID_CONTENT_LENGTH", "RESPONSE_TOO_LARGE"})
 
 
@@ -296,6 +310,22 @@ class Scheduler:
             return RunResult(source_id, "UNKNOWN_SOURCE")
         return run_source(store, adapter, trigger=trigger, sender=self.sender, now=self.now, sleeper=self.sleeper,
                           monotonic=self.monotonic, correlation_id=correlation_id)
+
+    def run_due(self, store: SourceStore, *, max_runs: int = 0, deadline_seconds: float | None = None) -> list[RunResult]:
+        """Run the due sources one after another (the caller holds the scheduler lease). With deadline_seconds, a source
+        whose worst case (worst_run_seconds) would end after the deadline is not started: it is reported as
+        DEFERRED_CYCLE_TIME and stays due. A caller with a hard time limit (the cycle) then never has to kill the
+        invocation half way, which would lose every result and leave the remaining sources unrun."""
+        stop_at = None if deadline_seconds is None else self.monotonic() + deadline_seconds
+        due = self.due(store)
+        results = []
+        for source_id in (due[:max_runs] if max_runs else due):
+            adapter = self.adapters.get(source_id)
+            if stop_at is not None and adapter is not None and self.monotonic() + worst_run_seconds(adapter.limits) > stop_at:
+                results.append(RunResult(source_id, DEFERRED_STATUS))
+                continue
+            results.append(self.run_one(store, source_id, "schedule"))
+        return results
 
     def tick(self, store: SourceStore, *, max_runs: int = 1) -> list[RunResult]:
         """Run up to max_runs due sources, sequentially. Returns [] when another scheduler holds the lease."""
