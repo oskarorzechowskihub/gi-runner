@@ -228,7 +228,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 out["STAT_RELEASE"].append(item)
             else:
                 out["STAT_BACKFILL"].append(item)
-    out["AHEAD"] = [item for _, _, item in sorted(ahead, key=lambda entry: entry[:2])]   # chronologicznie (limit 60 bierze najbliższe)
+    out["AHEAD"] = [item for _, _, item in sorted(ahead, key=lambda entry: entry[:2])]   # chronologicznie, najbliższe pierwsze
     return out
 
 
@@ -478,7 +478,9 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
         "events": events,
         "statistics": {"releases": found["STAT_RELEASE"], "releases_for_data_appendix": [s for s in found["STAT_RELEASE"] if not s.get("headline")],
                        "revisions_not_news": found["STAT_REVISION"], "older_periods_backfilled": len(found["STAT_BACKFILL"])},
-        "dates_ahead": found["AHEAD"][:60],
+        # wszystkie terminy ogłoszone albo zmienione w oknie: dalszych nie byłoby w żadnym wydaniu (termin wchodzi do pakietu
+        # tylko w oknie zmiany rekordu); MD pokazuje najbliższe z notką o reszcie, pozycja w pakiecie ~300 B
+        "dates_ahead": found["AHEAD"],
         "excluded": {"backfill_first_import": len(found["BACKFILL"]), "after_cutoff_next_edition": len(found["AFTER_CUTOFF"])},
         "portal_projection": portal_projection(case_list, events, found["STAT_RELEASE"]),
     }
