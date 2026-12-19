@@ -13,6 +13,11 @@ API = "https://search.worldbank.org/api/v3/projects"
 PROFILE = "https://projects.worldbank.org/en/projects-operations/project-detail/"
 APPROVED_STATES = {"Active", "Closed"}
 PAGE_SIZE = 120
+ECONOMY = re.compile(r"[A-Z]{2}")
+# World Bank region and aggregate codes have a digit (3W Western and Central Africa, 3E Eastern and Southern Africa,
+# 1W World, P3 Pacific Islands — 19 XII 2026: 6 of 53 approvals in the 30-day window).
+AREA = re.compile(r"[A-Z0-9]{2}")
+NOTE_LIMIT = 25
 
 
 def approval_date(value: object) -> date | None:
@@ -47,6 +52,7 @@ class WorldBankProjects(SourceAdapter):
         today = ctx.today_warsaw()
         first = today - timedelta(days=30)
         seen: dict[str, Record] = {}
+        out_of_scope: list[str] = []
         oldest = today
         reached_end = False
         for offset in (0, PAGE_SIZE):
@@ -74,7 +80,13 @@ class WorldBankProjects(SourceAdapter):
                 if approved < first:
                     continue
                 codes = item.get("countrycode")
-                if not (isinstance(codes, list) and len(codes) == 1 and isinstance(codes[0], str) and re.fullmatch(r"[A-Z]{2}", codes[0])):
+                if not (isinstance(codes, list) and len(codes) == 1 and isinstance(codes[0], str) and ECONOMY.fullmatch(codes[0])):
+                    if isinstance(codes, list) and codes and all(isinstance(code, str) and AREA.fullmatch(code) for code in codes):
+                        # Not a defect of the row: a regional, global or multi-country project, outside the one-economy
+                        # scope of this source (rights note). Counted, not stored and not rejected.
+                        if key not in out_of_scope:
+                            out_of_scope.append(key)
+                        continue
                     ctx.reject(key, "SINGLE_ECONOMY_REQUIRED")
                     continue
                 title = clean_text(item.get("project_name"), 300)
@@ -100,6 +112,9 @@ class WorldBankProjects(SourceAdapter):
             for row in seen.values():
                 ctx.put_record(row)
         ctx.notes["board_approval_since"] = first.isoformat()
+        if out_of_scope:
+            ctx.notes["not_single_economy"] = len(out_of_scope)
+            ctx.notes["not_single_economy_ids"] = out_of_scope[:NOTE_LIMIT]
         ctx.notes["oldest_date_in_response"] = oldest.isoformat()
         if not reached_end:
             ctx.mark_partial("WORLD_BANK_PROJECT_PAGE_LIMIT")
