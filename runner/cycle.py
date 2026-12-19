@@ -30,6 +30,8 @@ xz-ab — ::warning:: od 75 %, ::error:: i kod 6 od 90 % pułapu MAX_PARTS × PA
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
 Porażka źródła w podsumowaniu (`failed_detail`): ostatnie próby z dziennika pobrań (numer, wynik, status HTTP, ms) i dobowy
 profil czasu odpowiedzi tego źródła — bez adresów; sam kod TIMEOUT nie odróżnia zawieszenia od zbyt wolnej odpowiedzi.
+Źródło PARTIAL w podsumowaniu (`partial`): powód (np. TIME_BUDGET, PROCESS_DETAILS_DEFERRED) i liczniki z notatek przebiegu
+(odłożone szczegóły, rezygnacje) — PARTIAL nie jest porażką, ale z logu musi być widać, które źródło nadrabia i dlaczego.
 """
 import gzip, hashlib, json, math, os, sqlite3, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
@@ -111,6 +113,39 @@ def failure_detail(path, failed, now=None, last=4) -> dict:
         con.close()
 
 
+def partial_detail(path, partial) -> dict:
+    """Dla każdego (źródło, run_id, kod) przebiegu PARTIAL: powód i liczniki z notatek przebiegu (runs.notes_json) — tylko
+    do odczytu. PARTIAL nie jest porażką, ale bez nazwy źródła i powodu nie widać z logu, czy źródło nadrabia (TIME_BUDGET
+    po #41) ani ile szczegółów odłożono (#42). Tylko kody i liczby: logi repozytorium są publiczne."""
+    detail = {source_id: {'reason': code} for source_id, _run_id, code in partial}
+    con = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True, timeout=5)
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
+            return detail
+        for source_id, run_id, _code in partial:
+            row = con.execute('SELECT notes_json FROM runs WHERE run_id=?', (run_id,)).fetchone()
+            try:
+                notes = json.loads(row[0]) if row and row[0] else {}
+            except ValueError:
+                notes = {}
+            if not isinstance(notes, dict):
+                continue
+            item = detail[source_id]
+            if notes.get('partial_reason'):
+                item['reason'] = str(notes['partial_reason'])[:60]
+            if notes.get('time_budget_seconds'):
+                item['time_budget_seconds'] = notes['time_budget_seconds']
+            if isinstance(notes.get('details_deferred'), list):
+                item['details_deferred'] = len(notes['details_deferred'])
+            rejections = notes.get('rejections') if isinstance(notes.get('rejections'), list) else []
+            given_up = sum(1 for item in rejections if isinstance(item, dict) and str(item.get('code')).endswith(':GIVEN_UP'))
+            if given_up:
+                item['details_given_up'] = given_up
+        return detail
+    finally:
+        con.close()
+
+
 def gi(*args, timeout=RUN_TIMEOUT):
     return subprocess.run([sys.executable, '-m', 'gi_sources', '--data-dir', str(DATA), *args], capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=timeout)
@@ -184,6 +219,15 @@ def main() -> int:
             summary['deferred'] = deferred
             print('::warning::Cykl GI: źródła przesunięte do następnego cyklu (brak czasu w tym) — %d: %s'
                   % (len(deferred), ', '.join(deferred)))
+        # PARTIAL nie jest porażką, ale musi być widać które źródło i dlaczego (nadrabianie po TIME_BUDGET, odłożone szczegóły)
+        partial = sorted((str(x['source_id']), str(x['run_id']), str(x.get('error_code') or 'PARTIAL')) for x in runs
+                         if x.get('source_id') and x.get('run_id') and x.get('status') == 'PARTIAL')
+        if partial:
+            try:  # diagnoza nie może zmienić wyniku cyklu ani zapisu
+                summary['partial'] = partial_detail(DB, partial)
+            except Exception as error:  # noqa: BLE001
+                summary['partial'] = {source_id: {'reason': code} for source_id, _run_id, code in partial}
+                summary['partial_detail_error'] = type(error).__name__
         broken = sorted((str(x['source_id']), str(x['run_id'])) for x in runs
                         if x.get('source_id') and x.get('run_id') and str(x.get('status') or '').startswith('FAILED'))
         if broken:
