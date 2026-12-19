@@ -98,6 +98,37 @@ def source_gaps(at_text: str | None) -> list[dict] | None:
     return gaps
 
 
+def unrecovered_lines(pkg: dict) -> list[str]:
+    """Sekcja Markdown: szczegóły porzucone po ponowieniach w oknie i nadal odłożone (gi_sources.incomplete).
+    Brak klucza (pakiet lokalny, starszy generator) = brak sekcji; None = stan nieznany, podany wprost."""
+    if "unrecovered_details" not in pkg:
+        return []
+    details = pkg["unrecovered_details"]
+    if details is None:
+        return ["## Szczegóły niepobrane mimo ponowień", "",
+                "- Stan nieznany (błąd odczytu: %s) — braki po awariach źródeł sprawdzić w aplikacji GI." % pkg.get("unrecovered_details_error", "?"), ""]
+    if not details:
+        return []
+    lines = ["## Szczegóły niepobrane mimo ponowień (uzupełnić researchem)", ""]
+    for entry in details:
+        parts = []
+        if entry.get("withheld"):
+            parts.append("porzucone w oknie: %d; odłożone, czekają na ponowienie: %d (bez identyfikatorów: źródło bez prawa publicznej "
+                         "projekcji)" % (entry["given_up_total"], entry["deferred_total"]))
+            lines.append("- %s (`%s`): %s" % (entry.get("title") or entry["source_id"], entry["source_id"], "; ".join(parts)))
+            continue
+        if entry["given_up_total"]:
+            shown = ", ".join("%s (%s)" % (item["where"], item["reason"]) for item in entry["given_up"])
+            more = entry["given_up_total"] - len(entry["given_up"])
+            parts.append("porzucone w oknie: %d — %s%s" % (entry["given_up_total"], shown, " i %d kolejnych" % more if more > 0 else ""))
+        if entry["deferred_total"]:
+            shown = ", ".join("%s (%s, próba %s)" % (item["id"], item["reason"], item["attempts"]) for item in entry["deferred"])
+            more = entry["deferred_total"] - len(entry["deferred"])
+            parts.append("odłożone, czekają na ponowienie: %d — %s%s" % (entry["deferred_total"], shown, " i %d kolejnych" % more if more > 0 else ""))
+        lines.append("- %s (`%s`): %s" % (entry.get("title") or entry["source_id"], entry["source_id"], "; ".join(parts)))
+    return lines + [""]
+
+
 def pick(item: dict, keys) -> dict:
     return {k: item[k] for k in keys if k in item and item[k] is not None}
 
@@ -198,6 +229,7 @@ def render(pkg: dict) -> str:
         lines += ["## Luki w źródłach GI w chwili cutoffu (uzupełnić researchem)", ""]
         lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy", g["last_status"],
                                                                  ", odroczone" if g["in_backoff"] else "") for g in gaps] + [""]
+    lines += unrecovered_lines(pkg)
     lines += ["## Kandydaci do Ekspresu", ""]
     for case_id in pkg["edition_plan"]["ekspres_candidates"]:
         c = cases[case_id]
