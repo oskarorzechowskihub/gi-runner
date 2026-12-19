@@ -28,12 +28,20 @@ Drugie, osobne zgłoszenie dotyczy dostawy redakcyjnej (gi-drive-daily.yml):
   poświadczenie Drive daje alarm na wiele godzin przed wieczorną dostawą, a nie dopiero po niej. Alarm znika po
   pierwszym nowszym przebiegu z udanym jobem `drive`.
 
+Trzecie zgłoszenie dotyczy magazynu bazy (DEC-17):
+
+- STORAGE_SIZE: wiersz podsumowania najnowszego zakończonego cyklu (log joba `cycle`) ma `size_state` `warn` albo
+  `alarm`. Progi liczy sam cykl (runner/dbstore.size_alarm: xz-ab 75 % / 90 % pułapu części), więc alarm ich nie
+  powiela. Przy `warn` cykl kończy się sukcesem, a ostrzeżenie trafiało tylko do logu; przy `alarm` cykl kończy się
+  kodem 6. Zgłoszenie przy `warn` daje wyprzedzenie na decyzję właściciela o kroku 2 DEC-17, zanim cykle zaczną kończyć
+  się kodem 6.
+
 Powiadomienie daje samo zgłoszenie (GitHub powiadamia obserwujących repozytorium). Otwarcie zgłoszenia
 i jego zamknięcie po powrocie do normy to dwa powiadomienia; w trakcie trwania alarmu treść jest tylko
-aktualizowana, bez kolejnych powiadomień. Oba zgłoszenia działają niezależnie, a błąd jednego sprawdzenia
-nie zatrzymuje drugiego.
+aktualizowana, bez kolejnych powiadomień. Zgłoszenia działają niezależnie, a błąd jednego sprawdzenia
+nie zatrzymuje pozostałych.
 
-Zgłoszenie jest publiczne, więc zawiera wyłącznie czasy, identyfikatory przebiegów i kody — bez adresów
+Zgłoszenie jest publiczne, więc zawiera wyłącznie czasy, identyfikatory przebiegów, rozmiary i kody — bez adresów
 usług, sekretów i danych osobowych.
 
 Kod wyjścia jest zawsze 0 (także przy błędzie API): wynik przebiegu cyklu decyduje o dostawie
@@ -47,7 +55,6 @@ from datetime import date, datetime, time, timedelta, timezone
 import json
 import os
 import sys
-from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
@@ -68,9 +75,11 @@ CUTOFF = time(20, 45)          # CloudGiWindow.CUTOFF
 DELIVERY_DUE = time(22, 30)    # po przebiegu zapasowym 22:12 (timeout-minutes 18 joba drive)
 MAX_JOB_LOOKUPS = 12           # limit zapytań: zadanie ma 2 min, niepominiętych przebiegów dostawy w oknie jest zwykle 5–8
 MAX_RUN_PAGES = 5              # okno wydania (ok. 25 h) to zwykle 2 strony po 100 przebiegów
+STORAGE_TITLE = 'Alarm: magazyn bazy GI zbliża się do pułapu (DEC-17)'
+STORAGE_STATES = ('warn', 'alarm')      # runner/dbstore.size_alarm: 'ok' | 'warn' | 'alarm'
+MAX_LOG_LOOKUPS = 3                     # cykl przerwany przed zapisem nie ma wiersza podsumowania — wtedy poprzedni
 FAILED_LOOKBACK = timedelta(hours=24)
 FAILED_JOB = ('failure', 'timed_out')   # 'cancelled' to ręczne przerwanie, nie awaria
-ERRORS = (HTTPError, URLError, TimeoutError, OSError, ValueError, KeyError, TypeError)
 
 
 def parse_time(value):
@@ -205,6 +214,59 @@ def evaluate_delivery_failures(github, now, state):
     return state
 
 
+def cycle_summary(log_text):
+    """Ostatni wiersz podsumowania cyklu (runner/cycle.py) z polem size_state, albo None."""
+    found = None
+    for line in log_text.splitlines():
+        start = line.find('{"exit"')
+        if start < 0:
+            continue
+        try:
+            item = json.loads(line[start:])
+        except ValueError:
+            continue
+        if isinstance(item, dict) and 'size_state' in item:
+            found = item
+    return found
+
+
+def evaluate_storage(github, runs, now):
+    """Stan magazynu z najnowszego zakończonego cyklu na main, który zapisał generację (ma wiersz podsumowania)."""
+    state = {'checked_at': iso(now), 'checked': False, 'run': None, 'generation': None, 'layout': None,
+             'stored_bytes': None, 'largest_value': None, 'size_state': None, 'alarms': []}
+    completed = sorted((r for r in runs if r.get('status') == 'completed' and r.get('conclusion') in ('success', 'failure')),
+                       key=lambda r: parse_time(r['created_at']), reverse=True)
+    for run in completed[:MAX_LOG_LOOKUPS]:
+        job = next((j for j in github.jobs(run['id']) if j.get('name') == 'cycle'), None)
+        if job is None:
+            continue
+        summary = cycle_summary(github.job_log(job['id']))
+        if summary is None:
+            continue
+        state.update(checked=True, run=run.get('id'), generation=summary.get('generation'), layout=summary.get('layout'),
+                     stored_bytes=summary.get('stored_bytes'), largest_value=summary.get('largest_value'),
+                     size_state=summary.get('size_state'))
+        if state['size_state'] in STORAGE_STATES:
+            state['alarms'].append({'code': 'STORAGE_SIZE',
+                                    'detail': f'size_state {state["size_state"]} w cyklu {run.get("id")} '
+                                              f'(generacja {state["generation"]}, {state["layout"]}, razem '
+                                              f'{state["stored_bytes"]} B, największa wartość {state["largest_value"]} B)'})
+        return state
+    return state
+
+
+def storage_issue_body(state):
+    lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml).', '']
+    for alarm in state['alarms']:
+        lines.append(f'- **{alarm["code"]}**: {alarm["detail"]}')
+    lines += ['', 'Progi liczy cykl (runner/dbstore.size_alarm): xz-ab — warn od 75 %, alarm od 90 % pułapu części; '
+                  'przy alarmie cykl kończy się kodem 6.', '',
+              'Decyzja właściciela (DEC-17 krok 2, opis w gi-runner #33): najpierw zmienna repozytorium GI_DB_COMPACT=1 '
+              'i obserwacja stored_bytes, potem GI_DB_RETENTION=plan, potem apply. Zgłoszenie zamknie się samo, gdy '
+              'size_state wróci do ok.']
+    return '\n'.join(lines)
+
+
 def delivery_issue_body(state):
     lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml).', '']
     for alarm in state['alarms']:
@@ -239,17 +301,25 @@ class GitHub:
         self.api = (api or os.environ.get('GITHUB_API_URL') or 'https://api.github.com').rstrip('/')
 
     def call(self, method, path, payload=None):
+        body = self.fetch(method, path, payload)
+        return json.loads(body) if body else None
+
+    def fetch(self, method, path, payload=None):
         headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'gi-dispatcher-watch/1',
                    'X-GitHub-Api-Version': '2022-11-28'}
-        if self.token:
-            headers['Authorization'] = f'Bearer {self.token}'
         data = None
         if payload is not None:
             data = json.dumps(payload).encode('utf-8')
             headers['Content-Type'] = 'application/json'
-        with urlopen(Request(self.api + path, data=data, headers=headers, method=method), timeout=15) as response:
-            body = response.read()
-        return json.loads(body) if body else None
+        request = Request(self.api + path, data=data, headers=headers, method=method)
+        if self.token:
+            # Logi joba to przekierowanie na podpisany adres poza API: token nie może iść za przekierowaniem.
+            request.add_unredirected_header('Authorization', f'Bearer {self.token}')
+        with urlopen(request, timeout=15) as response:
+            return response.read()
+
+    def job_log(self, job_id):
+        return self.fetch('GET', f'/repos/{self.repo}/actions/jobs/{int(job_id)}/logs').decode('utf-8', 'replace')
 
     def runs(self):
         result = self.call('GET', f'/repos/{self.repo}/actions/workflows/{WORKFLOW}/runs?branch=main&per_page=100')
@@ -290,10 +360,22 @@ class GitHub:
         return self.call('PATCH', f'/repos/{self.repo}/issues/{number}', {'state': 'closed', 'state_reason': 'completed'})
 
 
+def resolved_text(title, state):
+    if title == DELIVERY_TITLE:
+        return (f'Dostawa wydania {state["edition"]} potwierdzona ({state["checked_at"]}): '
+                f'przebieg {state["delivered_by_run"]}.' if state['delivered_by_run'] else
+                f'Stan dostawy w normie ({state["checked_at"]}).' if state.get('enabled') else
+                f'Sprawdzenie dostawy nieaktywne ({state["checked_at"]}): brak zmiennej pierwszego wydania.')
+    if title == STORAGE_TITLE:
+        return (f'Magazyn w normie ({state["checked_at"]}): size_state {state["size_state"]}, '
+                f'razem {state["stored_bytes"]} B (generacja {state["generation"]}).')
+    return (f'Stan wrócił do normy ({state["checked_at"]}): ostatnia dyspozycja '
+            f'{state["last_dispatch"]}, ostatni udany cykl {state["last_success"]}.')
+
+
 def act(state, github, dry_run=False, title=TITLE):
     """Jedno zgłoszenie na tytuł: otwórz przy nowym alarmie, aktualizuj w trakcie, zamknij po powrocie do normy."""
-    delivery = title == DELIVERY_TITLE
-    body = delivery_issue_body if delivery else issue_body
+    body = {DELIVERY_TITLE: delivery_issue_body, STORAGE_TITLE: storage_issue_body}.get(title, issue_body)
     current = github.open_alarm(title)
     if state['alarms']:
         if current is None:
@@ -307,15 +389,7 @@ def act(state, github, dry_run=False, title=TITLE):
     elif current is not None:
         action = 'resolved'
         if not dry_run:
-            if delivery:
-                text = (f'Dostawa wydania {state["edition"]} potwierdzona ({state["checked_at"]}): '
-                        f'przebieg {state["delivered_by_run"]}.' if state['delivered_by_run'] else
-                        f'Stan dostawy w normie ({state["checked_at"]}).' if state.get('enabled') else
-                        f'Sprawdzenie dostawy nieaktywne ({state["checked_at"]}): brak zmiennej pierwszego wydania.')
-            else:
-                text = (f'Stan wrócił do normy ({state["checked_at"]}): ostatnia dyspozycja '
-                        f'{state["last_dispatch"]}, ostatni udany cykl {state["last_success"]}.')
-            github.resolve(current['number'], text)
+            github.resolve(current['number'], resolved_text(title, state))
     else:
         action = 'none'
     return action
@@ -330,10 +404,12 @@ def main(argv=None, now=None, github=None, out=None):
     github = github or GitHub(os.environ['GITHUB_REPOSITORY'] if 'GITHUB_REPOSITORY' in os.environ
                               else 'oskarorzechowskihub/gi-runner', os.environ.get('GITHUB_TOKEN'))
     summary = []
+    runs = None
     try:
-        state = evaluate(github.runs(), now)
+        runs = github.runs()
+        state = evaluate(runs, now)
         state['action'] = act(state, github, dry_run=args.dry_run)
-    except ERRORS as error:
+    except Exception as error:  # noqa: BLE001 — alarm nigdy nie przerywa przebiegu; typ błędu trafia do logu
         print(f'::warning::Alarm dyspozytora nie wykonał sprawdzenia: {type(error).__name__}', file=out)
         print(json.dumps({'checked_at': iso(now), 'error': type(error).__name__}), file=out)
     else:
@@ -348,7 +424,7 @@ def main(argv=None, now=None, github=None, out=None):
         delivery = evaluate_delivery(github, now, date.fromisoformat(first) if first else None)
         delivery = evaluate_delivery_failures(github, now, delivery)
         delivery['action'] = act(delivery, github, dry_run=args.dry_run, title=DELIVERY_TITLE)
-    except ERRORS as error:
+    except Exception as error:  # noqa: BLE001 — alarm nigdy nie przerywa przebiegu; typ błędu trafia do logu
         print(f'::warning::Alarm dostawy nie wykonał sprawdzenia: {type(error).__name__}', file=out)
         print(json.dumps({'checked_at': iso(now), 'delivery_error': type(error).__name__}), file=out)
     else:
@@ -359,6 +435,23 @@ def main(argv=None, now=None, github=None, out=None):
                        f'\nDostawa wydania {delivery["edition"]}: '
                        f'{"potwierdzona, przebieg " + str(delivery["delivered_by_run"]) if delivery["delivered_by_run"] else "bez sprawdzenia (dostawa wyłączona albo przed pierwszym wydaniem)"}'
                        f'; działanie: {delivery["action"]}.\n')
+    # Magazyn: z tej samej listy przebiegów cyklu; zamknięcie zgłoszenia tylko po faktycznym odczycie size_state.
+    try:
+        if runs is None:
+            raise ValueError('Brak listy przebiegów cyklu')
+        storage = evaluate_storage(github, runs, now)
+        storage['action'] = act(storage, github, dry_run=args.dry_run, title=STORAGE_TITLE) if storage['checked'] else 'none'
+    except Exception as error:  # noqa: BLE001 — alarm nigdy nie przerywa przebiegu; typ błędu trafia do logu
+        print(f'::warning::Alarm magazynu nie wykonał sprawdzenia: {type(error).__name__}', file=out)
+        print(json.dumps({'checked_at': iso(now), 'storage_error': type(error).__name__}), file=out)
+    else:
+        print(json.dumps({'storage': storage}, ensure_ascii=False), file=out)
+        for alarm in storage['alarms']:
+            print(f'::warning::{alarm["code"]}: {alarm["detail"]}', file=out)
+        if not storage['checked']:
+            print('::warning::Alarm magazynu: brak wiersza podsumowania w ostatnich cyklach', file=out)
+        summary.append(storage_issue_body(storage) if storage['alarms'] else
+                       f'\nMagazyn: size_state {storage["size_state"]}, {storage["stored_bytes"]} B; działanie: {storage["action"]}.\n')
     path = os.environ.get('GITHUB_STEP_SUMMARY')
     if path and summary:
         with open(path, 'a', encoding='utf-8') as handle:
