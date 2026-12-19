@@ -520,7 +520,10 @@ def render_markdown(feed: Mapping[str, Any]) -> str:
         lines += ["- Źródła: " + "; ".join(src.removeprefix("Źródło: ") for src in c["draft"]["sources"])] + ["- [odsyłacz](%s)" % url for url in c["draft"]["links"][:3]] + [""]
     lines += ["## Wstrzymane do sprawdzenia", ""] + ["- %s — %s" % (h["case_id"], h["verification"]) for h in feed["edition_plan"]["held_for_check"]] + [""]
     stats = feed["statistics"]
-    lines += ["## Dane (aneks — nie są wiadomościami dnia)", ""] + ["- " + s["draft_sentence"] for s in stats["releases_for_data_appendix"][:40]]
+    appendix = stats["releases_for_data_appendix"]
+    lines += ["## Dane (aneks — nie są wiadomościami dnia)", ""] + ["- " + s["draft_sentence"] for s in appendix[:40]]
+    if len(appendix) > 40:     # pominięcie zawsze z liczbą (forma niezależna od liczebnika)
+        lines.append("- … pominięto tu: %d z %d (pełna lista w pliku JSON: statistics.releases_for_data_appendix)" % (len(appendix) - 40, len(appendix)))
     lines += ["", "Korekty danych historycznych (nie są wiadomościami): %d%s. Pierwsze importy pominięte: %d. Po cutoffie (następne wydanie): %d." % (
         len(stats["revisions_not_news"]), status_only_note(stats["revisions_not_news"]),
         feed["excluded"]["backfill_first_import"], feed["excluded"]["after_cutoff_next_edition"])]
