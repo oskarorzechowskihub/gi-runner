@@ -32,6 +32,9 @@ Porażka źródła w podsumowaniu (`failed_detail`): ostatnie próby z dziennika
 profil czasu odpowiedzi tego źródła — bez adresów; sam kod TIMEOUT nie odróżnia zawieszenia od zbyt wolnej odpowiedzi.
 Źródło PARTIAL w podsumowaniu (`partial`): powód (np. TIME_BUDGET, PROCESS_DETAILS_DEFERRED) i liczniki z notatek przebiegu
 (odłożone szczegóły, rezygnacje) — PARTIAL nie jest porażką, ale z logu musi być widać, które źródło nadrabia i dlaczego.
+Odrzucone rekordy w podsumowaniu (`rejected`): {źródło: {rejected, seen, codes}} — przebieg, który odrzuca rekordy (np. po
+zmianie formatu u źródła), kończy się OK albo OK_NO_CHANGE i bez tego pola nie zostawia śladu w logu ani w pakiecie.
+Tylko liczby i kody (do 25 odrzuceń na przebieg w notatkach); exit i statusy bez zmian.
 """
 import gzip, hashlib, json, math, os, sqlite3, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
@@ -146,6 +149,31 @@ def partial_detail(path, partial) -> dict:
         con.close()
 
 
+def rejection_codes(path, rejected) -> dict:
+    """Dla każdego (źródło, run_id) przebiegu z odrzuconymi rekordami: {kod: liczba} z runs.notes_json (`rejections`, do 25
+    na przebieg) — tylko do odczytu, tylko kody (bez `where`: identyfikatory rekordów zostają w bazie)."""
+    codes = {}
+    con = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True, timeout=5)
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
+            return codes
+        for source_id, run_id in rejected:
+            row = con.execute('SELECT notes_json FROM runs WHERE run_id=?', (run_id,)).fetchone()
+            try:
+                notes = json.loads(row[0]) if row and row[0] else {}
+            except ValueError:
+                notes = {}
+            items = notes.get('rejections') if isinstance(notes, dict) and isinstance(notes.get('rejections'), list) else []
+            for item in items:
+                if isinstance(item, dict) and item.get('code'):
+                    per = codes.setdefault(source_id, {})
+                    code = str(item['code'])[:60]
+                    per[code] = per.get(code, 0) + 1
+        return codes
+    finally:
+        con.close()
+
+
 def gi(*args, timeout=RUN_TIMEOUT):
     return subprocess.run([sys.executable, '-m', 'gi_sources', '--data-dir', str(DATA), *args], capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=timeout)
@@ -228,6 +256,25 @@ def main() -> int:
             except Exception as error:  # noqa: BLE001
                 summary['partial'] = {source_id: {'reason': code} for source_id, _run_id, code in partial}
                 summary['partial_detail_error'] = type(error).__name__
+        # odrzucone rekordy: przebieg OK/OK_NO_CHANGE z samymi odrzuceniami (zmiana formatu u źródła) nie jest porażką,
+        # ale bez tego pola nie zostawia żadnego śladu — liczby z liczników przebiegu, kody z notatek (tylko odczyt)
+        try:  # diagnoza nie może zmienić wyniku cyklu, zapisu ani pozostałych pól podsumowania (failed_detail niżej)
+            rejected, runs_rejecting = {}, []
+            for x in runs:
+                counters = x.get('counters') or {}
+                count = int(counters.get('rejected') or 0) if x.get('source_id') else 0
+                if count > 0:
+                    item = rejected.setdefault(str(x['source_id']), {'rejected': 0, 'seen': 0})
+                    item['rejected'] += count
+                    item['seen'] += int(counters.get('records_seen') or 0)
+                    if x.get('run_id'):
+                        runs_rejecting.append((str(x['source_id']), str(x['run_id'])))
+            if rejected:
+                summary['rejected'] = dict(sorted(rejected.items()))
+                for source_id, codes in rejection_codes(DB, sorted(runs_rejecting)).items():
+                    summary['rejected'][source_id]['codes'] = dict(sorted(codes.items()))
+        except Exception as error:  # noqa: BLE001
+            summary['rejected_detail_error'] = type(error).__name__
         broken = sorted((str(x['source_id']), str(x['run_id'])) for x in runs
                         if x.get('source_id') and x.get('run_id') and str(x.get('status') or '').startswith('FAILED'))
         if broken:
