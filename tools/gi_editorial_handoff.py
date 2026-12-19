@@ -187,6 +187,10 @@ def render(pkg: dict) -> str:
         if ch["countries_new"]:
             lines.append("- Nowe kraje w pakiecie: " + ", ".join(ch["countries_new"]))
         lines.append("")
+    elif ch.get("note"):
+        # Redakcja czyta Markdown: brak porównania musi być widoczny, a nie wyglądać jak dzień bez zmian.
+        lines += ["## Zmiany względem poprzedniego pakietu", "",
+                  "- Porównanie niedostępne: %s. Nowe i zakończone sprawy ocenić bez porównania." % ch["note"], ""]
     gaps = pkg.get("source_gaps")
     if gaps is None:
         lines += ["## Luki w źródłach GI", "", "- Stan źródeł nieznany (magazyn GI nieczytelny) — traktować pakiet jako niepełny.", ""]

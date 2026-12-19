@@ -170,10 +170,14 @@ jobs:
             deliver_rights+=(--expected-rights-catalog-sha256 "$RIGHTS_CATALOG_SHA256")
           fi
           # Porównanie z poprzednim pakietem: tylko odczyt Drive; brak lub błąd nie zatrzymuje dostawy (narzędzie kończy się kodem 0).
-          previous=()
-          if python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --fetch-previous "$RUNNER_TEMP/gi-previous/GI_PAKIET.json" \
-              && [[ -s "$RUNNER_TEMP/gi-previous/GI_PAKIET.json" ]]; then
-            previous+=(--previous-package "$RUNNER_TEMP/gi-previous/GI_PAKIET.json")
+          # Bez pliku pakiet podaje powód (brak dostawy w 7 dniach albo błąd odczytu), zamiast po cichu pominąć porównanie.
+          previous=(--previous-status PREVIOUS_UNAVAILABLE)
+          fetched="$(python tools/Deliver-GiDrive.py --date "$SD_GI_EDITION" --fetch-previous "$RUNNER_TEMP/gi-previous/GI_PAKIET.json")" || true
+          printf '%s\n' "$fetched"
+          if [[ "$fetched" == *'"status": "PREVIOUS_VERIFIED"'* && -s "$RUNNER_TEMP/gi-previous/GI_PAKIET.json" ]]; then
+            previous=(--previous-package "$RUNNER_TEMP/gi-previous/GI_PAKIET.json")
+          elif [[ "$fetched" == *'"status": "NO_PREVIOUS_DELIVERY"'* ]]; then
+            previous=(--previous-status NO_PREVIOUS_DELIVERY)
           fi
           python tools/Build-CloudGiPackage.py --date "$SD_GI_EDITION" \
             --planned-window --repo . --tools tools --out "$RUNNER_TEMP/gi-drive-package" "${build_rights[@]}" "${previous[@]}"
