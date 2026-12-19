@@ -25,6 +25,7 @@ import json
 import re
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import ROUND_HALF_UP, Context, Decimal
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
@@ -266,14 +267,21 @@ def _sentence(item: Mapping[str, Any]) -> str:
 
 
 _PLAIN_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+_TWO_PLACES = Decimal("0.01")
 
 
 def _pl_number(text: Any) -> str:
-    """Liczba ze źródła w polskim zapisie, bez zaokrąglania: przecinek dziesiętny, od 10 000 grupy po 3 cyfry (twarda spacja).
-    Tekst, który nie jest zwykłą liczbą dziesiętną, zostaje bez zmian (wartość w JSON pozostaje surowa)."""
+    """Liczba ze źródła w polskim zapisie: przecinek dziesiętny, od 10 000 grupy po 3 cyfry (twarda spacja).
+    Więcej niż 2 cyfry po przecinku → zaokrąglenie do 2 (połówki od zera, decyzja właściciela 19 XII 2026: „224,496565614468”
+    → „224,50”); do 2 cyfr zapis źródła bez zmian („64,2”, „2,65”). Zero po zaokrągleniu bez minusa („-0,004” → „0,00”).
+    Tekst, który nie jest zwykłą liczbą dziesiętną, zostaje bez zmian. Wartość w JSON pakietu pozostaje surowa."""
     raw = str(text)
     if not _PLAIN_NUMBER.fullmatch(raw):
         return raw
+    if len(raw.partition(".")[2]) > 2:
+        raw = format(Decimal(raw).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP, context=Context(prec=len(raw) + 3)), "f")
+        if raw.startswith("-") and not raw.strip("-0."):
+            raw = raw[1:]
     sign, digits = ("-", raw[1:]) if raw.startswith("-") else ("", raw)
     whole, _, fraction = digits.partition(".")
     if len(whole) > 4:
