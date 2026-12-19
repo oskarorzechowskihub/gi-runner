@@ -157,6 +157,15 @@ def main():
         adapters = build_adapters()
         with closing(SourceStore(db_path, readonly=True)) as store:
             feed = build_feed(store, adapters, edition=args.date, now=now, cutoff=cutoff.time(), since_at=since)
+            # Szczegóły porzucone po ponowieniach w oknie i nadal odłożone: raport dla redakcji, nigdy bramka dostawy.
+            try:
+                from gi_sources.incomplete import for_package, unrecovered_details
+
+                since_utc = since.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+                unrecovered = for_package(unrecovered_details(store, since_utc, cutoff_utc), adapters)
+                unrecovered_error = None
+            except Exception as error:  # noqa: BLE001 — błąd raportu nie zatrzymuje pakietu; jest w nim podany
+                unrecovered, unrecovered_error = None, type(error).__name__
             if args.public_out is not None:
                 from gi_sources.portal_export import build_export
 
@@ -180,6 +189,9 @@ def main():
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,
                          'last_status': status, 'in_backoff': held})
     package['source_gaps'] = gaps
+    package['unrecovered_details'] = unrecovered
+    if unrecovered_error:
+        package['unrecovered_details_error'] = unrecovered_error
     package['changes_vs_previous'] = previous_changes(package, args.previous_package, args.date, compare_packages,
                                                      args.previous_status)
     if args.acceptance:

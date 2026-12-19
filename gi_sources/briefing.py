@@ -196,11 +196,15 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
         to_verify.append({"what": "Źródło nie jest aktualne: " + adapters[source_id].title,
                           "why": "Brak pozycji z tego źródła nie oznacza, że nic się nie wydarzyło. Sprawdź u instytucji.",
                           "official_url": adapters[source_id].homepage})
-    for run in store.runs(None, 60):
-        if run["started_at"] >= since and (run["status"] == "PARTIAL" or run["rejected"]):
-            to_verify.append({"what": "Niepełny przebieg źródła " + run["source_id"],
-                              "why": "status %s, odrzuconych rekordów: %d — dane mogą być niekompletne" % (run["status"], run["rejected"]),
-                              "official_url": adapters[run["source_id"]].homepage if run["source_id"] in adapters else None})
+    # Całe okno, nie ostatnie przebiegi: doba to ok. 340 przebiegów źródeł, a dawny limit 60 widział tylko ostatnie ~4 h.
+    incomplete = store.db.execute(
+        "SELECT source_id, COUNT(*), SUM(status='PARTIAL'), SUM(rejected) FROM runs "
+        "WHERE started_at>=? AND (status='PARTIAL' OR rejected>0) GROUP BY source_id ORDER BY source_id", (since,))
+    for source_id, runs, partial_runs, rejected in incomplete:
+        to_verify.append({"what": "Niepełny przebieg źródła " + source_id,
+                          "why": "niepełnych przebiegów w oknie: %d (PARTIAL: %d), odrzuconych rekordów: %d — dane mogą być niekompletne"
+                                 % (runs, partial_runs or 0, rejected or 0),
+                          "official_url": adapters[source_id].homepage if source_id in adapters else None})
     partial = store.db.execute("SELECT canonical_id FROM records WHERE validation_status!='VALID' AND last_changed_at>=? LIMIT 50", (since,))
     for row in partial:
         record = store.record(row[0])
