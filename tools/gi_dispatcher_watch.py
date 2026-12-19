@@ -23,6 +23,10 @@ Drugie, osobne zgłoszenie dotyczy dostawy redakcyjnej (gi-drive-daily.yml):
   Taki job albo wysłał i odczytał zwrotnie pakiet, albo potwierdził istniejący kompletny pakiet (CloudGiWindow.py:
   w danej chwili otwarte jest tylko jedno wydanie). Bez zmiennej GI_DRIVE_FIRST_CLOUD_EDITION dostawa jest wyłączona,
   więc sprawdzenie też.
+- DELIVERY_RUN_FAILED (to samo zgłoszenie): najnowszy zakończony, niepominięty przebieg dostawy z ostatnich 24 h
+  ma job `drive` zakończony porażką. Przebiegi zapasowe (np. 08:12) czytają Drive także po dostawie, więc np. wygasłe
+  poświadczenie Drive daje alarm na wiele godzin przed wieczorną dostawą, a nie dopiero po niej. Alarm znika po
+  pierwszym nowszym przebiegu z udanym jobem `drive`.
 
 Powiadomienie daje samo zgłoszenie (GitHub powiadamia obserwujących repozytorium). Otwarcie zgłoszenia
 i jego zamknięcie po powrocie do normy to dwa powiadomienia; w trakcie trwania alarmu treść jest tylko
@@ -64,6 +68,8 @@ CUTOFF = time(20, 45)          # CloudGiWindow.CUTOFF
 DELIVERY_DUE = time(22, 30)    # po przebiegu zapasowym 22:12 (timeout-minutes 18 joba drive)
 MAX_JOB_LOOKUPS = 12           # limit zapytań: zadanie ma 2 min, niepominiętych przebiegów dostawy w oknie jest zwykle 5–8
 MAX_RUN_PAGES = 5              # okno wydania (ok. 25 h) to zwykle 2 strony po 100 przebiegów
+FAILED_LOOKBACK = timedelta(hours=24)
+FAILED_JOB = ('failure', 'timed_out')   # 'cancelled' to ręczne przerwanie, nie awaria
 ERRORS = (HTTPError, URLError, TimeoutError, OSError, ValueError, KeyError, TypeError)
 
 
@@ -144,8 +150,8 @@ def delivered_by(jobs):
 def evaluate_delivery(github, now, first_edition):
     """Stan dostawy wydania, które powinno już być dostarczone. first_edition None: dostawa wyłączona, bez sprawdzenia."""
     edition = due_edition(now)
-    state = {'checked_at': iso(now), 'edition': edition.isoformat(), 'checked': False, 'delivered_by_run': None,
-             'runs': [], 'alarms': []}
+    state = {'checked_at': iso(now), 'edition': edition.isoformat(), 'enabled': first_edition is not None,
+             'checked': False, 'delivered_by_run': None, 'runs': [], 'alarms': []}
     if first_edition is None or edition < first_edition:
         return state
     start, end = edition_window(edition)
@@ -170,12 +176,45 @@ def evaluate_delivery(github, now, first_edition):
     return state
 
 
+def drive_job_conclusion(jobs):
+    return next((job.get('conclusion') for job in jobs if job.get('name') == DELIVERY_JOB), None)
+
+
+def evaluate_delivery_failures(github, now, state):
+    """DELIVERY_RUN_FAILED: najnowszy zakończony, niepominięty przebieg dostawy (24 h) z porażką joba drive.
+    Dopisuje alarm do stanu dostawy (jedno zgłoszenie dla obu kodów). Tylko gdy dostawa jest włączona."""
+    if not state.get('enabled'):
+        return state
+    since = now - FAILED_LOOKBACK
+    latest = None
+    for item in github.delivery_runs(since, now):
+        created = parse_time(item['created_at'])
+        if since < created <= now and item.get('status') == 'completed' and item.get('conclusion') != 'skipped':
+            if latest is None or created > latest[0]:
+                latest = (created, item)
+    if latest is None:
+        return state
+    item = latest[1]
+    conclusion = drive_job_conclusion(github.jobs(item['id']))
+    state['latest_run'] = {'id': item.get('id'), 'event': item.get('event'), 'created_at': item.get('created_at'),
+                           'drive': conclusion}
+    if conclusion in FAILED_JOB:
+        state['alarms'].append({'code': 'DELIVERY_RUN_FAILED',
+                                'detail': f'najnowszy przebieg dostawy {item.get("id")} ({item.get("event")}, '
+                                          f'{item.get("created_at")}): job {DELIVERY_JOB} → {conclusion}'})
+    return state
+
+
 def delivery_issue_body(state):
     lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml).', '']
     for alarm in state['alarms']:
         lines.append(f'- **{alarm["code"]}**: {alarm["detail"]}')
     lines += ['', f'Przebiegi dostawy ({DELIVERY_WORKFLOW}) w oknie wydania, od najnowszego:', '']
     lines += [f'- {r["created_at"]} {r["event"]} → {r["conclusion"]} (przebieg {r["id"]})' for r in state['runs']] or ['- brak']
+    latest = state.get('latest_run')
+    if latest:
+        lines += ['', f'Najnowszy przebieg dostawy: {latest["created_at"]} {latest["event"]}, job {DELIVERY_JOB} → '
+                      f'{latest["drive"]} (przebieg {latest["id"]}).']
     lines += ['', 'Co sprawdzić: log ostatniego przebiegu dostawy (krok odbioru bazy i wysłania pakietu, ważność '
               'poświadczenia Drive); przebiegi zapasowe 00:12 i 08:12 albo ręczne uruchomienie z datą wydania. '
               'Zgłoszenie zamknie się samo po potwierdzonej dostawie.']
@@ -271,6 +310,7 @@ def act(state, github, dry_run=False, title=TITLE):
             if delivery:
                 text = (f'Dostawa wydania {state["edition"]} potwierdzona ({state["checked_at"]}): '
                         f'przebieg {state["delivered_by_run"]}.' if state['delivered_by_run'] else
+                        f'Stan dostawy w normie ({state["checked_at"]}).' if state.get('enabled') else
                         f'Sprawdzenie dostawy nieaktywne ({state["checked_at"]}): brak zmiennej pierwszego wydania.')
             else:
                 text = (f'Stan wrócił do normy ({state["checked_at"]}): ostatnia dyspozycja '
@@ -306,6 +346,7 @@ def main(argv=None, now=None, github=None, out=None):
     try:
         first = os.environ.get('GI_DRIVE_FIRST_CLOUD_EDITION', '').strip()
         delivery = evaluate_delivery(github, now, date.fromisoformat(first) if first else None)
+        delivery = evaluate_delivery_failures(github, now, delivery)
         delivery['action'] = act(delivery, github, dry_run=args.dry_run, title=DELIVERY_TITLE)
     except ERRORS as error:
         print(f'::warning::Alarm dostawy nie wykonał sprawdzenia: {type(error).__name__}', file=out)

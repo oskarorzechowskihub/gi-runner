@@ -6,7 +6,8 @@ python -m unittest tests.test_claude_delivery_watch_20261219 -v
   zakończył się sukcesem, a krok „Potwierdź gotowy pakiet…” się wykonał (nowa dostawa albo potwierdzony pakiet);
 - przebiegi spoza okna, pominięte i niezakończone nie są dowodem; lista przebiegów jest czytana ze wszystkich stron;
 - osobne zgłoszenie od alarmu cykli; błąd jednego sprawdzenia nie zatrzymuje drugiego; kod wyjścia zawsze 0;
-- bez zmiennej GI_DRIVE_FIRST_CLOUD_EDITION (dostawa wyłączona) nie ma sprawdzenia ani zapytań o przebiegi.
+- bez zmiennej GI_DRIVE_FIRST_CLOUD_EDITION (dostawa wyłączona) nie ma sprawdzenia ani zapytań o przebiegi;
+- DELIVERY_RUN_FAILED: najnowszy niepominięty przebieg dostawy z 24 h z porażką joba drive (to samo zgłoszenie).
 """
 import io, json, sys, unittest
 from datetime import date, datetime, time, timedelta, timezone
@@ -280,6 +281,78 @@ class Main(unittest.TestCase):
         self.assertFalse([c for c in gh.calls if c[0] in ('delivery_runs', 'jobs')])
         delivery = [json.loads(line)['delivery'] for line in out.splitlines() if line.startswith('{"delivery"')]
         self.assertEqual((delivery[0]['checked'], delivery[0]['action']), (False, 'none'))
+
+
+class DeliveryRunFailed(unittest.TestCase):
+    """DELIVERY_RUN_FAILED: najnowszy niepominięty przebieg dostawy z 24 h ma porażkę joba drive (np. 08:12 przy
+    wygasłym poświadczeniu Drive) — alarm na wiele godzin przed wieczorną dostawą."""
+    now = local(2026, 12, 20, 9, 0)          # rano: wydanie 19 XII dostarczone wieczorem
+    delivered = local(2026, 12, 19, 20, 53)
+
+    def state(self, runs, jobs, first=FIRST):
+        gh = FakeGitHub(runs, jobs)
+        st = watch.evaluate_delivery(gh, self.now, first)
+        return watch.evaluate_delivery_failures(gh, self.now, st), gh
+
+    def test_failing_morning_backup_raises_alarm_although_edition_was_delivered(self):
+        runs = [delivery_run(1, self.delivered), delivery_run(2, local(2026, 12, 20, 8, 12), conclusion='failure', event='schedule')]
+        st, _ = self.state(runs, {1: [drive_job()], 2: [drive_job(conclusion='failure', proof='failure')]})
+        self.assertEqual(st['delivered_by_run'], 1)
+        self.assertEqual([a['code'] for a in st['alarms']], ['DELIVERY_RUN_FAILED'])
+        self.assertIn('przebieg dostawy 2', st['alarms'][0]['detail'])
+        self.assertEqual(st['latest_run']['drive'], 'failure')
+        self.assertIn('Najnowszy przebieg dostawy', watch.delivery_issue_body(st))
+
+    def test_only_newest_run_counts_so_later_success_clears_it(self):
+        runs = [delivery_run(2, local(2026, 12, 20, 0, 12), conclusion='failure', event='schedule'),
+                delivery_run(3, local(2026, 12, 20, 8, 12), event='schedule')]
+        st, _ = self.state(runs, {2: [drive_job(conclusion='failure')], 3: [drive_job()]})
+        self.assertEqual(st['alarms'], [])
+        self.assertEqual(st['latest_run']['id'], 3)
+
+    def test_other_job_failure_cancel_skip_and_old_runs_are_not_delivery_failures(self):
+        projection = {'name': 'portal-projection', 'conclusion': 'failure', 'steps': []}
+        cases = [
+            ([delivery_run(4, local(2026, 12, 20, 8, 12), conclusion='failure')], {4: [drive_job(), projection]}),
+            ([delivery_run(5, local(2026, 12, 20, 8, 12), conclusion='cancelled')], {5: [drive_job(conclusion='cancelled')]}),
+            ([delivery_run(6, local(2026, 12, 20, 8, 12), conclusion='skipped')], {6: [drive_job(conclusion='failure')]}),
+            ([delivery_run(7, local(2026, 12, 20, 8, 12), status='in_progress', conclusion=None)], {7: [drive_job(conclusion='failure')]}),
+            ([delivery_run(8, self.now - timedelta(hours=25), conclusion='failure')], {8: [drive_job(conclusion='failure')]}),
+        ]
+        for runs, jobs in cases:
+            st, _ = self.state([delivery_run(1, self.delivered)] + runs, {1: [drive_job()], **jobs})
+            self.assertNotIn('DELIVERY_RUN_FAILED', [a['code'] for a in st['alarms']], runs)
+
+    def test_timed_out_drive_job_is_a_failure(self):
+        st, _ = self.state([delivery_run(1, self.delivered), delivery_run(9, local(2026, 12, 20, 8, 12), conclusion='failure')],
+                           {1: [drive_job()], 9: [drive_job(conclusion='timed_out')]})
+        self.assertEqual([a['code'] for a in st['alarms']], ['DELIVERY_RUN_FAILED'])
+
+    def test_both_codes_share_one_issue(self):
+        gh = FakeGitHub([delivery_run(2, local(2026, 12, 19, 20, 53), conclusion='failure')], {2: [drive_job(conclusion='failure')]})
+        now = local(2026, 12, 19, 23, 27)
+        st = watch.evaluate_delivery_failures(gh, now, watch.evaluate_delivery(gh, now, FIRST))
+        self.assertEqual([a['code'] for a in st['alarms']], ['DELIVERY_MISSING', 'DELIVERY_RUN_FAILED'])
+        self.assertEqual(watch.act(st, gh, title=watch.DELIVERY_TITLE), 'opened')
+        self.assertEqual(len([c for c in gh.calls if c[0] == 'create']), 1)
+
+    def test_disabled_delivery_makes_no_failure_queries(self):
+        gh = FakeGitHub([delivery_run(2, local(2026, 12, 20, 8, 12), conclusion='failure')], {2: [drive_job(conclusion='failure')]})
+        st = watch.evaluate_delivery_failures(gh, self.now, watch.evaluate_delivery(gh, self.now, None))
+        self.assertEqual((st['alarms'], gh.calls), ([], []))
+
+    def test_lookback_window_is_queried(self):
+        gh = FakeGitHub()
+        st = watch.evaluate_delivery(gh, self.now, date(2026, 12, 25))      # wydanie przed pierwszym: bez sprawdzenia D
+        watch.evaluate_delivery_failures(gh, self.now, st)
+        self.assertEqual([c[1:] for c in gh.calls if c[0] == 'delivery_runs'],
+                         [(self.now - watch.FAILED_LOOKBACK, self.now)])
+
+    def test_resolution_text_without_due_edition_check(self):
+        gh = FakeGitHub(open_issues={watch.DELIVERY_TITLE: {'number': 12}})
+        st = watch.evaluate_delivery_failures(gh, self.now, watch.evaluate_delivery(gh, self.now, date(2026, 12, 25)))
+        self.assertEqual(watch.act(st, gh, title=watch.DELIVERY_TITLE), 'resolved')
+        self.assertIn('Stan dostawy w normie', [c for c in gh.calls if c[0] == 'resolve'][0][2])
 
 
 class Workflow(unittest.TestCase):
