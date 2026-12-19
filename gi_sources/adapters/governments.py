@@ -148,8 +148,14 @@ class FederalRegisterDocuments(SourceAdapter):
                     if not (isinstance(number, str) and number) or parts.hostname != "www.federalregister.gov" or kind not in self.TYPES:
                         ctx.reject(where, "IDENTITY")
                         continue
-                    if day is None or day > today:
+                    if day is None:
                         ctx.reject(where, "DATE")
+                        continue
+                    if day > today:
+                        # The next issue is listed before its publication date (19 XII, Saturday: 117 documents of Monday's
+                        # issue). Not a defect of the row: it is stored once its date comes (the window covers today − 2 days),
+                        # so it is counted here, not as a rejection — rejections are for rows the source got wrong.
+                        ctx.notes["not_yet_published"] = ctx.notes.get("not_yet_published", 0) + 1
                         continue
                     agencies = [clean_text(a.get("name") or a.get("raw_name"), 80) for a in row.get("agencies") or [] if isinstance(a, dict)]
                     ctx.put_record(Record(canonical_id="usfr:" + number, record_type="us_federal_register", source_id=self.source_id,
