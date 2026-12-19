@@ -45,9 +45,10 @@ build_cloud = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(build_cloud)
 
 
-def record(cid, rtype, source, title, payload, occurred='2026-12-17T09:00:00Z', status=None):
+def record(cid, rtype, source, title, payload, occurred='2026-12-17T09:00:00Z', status=None, effective_from=None):
     return Record(cid, rtype, source, cid.rsplit(':', 1)[1], payload, 'a' * 64, title=title,
-                  document_url='https://example.test/' + cid.replace(':', '/'), occurred_at=occurred, status=status)
+                  document_url='https://example.test/' + cid.replace(':', '/'), occurred_at=occurred, status=status,
+                  effective_from=effective_from)
 
 
 def generator_feed():
@@ -73,6 +74,14 @@ def generator_feed():
                    occurred='2026-12-20T09:00:00Z'), '2026-12-17T12:00:00Z')
         put(record('sejm:sitting:10:51', 'sejm_sitting', 'sejm-proceedings', 'Posiedzenie Sejmu nr 51 (zmiana)', {},
                    occurred='2026-12-20T09:00:00Z'), '2026-12-17T13:00:00Z')
+        # Posiedzenia komisji jak z adaptera sejm.py: occurred_at = godzina rozpoczęcia w UTC, effective_from = dzień lokalny.
+        # Generator porządkuje terminy po dniu, a w obrębie dnia po canonical_id — nie po godzinie (newsroom.classify).
+        put(record('sejm:10:committee-sitting:ASW:12', 'sejm_committee_sitting', 'sejm-proceedings', 'Komisja ASW', {},
+                   occurred='2026-12-20T13:00:00Z', effective_from='2026-12-20'), '2026-12-17T12:30:00Z')
+        put(record('sejm:10:committee-sitting:ENM:5', 'sejm_committee_sitting', 'sejm-proceedings', 'Komisja ENM', {},
+                   occurred='2026-12-20T07:30:00Z', effective_from='2026-12-20'), '2026-12-17T12:30:00Z')
+        put(record('sejm:10:committee-sitting:FPB:3', 'sejm_committee_sitting', 'sejm-proceedings', 'Komisja FPB', {},
+                   occurred='2026-12-20T23:30:00Z', effective_from='2026-12-21'), '2026-12-17T12:30:00Z')
         start, at = '2026-12-16T19:45:00Z', '2026-12-17T10:00:00Z'
         specs = (('eurostat-eu:hicp:CZ', 'eurostat-eu-core', 'CZ', 'Inflacja HICP r/r — CZ', '% r/r', '2.1', '2.0'),
                  ('worldbank:rd:TTO', 'worldbank-science-rd', 'TT', 'Nakłady na badania i rozwój — Trinidad and Tobago', '% PKB',
@@ -125,7 +134,12 @@ class GeneratorOutputPasses(unittest.TestCase):
         sentences = [e['draft_sentence'] for e in pkg['events']]
         self.assertTrue(any('głosowanie nad całością projektu. Wynik: za 420' in s for s in sentences))
         self.assertEqual(len([e for e in pkg['events'] if e['canonical_id'] == 'sejm:voting:10:50:1']), 2)   # NOWY i POPRAWIONY
-        self.assertEqual([a['canonical_id'] for a in pkg['dates_ahead']], ['sejm:sitting:10:51'])
+        self.assertEqual([a['canonical_id'] for a in pkg['dates_ahead']],
+                         ['sejm:10:committee-sitting:ASW:12', 'sejm:10:committee-sitting:ENM:5', 'sejm:sitting:10:51',
+                          'sejm:10:committee-sitting:FPB:3'])
+        # tego samego dnia godziny UTC nie rosną (13:00, 07:30, 09:00), a ostatni termin to 00:30 czasu warszawskiego 21 XII
+        self.assertEqual([a['occurred_at'] for a in pkg['dates_ahead']],
+                         ['2026-12-20T13:00:00Z', '2026-12-20T07:30:00Z', '2026-12-20T09:00:00Z', '2026-12-20T23:30:00Z'])
         annex = [r['draft_sentence'] for r in pkg['statistics']['releases']]
         for expected in ('Inflacja HICP r/r — Czechy: 2,0 %', 'Nakłady na badania i rozwój — Trynidad i Tobago: 0,0857',
                          'Aktywne podmioty z ważnym LEI (Bangladesz): 97 identyfikatorów',
@@ -195,7 +209,7 @@ class DetectsGeneratorDefects(unittest.TestCase):
     def test_dates_ahead_duplicate_past_and_out_of_order(self):
         pkg, md, prev = fresh()
         ahead = pkg['dates_ahead']
-        ahead.append(dict(ahead[0]))
+        ahead.append(dict(ahead[-1]))          # ten sam rekord drugi raz, kolejność dni zachowana
         self.assertFinds('dates_ahead_duplicate_record', pkg, md, prev)
         pkg, md, prev = fresh()
         pkg['dates_ahead'][0]['occurred_at'] = pkg['window']['until']
@@ -203,6 +217,21 @@ class DetectsGeneratorDefects(unittest.TestCase):
         pkg, md, prev = fresh()
         pkg['dates_ahead'].insert(0, {**pkg['dates_ahead'][0], 'canonical_id': 'sejm:sitting:10:52', 'occurred_at': '2026-12-22T09:00:00Z'})
         self.assertFinds('dates_ahead_not_chronological', pkg, md, prev)
+
+    def test_chronology_is_by_local_day_like_the_generator(self):
+        # Ten sam dzień: godziny w dowolnym porządku (generator ustawia komisje według canonical_id), bez znaleziska.
+        pkg, md, prev = fresh()
+        days = [quality.ahead_day(a['occurred_at']) for a in pkg['dates_ahead']]
+        self.assertEqual(days, ['2026-12-20', '2026-12-20', '2026-12-20', '2026-12-21'])   # 23:30Z = 00:30 w Warszawie
+        self.assertEqual(run_check(pkg, md, prev)['finding_counts'], {})
+        # Dzień wcześniejszy po późniejszym: znalezisko z indeksem pozycji.
+        pkg['dates_ahead'][1], pkg['dates_ahead'][3] = pkg['dates_ahead'][3], pkg['dates_ahead'][1]
+        result = self.assertFinds('dates_ahead_not_chronological', pkg, md, prev)
+        self.assertEqual(result['findings']['dates_ahead_not_chronological'], [2])
+        self.assertEqual(quality.ahead_day('2027-01-13'), '2027-01-13')
+        self.assertEqual(quality.ahead_day('2026-06-20T22:30:00Z'), '2026-06-21')      # czas letni: +2 h
+        self.assertEqual(quality.ahead_day('nie-data-i-godzina'), 'nie-data-i-godzina')
+        self.assertEqual(quality.ahead_day(None), '')
 
     def test_notice_without_new_law_in_ekspres(self):
         pkg, md, prev = fresh()
@@ -328,7 +357,7 @@ class CommandLine(unittest.TestCase):
         pkg, md, prev = fresh()
         for e in pkg['events']:
             e['draft_sentence'] = e['draft_sentence'].rstrip('.') + ' 2026 r..'
-        pkg['dates_ahead'].append(dict(pkg['dates_ahead'][0]))
+        pkg['dates_ahead'].append(dict(pkg['dates_ahead'][-1]))
         pkg['cases'][0]['draft']['links'].append(pkg['cases'][0]['draft']['links'][0])
         with TemporaryDirectory() as temp:
             write_package(Path(temp), pkg, md)

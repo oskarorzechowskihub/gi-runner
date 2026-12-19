@@ -22,10 +22,13 @@ import collections
 import json
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
+WARSAW = ZoneInfo("Europe/Warsaw")
 
 PLAIN_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 # Jednostki-rzeczowniki policzalne: forma przy 1, 2–4 (bez 12–14), pozostałych liczbach całkowitych i przy ułamku.
@@ -65,6 +68,20 @@ def pl_number(raw: str) -> str:
     return sign + whole + ("," + fraction if fraction else "")
 
 
+def ahead_day(value) -> str:
+    """Dzień terminu tak, jak porządkuje terminy generator (newsroom.classify: effective_from — dzień lokalny posiedzenia,
+    w obrębie dnia canonical_id, nie godzina). Pakiet niesie tylko occurred_at: data bez godziny zostaje, chwila UTC
+    (posiedzenie komisji ze startDateTime) to data w Europe/Warsaw — 00:30 21 XII to w occurred_at 20 XII 23:30Z."""
+    text = str(value or "")
+    if len(text) <= 10:
+        return text
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    return (moment.astimezone(WARSAW) if moment.tzinfo else moment).date().isoformat()
+
+
 def dupes(values) -> list:
     return [v for v, n in collections.Counter(values).items() if n > 1]
 
@@ -94,11 +111,12 @@ def check(pkg: dict, md: str, module_https=None, pl=None, previous=None) -> dict
     # --- 3b: terminy
     ahead = pkg.get("dates_ahead", [])
     past = [a["canonical_id"] for a in ahead if not (a.get("occurred_at") or "") > until]
-    whens = [a.get("occurred_at") or "" for a in ahead]
+    days = [ahead_day(a.get("occurred_at")) for a in ahead]
     if past:
         findings["dates_ahead_not_after_until"] = past
-    if whens != sorted(whens):
-        findings["dates_ahead_not_chronological"] = [i for i in range(1, len(whens)) if whens[i] < whens[i - 1]]
+    # Kolejność po dniu: tego samego dnia posiedzenia komisji stoją według canonical_id, więc godziny mogą nie rosnąć.
+    if days != sorted(days):
+        findings["dates_ahead_not_chronological"] = [i for i in range(1, len(days)) if days[i] < days[i - 1]]
     # v3 (18 XII): ten sam rekord jako dwa terminy (NOWY i POPRAWIONY w oknie) — gi-runner PR #26
     if dupes([a["canonical_id"] for a in ahead]):
         findings["dates_ahead_duplicate_record"] = dupes([a["canonical_id"] for a in ahead])
