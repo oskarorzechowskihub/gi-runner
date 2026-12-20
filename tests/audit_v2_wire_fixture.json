@@ -1,0 +1,107 @@
+[
+  {
+    "schema": "sd-audit/2",
+    "log_id": "c513d3ceeb6b8472c706969b7386f2d9",
+    "correlation_id": "6a64e7fb6e44e4955325d7db6bd65e05",
+    "domain": "GI",
+    "environment": "LOCAL",
+    "execution": "SYNTHETIC",
+    "scope": "OWNER",
+    "actor": "SERVICE",
+    "created_at": "2026-12-17T10:00:00Z",
+    "event_type": "INGEST",
+    "severity": "INFO",
+    "status": "PASS",
+    "retry_count": 0,
+    "risk": "R0",
+    "source": {
+      "domain": "GI",
+      "id": "713e43f986374fbb7a8e65411746fcf5",
+      "revision": 1,
+      "sha256": "56d647f938cd6d4b71006742afa126b4c7d689aa2baaa3fd76e967eba9f29ddd"
+    },
+    "evidence_sha256": "39a826d7cb64b933c5cc928caa94affc6f11b831981f1fb706838b4cf2991877",
+    "cost": {
+      "state": "UNKNOWN"
+    }
+  },
+  {
+    "schema": "sd-audit/2",
+    "log_id": "07b8d933db96268cdc4520632b80857e",
+    "correlation_id": "6a64e7fb6e44e4955325d7db6bd65e05",
+    "domain": "GI",
+    "environment": "LOCAL",
+    "execution": "SYNTHETIC",
+    "scope": "OWNER",
+    "actor": "SERVICE",
+    "created_at": "2026-12-17T10:01:00Z",
+    "event_type": "INGEST",
+    "severity": "INFO",
+    "status": "PASS",
+    "retry_count": 2,
+    "risk": "R0",
+    "source": {
+      "domain": "GI",
+      "id": "713e43f986374fbb7a8e65411746fcf5",
+      "revision": 1,
+      "sha256": "56d647f938cd6d4b71006742afa126b4c7d689aa2baaa3fd76e967eba9f29ddd"
+    },
+    "evidence_sha256": "fb9591dcb12bc57ec8ce0171a2042082ba07c382386cd2c7f93319b8dcc7bd50",
+    "cost": {
+      "state": "UNKNOWN"
+    }
+  },
+  {
+    "schema": "sd-audit/2",
+    "log_id": "fc1995e938d0773eb5cd934def16a2f5",
+    "correlation_id": "6a64e7fb6e44e4955325d7db6bd65e05",
+    "domain": "GI",
+    "environment": "LOCAL",
+    "execution": "SYNTHETIC",
+    "scope": "OWNER",
+    "actor": "SERVICE",
+    "created_at": "2026-12-17T10:03:00Z",
+    "event_type": "INGEST",
+    "severity": "WARN",
+    "status": "BLOCKED",
+    "retry_count": "UNKNOWN",
+    "risk": "R0",
+    "source": {
+      "domain": "GI",
+      "id": "713e43f986374fbb7a8e65411746fcf5",
+      "revision": 1,
+      "sha256": "56d647f938cd6d4b71006742afa126b4c7d689aa2baaa3fd76e967eba9f29ddd"
+    },
+    "evidence_sha256": "f295a8d847efb5a4848165b307e3e5cffd8fb5634e3c2f195a45c64bc65e18a6",
+    "cost": {
+      "state": "UNKNOWN"
+    },
+    "next_action": "WAIT_PROVIDER_BACKOFF"
+  },
+  {
+    "schema": "sd-audit/2",
+    "log_id": "3e88bcfd17be873b5c2b35c89b62ce99",
+    "correlation_id": "6a64e7fb6e44e4955325d7db6bd65e05",
+    "domain": "GI",
+    "environment": "LOCAL",
+    "execution": "SYNTHETIC",
+    "scope": "OWNER",
+    "actor": "SERVICE",
+    "created_at": "2026-12-17T10:07:00Z",
+    "event_type": "INGEST",
+    "severity": "INFO",
+    "status": "PASS",
+    "retry_count": 102,
+    "risk": "R0",
+    "source": {
+      "domain": "GI",
+      "id": "713e43f986374fbb7a8e65411746fcf5",
+      "revision": 1,
+      "sha256": "56d647f938cd6d4b71006742afa126b4c7d689aa2baaa3fd76e967eba9f29ddd"
+    },
+    "evidence_sha256": "42ecb96330cb15438a15af0e4386c7a065de4b19aa3d07080ab1e715520aaaad",
+    "cost": {
+      "state": "UNKNOWN"
+    }
+  }
+]

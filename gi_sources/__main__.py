@@ -7,7 +7,7 @@
   schedule [--tick S]         stay in the foreground and run due sources until stopped
   serve [--port P]            local application (API + UI); add --no-auto for manual refresh only
   brief --since T --out DIR   private source package for the newsroom (changes since the previous cutoff)
-  audit-export --out FILE     source runs as sd-audit/1 events (JSON Lines) for the central journal
+  audit-export --out FILE     source runs (JSON Lines), default sd-audit/1, opt-in --schema sd-audit/2
 
 Nothing here installs a service or an autostart entry.
 """
@@ -18,6 +18,7 @@ import json
 import sys
 import time
 
+from . import AUDIT_CONTRACT, AUDIT_CONTRACT_V2
 from .registry import build_adapters, store_path
 from .runner import DEFERRED_STATUS, Scheduler, freshness, utc_now
 from .store import SourceStore
@@ -48,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     audit = commands.add_parser("audit-export")
     audit.add_argument("--since", help="UTC, e.g. 2026-11-24T00:00:00Z")
     audit.add_argument("--out", required=True, help="JSONL file outside the checkout")
+    audit.add_argument("--schema", choices=(AUDIT_CONTRACT, AUDIT_CONTRACT_V2), default=AUDIT_CONTRACT)
     serve = commands.add_parser("serve")
     serve.add_argument("--port", type=int, default=8911)
     serve.add_argument("--no-auto", action="store_true")
@@ -75,8 +77,8 @@ def main(argv: list[str] | None = None) -> int:
 
         from .audit_export import audit_events, write_jsonl
         with SourceStore(path, readonly=True) as store:
-            events = audit_events(store, since=args.since)
-        _print({"contract": "sd-audit/1", "events": write_jsonl(events, Path(args.out)), "file": str(Path(args.out).resolve())})
+            events = audit_events(store, since=args.since, schema=args.schema)
+        _print({"contract": args.schema, "events": write_jsonl(events, Path(args.out)), "file": str(Path(args.out).resolve())})
         return 0
 
     scheduler = Scheduler(path, adapters)
