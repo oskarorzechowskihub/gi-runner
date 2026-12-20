@@ -1,0 +1,15 @@
+name: diag — liczba agencji w dokumentach Federal Register (limit 5 w adapterze; jednorazowy pomiar)
+on:
+  push:
+    branches: ['claude/diag-fr-agencje-20261220']
+permissions: {}
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Pomiar
+        run: python3 -I -B tools/diag/fr_agencies.py
