@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from . import APP_VERSION, READ_CONTRACT, comparison
 from .adapter import WARSAW, SourceAdapter
@@ -254,6 +254,18 @@ class Api:
             raise ApiError(404, "NOT_FOUND")
         return {"record": brief(record), "revisions": store.record_history(canonical_id)}, (record["source_id"],)
 
+    @staticmethod
+    def _find(store: SourceStore, record_type: str, clause: str, params: Sequence[Any], order: str, needle: str,
+              fields: Sequence[str], limit: int, offset: int) -> tuple[int, list[dict[str, Any]]]:
+        """Text search of a list over all its records: the searched columns are read for every row, only the page is
+        loaded. Lists used to search the newest 5000 whole records: past that, older matches were missing and `total`
+        was too low (interpellations: 1300 stored on 17 XII 2026, about 45 more a day)."""
+        sql = ("SELECT canonical_id, " + ", ".join(fields) + " FROM records WHERE record_type=?"
+               + (" AND " + clause if clause else "") + " ORDER BY " + order)
+        found = [row[0] for row in store.db.execute(sql, (record_type, *params))
+                 if any(isinstance(value, str) and matches(value, needle) for value in row[1:])]
+        return len(found), [store.record(canonical_id) for canonical_id in found[offset: offset + limit]]
+
     def search(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         needle = self.needle(query)
         if needle is None:
@@ -490,10 +502,8 @@ class Api:
         needle = self.needle(query)
         clause = " AND ".join(where)
         if needle:
-            rows = [row for row in store.records("sejm_voting", where=clause, params=params, order="occurred_at DESC", limit=5000)
-                    if matches(row["title"], needle) or matches(row["payload"].get("title"), needle)]
-            total = len(rows)
-            rows = rows[offset: offset + limit]
+            total, rows = self._find(store, "sejm_voting", clause, params, "occurred_at DESC", needle,
+                                     ("title", "json_extract(payload_json,'$.title')"), limit, offset)
         else:
             total = store.count_records("sejm_voting", where=clause, params=params)
             rows = store.records("sejm_voting", where=clause, params=params, order="occurred_at DESC", limit=limit, offset=offset)
@@ -555,10 +565,8 @@ class Api:
         order = "COALESCE(source_updated_at,last_changed_at) DESC"
         needle = self.needle(query)
         if needle:
-            rows = [row for row in store.records("sejm_process", where=clause, params=params, order=order, limit=5000)
-                    if matches(row["title"], needle) or matches(row["payload"].get("description"), needle)]
-            total = len(rows)
-            rows = rows[offset: offset + limit]
+            total, rows = self._find(store, "sejm_process", clause, params, order, needle,
+                                     ("title", "json_extract(payload_json,'$.description')"), limit, offset)
         else:
             total = store.count_records("sejm_process", where=clause, params=params)
             rows = store.records("sejm_process", where=clause, params=params, order=order, limit=limit, offset=offset)
@@ -695,10 +703,7 @@ class Api:
         order = "COALESCE(source_updated_at,last_changed_at) DESC"
         needle = self.needle(query)
         if needle:
-            rows = [row for row in store.records("sejm_interpellation", where=clause, params=params, order=order, limit=5000)
-                    if matches(row["title"], needle)]
-            total = len(rows)
-            rows = rows[offset: offset + limit]
+            total, rows = self._find(store, "sejm_interpellation", clause, params, order, needle, ("title",), limit, offset)
         else:
             total = store.count_records("sejm_interpellation", where=clause, params=params)
             rows = store.records("sejm_interpellation", where=clause, params=params, order=order, limit=limit, offset=offset)
@@ -733,10 +738,7 @@ class Api:
         clause = " AND ".join(where)
         needle = self.needle(query)
         if needle:
-            rows = [row for row in store.records("legal_act", where=clause, params=params, order=order, limit=5000)
-                    if matches(row["title"], needle)]
-            total = len(rows)
-            rows = rows[offset: offset + limit]
+            total, rows = self._find(store, "legal_act", clause, params, order, needle, ("title",), limit, offset)
         else:
             total = store.count_records("legal_act", where=clause, params=params)
             rows = store.records("legal_act", where=clause, params=params, order=order, limit=limit, offset=offset)
@@ -784,10 +786,8 @@ class Api:
         order = "published_at DESC, canonical_id DESC"
         needle = self.needle(query)
         if needle:
-            rows = [row for row in store.records("government_project", where=clause, params=params, order=order, limit=8000)
-                    if matches(row["title"], needle) or matches(row["payload"].get("number"), needle)]
-            total = len(rows)
-            rows = rows[offset: offset + limit]
+            total, rows = self._find(store, "government_project", clause, params, order, needle,
+                                     ("title", "json_extract(payload_json,'$.number')"), limit, offset)
         else:
             total = store.count_records("government_project", where=clause, params=params)
             rows = store.records("government_project", where=clause, params=params, order=order, limit=limit, offset=offset)
