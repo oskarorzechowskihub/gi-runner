@@ -96,7 +96,7 @@ class KvDeadline(unittest.TestCase):
             kv.get('k')
         self.assertEqual(e.exception.http_status, 500)
         self.assertEqual(clock.sleeps, [5.0, 10.0, 15.0])
-        self.assertIsInstance(e.exception, SystemExit)       # zgodność: nieobsłużony kończy proces jak dotąd
+        self.assertNotIsInstance(e.exception, SystemExit)    # GI-026: biblioteka nie kończy procesu; robi to granica CLI
 
 
 class KvRateLimit(unittest.TestCase):

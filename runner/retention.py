@@ -7,11 +7,16 @@ Pułap magazynu xz-ab to MAX_PARTS × PART_BYTES po kompresji. Pomiar na rzeczyw
   Historia redakcyjna (records, record_revisions, changes, observations, links, voting_votes) nie jest nigdy ruszana.
 
 Zasady retencji:
-- nic nie jest usuwane bez archiwum: wiersze trafiają do `gi/archive/ops/<cutoff>-g<generacja>.jsonl.xz`, archiwum jest
-  czytane z powrotem i porównywane (suma i liczby wierszy) — dopiero potem DELETE, w jednej transakcji; każdy błąd = ROLLBACK;
+- nic nie jest usuwane bez archiwum: wiersze trafiają do `gi/archive/ops/<cutoff>-g<generacja>-<sha256>.jsonl.xz`
+  (GI-027: adres z sumą treści — istniejący obiekt nigdy nie jest nadpisywany; ten sam obiekt = ponowienie idempotentne),
+  archiwum jest czytane z powrotem i porównywane (suma i liczby wierszy) — dopiero potem DELETE, w jednej transakcji;
+  każdy błąd = ROLLBACK. Granica wieku to początek doby UTC, a nagłówek nie zawiera chwili zapisu: ponowienie tej samej
+  doby dla tej samej generacji daje te same bajty i ten sam klucz (starsze archiwa `<cutoff>-g<N>.jsonl.xz` czytelne);
 - chronione przebiegi każdego źródła (od nich zależą luki w pakiecie i Check-GiRunner24h): ostatni, wskazany w
   source_state.last_run_id i ostatni udany (OK / OK_NO_CHANGE) zakończony najpóźniej PROTECT_SUCCESS_BEFORE temu — razem
-  z ich potwierdzeniami pobrań; przebiegi niezakończone nie są ruszane;
+  z ich potwierdzeniami pobrań; KAŻDY przebieg niezakończony (finished_at IS NULL) razem z potwierdzeniami (GI-055);
+- archiwum JSON Lines: rekordy rozdziela wyłącznie LF (GI-023) — U+0085/U+2028/U+2029 w wartościach to treść, nie koniec
+  linii; restore rozlicza wiersze wstawione, identyczne i konfliktowe (GI-024), a błąd ograniczenia cofa całość;
 - samo DELETE nie zmniejsza bazy (zwolnione strony zostają w pliku ze starą treścią, secure_delete jest wyłączone),
   dlatego `apply` wymaga kompakcji — inaczej retencja byłaby pozorna.
 """
@@ -23,6 +28,8 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import time
+
+from .kv import KVError
 
 KEEP_DAYS = 35
 PROTECT_SUCCESS_BEFORE = timedelta(days=2)
@@ -41,6 +48,10 @@ TABLES = (
 
 class ArchiveNotVerified(Exception):
     """Archiwum nie zostało zapisane albo odczyt zwrotny się nie zgadza — nic nie usunięto."""
+
+
+class RestoreFailed(Exception):
+    """Przywracanie przerwane w całości (ROLLBACK): wiersz narusza ograniczenie bazy albo odczyt zwrotny się nie zgadza."""
 
 
 def iso(moment):
@@ -78,11 +89,14 @@ def compact(db_path):
 
 def _select(con, now, keep_days):
     """Wypełnia temp.keep_runs i zwraca granicę wieku. Wywołanie w otwartej transakcji."""
-    cutoff = iso(now - timedelta(days=keep_days))
+    day = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = iso(day - timedelta(days=keep_days))     # GI-027: początek doby — ponowienie tej doby wybiera te same wiersze
     protect_before = iso(now - PROTECT_SUCCESS_BEFORE)
     con.execute('CREATE TEMP TABLE IF NOT EXISTS keep_runs(run_id TEXT PRIMARY KEY)')
     con.execute('DELETE FROM temp.keep_runs')
     con.execute('INSERT OR IGNORE INTO temp.keep_runs SELECT last_run_id FROM source_state WHERE last_run_id IS NOT NULL')
+    # GI-055: wszystkie niezakończone przebiegi (nie tylko najnowszy w źródle) — ich potwierdzenia pobrań to ślad w toku
+    con.execute('INSERT OR IGNORE INTO temp.keep_runs SELECT run_id FROM runs WHERE finished_at IS NULL')
     con.execute("""
         INSERT OR IGNORE INTO temp.keep_runs
         SELECT (SELECT r.run_id FROM runs AS r WHERE r.source_id = s.source_id
@@ -129,17 +143,32 @@ def build_archive(con, cutoff, header):
 
 
 def read_archive(blob):
-    """Nagłówek i wiersze archiwum; zgłasza ValueError, gdy archiwum jest niekompletne albo nieznane."""
-    lines = lzma.decompress(blob, format=lzma.FORMAT_XZ).decode('utf-8').splitlines()
+    """Nagłówek i wiersze archiwum; zgłasza ValueError, gdy archiwum jest niekompletne, uszkodzone albo nieznane.
+    GI-023: rekordy rozdziela wyłącznie fizyczny LF (json.dumps zawsze ucieka LF/CR/TAB w wartościach); str.splitlines()
+    cięło też na U+0085, U+2028, U+2029 i innych znakach, które json.dumps(ensure_ascii=False) zostawia w treści.
+    Jedno końcowe LF jest zakończeniem ostatniego rekordu; każda inna pusta linia = uszkodzenie."""
+    text = lzma.decompress(blob, format=lzma.FORMAT_XZ).decode('utf-8')
+    lines = text.split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    if not lines or any(not line for line in lines):
+        raise ValueError('archiwum z pustą linią albo bez nagłówka')
     header, rows = json.loads(lines[0]), [json.loads(line) for line in lines[1:]]
-    if header.get('schema') != ARCHIVE_SCHEMA:
+    if not isinstance(header, dict) or header.get('schema') != ARCHIVE_SCHEMA:
         raise ValueError('nieznane archiwum')
     found = {name: 0 for name, *_ in TABLES}
     for item in rows:
+        if not isinstance(item, dict) or item.get('table') not in found or not isinstance(item.get('row'), dict):
+            raise ValueError('nieznany wiersz archiwum')
         found[item['table']] += 1
-    if found != header['rows']:
+    if found != header.get('rows'):
         raise ValueError('archiwum niezgodne z nagłówkiem')
     return header, rows
+
+
+def archive_key(cutoff, generation, blob):
+    """GI-027: adres archiwum = granica wieku, generacja i SHA-256 bajtów — dwa różne archiwa nigdy nie dzielą klucza."""
+    return f'{ARCHIVE_PREFIX}{cutoff[:10]}-g{generation}-{sha(blob)}.jsonl.xz'
 
 
 def read_back(get, key, expected, tries=3, wait=10.0, sleep=time.sleep):
@@ -164,11 +193,16 @@ def apply(db_path, now, *, put, get, generation, keep_days=KEEP_DAYS, sleep=time
         if not any(rows.values()):
             con.rollback()
             return {'status': 'NOTHING_TO_ARCHIVE', 'cutoff': cutoff, 'rows': rows}
+        # bez chwili zapisu w nagłówku: ta sama doba i generacja = te same bajty (ponowienie idempotentne, GI-027)
         header = {'schema': ARCHIVE_SCHEMA, 'cutoff': cutoff, 'keep_days': keep_days, 'generation': generation,
-                  'created_at': iso(now), 'rows': rows}
+                  'date': iso(now)[:10], 'rows': rows}
         blob = build_archive(con, cutoff, header)
-        key = f'{ARCHIVE_PREFIX}{cutoff[:10]}-g{generation}.jsonl.xz'
-        put(key, blob)
+        key = archive_key(cutoff, generation, blob)
+        existing = get(key)
+        if existing is None:
+            put(key, blob)
+        elif sha(existing) != sha(blob):     # pod adresem z sumą treści inne bajty = uszkodzony obiekt; nie nadpisujemy
+            raise ArchiveNotVerified('pod kluczem archiwum leży inna treść — nie nadpisano')
         back = read_back(get, key, sha(blob), sleep=sleep)
         try:
             read_archive(back)
@@ -190,18 +224,60 @@ def apply(db_path, now, *, put, get, generation, keep_days=KEEP_DAYS, sleep=time
 
 
 def restore(db_path, blob):
-    """Przywraca wiersze z archiwum do bazy (istniejące klucze pomijane). Dowód, że retencja nie gubi historii."""
+    """Przywraca wiersze z archiwum do bazy — dowód, że retencja nie gubi historii. GI-024: zwraca rozliczenie
+    {status, rows, inserted, identical, conflict, conflicts}, nie liczbę wierszy wejścia:
+    - brak klucza w bazie → wstawienie (zwykłe INSERT, sprawdzone odczytem zwrotnym);
+    - klucz istnieje i wszystkie kolumny archiwum są równe → identical (nic nie zapisane);
+    - klucz istnieje z inną treścią → conflict: istniejący wiersz zostaje nietknięty, status HOLD_RESTORE_CONFLICT
+      (decyzja operatora), a `conflicts` wymienia tabelę i klucz (najwyżej 50);
+    Każde naruszenie ograniczenia (NOT NULL, CHECK, UNIQUE, klucz obcy), nieznana kolumna albo niezgodny odczyt zwrotny =
+    ROLLBACK całości i RestoreFailed: baza dokładnie taka jak przed wywołaniem."""
     _, rows = read_archive(blob)
-    con = sqlite3.connect(db_path)
+    keys = {name: key for name, _column, key, _extra in TABLES}
+    con = sqlite3.connect(db_path, isolation_level=None)
     try:
-        with con:
-            for item in rows:
-                columns = sorted(item['row'])
-                con.execute(f'INSERT OR IGNORE INTO {item["table"]} ({", ".join(columns)}) VALUES ({", ".join("?" * len(columns))})',
-                            [item['row'][column] for column in columns])
+        con.execute('PRAGMA foreign_keys = ON')
+        con.execute('BEGIN IMMEDIATE')
+        known = {name: {row[1] for row in con.execute(f'PRAGMA table_info("{name}")')} for name in keys}
+        report = {'rows': len(rows), 'inserted': 0, 'identical': 0, 'conflict': 0, 'conflicts': []}
+        written = []
+        for item in rows:
+            table, row = item['table'], item['row']
+            columns = sorted(row)
+            key = keys[table]
+            if key not in row or not set(columns) <= known[table]:
+                raise RestoreFailed(f'{table}: wiersz bez klucza albo z kolumną spoza bazy')
+            names = ', '.join(f'"{column}"' for column in columns)
+            values = tuple(row[column] for column in columns)
+            current = con.execute(f'SELECT {names} FROM "{table}" WHERE "{key}" = ?', (row[key],)).fetchone()
+            if current is None:
+                try:
+                    con.execute(f'INSERT INTO "{table}" ({names}) VALUES ({", ".join("?" * len(columns))})', values)
+                except sqlite3.Error as error:
+                    raise RestoreFailed(f'{table} {row[key]}: {type(error).__name__}: {error}') from error
+                written.append((table, key, row[key], names, values))
+                report['inserted'] += 1
+            elif tuple(current) == values:
+                report['identical'] += 1
+            else:
+                report['conflict'] += 1
+                if len(report['conflicts']) < 50:
+                    report['conflicts'].append({'table': table, 'key': row[key]})
+        for table, key, ident, names, values in written:      # odczyt zwrotny każdego wstawionego wiersza
+            back = con.execute(f'SELECT {names} FROM "{table}" WHERE "{key}" = ?', (ident,)).fetchone()
+            if back is None or tuple(back) != values:
+                raise RestoreFailed(f'{table}: odczyt zwrotny przywróconego wiersza niezgodny')
+        if con.execute('PRAGMA foreign_key_check').fetchone() is not None:
+            raise RestoreFailed('naruszenie klucza obcego po przywróceniu')
+        con.execute('COMMIT')
+    except BaseException:
+        if con.in_transaction:
+            con.execute('ROLLBACK')
+        raise
     finally:
         con.close()
-    return len(rows)
+    report['status'] = 'HOLD_RESTORE_CONFLICT' if report['conflict'] else 'RESTORED'
+    return report
 
 
 def run(db_path, mode, *, compact_enabled, layout, now, put, get, generation, last_date, sleep=time.sleep):
@@ -216,18 +292,25 @@ def run(db_path, mode, *, compact_enabled, layout, now, put, get, generation, la
     if last_date == today:
         return None
     if mode == 'plan':
-        con = sqlite3.connect(db_path, isolation_level=None)
+        # GI-025: plan też nigdy nie zatrzymuje cyklu — brak tabeli, zablokowana albo uszkodzona baza = HOLD, zero zmian
         try:
-            return {'status': 'PLAN_ONLY', 'date': today, **plan(con, now)}
-        finally:
-            con.close()
+            con = sqlite3.connect(db_path, isolation_level=None)
+            try:
+                return {'status': 'PLAN_ONLY', 'date': today, **plan(con, now)}
+            finally:
+                con.close()
+        except (OSError, sqlite3.Error, ValueError) as error:
+            return {'status': 'HOLD_PLAN_FAILED', 'reason': type(error).__name__, 'date': today}
     if not compact_enabled or layout != 'xz-ab':
         return {'status': 'HOLD_REQUIRES_COMPACT', 'date': None}
     try:
         return {'date': today, **apply(db_path, now, put=put, get=get, generation=generation, sleep=sleep)}
     except ArchiveNotVerified as error:
         return {'status': 'HOLD_ARCHIVE_NOT_VERIFIED', 'reason': str(error), 'date': today}
-    except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+    except KVError as error:     # GI-026: typowany błąd magazynu (zapis albo odczyt archiwum) — nic nie usunięto
+        return {'status': 'HOLD_ARCHIVE_FAILED', 'reason': type(error).__name__, 'http_status': error.http_status,
+                'date': today}
+    except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError, lzma.LZMAError) as error:
         return {'status': 'HOLD_ARCHIVE_FAILED', 'reason': type(error).__name__, 'date': today}
 
 

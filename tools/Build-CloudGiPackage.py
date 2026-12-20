@@ -125,13 +125,16 @@ def main():
     if not eligible:
         raise SystemExit('Automatyczny pakiet jest związany z ostatnim zamkniętym wydaniem w Warszawie.')
     sys.path[:0] = [str(args.repo.resolve()), str(args.tools.resolve())]
-    from runner.kv import KV
+    from runner.kv import KV, KVError
     from gi_sources.newsroom import build_feed
     from gi_sources.registry import build_adapters
     from gi_sources.store import SourceStore
     from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render
 
-    meta, raw = load_consistent(KV.from_env(), cutoff)
+    try:
+        meta, raw = load_consistent(KV.from_env(), cutoff)
+    except KVError as error:   # GI-026: typowany błąd magazynu — komunikat i kod 1 jak dawny SystemExit z runner.kv
+        raise SystemExit(f'magazyn KV: {error}') from None
     public_result = None
     with tempfile.TemporaryDirectory() as temp:
         db_path = Path(temp) / 'gi_sources.sqlite3'

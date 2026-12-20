@@ -54,7 +54,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import dbstore, retention
-from .kv import KV, Conflict
+from .kv import KV, KVError, Conflict
 
 # gi_sources odmawia katalogu danych wewnątrz swojego kodu — domyślnie katalog tymczasowy poza repozytorium
 DATA = Path(os.environ.get('GI_DATA_DIR') or Path(tempfile.gettempdir()) / 'gi-runner-data').resolve()
@@ -281,7 +281,7 @@ def publish_brief(put, get, day, generation, pending, layout='date', tries=BRIEF
         for attempt in range(tries):
             try:
                 same = get(key) == data
-            except SystemExit as e:     # runner.kv zgłasza błąd HTTP odczytu jako SystemExit
+            except (KVError, SystemExit) as e:     # runner.kv: typowany błąd odczytu (GI-026); SystemExit — dawne atrapy
                 raise BriefNotPublished(f'{kind}: odczyt zwrotny — {e}') from None
             if same:
                 break
@@ -314,13 +314,14 @@ def main() -> int:
     kv = KV.from_env(deadline=started + budget + KV_GRACE)
     written = []        # GI-014: klucze faktycznie zapisane w tym cyklu (bez wartości) — każdy komunikat o skutkach z tej listy
 
-    def put(key, data, **kw):
+    def put(key, data, *, report_failure=True, **kw):
         try:
             kv.put(key, data, **kw)
         except Conflict:
             raise
-        except BaseException:           # runner.kv: błąd zapisu = SystemExit; ślad wcześniejszych zapisów przed wyjściem
-            print(json.dumps({'error': f'zapis {key} nieudany', **effects()}))
+        except BaseException:           # ślad wcześniejszych zapisów przed wyjściem (KVError, przerwanie)
+            if report_failure:          # krok, który sam obsługuje błąd (retencja), nie ogłasza nieudanego cyklu
+                print(json.dumps({'error': f'zapis {key} nieudany', **effects()}))
             raise
         written.append(key)
 
@@ -501,7 +502,8 @@ def main() -> int:
                 summary['brief_error'] = b.returncode
     compact = os.environ.get('GI_DB_COMPACT') == '1'
     kept = retention.run(DB, os.environ.get('GI_DB_RETENTION') or 'off', compact_enabled=compact, layout=want_layout,
-                         now=retention.now_utc(), put=put, get=kv.get, generation=gen + 1,
+                         now=retention.now_utc(), put=lambda key, data: put(key, data, report_failure=False), get=kv.get,
+                         generation=gen + 1,
                          last_date=meta.get('last_retention_date'))
     if kept is not None:                 # przed integrity_check: zmiana retencji przechodzi tę samą kontrolę co cykl
         if kept.get('date'):
@@ -619,7 +621,7 @@ def main() -> int:
         try:   # kopia zgodności pod kluczem daty — po zatwierdzeniu; odnośnik w meta wskazuje klucze generacji
             for key, data in zip(brief_keys(today, gen + 1), (pending_brief['json'], pending_brief['md'])):
                 put(key, data)
-        except SystemExit as e:
+        except (KVError, SystemExit) as e:
             summary['brief_compat_error'] = str(e)[:120]
     print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw), 'layout': want_layout, 'stored_bytes': total,
                       'largest_value': largest, 'kv_writes': len(written), 'size_state': state}))
@@ -632,5 +634,13 @@ def main() -> int:
     return 0 if r.returncode == 0 else 1
 
 
+def cli():
+    """Granica CLI (GI-026): typowany błąd magazynu kończy proces komunikatem i kodem 1, jak dawny SystemExit z runner.kv."""
+    try:
+        return main()
+    except KVError as e:
+        raise SystemExit(f'magazyn KV: {e}') from None
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(cli())
