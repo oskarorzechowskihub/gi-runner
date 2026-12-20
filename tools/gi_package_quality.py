@@ -267,6 +267,21 @@ def check(pkg: dict, md: str, module_https=None, pl=None, previous=None) -> dict
     for problem in md_list_findings(pkg, md):
         findings["md_list_incomplete_without_note"].append(problem)
 
+    # --- V51 INT-002: stan praw wydania w JSON zgodny z przypięciem katalogu i podany redakcji w Markdownie
+    rights = pkg.get("rights_catalog_status")
+    if rights is not None:
+        status = rights.get("status") if isinstance(rights, dict) else None
+        pin = pkg.get("source_rights_catalog")
+        if status not in ("PINNED", "MISSING_PIN", "OUT_OF_APPROVED_RANGE"):
+            findings["rights_status_unknown"].append(repr(status))
+        else:
+            if (status == "PINNED") != (pin is not None) or (pin is not None and rights.get("catalog") != pin):
+                findings["rights_status_disagrees_with_pin"].append(status)
+            if rights.get("public_use") != "HOLD" or rights.get("public_grants") != 0:
+                findings["rights_status_claims_public_use"].append(status)
+            if f"- Stan: **{status}** — {rights.get('note')}" not in md:
+                findings["rights_status_missing_in_md"].append(status)
+
     # --- v7: porównanie z poprzednim pakietem (gi-runner #32)
     comparison = None
     if previous is not None or pl is not None:

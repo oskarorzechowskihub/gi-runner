@@ -52,6 +52,37 @@ def from_catalog(raw, expected_sha):
     return result
 
 
+def rights_status(view, edition):
+    """INT-002: czytelny stan praw wydania w pakiecie (JSON i MD). Nie tworzy praw: katalog bez aktywnych decyzji
+    właściciela nie daje zgód publicznych, a brak przypiętego katalogu nie jest zgodą. Zakres prywatnego wydania
+    redakcyjnego i jego piny ustala wyłącznie private_editorial_scope (decyzja właściciela)."""
+    from private_editorial_scope import FIRST_EDITION, LAST_EDITION, in_scope
+
+    approved = {"first": FIRST_EDITION.isoformat(), "last": LAST_EDITION.isoformat()}
+    span = "%s–%s" % (approved["first"], approved["last"])
+    if view is not None:
+        check_view(view)                      # widok bez zgód i bez decyzji; inny stan nie dostaje opisu, tylko błąd
+        inside = in_scope(edition)
+        note = ("Katalog praw przypięty (%s, sha256 %s…). Brak aktywnych decyzji właściciela: zgód publicznych %d; "
+                "pakiet tylko do prywatnego przygotowania redakcji." % (view["view_of"]["version"],
+                                                                        view["view_of"]["sha256_read"][:12],
+                                                                        len(view["grants"])))
+        if not inside:
+            note += " Uwaga: wydanie poza zatwierdzonym zakresem %s." % span
+        return {"status": "PINNED", "edition_in_approved_range": inside, "approved_private_range": approved,
+                "catalog": view["view_of"], "public_grants": len(view["grants"]), "public_use": "HOLD", "note": note}
+    if in_scope(edition):
+        return {"status": "MISSING_PIN", "edition_in_approved_range": True, "approved_private_range": approved,
+                "catalog": None, "public_grants": 0, "public_use": "HOLD",
+                "note": "Wydanie w zatwierdzonym zakresie %s, ale bez przypiętego katalogu praw i pliku %s — nie publikować; "
+                        "sprawdzić dostawę." % (span, SIDECAR)}
+    return {"status": "OUT_OF_APPROVED_RANGE", "edition_in_approved_range": False, "approved_private_range": approved,
+            "catalog": None, "public_grants": 0, "public_use": "HOLD",
+            "note": "Wydanie poza zatwierdzonym zakresem prywatnego wydania redakcyjnego (%s): bez przypiętego katalogu praw "
+                    "i bez pliku %s. Pakiet służy wyłącznie do prywatnego przygotowania redakcji (filtr praw źródeł GI "
+                    "działa); publikacja i projekcja publiczna wymagają nowej decyzji właściciela." % (span, SIDECAR)}
+
+
 def seal(view, payload):
     check_view(view)
     package = json.loads(payload)
