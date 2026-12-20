@@ -286,6 +286,8 @@ class Api:
                             "document_url": record["document_url"], "certainty": record["status"]})
         for record in store.records("sejm_committee_sitting", where="effective_from>=? AND effective_from<=?",
                                     params=(start, end), order="occurred_at", limit=120):
+            if not self._still_listed(store, record):
+                continue
             entries.append({"date": record["effective_from"], "kind": "COMMITTEE_SITTING", "title": record["title"],
                             "canonical_id": record["canonical_id"], "document_url": record["document_url"],
                             "detail": record["payload"].get("committee_code"), "starts_at": record["occurred_at"]})
@@ -363,9 +365,7 @@ class Api:
 
     def _still_listed(self, store: SourceStore, record: Mapping[str, Any]) -> bool:
         """Planned sittings that the source no longer lists must not be shown as upcoming."""
-        state = store.source_state(record["source_id"]) or {}
-        last = state.get("last_success_at")
-        return not last or record["last_fetched_at"] >= utc_text(_parse(last) - timedelta(hours=1))
+        return store.still_listed(record)
 
     # ---------------------------------------------------------------------- sejm
 
@@ -382,7 +382,8 @@ class Api:
             "SELECT MAX(substr(json_extract(payload_json,'$.date_local'),1,10)) FROM records "
             "WHERE record_type='sejm_voting' AND substr(json_extract(payload_json,'$.date_local'),1,10)<=?", (day,)).fetchone()[0]
         committees = [self._committee_brief(record) for record in store.records(
-            "sejm_committee_sitting", where="effective_from=?", params=(day,), order="occurred_at", limit=80)]
+            "sejm_committee_sitting", where="effective_from=?", params=(day,), order="occurred_at", limit=80)
+            if self._still_listed(store, record)]
         # One entry per PROCESS. `stages` is the source's flattened tree (depth 0 = stage, depth 1+ = sub-stage, e.g. a
         # referral to each committee), so a process with several stages on one day used to come back once per stage and
         # was listed as several projects (GI-02A). Grouped by canonical_id, in source order; nothing is dropped.

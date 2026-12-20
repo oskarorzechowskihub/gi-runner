@@ -636,6 +636,22 @@ class SourceStore:
         sql = "SELECT * FROM records WHERE record_type=?" + (" AND " + where if where else "") + " ORDER BY " + order + " LIMIT ? OFFSET ?"
         return [self._record(row) for row in self.db.execute(sql, (record_type, *params, limit, offset))]
 
+    def still_listed(self, record: Mapping[str, Any]) -> bool:
+        """Whether the source still lists this schedule entry (a Sejm sitting or committee sitting).
+
+        A planned sitting gets its number as a new record, and committee sittings are renumbered or dropped when
+        cancelled (ZDR 189 -> 188 for 17 XII 2026; 15 of the 65 committee sittings stored for 17-18 XII were no longer
+        listed). The old record stays in the store as history, but it is not a current date. Absence is taken only from
+        evidence: a later listing that did not repeat the entry (1 h margin for the order of puts within one run).
+        Committee sittings are listed one request per day, so a later refresh of another sitting of the same day is that
+        evidence; a day whose listing was not fetched again keeps its entries."""
+        if record["record_type"] == "sejm_committee_sitting":
+            latest = self.db.execute("SELECT MAX(last_fetched_at) FROM records WHERE record_type=? AND effective_from=?",
+                                     (record["record_type"], record["effective_from"])).fetchone()[0]
+        else:
+            latest = (self.source_state(record["source_id"]) or {}).get("last_success_at")
+        return not latest or record["last_fetched_at"] >= utc_text(parse_utc(latest) - timedelta(hours=1))
+
     def count_records(self, record_type: str, *, where: str = "", params: Sequence[Any] = ()) -> int:
         sql = "SELECT COUNT(*) FROM records WHERE record_type=?" + (" AND " + where if where else "")
         return self.db.execute(sql, (record_type, *params)).fetchone()[0]
