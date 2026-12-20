@@ -22,7 +22,10 @@ permissions:
   contents: read
 jobs:
   cycle:
-    if: github.ref != 'refs/heads/codex/gi-drive-personal-20261202'
+    # V51 GI-069: produkcyjny cykl (sekrety gi-store, zapis magazynu) tylko z main — harmonogram i dyspozytor działają na main;
+    # ręczne uruchomienie na innej gałęzi (diagnostyka, odbiór) nie dotyka produkcji. Pełne odcięcie sekretów od innych gałęzi
+    # (środowisko z regułą gałęzi) jest ustawieniem repozytorium — decyzja właściciela.
+    if: github.ref == 'refs/heads/main'
     concurrency:
       group: gi-cycle
       cancel-in-progress: false
@@ -81,14 +84,18 @@ jobs:
           GI_DRIVE_FIRST_CLOUD_EDITION: ${{ vars.GI_DRIVE_FIRST_CLOUD_EDITION }}
         run: python3 tools/gi_dispatcher_watch.py
   keepalive:
-    # GitHub wyłącza harmonogram po 60 dniach bez zmian w repozytorium — raz w tygodniu pusty commit stanu
+    # GitHub wyłącza harmonogram po 60 dniach bez zmian w repozytorium. V51 GI-070: commit tylko, gdy main naprawdę stoi
+    # (ostatni commit starszy niż 30 dni); zapis zawsze na świeżym origin/main, bez force, z ponowieniem po odrzuceniu
+    # i odczytem zwrotnym; raport stanu w logu, porażka = czerwony przebieg (nie pozorny sukces).
     if: github.event.schedule == '17 3 * * 1'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 — SHA rozwiązany przez GitHub w przebiegach produkcyjnych 17 XII 2026
+        with:
+          fetch-depth: 1
       - run: |
-          date -u +%FT%TZ > .keepalive
           git config user.name gi-runner && git config user.email gi-runner@users.noreply.github.com
-          git add .keepalive && git commit -m "keepalive" && git push
+          python3 -I -B tools/gi_keepalive.py .
