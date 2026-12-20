@@ -51,7 +51,7 @@ def _item(record: Mapping[str, Any], adapters: Mapping[str, SourceAdapter], **ex
 # complete pager brief_list(), in the same order with a unique last key, so the pages recover every row exactly once.
 # name: (label, record_type or None = any type, where, params(window), order, cap)
 def _lists(w: Mapping[str, str]) -> dict[str, tuple[str, str | None, str, tuple, str, int]]:
-    late_read = ("(first_fetched_at>=? AND first_fetched_at<? AND published_at>=? AND published_at<? AND first_fetched_at>(SELECT MIN(finished_at) "
+    late_read = ("(first_fetched_at>? AND first_fetched_at<=? AND published_at>=? AND published_at<? AND first_fetched_at>(SELECT MIN(finished_at) "
                  "FROM runs WHERE runs.source_id=records.source_id AND runs.status IN ('OK','OK_NO_CHANGE')))")
     ahead = "effective_from>? AND effective_from<=?"
     return {
@@ -64,8 +64,8 @@ def _lists(w: Mapping[str, str]) -> dict[str, tuple[str, str | None, str, tuple,
         "sittings_ahead": ("posiedzenia Sejmu (terminy)", "sejm_sitting", ahead, (w["today"], w["horizon"]), "effective_from, canonical_id", 200),
         "committee_sittings_ahead": ("posiedzenia komisji (terminy)", "sejm_committee_sitting", ahead, (w["today"], w["horizon"]),
                                      "occurred_at, canonical_id", 200),
-        # GI-053: whole window [since, until), every record type, a stable order; VALID records never mix in
-        "needs_validation": ("rekordy z niepełną walidacją", None, "validation_status!='VALID' AND last_changed_at>=? AND last_changed_at<?",
+        # GI-053: the whole window, every record type, a stable order; VALID records never mix in
+        "needs_validation": ("rekordy z niepełną walidacją", None, "validation_status!='VALID' AND last_changed_at>? AND last_changed_at<=?",
                              (w["since"], w["until"]), "last_changed_at, canonical_id", VALIDATION_LIMIT),
     }
 
@@ -207,13 +207,15 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
     # to 1628 observation revisions in one run, 16-17 XII, minutes before the cutoff) must not push the day's record
     # changes - government entries, corrections of acts and announcements - out of the package.
     read, in_window, truncated, oldest_read = [], 0, False, None
-    # GI-051: window [since, until) for changes too: a change stamped at `until` or later belongs to the next edition.
-    kinds = [row[0] for row in store.db.execute("SELECT DISTINCT entity_kind FROM changes WHERE detected_at>=? AND detected_at<? "
+    # GI-051: what was detected in the window, with an upper bound too. The window is the editions' own (since, until]
+    # (newsroom.edition_window): a change stamped exactly at a cutoff belongs to the edition that closes then, in the
+    # package and in the edition plan alike; the next package starts after it.
+    kinds = [row[0] for row in store.db.execute("SELECT DISTINCT entity_kind FROM changes WHERE detected_at>? AND detected_at<=? "
                                                 "ORDER BY 1", (since, until))]
     for entity_kind in kinds:
-        part = store.changes(since=since, until=until, limit=CHANGES_LIMIT, entity_kind=entity_kind)
+        part = store.changes(after=since, through=until, limit=CHANGES_LIMIT, entity_kind=entity_kind)
         # rows of the window up to the newest one read: more than read = the oldest were cut
-        total = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>=? AND detected_at<? AND entity_kind=? AND change_id<=?",
+        total = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>? AND detected_at<=? AND entity_kind=? AND change_id<=?",
                                  (since, until, entity_kind, part[0]["change_id"])).fetchone()[0] if part else 0
         if total > len(part):
             truncated = True
@@ -351,8 +353,8 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
                           "official_url": None})
     # GI-051: a run still writing when the package was read may stamp changes before `until` after this read; such rows
     # reach no edition silently. Name it instead.
-    for source_id, started in store.db.execute("SELECT source_id, MIN(started_at) FROM runs WHERE status='RUNNING' AND started_at>=? "
-                                               "AND started_at<? GROUP BY source_id ORDER BY source_id", (since, until)):
+    for source_id, started in store.db.execute("SELECT source_id, MIN(started_at) FROM runs WHERE status='RUNNING' AND started_at>? "
+                                               "AND started_at<=? GROUP BY source_id ORDER BY source_id", (since, until)):
         to_verify.append({"what": "Przebieg źródła %s trwał w chwili zamknięcia pakietu" % source_id,
                           "why": "Przebieg rozpoczęty %s (UTC) nie był zakończony; jego zmiany mogą nie być ujęte w żadnym wydaniu. "
                                  "Sprawdź je w strumieniu zmian aplikacji GI." % started,
@@ -364,7 +366,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
     # Całe okno, nie ostatnie przebiegi: doba to ok. 340 przebiegów źródeł, a dawny limit 60 widział tylko ostatnie ~4 h.
     incomplete = store.db.execute(
         "SELECT source_id, COUNT(*), SUM(status='PARTIAL'), SUM(rejected) FROM runs "
-        "WHERE started_at>=? AND started_at<? AND (status='PARTIAL' OR rejected>0) GROUP BY source_id ORDER BY source_id", (since, until))
+        "WHERE started_at>? AND started_at<=? AND (status='PARTIAL' OR rejected>0) GROUP BY source_id ORDER BY source_id", (since, until))
     for source_id, runs, partial_runs, rejected in incomplete:
         to_verify.append({"what": "Niepełny przebieg źródła " + source_id,
                           "why": "niepełnych przebiegów w oknie: %d (PARTIAL: %d), odrzuconych rekordów: %d — dane mogą być niekompletne"

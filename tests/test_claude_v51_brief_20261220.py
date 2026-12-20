@@ -130,7 +130,7 @@ class EveryListStatesItsCut(Base):
 
 
 class WindowIsHalfOpenAndConsistent(Base):
-    """GI-051: okno [since, until), jeden spójny odczyt; zapis równoległy nie wchodzi w połowie."""
+    """GI-051: okno wydań (since, until] jak newsroom.edition_window, jeden spójny odczyt; zapis równoległy nie wchodzi w połowie."""
 
     def change(self, at: str, entity: str, db: sqlite3.Connection | None = None) -> None:
         connection = db or self.store.db
@@ -141,14 +141,18 @@ class WindowIsHalfOpenAndConsistent(Base):
             db.commit()
 
     def test_boundary_belongs_to_exactly_one_edition(self) -> None:
-        self.change("2026-12-16T18:45:00Z", "na-poczatku")
-        self.change("2026-12-17T18:44:59Z", "tuz-przed")
-        self.change(UNTIL, "na-granicy")
-        self.change("2026-12-17T18:45:01Z", "po")
-        first = self.brief()
-        second = self.brief(since=UNTIL, now=NOW + timedelta(days=1))
-        self.assertEqual((first["counts"]["changes_in_window"], first["counts"]["changes_in_window_total"]), (2, 2))
-        self.assertEqual((second["counts"]["changes_in_window"], second["counts"]["changes_in_window_total"]), (2, 2))
+        stamps = {"na-poprzedniej-granicy": SINCE, "tuz-po-poprzedniej": "2026-12-16T18:45:01Z", "tuz-przed": "2026-12-17T18:44:59Z",
+                  "na-granicy": UNTIL, "po": "2026-12-17T18:45:01Z"}
+        for entity, at in stamps.items():
+            self.change(at, entity)
+        editions = [("2026-12-15T18:45:00Z", NOW - timedelta(days=1)), (SINCE, NOW), (UNTIL, NOW + timedelta(days=1))]
+        seen = []
+        for since, now in editions:
+            brief = self.brief(since=since, now=now)
+            self.assertEqual(brief["counts"]["changes_in_window"], brief["counts"]["changes_in_window_total"])
+            seen.append(brief["counts"]["changes_in_window"])
+        self.assertEqual(seen, [1, 3, 1])                   # każda zmiana w dokładnie jednym wydaniu, granica w kończącym się
+        self.assertEqual(sum(seen), len(stamps))
 
     def series_change(self, at: str, entity: str, db: sqlite3.Connection) -> None:
         db.execute("INSERT INTO changes(detected_at,run_id,source_id,kind,entity_kind,entity_id,record_type,title,detail_json) "

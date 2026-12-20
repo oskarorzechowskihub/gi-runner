@@ -763,10 +763,11 @@ class SourceStore:
 
     def changes(self, *, since: str | None = None, source_id: str | None = None, limit: int = 100,
                 entity_kind: str | None = None, offset: int = 0,
-                exclude_types: Sequence[str] | None = None, until: str | None = None) -> list[dict[str, Any]]:
+                exclude_types: Sequence[str] | None = None, after: str | None = None,
+                through: str | None = None) -> list[dict[str, Any]]:
         """Newest first (change_id DESC: unique, so pages never overlap). `exclude_types` leaves record types out in SQL,
-        before LIMIT/OFFSET (GI-036); series changes have no record type and always stay. `until` is exclusive
-        (window [since, until), GI-051)."""
+        before LIMIT/OFFSET (GI-036); series changes have no record type and always stay. `after`/`through` = the
+        edition window (after, through] of newsroom.edition_window (GI-051); `since` stays inclusive for the API."""
         sql = "SELECT c.*, " + REREAD_SQL + " AS reader_changed FROM changes c WHERE 1=1"
         params: list[Any] = []
         if exclude_types:
@@ -775,9 +776,12 @@ class SourceStore:
         if since:
             sql += " AND detected_at>=?"
             params.append(since)
-        if until:
-            sql += " AND detected_at<?"
-            params.append(until)
+        if after:
+            sql += " AND detected_at>?"
+            params.append(after)
+        if through:
+            sql += " AND detected_at<=?"
+            params.append(through)
         if source_id:
             sql += " AND source_id=?"
             params.append(source_id)
