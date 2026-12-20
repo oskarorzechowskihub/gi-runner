@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / 'tools'))  # Build-CloudGiPackage po scaleniu z PR
 from runner import cycle, dbstore  # noqa: E402
 from runner.kv import KV  # noqa: E402
 from gi_sources.runner import RunResult  # noqa: E402
+from gi_sources.store import SourceStore  # noqa: E402
 
 
 def cli_run_output(records_new):
@@ -41,8 +42,9 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
         self.kvdir, self.data = t / 'kv', t / 'data'
+        # GI_BOOTSTRAP=1: izolowany test zaczyna od pustego magazynu jawnie (GI-007); bez niego brak meta = HOLD
         self.env = mock.patch.dict(os.environ, {'KV_MOCK_DIR': str(self.kvdir), 'GI_BRIEF': '0', 'GI_CONSISTENCY_WAIT': '0',
-                                                'GI_CYCLE_PAUSED': '1'})
+                                                'GI_CYCLE_PAUSED': '1', 'GI_BOOTSTRAP': '1'})
         self.env.start()
         self.paths = mock.patch.multiple(cycle, DATA=self.data, DB=self.data / 'gi_sources.sqlite3')
         self.paths.start()
@@ -57,13 +59,16 @@ class Base(unittest.TestCase):
     def fake_gi(self, payload=2000):
         """Zastępuje `python -m gi_sources run --due`: dopisuje wiersze (część losowa = słabo kompresowalna) do bazy."""
         def run(*args, timeout=0):
+            if not cycle.DB.exists():   # baza o prawdziwym schemacie gi_sources (przywracanie sprawdza schemat — GI-009)
+                SourceStore(cycle.DB).close()
             con = sqlite3.connect(cycle.DB)
             con.execute('CREATE TABLE IF NOT EXISTS t (i INTEGER PRIMARY KEY, txt TEXT, blob BLOB)')
             for _ in range(20):
                 self.rows += 1
                 con.execute('INSERT INTO t (txt, blob) VALUES (?, ?)', ('rekord ' * 50, os.urandom(payload)))
-            con.execute('CREATE TABLE IF NOT EXISTS runs (run_id TEXT, finished_at TEXT)')  # czas danych (jak gi_sources)
-            con.execute('INSERT INTO runs VALUES (?, ?)', (str(self.rows), f'2026-12-05T10:{self.rows // 20 % 60:02d}:00Z'))
+            stamp = f'2026-12-05T10:{self.rows // 20 % 60:02d}:00Z'   # czas danych (jak gi_sources: MAX(runs.finished_at))
+            con.execute("INSERT INTO runs (run_id, source_id, trigger, correlation_id, started_at, finished_at, status, app_version, "
+                        "parser_version) VALUES (?, 'test-source', 'test', 'c', ?, ?, 'OK', 't', 't')", (str(self.rows), stamp, stamp))
             con.commit(); con.close()
             return subprocess.CompletedProcess(args, 0, stdout=cli_run_output(20), stderr='')
         return mock.patch.object(cycle, 'gi', side_effect=run)

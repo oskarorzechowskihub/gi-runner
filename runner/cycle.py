@@ -228,6 +228,17 @@ def rejection_codes(path, rejected) -> dict:
         con.close()
 
 
+def current_generation(kv):
+    """Generacja meta tuż przed zapisem: 0 przy braku meta (pusty start), None przy meta nieczytelnej — wtedy nie zapisujemy."""
+    blob = kv.get(KEY_META)
+    if blob is None:
+        return 0
+    try:
+        return dbstore.parse_meta(blob)['generation']
+    except dbstore.Inconsistent:
+        return None
+
+
 def gi(*args, timeout=RUN_TIMEOUT):
     return subprocess.run([sys.executable, '-m', 'gi_sources', '--data-dir', str(DATA), *args], capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=timeout)
@@ -246,7 +257,9 @@ def main() -> int:
     if want_layout not in ('gzip-legacy', 'xz-ab'):
         print(json.dumps({'error': f'nieznany GI_DB_LAYOUT={want_layout}'})); return 2
     try:
-        meta, prev_raw = dbstore.load_consistent(kv.get, wait=float(os.environ.get('GI_CONSISTENCY_WAIT', '20')))
+        # pusty start tylko jawnie (GI_BOOTSTRAP=1) i tylko przy magazynie bez śladów historii; brak meta = HOLD (GI-007)
+        meta, prev_raw = dbstore.load_consistent(kv.get, wait=float(os.environ.get('GI_CONSISTENCY_WAIT', '20')),
+                                                 bootstrap=os.environ.get('GI_BOOTSTRAP') == '1')
     except dbstore.Inconsistent as e:
         print(json.dumps({'error': f'baza w KV niespójna z meta ({e}) — nic nie zapisuję'})); return 3
     gen = int(meta.get('generation', 0))
@@ -409,7 +422,7 @@ def main() -> int:
     raw = DB.read_bytes()
     if r.returncode and hashlib.sha256(raw).hexdigest() == meta.get('sha256') and 'brief' not in summary:
         print(json.dumps({**summary, 'note': 'błąd cyklu bez zmian w bazie — nic nie zapisuję'})); return 1
-    if int(json.loads(kv.get(KEY_META) or b'{}').get('generation', 0)) != gen:
+    if current_generation(kv) != gen:
         print(json.dumps({**summary, 'error': 'ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'})); return 4
     if compact and want_layout == 'xz-ab':   # po sprawdzeniu „bez zmian” (porównuje bajty bazy, nie kopii po VACUUM)
         try:
@@ -419,7 +432,7 @@ def main() -> int:
             summary['compact_error'] = type(e).__name__     # zapis bazy bez kompakcji, jak dotąd
     new_meta = {**meta, 'generation': gen + 1, 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
                 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'run': os.environ.get('GITHUB_RUN_ID', 'local'), 'summary': summary}
-    for k in ('restored_generation', 'restored_from', 'data_at'):   # zwykła generacja = dane bieżące, nie przywrócone
+    for k in ('restored_generation', 'restored_from', 'data_at', 'restored_replaced_summary'):   # zwykła generacja = dane bieżące, nie przywrócone
         new_meta.pop(k, None)
     writes = (2 if 'brief' in summary else 0) + (1 if (summary.get('retention') or {}).get('archive') else 0)
     if want_layout == 'xz-ab':
@@ -434,7 +447,8 @@ def main() -> int:
         new_meta.pop('prev', None)      # w xz-ab proweniencję poprzedniej generacji niesie prev_store
         if meta.get('store'):
             new_meta['prev_store'] = {**meta['store'], 'generation': gen, 'sha256': meta.get('sha256'), 'bytes': meta.get('bytes'),
-                                      'data_at': meta.get('data_at') or meta.get('at')}
+                                      'data_at': meta.get('data_at') or meta.get('at'),
+                                      'cursors': dbstore.generation_cursors(meta)}   # kursory tej generacji (GI-010)
         else:
             new_meta.pop('prev_store', None)
         largest, total, writes = max(p['bytes'] for p in store['parts']), store['stored_bytes'], writes + len(parts) + 1
@@ -464,7 +478,10 @@ def main() -> int:
     try:
         kv.put(KEY_META, json.dumps(new_meta).encode(), if_generation=gen)
     except Conflict:
-        current = json.loads(kv.get(KEY_META) or b'{}')
+        try:
+            current = dbstore.parse_meta(kv.get(KEY_META) or b'{}')
+        except dbstore.Inconsistent:
+            current = {}            # nieczytelna cudza meta: nie przywracamy niczego na ślepo
         # przywróć bazę tylko wtedy, gdy cudza meta nadal opisuje NASZĄ bazę startową (obca zmiana samej meta); jeśli inny
         # zapisujący zatwierdził własną bazę, gi/db.sqlite3.gz jest jego — nadpisanie zniszczyłoby spójny stan
         # (w xz-ab części w drugim slocie nie są przez nikogo wskazane)
