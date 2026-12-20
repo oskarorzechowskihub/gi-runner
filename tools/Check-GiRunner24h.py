@@ -48,10 +48,10 @@ def digest(data):
 
 
 def request(url, token=None):
-    headers = {'User-Agent': 'gi-runner-acceptance/2'}
-    if token:
-        headers['Authorization'] = f'Bearer {token}'
-    with urlopen(Request(url, headers=headers), timeout=90) as response:
+    req = Request(url, headers={'User-Agent': 'gi-runner-acceptance/2'})
+    if token:   # GI-022: token tylko do adresu, o który pytamy — urllib nie przenosi go na przekierowanie
+        req.add_unredirected_header('Authorization', f'Bearer {token}')
+    with urlopen(req, timeout=90) as response:
         return response.read()
 
 

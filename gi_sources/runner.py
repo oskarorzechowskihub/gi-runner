@@ -53,11 +53,14 @@ BACKOFF_RELEASE_ACTION = "source.backoff.released"
 def worst_run_seconds(limits: Limits, *, max_wait_seconds: float = 30.0) -> float:
     """The longest one run of a source can take: its fetch budget (no new request after it), then one request started
     just before the end of that budget with every attempt at its longest limit (HttpClient.retry_timeout: longer after a
-    timeout, up to the ceiling) and the longest wait between attempts (Retry-After is honoured up to max_wait_seconds)."""
+    timeout, up to the ceiling), the pacing pause before each attempt and the longest wait between attempts (Retry-After
+    is honoured up to max_wait_seconds). GI-034: the transport keeps every attempt — DNS, connect, all redirect hops and
+    the body — within that attempt's limit (formerly the body alone could run to 4x the limit)."""
     ceiling = max(limits.timeout_seconds, SLOW_RETRY_CEILING_SECONDS)
     attempts = [limits.timeout_seconds] + [min(limits.timeout_seconds * attempt, ceiling)
                                            for attempt in range(2, limits.max_attempts + 1)]
-    return limits.max_fetch_seconds + sum(attempts) + max_wait_seconds * (limits.max_attempts - 1)
+    return (limits.max_fetch_seconds + sum(attempts) + max_wait_seconds * (limits.max_attempts - 1)
+            + limits.minimum_interval_seconds * limits.max_attempts)
 FORMAT_ERRORS = frozenset({"MALFORMED_RESPONSE", "CONTENT_ENCODING_REJECTED", "INVALID_CONTENT_LENGTH", "RESPONSE_TOO_LARGE"})
 
 
@@ -126,6 +129,12 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
     if backoff_until and backoff_until > stamp and (trigger == "schedule" or state.get("last_status") == "FAILED_RATE_LIMITED"):
         return RunResult(source_id, "SKIPPED_BACKOFF")
     limits = adapter.limits
+    holder = holder or "%d-%s" % (os.getpid(), uuid.uuid4().hex[:12])
+    lease_name = "source:" + source_id
+    if not store.acquire_lease(lease_name, holder, started, limits.max_run_seconds):
+        return RunResult(source_id, "SKIPPED_ALREADY_RUNNING")
+    # GI-049: the rolling quota is read only while holding the source's lease, so a run that finished while this one
+    # waited for the lease is already counted (its fetch receipts); a run without room releases the lease it took.
     # Every rolling quota of the provider is checked; the run gets what is left in the tightest one.
     windows = ([(limits.window_seconds, limits.window_max_requests)] if limits.window_seconds and limits.window_max_requests else [])
     windows += [w for w in limits.extra_windows if w[0] > 0 and w[1] > 0]
@@ -133,15 +142,12 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
     for seconds, ceiling in windows:
         used = store.requests_since(source_id, utc_text(started - timedelta(seconds=seconds)))
         if used >= ceiling:
+            store.release_lease(lease_name, holder)
             return RunResult(source_id, "SKIPPED_REQUEST_WINDOW")
         window_room = ceiling - used if window_room is None else min(window_room, ceiling - used)
     window_left = limits.max_requests_per_run if window_room is None else min(limits.max_requests_per_run, window_room)
     # retries never take a provider's rolling quota beyond its ceiling
     retries = limits.max_retries_per_run if window_room is None else min(limits.max_retries_per_run, window_room - window_left)
-    holder = holder or "%d-%s" % (os.getpid(), uuid.uuid4().hex[:12])
-    lease_name = "source:" + source_id
-    if not store.acquire_lease(lease_name, holder, started, limits.max_run_seconds):
-        return RunResult(source_id, "SKIPPED_ALREADY_RUNNING")
     run_id = uuid.uuid4().hex
     correlation = correlation_id or run_id
     budget = RequestBudget(window_left, limits.max_bytes_per_run, max_retries=retries,

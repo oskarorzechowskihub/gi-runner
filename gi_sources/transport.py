@@ -18,8 +18,10 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import socket
 import ssl
+import threading
 import time
 import zlib
 from dataclasses import dataclass
@@ -32,19 +34,27 @@ RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 SLOW_RETRY_CEILING_SECONDS = 65.0
 REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 MAX_URL_LENGTH = 2000
+# GI-035: getaddrinfo nie daje się anulować — rozwiązywanie nazw idzie w osobnym wątku i czeka się na nie najwyżej do
+# końca limitu próby; jednocześnie najwyżej DNS_WORKERS takich wątków (zawieszony resolver nie tworzy kolejki: brak
+# wolnego miejsca = od razu DNS_TIMEOUT)
+DNS_WORKERS = 4
+_DNS_SLOTS = threading.BoundedSemaphore(DNS_WORKERS)
+# GI-031: Content-Length dłuższy niż tyle cyfr (bez zer wiodących) i tak przekracza każdy limit odpowiedzi
+MAX_LENGTH_DIGITS = 18
 
 
 class TransportError(RuntimeError):
     """A refused or failed fetch. ``transient`` marks conditions worth retrying later."""
 
     def __init__(self, code: str, *, status: int | None = None, attempts: int = 0,
-                 retry_after: float | None = None, transient: bool = False) -> None:
+                 retry_after: float | None = None, transient: bool = False, received: int = 0) -> None:
         super().__init__(code)
         self.code = code
         self.status = status
         self.attempts = attempts
         self.retry_after = retry_after
         self.transient = transient
+        self.received = received     # bytes already read from the wire when the attempt was refused (receipts, budget)
 
 
 @dataclass(frozen=True)
@@ -117,6 +127,8 @@ class RequestBudget:
     def take(self, retry: bool = False) -> None:
         if not retry and self.expired:
             raise TransportError("TIME_BUDGET_EXHAUSTED")
+        if self.bytes >= self.max_bytes:          # GI-047: a spent byte budget starts no further request
+            raise TransportError("BYTE_BUDGET_EXHAUSTED")
         if retry and self.retries < self.max_retries:
             self.retries += 1
         elif self.charged >= self.max_requests:
@@ -129,6 +141,10 @@ class RequestBudget:
         self.bytes += count
         if self.bytes > self.max_bytes:
             raise TransportError("BYTE_BUDGET_EXHAUSTED")
+
+    @property
+    def bytes_left(self) -> int:
+        return max(self.max_bytes - self.bytes, 0)
 
     @property
     def remaining(self) -> int:
@@ -187,25 +203,66 @@ def is_markup(body: bytes) -> bool:
     zgłoszenia, całymi cyklami jednego runnera). To odmowa dostępu, nie zmiana formatu źródła: MARKUP_INSTEAD_OF_JSON
     daje FAILED_SOURCE_UNAVAILABLE (CHECK_PROVIDER, zwalnialne po sukcesie sąsiada z tego hostu), a nie
     FAILED_SOURCE_FORMAT (REVIEW_PARSER). Bez ponowienia: blokada obejmowała runner, nie pojedyncze zapytanie."""
-    head = body[:64]
-    if head.startswith(b"\xef\xbb\xbf"):
-        head = head[3:]
+    # GI-028: cała (już ograniczona limitem odpowiedzi) sekwencja BOM + białe znaki, nie tylko 64 pierwsze bajty
+    head = body[3:] if body.startswith(b"\xef\xbb\xbf") else body
     return head.lstrip(b" \t\r\n").startswith(b"<")
 
 
 def decode_json(body: bytes) -> Any:
-    """Strict JSON decoding of an external payload; never evaluates content."""
+    """Strict JSON decoding of an external payload; never evaluates content. Rejected as MALFORMED_RESPONSE: NaN/Infinity
+    constants, numbers that overflow to infinity (1e309, GI-029) and a name repeated within one object (GI-030: the last
+    value would silently win; the same name in two different objects is fine)."""
     def reject(_value: str) -> None:
         raise ValueError("nonfinite JSON constant")
+
+    def finite(text: str) -> float:
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError("JSON number overflows to infinity")
+        return value
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate JSON object key")
+            result[key] = value
+        return result
     try:
-        return json.loads(body.decode("utf-8-sig"), parse_constant=reject)
+        return json.loads(body.decode("utf-8-sig"), parse_constant=reject, parse_float=finite, object_pairs_hook=pairs)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise TransportError("MALFORMED_RESPONSE") from exc
 
 
-def _resolve_public(host: str) -> list[tuple[int, tuple]]:
+def _getaddrinfo_bounded(host: str, timeout: float, resolver: Callable[..., Any] | None = None) -> Any:
+    """getaddrinfo with a hard wait limit (GI-035). The lookup runs in a daemon thread holding one of DNS_WORKERS slots;
+    the caller waits at most ``timeout``. A lookup that never returns keeps its slot (no unbounded pool or queue); with
+    every slot taken the next lookup fails at once with DNS_TIMEOUT instead of waiting."""
+    resolver = resolver or socket.getaddrinfo
+    if timeout <= 0 or not _DNS_SLOTS.acquire(blocking=False):
+        raise TransportError("DNS_TIMEOUT", transient=True)
+    outcome: dict[str, Any] = {}
+    done = threading.Event()
+
+    def work() -> None:
+        try:
+            outcome["infos"] = resolver(host, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+        except BaseException as exc:  # noqa: BLE001 - handed to the waiting caller
+            outcome["error"] = exc
+        finally:
+            _DNS_SLOTS.release()
+            done.set()
+    threading.Thread(target=work, name="gi-dns", daemon=True).start()
+    if not done.wait(timeout):
+        raise TransportError("DNS_TIMEOUT", transient=True)
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["infos"]
+
+
+def _resolve_public(host: str, timeout: float = 20.0, resolver: Callable[..., Any] | None = None) -> list[tuple[int, tuple]]:
     try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+        infos = _getaddrinfo_bounded(host, timeout, resolver)
     except socket.gaierror as exc:
         raise TransportError("DNS_FAILURE", transient=True) from exc
     result = []
@@ -222,16 +279,21 @@ def _resolve_public(host: str) -> list[tuple[int, tuple]]:
 class _PinnedConnection(http.client.HTTPSConnection):
     """Connects only to addresses that were validated as public for this host."""
 
-    def __init__(self, host: str, addresses: list[tuple[int, tuple]], timeout: float, context: ssl.SSLContext) -> None:
+    def __init__(self, host: str, addresses: list[tuple[int, tuple]], timeout: float, context: ssl.SSLContext,
+                 deadline: float | None = None) -> None:
         super().__init__(host, 443, timeout=timeout, context=context)
         self._gi_addresses = addresses
         self._gi_context = context
+        self._gi_deadline = deadline
 
     def connect(self) -> None:
         failure: OSError | None = None
         for family, sockaddr in self._gi_addresses:
+            left = self.timeout if self._gi_deadline is None else min(self.timeout, self._gi_deadline - time.monotonic())
+            if left <= 0:
+                raise TimeoutError("attempt deadline reached before connect")
             sock = socket.socket(family, socket.SOCK_STREAM)
-            sock.settimeout(self.timeout)
+            sock.settimeout(left)
             try:
                 sock.connect(sockaddr)
             except OSError as exc:
@@ -243,68 +305,121 @@ class _PinnedConnection(http.client.HTTPSConnection):
         raise failure or OSError("no reachable address")
 
 
-def _read_capped(response: http.client.HTTPResponse, limit: int, deadline: float) -> bytes:
+def _content_length(declared: str | None, limit: int) -> int | None:
+    """Declared length as a bounded ASCII number (GI-031): never a ValueError from int() on thousands of digits.
+    Repeated headers arrive joined by ", " and are refused like any other non-number."""
+    if declared is None:
+        return None
+    text = declared.strip()
+    if not (text.isascii() and text.isdigit()):
+        raise TransportError("INVALID_CONTENT_LENGTH")
+    significant = text.lstrip("0") or "0"
+    if len(significant) > MAX_LENGTH_DIGITS:
+        raise TransportError("RESPONSE_TOO_LARGE")
+    length = int(significant)
+    if length > limit:
+        raise TransportError("RESPONSE_TOO_LARGE")
+    return length
+
+
+def _read_capped(response: http.client.HTTPResponse, limit: int, deadline: float, sock: Any = None,
+                 read_timeout: float | None = None, monotonic: Callable[[], float] = time.monotonic) -> bytes:
+    """Reads at most ``limit`` wire bytes and ``limit`` decoded bytes before ``deadline`` (monotonic).
+
+    GI-033: the deadline is checked before every read and after it, the last fragment and EOF included — a body counts
+    as received only if it was complete at a moment not later than the deadline; each read gets at most the time left.
+    GI-032: gzip may hold several members (RFC 1952); all are decoded under one limit, a damaged or truncated member and
+    trailing non-zero bytes are MALFORMED_RESPONSE, zero padding after the last member is ignored (as gzip.decompress)."""
     encoding = (response.getheader("Content-Encoding") or "identity").strip().lower()
     if encoding not in ("identity", "gzip"):
         raise TransportError("CONTENT_ENCODING_REJECTED")
-    declared = response.getheader("Content-Length")
-    if declared is not None:
-        if not (declared.strip().isascii() and declared.strip().isdigit()):
-            raise TransportError("INVALID_CONTENT_LENGTH")
-        if int(declared) > limit:
-            raise TransportError("RESPONSE_TOO_LARGE")
-    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+    _content_length(response.getheader("Content-Length"), limit)
+    gzip_mode = encoding == "gzip"
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if gzip_mode else None
     chunks: list[bytes] = []
     total = 0
     wire_total = 0
+    padding = False
+
+    def too_large() -> TransportError:
+        return TransportError("RESPONSE_TOO_LARGE", received=wire_total)
+
+    def decode(data: bytes) -> None:
+        nonlocal decoder, total, padding
+        while data:
+            if padding or decoder.eof:
+                if not data.strip(b"\0"):        # zero padding after a complete member
+                    padding = True
+                    return
+                if padding:
+                    raise TransportError("MALFORMED_RESPONSE", received=wire_total)
+                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)    # next gzip member
+            try:
+                piece = decoder.decompress(data, limit + 1 - total)
+            except zlib.error as exc:
+                raise TransportError("MALFORMED_RESPONSE", received=wire_total) from exc
+            if decoder.unconsumed_tail:
+                raise too_large()
+            total += len(piece)
+            if total > limit:
+                raise too_large()
+            chunks.append(piece)
+            data = decoder.unused_data if decoder.eof else b""
+
     while True:
-        if time.monotonic() > deadline:
-            raise TransportError("TIMEOUT", transient=True)
+        left = deadline - monotonic()
+        if left < 0:
+            raise TransportError("TIMEOUT", transient=True, received=wire_total)
+        if sock is not None:
+            sock.settimeout(max(min(read_timeout or left, left), 0.001))
         chunk = response.read(65536)
+        if monotonic() > deadline:            # also after the last fragment and after EOF
+            raise TransportError("TIMEOUT", transient=True, received=wire_total + len(chunk))
         if not chunk:
             break
         wire_total += len(chunk)
         if wire_total > limit:
-            raise TransportError("RESPONSE_TOO_LARGE")
+            raise too_large()
         if decoder is not None:
-            try:
-                chunk = decoder.decompress(chunk, limit + 1 - total)
-            except zlib.error as exc:
-                raise TransportError("MALFORMED_RESPONSE") from exc
-            if decoder.unconsumed_tail:
-                raise TransportError("RESPONSE_TOO_LARGE")
-        total += len(chunk)
-        if total > limit:
-            raise TransportError("RESPONSE_TOO_LARGE")
-        chunks.append(chunk)
+            decode(chunk)
+        else:
+            total += len(chunk)
+            if total > limit:
+                raise too_large()
+            chunks.append(chunk)
     if decoder is not None:
-        try:
-            tail = decoder.flush()
-        except zlib.error as exc:
-            raise TransportError("MALFORMED_RESPONSE") from exc
-        if not decoder.eof:
-            raise TransportError("MALFORMED_RESPONSE")
-        total += len(tail)
-        if total > limit:
-            raise TransportError("RESPONSE_TOO_LARGE")
-        chunks.append(tail)
+        if not padding:
+            try:
+                tail = decoder.flush()
+            except zlib.error as exc:
+                raise TransportError("MALFORMED_RESPONSE", received=wire_total) from exc
+            if not decoder.eof:
+                raise TransportError("MALFORMED_RESPONSE", received=wire_total)
+            total += len(tail)
+            if total > limit:
+                raise too_large()
+            chunks.append(tail)
     return b"".join(chunks)
 
 
 def https_sender(url: str, headers: Mapping[str, str], timeout_seconds: float, max_response_bytes: int) -> WireResponse:
     """The only function in this package that opens an outbound socket."""
+    # GI-034/035: one hard limit for the whole attempt — DNS, connect, TLS, request, headers and body — equal to the
+    # attempt's timeout, the same bound runner.worst_run_seconds plans with (formerly timeout x 4 from after DNS).
+    deadline = time.monotonic() + timeout_seconds
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
-    addresses = _resolve_public(host)
+    addresses = _resolve_public(host, deadline - time.monotonic())
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    connection = _PinnedConnection(host, addresses, timeout_seconds, context)
-    deadline = time.monotonic() + timeout_seconds * 4
+    connection = _PinnedConnection(host, addresses, timeout_seconds, context, deadline)
     target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
     try:
         connection.request("GET", target, headers={**headers, "Connection": "close"})
+        if connection.sock is not None:
+            connection.sock.settimeout(max(min(timeout_seconds, deadline - time.monotonic()), 0.001))
         response = connection.getresponse()
-        body = _read_capped(response, max_response_bytes, deadline)
+        body = _read_capped(response, max_response_bytes, deadline, sock=connection.sock, read_timeout=timeout_seconds)
         return WireResponse(int(response.status), {k.lower(): v for k, v in response.getheaders()}, body)
     finally:
         connection.close()
@@ -352,13 +467,14 @@ class HttpClient:
                 self.sleeper(remaining)
 
     def _report(self, url: str, requested_at: float, attempt: int, started: float, *, status: int | None,
-                outcome: str, body: bytes | None = None, headers: Mapping[str, str] | None = None) -> None:
+                outcome: str, body: bytes | None = None, headers: Mapping[str, str] | None = None,
+                byte_length: int | None = None) -> None:
         if self.observer is None:
             return
         headers = headers or {}
         self.observer(Attempt(
             url=url, requested_at=requested_at, attempt=attempt, status=status, outcome=outcome,
-            byte_length=len(body) if body is not None else 0,
+            byte_length=byte_length if byte_length is not None else len(body) if body is not None else 0,
             elapsed_ms=int((self.monotonic() - started) * 1000),
             sha256=hashlib.sha256(body).hexdigest() if body is not None else None,
             etag=headers.get("etag"), last_modified=headers.get("last-modified")))
@@ -376,50 +492,89 @@ class HttpClient:
 
     def _send_once(self, url: str, headers: Mapping[str, str], limit: int, attempt: int,
                    timeout_seconds: float | None = None) -> tuple[str, WireResponse, float, float]:
-        """One logical attempt: follows validated redirects, each hop charged and reported."""
+        """One logical attempt: follows validated redirects, each hop charged and reported.
+
+        GI-034: all hops of one attempt share one limit (``timeout_seconds`` from the attempt's start), so an attempt
+        never outlasts the bound runner.worst_run_seconds plans with. GI-047: each hop may read at most what is left of
+        the run's byte budget; a larger answer ends the attempt as BYTE_BUDGET_EXHAUSTED. GI-048: every started wire
+        request gets exactly one receipt (observer), refusals and unexpected errors included."""
         timeout_seconds = timeout_seconds or self.timeout_seconds
+        attempt_deadline: float | None = None
         current = url
         for _hop in range(self.max_redirects + 1):
             validate_url(current, self.allowed_hosts)
             if self.budget is not None:
                 self.budget.take(retry=attempt > 1)   # every hop of a repeated attempt is a retry
             self._pace()
+            if attempt_deadline is None:          # the attempt's clock starts with its first wire request
+                attempt_deadline = self.monotonic() + timeout_seconds
+                hop_timeout = timeout_seconds
+            else:
+                hop_timeout = attempt_deadline - self.monotonic()
+                if hop_timeout <= 0:
+                    raise TransportError("TIMEOUT", transient=True)
+            cap = limit if self.budget is None else min(limit, self.budget.bytes_left)
             requested_at = self.clock()
             started = self.monotonic()
+            reported = False
+
+            def report(**kwargs: Any) -> None:
+                nonlocal reported
+                if not reported:
+                    reported = True
+                    self._report(current, requested_at, attempt, started, **kwargs)
+
+            def over_cap(received: int, status: int | None) -> TransportError:
+                """Past the per-hop cap: the run's byte budget if that was the tighter limit, else the response limit."""
+                if self.budget is not None and cap < limit:
+                    self.budget.bytes += received
+                    return TransportError("BYTE_BUDGET_EXHAUSTED", status=status, received=received)
+                return TransportError("RESPONSE_TOO_LARGE", status=status, received=received)
             try:
-                wire = self.sender(current, headers, timeout_seconds, limit)
-            except TransportError as exc:
+                try:
+                    wire = self.sender(current, headers, min(timeout_seconds, hop_timeout), cap)
+                except TransportError as exc:
+                    self._last_request = self.monotonic()
+                    if exc.code == "RESPONSE_TOO_LARGE":
+                        exc = over_cap(exc.received, exc.status)
+                    report(status=exc.status, outcome=exc.code, byte_length=exc.received)
+                    raise exc
+                except ssl.SSLCertVerificationError as exc:
+                    self._last_request = self.monotonic()
+                    report(status=None, outcome="TLS_VERIFICATION_FAILED")
+                    raise TransportError("TLS_VERIFICATION_FAILED") from exc
+                except (TimeoutError, socket.timeout) as exc:
+                    self._last_request = self.monotonic()
+                    report(status=None, outcome="TIMEOUT")
+                    raise TransportError("TIMEOUT", transient=True) from exc
+                except (http.client.HTTPException, OSError) as exc:
+                    self._last_request = self.monotonic()
+                    report(status=None, outcome="NETWORK_UNAVAILABLE")
+                    raise TransportError("NETWORK_UNAVAILABLE", transient=True) from exc
                 self._last_request = self.monotonic()
-                self._report(current, requested_at, attempt, started, status=exc.status, outcome=exc.code)
-                raise
-            except ssl.SSLCertVerificationError as exc:
-                self._last_request = self.monotonic()
-                self._report(current, requested_at, attempt, started, status=None, outcome="TLS_VERIFICATION_FAILED")
-                raise TransportError("TLS_VERIFICATION_FAILED") from exc
-            except (TimeoutError, socket.timeout) as exc:
-                self._last_request = self.monotonic()
-                self._report(current, requested_at, attempt, started, status=None, outcome="TIMEOUT")
-                raise TransportError("TIMEOUT", transient=True) from exc
-            except (http.client.HTTPException, OSError) as exc:
-                self._last_request = self.monotonic()
-                self._report(current, requested_at, attempt, started, status=None, outcome="NETWORK_UNAVAILABLE")
-                raise TransportError("NETWORK_UNAVAILABLE", transient=True) from exc
-            self._last_request = self.monotonic()
-            if len(wire.body) > limit:
-                self._report(current, requested_at, attempt, started, status=wire.status, outcome="RESPONSE_TOO_LARGE")
-                raise TransportError("RESPONSE_TOO_LARGE", status=wire.status)
-            if self.budget is not None:
-                self.budget.add_bytes(len(wire.body))
-            if wire.status in REDIRECT_STATUS:
-                self._report(current, requested_at, attempt, started, status=wire.status, outcome="REDIRECT")
-                location = wire.headers.get("location")
-                if not location:
-                    raise TransportError("REDIRECT_WITHOUT_LOCATION", status=wire.status)
-                current = urljoin(current, location)
-                continue
-            self._report(current, requested_at, attempt, started, status=wire.status,
-                         outcome="HTTP_%d" % wire.status, body=wire.body, headers=wire.headers)
-            return current, wire, requested_at, started
+                if len(wire.body) > cap:
+                    error = over_cap(len(wire.body), wire.status)
+                    report(status=wire.status, outcome=error.code, byte_length=len(wire.body))
+                    raise error
+                if self.budget is not None:
+                    try:
+                        self.budget.add_bytes(len(wire.body))
+                    except TransportError as exc:
+                        report(status=wire.status, outcome=exc.code, body=wire.body, headers=wire.headers)
+                        raise
+                if wire.status in REDIRECT_STATUS:
+                    report(status=wire.status, outcome="REDIRECT")
+                    location = wire.headers.get("location")
+                    if not location:
+                        raise TransportError("REDIRECT_WITHOUT_LOCATION", status=wire.status)
+                    current = urljoin(current, location)
+                    continue
+                report(status=wire.status, outcome="HTTP_%d" % wire.status, body=wire.body, headers=wire.headers)
+                return current, wire, requested_at, started
+            finally:
+                if not reported:          # an unexpected error after the request started still leaves its receipt
+                    self._last_request = self.monotonic()
+                    report(status=None, outcome="INTERRUPTED")
         raise TransportError("TOO_MANY_REDIRECTS")
 
     def get(self, url: str, *, accept: str = "application/json", max_response_bytes: int | None = None,
