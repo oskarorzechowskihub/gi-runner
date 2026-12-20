@@ -786,10 +786,8 @@ class Api:
         order = "published_at DESC, canonical_id DESC"
         needle = self.needle(query)
         if needle:
-            rows = [row for row in store.records("government_project", where=clause, params=params, order=order, limit=8000)
-                    if matches(row["title"], needle) or matches(row["payload"].get("number"), needle)]
-            total = len(rows)
-            rows = rows[offset: offset + limit]
+            total, rows = self._find(store, "government_project", clause, params, order, needle,
+                                     ("title", "json_extract(payload_json,'$.number')"), limit, offset)
         else:
             total = store.count_records("government_project", where=clause, params=params)
             rows = store.records("government_project", where=clause, params=params, order=order, limit=limit, offset=offset)
