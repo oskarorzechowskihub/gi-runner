@@ -281,8 +281,9 @@ def check_gi_db(raw, nature=GI_NATURE):
             if con.execute('PRAGMA foreign_key_check').fetchone() is not None:
                 raise Inconsistent('kopia narusza klucze obce (PRAGMA foreign_key_check)')
             row = con.execute("SELECT value FROM meta WHERE key='data_nature'").fetchone()
-            if not row or row[0] != nature:
-                raise Inconsistent(f'charakter danych kopii {row[0] if row else None!r} zamiast {nature}')
+            allowed = (nature,) if isinstance(nature, str) else tuple(nature)   # cykl na atrapie KV: także TEST_FIXTURE
+            if not row or row[0] not in allowed:
+                raise Inconsistent(f'charakter danych kopii {row[0] if row else None!r} zamiast {" / ".join(allowed)}')
             tables = {name: con.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in sorted(columns)}
             extra = sorted(name for kind, name in have if kind == 'table' and name not in columns)
         except sqlite3.Error as e:

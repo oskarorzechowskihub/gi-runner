@@ -175,25 +175,45 @@ def missing_or_error(error):
     return {'ok': False, 'reason': f'HTTP {error.code}' if isinstance(error, HTTPError) else type(error).__name__}
 
 
-def check_briefs(get, start, end):
+def check_briefs(get, start, end, refs=None):
+    """Pakiety dnia w oknie. refs = meta['brief_refs'] (GI-012/013): pakiet daty z odnośnikiem = para JSON/MD dokładnie ta,
+    którą wskazała zatwierdzona generacja (klucze, SHA-256, rozmiary, okno since/until). Data późniejsza od najstarszego
+    odnośnika, a bez własnego = pakiet nie zatwierdzony (BRIEF_NOT_COMMITTED), nawet gdy pod kluczem daty leży plik
+    z odrzuconego cyklu. Daty sprzed odnośników: dawna kontrola kluczy daty. Pojedynczy plik nigdy nie jest kompletną parą."""
+    refs = refs if isinstance(refs, dict) else {}
+    first_ref = min(refs) if refs else None
     results = {}
     day = start.astimezone(WARSAW).date()
     while day <= end.astimezone(WARSAW).date():
         cutoff = datetime.combine(day, time(20, 45), WARSAW).astimezone(timezone.utc)
         if start <= cutoff <= end:
+            ref = refs.get(str(day))
+            if ref is None and first_ref is not None and str(day) > first_ref:
+                results[str(day)] = {'ok': False, 'reason': 'BRIEF_NOT_COMMITTED'}
+                day += timedelta(days=1)
+                continue
             try:
-                content = get(f'gi/brief/{day}.json')
+                keys = (ref['json']['key'], ref['md']['key']) if ref else (f'gi/brief/{day}.json', f'gi/brief/{day}.md')
+                content = get(keys[0])
                 brief = json.loads(content)
                 until = timestamp(brief['window']['until'])
                 since = timestamp(brief['window']['since'])
-                markdown = get(f'gi/brief/{day}.md')
+                markdown = get(keys[1])
                 valid = (brief.get('contract') == 'gi-editorial-brief/1' and brief.get('publishes_nothing') is True
                          and isinstance(brief.get('counts'), dict) and isinstance(brief.get('sources'), list)
                          and bool(brief['sources']) and since < until and cutoff <= until <= min(end, cutoff + timedelta(minutes=45))
                          and timestamp(brief['generated_at']) == until and bool(markdown.decode('utf-8').strip()))
-                results[str(day)] = {'ok': valid, 'since': iso(since), 'until': iso(until),
-                                     'sha256': digest(content), 'markdown_sha256': digest(markdown)}
-            except (OSError, ValueError, KeyError) as error:
+                item = {'ok': valid, 'since': iso(since), 'until': iso(until),
+                        'sha256': digest(content), 'markdown_sha256': digest(markdown), 'bound_to_meta': bool(ref)}
+                if ref:
+                    bound = (digest(content) == ref['json']['sha256'] and len(content) == ref['json']['bytes']
+                             and digest(markdown) == ref['md']['sha256'] and len(markdown) == ref['md']['bytes']
+                             and timestamp(ref['since']) == since and timestamp(ref['until']) == until)
+                    item.update(ok=valid and bound, generation=ref.get('generation'))
+                    if not bound:
+                        item['reason'] = 'BRIEF_PAIR_MISMATCH'
+                results[str(day)] = item
+            except (OSError, ValueError, KeyError, TypeError) as error:
                 results[str(day)] = missing_or_error(error)
         day += timedelta(days=1)
     return results
@@ -267,7 +287,7 @@ def main():
             output['kv'] = {'ok': True, 'generation': meta['generation'], 'at': meta['at'], 'sha256': meta['sha256'],
                             'compressed_bytes': stored, 'db_bytes': len(raw), 'run': meta.get('run'), 'layout': layout(meta)}
             output['database'] = database_report(raw, start, end)
-            output['evening_briefs'] = check_briefs(get, start, end)
+            output['evening_briefs'] = check_briefs(get, start, end, meta.get('brief_refs'))
             mirror = json.loads(options.mirror_state.read_bytes()) if options.mirror_state else None
             output['pc_mirror'] = compare_mirror(mirror, options.mirror_db, meta, datetime.now(timezone.utc),
                                                  60 * options.mirror_max_age_minutes)
