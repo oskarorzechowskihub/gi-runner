@@ -1,0 +1,322 @@
+"""Owner-controlled GI scheduler for a dedicated local Linux data directory.
+
+Reuses the existing gi_sources store, scheduler, quotas, parsers and audit.
+No GitHub, KV, Drive, public publication, autostart, or network service.
+One UTC slot at :04/:19/:34/:49; missed slots are recorded, not replayed.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import sys
+import time
+
+from gi_sources.registry import DB_NAME, build_adapters, data_dir
+from gi_sources.runner import DEFERRED_STATUS, Scheduler
+from gi_sources.store import SourceStore, utc_text
+
+SLOT_SECONDS = 900
+SLOT_OFFSET = 240
+LEDGER = "local-runtime.sqlite3"
+LOCK = "local-runtime.lock"
+SCHEMA_VERSION = 1
+FULL = frozenset(("OK", "OK_NO_CHANGE"))
+PARTIAL = frozenset(("PARTIAL", DEFERRED_STATUS))
+DEFAULT_BUDGET = 750
+MAX_BUDGET = 780  # reserve time before the next 15-minute boundary
+
+
+class LocalRuntimeError(RuntimeError):
+    pass
+
+
+class RuntimeBusy(LocalRuntimeError):
+    pass
+
+
+class StopRequested(KeyboardInterrupt):
+    """Routine SIGTERM stop (systemd stop, host shutdown, timeout) handled like Ctrl+C."""
+
+
+def _stop_requested(signum, _frame):
+    raise StopRequested(signum)
+
+
+def install_stop_signal():
+    # Without a handler, SIGTERM ends Python without running finally blocks: the
+    # scheduler lease (30 min) and the source lease stay in the store and the next
+    # slots report BLOCKED until they expire. As with Ctrl+C, the source unit rolls
+    # back (BaseException) and both leases are released; the RUNNING slot becomes
+    # INTERRUPTED on the next start, never SUCCESS.
+    signal.signal(signal.SIGTERM, _stop_requested)
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def slot_for(moment: datetime) -> int:
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError("timezone-aware time required")
+    seconds = math.floor(moment.timestamp())
+    return ((seconds - SLOT_OFFSET) // SLOT_SECONDS) * SLOT_SECONDS + SLOT_OFFSET
+
+
+def bounded(value, minimum, maximum, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be finite and in [{minimum}, {maximum}]")
+    return value
+
+
+@contextmanager
+def process_lock(directory: Path):
+    # POSIX flock survives a process suspension, but the OS releases it on
+    # death, unlike an mtime/PID/TTL lock. Never unlink the lock inode.
+    if sys.platform != "linux":
+        raise LocalRuntimeError("LOCAL_RUNTIME_LINUX_ONLY")
+    import fcntl
+    fd = os.open(directory / LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeBusy("LOCAL_RUNTIME_ALREADY_RUNNING") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def check_private_directory(directory: Path):
+    info = directory.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise LocalRuntimeError("LOCAL_RUNTIME_DIRECTORY_NOT_PRIVATE")
+
+
+def checked_regular(path: Path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise LocalRuntimeError("LOCAL_RUNTIME_INVALID_FILE")
+
+
+class LocalRuntime:
+    """Exclusive supervisor for its own data directory; do not share with serve/run."""
+    def __init__(self, directory, *, initialize=False, now=now_utc,
+                 scheduler_factory=Scheduler, adapters=None, nature="REAL_PUBLIC_SOURCES",
+                 budget=DEFAULT_BUDGET):
+        self.directory = data_dir(str(directory))
+        self.path = self.directory / DB_NAME
+        self.ledger_path = self.directory / LEDGER
+        self.initialize = initialize
+        self.now = now
+        self.scheduler_factory = scheduler_factory
+        self.adapters = adapters
+        self.nature = nature
+        self.budget = bounded(budget, 60, MAX_BUDGET, "budget")
+        self.lock = None
+        self.journal = None
+
+    def __enter__(self):
+        if not self.directory.is_dir():
+            if not self.initialize:
+                raise LocalRuntimeError("LOCAL_RUNTIME_NOT_INITIALIZED")
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        check_private_directory(self.directory)
+        self.lock = process_lock(self.directory)
+        self.lock.__enter__()
+        try:
+            checked_regular(self.path)
+            checked_regular(self.ledger_path)
+            if self.ledger_path.exists() and not self.path.exists():
+                raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_DB_MISSING")
+            if not self.ledger_path.exists() and not self.initialize:
+                raise LocalRuntimeError("LOCAL_RUNTIME_NOT_INITIALIZED")
+            existed = self.path.exists()
+            if existed:
+                # Read-only validation BEFORE SourceStore could initialize a
+                # zero-version/missing database. Never replace a lost DB.
+                with SourceStore(self.path, readonly=True) as store:
+                    self._verify_source(store)
+            else:
+                with SourceStore(self.path, data_nature=self.nature) as store:
+                    self._verify_source(store)
+            fresh_ledger = not self.ledger_path.exists()
+            self.journal = sqlite3.connect(self.ledger_path, timeout=5)
+            self.journal.row_factory = sqlite3.Row
+            self.journal.execute("PRAGMA journal_mode=WAL")
+            self.journal.execute("PRAGMA synchronous=FULL")
+            if fresh_ledger:
+                with self.journal:
+                    self.journal.execute("""CREATE TABLE slots (
+                       slot INTEGER PRIMARY KEY,
+                       started_at TEXT NOT NULL, finished_at TEXT,
+                       status TEXT NOT NULL, missed_slots INTEGER NOT NULL,
+                       counts TEXT NOT NULL, error TEXT)""")
+                    self.journal.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            if self.journal.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                raise LocalRuntimeError("LOCAL_RUNTIME_LEDGER_VERSION")
+            if self.journal.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise LocalRuntimeError("LOCAL_RUNTIME_LEDGER_INTEGRITY")
+            # Verify schema exists before accepting any work.
+            self.journal.execute("SELECT slot, started_at, finished_at, status, missed_slots, counts, error FROM slots LIMIT 0")
+            return self
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+
+    def __exit__(self, *_exc):
+        try:
+            if self.journal is not None:
+                self.journal.close()
+                self.journal = None
+        finally:
+            if self.lock is not None:
+                self.lock.__exit__(*_exc)
+                self.lock = None
+
+    def _verify_source(self, store):
+        row = store.db.execute("SELECT value FROM meta WHERE key='data_nature'").fetchone()
+        if not row or row[0] != self.nature:
+            raise LocalRuntimeError("LOCAL_RUNTIME_DATA_NATURE_MISMATCH")
+        if not store.integrity() or store.db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_INTEGRITY")
+
+    def _finish(self, slot, status, counts=None, error=None):
+        with self.journal:
+            result = self.journal.execute(
+                "UPDATE slots SET finished_at=?,status=?,counts=?,error=? WHERE slot=? AND status='RUNNING'",
+                (utc_text(self.now()), status, json.dumps(counts or {}, sort_keys=True), error, slot))
+            if result.rowcount != 1:
+                raise LocalRuntimeError("LOCAL_RUNTIME_LOST_SLOT")
+        return {"slot": slot, "status": status, "counts": counts or {}, "error": error}
+
+    def run_slot(self):
+        moment = self.now()
+        slot = slot_for(moment)
+        with self.journal:
+            # Only this process holds the OS lock. A RUNNING row here means
+            # a previous owner died; report uncertainty, never falsely mark
+            # the prior slot successful or repeat it.
+            self.journal.execute(
+                "UPDATE slots SET status='INTERRUPTED',finished_at=?,error='PREVIOUS_PROCESS_INTERRUPTED' WHERE status='RUNNING'",
+                (utc_text(moment),))
+            last = self.journal.execute("SELECT slot,status FROM slots ORDER BY slot DESC LIMIT 1").fetchone()
+            if last is not None and slot <= last["slot"]:
+                return {"slot": slot, "status": "NOT_DUE", "last_slot": last["slot"], "last_status": last["status"]}
+            missed = 0 if last is None else (slot - last["slot"]) // SLOT_SECONDS - 1
+            self.journal.execute("INSERT INTO slots VALUES(?,?,NULL,'RUNNING',?,'{}',NULL)",
+                                 (slot, utc_text(moment), missed))
+        # The source database is authoritative for per-source due times and
+        # records. We deliberately do not backfill calls for missed clock slots.
+        status, counts, error_code = "FAILED", {}, None
+        try:
+            if not self.path.is_file():
+                raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_DB_MISSING")
+            # Refuse a replaced version-0 database rather than bootstrap it.
+            with SourceStore(self.path, readonly=True) as check:
+                self._verify_source(check)
+            adapters = self.adapters if self.adapters is not None else build_adapters()
+            with SourceStore(self.path) as store:
+                scheduler = self.scheduler_factory(self.path, adapters, now=self.now)
+                if not scheduler.acquire(store):
+                    status, error_code = "BLOCKED", "SCHEDULER_ALREADY_RUNNING"
+                else:
+                    try:
+                        # No registration writes until we own the scheduler lease.
+                        scheduler.register(store)
+                        # Budget remaining to the next UTC boundary, with at
+                        # least 30 seconds reserve. Late invocations defer.
+                        available = min(self.budget, slot + SLOT_SECONDS - 30 - self.now().timestamp())
+                        if available < 60:
+                            status, error_code = "PARTIAL", "SLOT_DEADLINE"
+                        else:
+                            results = scheduler.run_due(store, deadline_seconds=available)
+                            counts = dict(Counter(item.status for item in results))
+                            if not counts:
+                                status = "IDLE"
+                            elif set(counts) <= FULL:
+                                status = "SUCCESS"
+                            elif set(counts) <= FULL | PARTIAL:
+                                status = "PARTIAL"
+                            else:
+                                status = "FAILED"
+                            # Validate durable DB before the journal records the result.
+                            self._verify_source(store)
+                    finally:
+                        scheduler.release(store)
+        except Exception as error:
+            status = "FAILED"
+            error_code = str(error) if isinstance(error, LocalRuntimeError) else type(error).__name__
+        # Journal failure is a hard failure, not another attempt to finish
+        # the same slot. Never claim success if this commit fails.
+        return {**self._finish(slot, status, counts, error_code), "missed_slots": missed}
+
+    @staticmethod
+    def status(directory, *, limit=20):
+        directory = data_dir(str(directory))
+        path = directory / LEDGER
+        checked_regular(path)
+        if not path.is_file():
+            raise LocalRuntimeError("LOCAL_RUNTIME_NOT_INITIALIZED")
+        check_private_directory(directory)
+        source = directory / DB_NAME
+        checked_regular(source)
+        if not source.is_file():
+            raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_DB_MISSING")
+        con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        try:
+            con.row_factory = sqlite3.Row
+            if con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                raise LocalRuntimeError("LOCAL_RUNTIME_LEDGER_VERSION")
+            return [dict(row, counts=json.loads(row["counts"])) for row in con.execute(
+                "SELECT * FROM slots ORDER BY slot DESC LIMIT ?", (limit,))]
+        finally:
+            con.close()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", required=True, help="dedicated private local directory, outside checkout")
+    parser.add_argument("--initialize", action="store_true", help="explicitly create a new store/ledger or adopt validated existing store")
+    parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET)
+    parser.add_argument("--poll", type=float, default=10)
+    parser.add_argument("command", choices=("once", "watch", "status"))
+    args = parser.parse_args(argv)
+    # Private artifacts on the owner's Linux host. Never write production
+    # secrets or configure a service from this CLI.
+    os.umask(0o077)
+    install_stop_signal()
+    try:
+        bounded(args.poll, 1, 60, "poll")
+        if args.command == "status":
+            if args.initialize:
+                parser.error("status is read-only")
+            print(json.dumps({"slots": LocalRuntime.status(args.data_dir)}, ensure_ascii=False))
+            return 0
+        with LocalRuntime(args.data_dir, initialize=args.initialize, budget=args.budget) as runtime:
+            previous = None
+            while True:
+                result = runtime.run_slot()
+                if result != previous:
+                    print(json.dumps(result, ensure_ascii=False), flush=True)
+                previous = result
+                if args.command == "once":
+                    effective_status = result.get("last_status") if result["status"] == "NOT_DUE" else result["status"]
+                    return 1 if effective_status in ("FAILED", "BLOCKED", "INTERRUPTED") else 0
+                time.sleep(args.poll)
+    except KeyboardInterrupt:
+        return 0
+    except (LocalRuntimeError, ValueError, OSError, sqlite3.Error) as error:
+        print(json.dumps({"status": "FAILED", "error": str(error) if isinstance(error, LocalRuntimeError) else type(error).__name__}),
+              file=sys.stderr, flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
