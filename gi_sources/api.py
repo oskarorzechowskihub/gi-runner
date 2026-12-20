@@ -418,9 +418,16 @@ class Api:
                 stage_events.append(item)
             item["stages"].append({"name": row["stage"], "decision": row["decision"], "depth": row["depth"],
                                    "committee_code": row["committee_code"]})
-        for item in stage_events:                                          # headline = the first top-level stage of the day
-            head = next((stage for stage in item["stages"] if stage["depth"] == 0), item["stages"][0])
-            item["stage"], item["decision"] = head["name"], head["decision"]
+        # Headline = the LAST stage of the highest level that day (source order), as in lifecycle.latest_stage: II and III
+        # reading on one day used to be headed by "II czytanie — niezwłocznie przystąpiono do III czytania", and the
+        # application listed only sub-stages under it, so "III czytanie — uchwalono" was not shown at all (151 of 1169
+        # process-days in the 17 XII store had 2+ top-level stages). `stage_index` = position of the headline in `stages`;
+        # the other stages of the day are shown under it.
+        for item in stage_events:
+            level = min(stage["depth"] for stage in item["stages"])
+            index = max(position for position, stage in enumerate(item["stages"]) if stage["depth"] == level)
+            head = item["stages"][index]
+            item["stage"], item["decision"], item["stage_index"] = head["name"], head["decision"], index
         upcoming = []
         for record in store.records("sejm_sitting", where="effective_from>?", params=(day,), order="effective_from", limit=12):
             if self._still_listed(store, record):
