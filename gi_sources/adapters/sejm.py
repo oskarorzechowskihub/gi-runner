@@ -11,6 +11,7 @@ a bill comes from the legislative process record published by the Sejm.
 """
 from __future__ import annotations
 
+import dataclasses
 import re
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping
@@ -477,6 +478,7 @@ class SejmProceedings(_SejmBase):
                 if record.effective_to >= cutoff or record.status == "CURRENT":
                     ctx.put_record(record)
         self._committees(ctx, term)
+        listed_on: dict[str, str] = {}             # committee sitting id -> the day this run first listed it on
         for offset in range(self.committee_days_ahead):
             if not ctx.can_fetch():
                 ctx.mark_partial("REQUEST_BUDGET")
@@ -489,9 +491,19 @@ class SejmProceedings(_SejmBase):
                 for position, item in enumerate(data):
                     where = "committees/sittings/%s[%d]" % (day, position)
                     try:
-                        ctx.put_record(self._committee_sitting(term, item, response.sha256, where))
+                        record = self._committee_sitting(term, item, response.sha256, where)
                     except SchemaError as error:
                         ctx.reject(where, error.code)
+                        continue
+                    if listed_on.setdefault(record.canonical_id, record.effective_from) != record.effective_from:
+                        # The source lists one committee number on two days at once (INF 306 on 1 and 4 XII 2026, eight
+                        # runs in a row). One id for both made the record jump between the two sittings within every
+                        # run (17 false revisions) and hid one of them from the schedule. The later day is kept as an
+                        # entry of its own, under the id with its date (GI-JEDEN-NUMER-DWA-DNI).
+                        record = dataclasses.replace(record, canonical_id=record.canonical_id + ":" + record.effective_from,
+                                                     source_record_id=record.source_record_id + "/" + record.effective_from)
+                        ctx.notes.setdefault("committee_number_on_two_days", []).append(record.canonical_id)
+                    ctx.put_record(record)
 
     @staticmethod
     def _sitting(term: int, item: Any, response_sha256: str, where: str) -> Record:
