@@ -20,27 +20,17 @@ def short(item):
     return {key: value for key, value in item.items() if key not in ("votes", "links")}
 
 
-for sitting in (72, 71, 70, 69, 68):
+# Pomiar 2: wartości głosów imiennych przy kworum i przy liście (tabela klubów w aplikacji GI liczy kolumny YES/NO/...).
+for sitting, number in ((72, 28), (70, 12), (72, 129)):
     try:
-        votings = get("%s/votings/%d" % (API, sitting))
-    except Exception as error:  # pomiar: zapisz i idź dalej
-        print("sitting", sitting, "ERROR", type(error).__name__, error)
-        continue
-    kinds = {}
-    for item in votings:
-        kinds[item.get("kind")] = kinds.get(item.get("kind"), 0) + 1
-    print("sitting", sitting, "votings", len(votings), "kinds", kinds)
-    for item in votings:
-        unusual = item.get("kind") != "ELECTRONIC" or not (item.get("yes") or item.get("no") or item.get("abstain"))
-        if unusual:
-            print(json.dumps(short(item), ensure_ascii=False, sort_keys=True))
-for number in (129,):
-    try:
-        detail = get("%s/votings/72/%d" % (API, number))
+        detail = get("%s/votings/%d/%d" % (API, sitting, number))
         votes = detail.get("votes") or []
-        print("DETAIL 72/%d" % number, json.dumps(short(detail), ensure_ascii=False, sort_keys=True))
-        print("DETAIL votes", len(votes), "sample keys", sorted(votes[0].keys()) if votes else None,
-              "vote values", sorted({str(v.get("vote")) for v in votes}),
-              "listVotes sample", json.dumps(votes[0].get("listVotes"), ensure_ascii=False) if votes else None)
+        values = {}
+        for vote in votes:
+            values[str(vote.get("vote"))] = values.get(str(vote.get("vote")), 0) + 1
+        filled = [v.get("listVotes") for v in votes if v.get("listVotes")]
+        print("DETAIL %d/%d" % (sitting, number), "kind", detail.get("kind"), "topic", detail.get("topic"),
+              "present", detail.get("present"), "votes", len(votes), "values", json.dumps(values, sort_keys=True))
+        print("  listVotes filled", len(filled), "sample", json.dumps(filled[:2], ensure_ascii=False))
     except Exception as error:
-        print("DETAIL ERROR", type(error).__name__, error)
+        print("DETAIL %d/%d ERROR" % (sitting, number), type(error).__name__, error)
