@@ -89,7 +89,17 @@ def event_time(record: Mapping[str, Any]) -> str | None:
     return record.get("occurred_at") or record.get("published_at")
 
 
-def _after_first_import(store: SourceStore, imported: dict[str, str | None], change: Mapping[str, Any]) -> bool:
+def days_before(since: str, days: int) -> str:
+    """`since` minus `days` as a UTC stamp; `since` itself when that would leave four-digit years (nothing that old exists)."""
+    try:
+        moment = parse_utc(since) - timedelta(days=days)
+    except OverflowError:
+        return since
+    # strftime writes years below 1000 without padding, which parse_utc then refuses.
+    return utc_text(moment) if moment.year >= 1000 else since
+
+
+def after_first_import(store: SourceStore, imported: dict[str, str | None], change: Mapping[str, Any]) -> bool:
     """True when the change was detected after the source's first complete run (OK / OK_NO_CHANGE) had finished.
 
     Everything read before that is the initial import of the source's register. If the runs table no longer holds that
@@ -171,7 +181,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
     seen: set[tuple[str, str]] = set()
     ahead: list[tuple[str, str, dict[str, Any]]] = []
     ahead_ids: set[str] = set()
-    recent = utc_text(parse_utc(since) - timedelta(days=7))   # the same 7 days as for an update of an event (EVENT_UPDATE)
+    recent = days_before(since, 7)   # the same 7 days as for an update of an event (EVENT_UPDATE)
     imported: dict[str, str | None] = {}
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
@@ -223,7 +233,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 out["EVENT_UPDATE" if at_least_window(event_time(record), recent) else "BACKFILL"].append(item)
             elif at_least_window(event_time(record), since):
                 out["EVENT"].append(item)
-            elif at_least_window(event_time(record), recent) and _after_first_import(store, imported, change):
+            elif at_least_window(event_time(record), recent) and after_first_import(store, imported, change):
                 # Dated before the window but read only now by a source that had already completed a run: no earlier
                 # edition carried it (each change belongs to exactly one window by detected_at), so it is new here.
                 # Measured on the 17 XII copy: 49 Dz.U. acts of a Friday or of a day before read on Monday or two days
