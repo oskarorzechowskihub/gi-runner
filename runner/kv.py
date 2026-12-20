@@ -115,8 +115,12 @@ class KV:
             if total > VALUE_READ_LIMIT:
                 raise KVError(f'{method} {key}: odpowiedź przekracza limit wartości KV')
             pieces.append(chunk)
+        if declared is not None and total < declared:
+            # R30: http.client read1 returns b'' when the peer closes before Content-Length instead of raising.
+            # A short body is a transport failure like a reset connection: retried within the deadline, then typed.
+            raise http.client.IncompleteRead(b''.join(pieces), declared - total)
         if declared is not None and total != declared:
-            raise KVError(f'{method} {key}: ucięta odpowiedź KV')
+            raise KVError(f'{method} {key}: odpowiedź KV dłuższa niż Content-Length')
         return b''.join(pieces)
 
     def _req(self, method, key, data=None, headers=None):
