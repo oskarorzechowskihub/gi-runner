@@ -22,7 +22,7 @@ from urllib.parse import quote
 from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, capped, clean_text, date_text,
                        optional, require, warsaw_local_to_utc)
 from ..store import Link, Record
-from .sejm import local_stamp, tid
+from .sejm import asked_since, local_stamp, tid
 
 API = "https://api.sejm.gov.pl/eli"
 PUBLISHERS = ("DU", "MP")
@@ -201,7 +201,7 @@ class EliLegalActs(SourceAdapter):
                 ctx.mark_partial("REQUEST_BUDGET")
                 ctx.notes["changes_out_of_scope"] = skipped
                 return
-            url = "%s/changes/acts?since=%s&limit=%d&offset=%d" % (API, since, self.change_page_size, offset)
+            url = "%s/changes/acts?since=%s&limit=%d&offset=%d" % (API, asked_since(since), self.change_page_size, offset)
             data, response = ctx.get_json(url)
             items = self._items(data, "changes")
             with ctx.unit():
