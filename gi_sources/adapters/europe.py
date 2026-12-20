@@ -77,6 +77,11 @@ class EcbKeyInterestRates(SourceAdapter):
             raise TransportError("MALFORMED_RESPONSE") from exc
         if rows and not {"KEY", "TIME_PERIOD", "OBS_VALUE"} <= set(rows[0]):
             raise SchemaError("CSV_HEADER", "ecb")
+        if not rows:
+            # The window always holds TARGET business days with an observation (it starts 14 days before the last stored
+            # period, or HISTORY_DAYS ago); the ECB answers "no data" with HTTP 404, not 200. An empty 200 (an empty body,
+            # a header only, '{}') used to end as OK_NO_CHANGE — the source looked fresh while nothing was read.
+            raise SchemaError("EMPTY_RESULT", "ecb")
         newest = last
         with ctx.unit():
             for index, row in enumerate(rows):
