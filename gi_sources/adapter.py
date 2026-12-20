@@ -446,6 +446,15 @@ def _extract(value: Any) -> _TextExtractor:
     return parser
 
 
+def capped(values: list[Any], limit: int, name: str, cut: dict[str, int]) -> list[Any]:
+    """The first `limit` values. A longer source list is recorded in `cut` (name -> its full length): a stored list is
+    never shortened without a trace (GI-PELNE-LISTY: an interpellation with 25 replies was stored with 20, a committee
+    agenda of 35 lines with 30, and a new reply past the limit left the record unchanged)."""
+    if len(values) > limit:
+        cut[name] = len(values)
+    return values[:limit]
+
+
 def html_to_lines(value: Any, *, max_lines: int = 80, max_length: int = 400) -> list[str]:
     """Plain-text lines from an HTML fragment supplied by a source."""
     if value is None or value == "":
