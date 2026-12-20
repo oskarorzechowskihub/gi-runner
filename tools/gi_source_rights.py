@@ -106,3 +106,366 @@ def seal(view, payload):
 def verify_sidecar(raw, payload):
     if seal(json.loads(raw), payload) != raw:
         raise ValueError("Widok praw GI nie odpowiada dokładnej generacji, feedowi lub treści paczki.")
+
+
+# --- Rejestr praw źródeł (sd-source-rights-ledger/1) -----------------------------------------------------------------
+# Indywidualna ewidencja warunków każdego źródła i decyzji o każdym użyciu, jako dopisywany łańcuch zdarzeń (JSONL,
+# kanoniczny JSON, każde zdarzenie wskazuje SHA-256 poprzedniego wiersza). Nowa wersja rejestru musi być przedłużeniem
+# poprzedniej (check_extension) — historia decyzji, dowodów i zmian warunków nie może zniknąć ani zostać przepisana.
+# Silnik nie tworzy praw: zgoda redakcyjna i publiczna istnieje wyłącznie jako jawna decyzja właściciela (OWNER_DECISION).
+# Dane rejestru leżą w prywatnym repozytorium (jak katalog); tu jest tylko kod i dane syntetyczne w testach.
+LEDGER_SCHEMA = "sd-source-rights-ledger/1"
+USE_CLASSES = {                       # cztery klasy użycia właściciela → kanały katalogu sd-ecosystem-rights/1
+    "collection": ("automatic_fetch", "storage", "history"),
+    "private_use": ("processing", "combining", "derived_analysis"),
+    "editorial": ("editorial_use",),
+    "public": ("public_display", "redistribution", "customer_export", "paid_gi_use"),
+}
+USE_CLASS = {use: name for name, uses in USE_CLASSES.items() for use in uses}
+OUTWARD = frozenset({"editorial", "public"})
+BASES = frozenset({"CATALOG_IN_FORCE", "VERIFIED_TERMS", "OWNER_DECISION"})
+GENESIS = "0" * 64
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+_COMMON = {"seq", "at", "actor", "kind", "prev"}
+_FIELDS = {
+    "LEDGER": {"schema", "note"},
+    "TERMS_OBSERVED": {"source_id", "url", "terms_sha256", "checked_at", "assessment", "attribution", "obligations",
+                       "basis_kind", "evidence"},
+    "TERMS_VERIFIED": {"source_id", "terms_sha256", "license", "perpetual", "valid_until", "evidence"},
+    "PERMISSION": {"source_id", "use", "allowed", "basis", "decision_ref", "terms_sha256", "valid_from", "valid_until",
+                   "conditions"},
+    "REVOCATION": {"source_id", "use", "decision_ref", "reason"},
+}
+_LEVELS = {"error": 0, "warning": 1, "info": 2}
+
+
+def canonical(event):
+    """canonical-json-sorted-keys-compact-ascii-v1 (ten sam zapis co katalog praw)."""
+    return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _strict_object(pairs):
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("Rejestr praw: powtórzony klucz w zdarzeniu.")
+    return dict(pairs)
+
+
+def _reject_constant(name):
+    raise ValueError("Rejestr praw: niedozwolona wartość %s." % name)
+
+
+def _day(value, what):
+    from datetime import date
+
+    if not isinstance(value, str) or not _DATE.fullmatch(value):
+        raise ValueError("Rejestr praw: %s musi być datą RRRR-MM-DD." % what)
+    return date.fromisoformat(value)
+
+
+def _text(value, what):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Rejestr praw: brak pola %s." % what)
+    return value
+
+
+def load_ledger(raw, expected_sha=None):
+    """Weryfikuje cały rejestr (suma pliku, kanoniczność, numeracja, łańcuch, czas, reguły) i zwraca jego stan."""
+    if expected_sha is not None and sha256(raw).hexdigest() != expected_sha:
+        raise ValueError("Rejestr praw nie zgadza się z przypiętą sumą.")
+    if not raw.endswith(b"\n"):
+        raise ValueError("Rejestr praw: plik musi kończyć się znakiem nowego wiersza.")
+    lines = raw[:-1].split(b"\n")
+    events, prev, last_at = [], GENESIS, ""
+    for seq, line in enumerate(lines):
+        try:
+            text = line.decode("ascii")
+            event = json.loads(text, object_pairs_hook=_strict_object, parse_constant=_reject_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError("Rejestr praw: wiersz %d nieczytelny (%s)." % (seq, type(error).__name__)) from None
+        if not isinstance(event, dict) or canonical(event) != text:
+            raise ValueError("Rejestr praw: wiersz %d nie jest kanonicznym obiektem JSON." % seq)
+        kind = event.get("kind")
+        if kind not in _FIELDS or set(event) != _COMMON | _FIELDS[kind]:
+            raise ValueError("Rejestr praw: wiersz %d ma nieznany rodzaj lub niezgodny zestaw pól." % seq)
+        if (kind == "LEDGER") != (seq == 0):
+            raise ValueError("Rejestr praw: nagłówek LEDGER tylko jako pierwsze zdarzenie.")
+        if type(event["seq"]) is not int or event["seq"] != seq or event["prev"] != prev:
+            raise ValueError("Rejestr praw: przerwany łańcuch w wierszu %d (numer lub poprzednik)." % seq)
+        if not isinstance(event["at"], str) or not _INSTANT.fullmatch(event["at"]) or event["at"] < last_at:
+            raise ValueError("Rejestr praw: czas zdarzenia %d nieprawidłowy lub cofnięty." % seq)
+        _text(event["actor"], "actor")
+        events.append(event)
+        prev, last_at = sha256(line).hexdigest(), event["at"]
+    if not events or events[0]["schema"] != LEDGER_SCHEMA:
+        raise ValueError("Rejestr praw: oczekiwano schematu %s." % LEDGER_SCHEMA)
+    state = fold(events)
+    state["sha256_read"] = sha256(raw).hexdigest()
+    return state
+
+
+def check_extension(previous_raw, raw):
+    """Nowa wersja rejestru = poprzednia bajt w bajt + nowe zdarzenia. Usunięcie lub zmiana historii to błąd."""
+    load_ledger(previous_raw)
+    state = load_ledger(raw)
+    if not raw.startswith(previous_raw):
+        raise ValueError("Rejestr praw: nowa wersja nie zachowuje historii poprzedniej.")
+    return state
+
+
+def fold(events):
+    sources = {}
+    for event in events[1:]:
+        kind, sid = event["kind"], _text(event["source_id"], "source_id")
+        src = sources.setdefault(sid, {"terms": None, "verified": None, "permissions": {}, "history": []})
+        if kind == "TERMS_OBSERVED":
+            if not isinstance(event["url"], str) or not event["url"].startswith("https://"):
+                raise ValueError("Rejestr praw: warunki %s bez adresu https." % sid)
+            if event["terms_sha256"] is not None and (                 # None = warunki bez dowodu (jawny brak)
+                    not isinstance(event["terms_sha256"], str) or not SHA256.fullmatch(event["terms_sha256"])):
+                raise ValueError("Rejestr praw: warunki %s z nieprawidłową sumą SHA-256." % sid)
+            _day(event["checked_at"], "checked_at")
+            assessment = event["assessment"]
+            if not isinstance(assessment, dict) or not set(assessment) <= set(USE_CLASS) or not all(
+                    isinstance(value, str) for value in assessment.values()):
+                raise ValueError("Rejestr praw: ocena warunków %s zawiera nieznane użycie." % sid)
+            for field in ("attribution", "obligations", "basis_kind", "evidence"):
+                if not isinstance(event[field], str):
+                    raise ValueError("Rejestr praw: pole %s źródła %s musi być tekstem." % (field, sid))
+            _text(event["evidence"], "evidence")
+            if src["verified"] is not None and src["verified"]["terms_sha256"] != event["terms_sha256"]:
+                src["verified"] = None            # weryfikacja dotyczyła poprzednich warunków
+            src["terms"] = event
+        elif kind == "TERMS_VERIFIED":
+            if (src["terms"] is None or src["terms"]["terms_sha256"] is None
+                    or event["terms_sha256"] != src["terms"]["terms_sha256"]):
+                raise ValueError("Rejestr praw: weryfikacja %s nie dotyczy ostatnio zaobserwowanych warunków z dowodem." % sid)
+            _text(event["license"], "license")
+            _text(event["evidence"], "evidence")
+            if type(event["perpetual"]) is not bool:
+                raise ValueError("Rejestr praw: perpetual musi być true albo false.")
+            if event["perpetual"] and event["valid_until"] is not None:
+                raise ValueError("Rejestr praw: licencja bezterminowa %s nie może mieć daty końca." % sid)
+            if not event["perpetual"]:
+                _day(event["valid_until"], "valid_until licencji terminowej")
+            src["verified"] = event
+        elif kind == "PERMISSION":
+            _check_permission(event, src, sid)
+            src["permissions"][event["use"]] = event
+        else:                                 # REVOCATION
+            if event["use"] not in src["permissions"]:
+                raise ValueError("Rejestr praw: odwołanie użycia %s/%s bez wcześniejszego wpisu." % (sid, event["use"]))
+            _text(event["decision_ref"], "decision_ref")
+            _text(event["reason"], "reason")
+            src["permissions"][event["use"]] = event
+        src["history"].append(event["seq"])
+    return {"schema": LEDGER_SCHEMA, "events": len(events), "head": sha256(canonical(events[-1]).encode()).hexdigest(),
+            "sources": sources}
+
+
+def _check_permission(event, src, sid):
+    use = event["use"]
+    if use not in USE_CLASS:
+        raise ValueError("Rejestr praw: nieznane użycie %s." % use)
+    if type(event["allowed"]) is not bool or event["basis"] not in BASES:
+        raise ValueError("Rejestr praw: zgoda %s/%s bez rozstrzygnięcia lub podstawy." % (sid, use))
+    _text(event["decision_ref"], "decision_ref")
+    if not isinstance(event["conditions"], str):
+        raise ValueError("Rejestr praw: warunki zgody muszą być tekstem.")
+    start = _day(event["valid_from"], "valid_from")
+    if event["valid_until"] is not None and _day(event["valid_until"], "valid_until") < start:
+        raise ValueError("Rejestr praw: zgoda %s/%s kończy się przed początkiem." % (sid, use))
+    if src["terms"] is None or event["terms_sha256"] != src["terms"]["terms_sha256"]:
+        raise ValueError("Rejestr praw: zgoda %s/%s nie wskazuje ostatnio zaobserwowanych warunków." % (sid, use))
+    if event["allowed"] and USE_CLASS[use] in OUTWARD:
+        if event["basis"] != "OWNER_DECISION":
+            raise ValueError("Rejestr praw: użycie redakcyjne i publiczne wyłącznie jawną decyzją właściciela (%s/%s)." % (sid, use))
+        if event["terms_sha256"] is None:
+            raise ValueError("Rejestr praw: zgoda zewnętrzna %s/%s wymaga warunków z dowodem (suma SHA-256)." % (sid, use))
+    if event["basis"] == "VERIFIED_TERMS":
+        verified = src["verified"]
+        if verified is None or verified["terms_sha256"] != event["terms_sha256"]:
+            raise ValueError("Rejestr praw: podstawa VERIFIED_TERMS bez weryfikacji tych warunków (%s)." % sid)
+        if verified["perpetual"] and event["valid_until"] is not None:
+            raise ValueError("Rejestr praw: sztuczny termin dla zweryfikowanej licencji bezterminowej (%s/%s)." % (sid, use))
+        if not verified["perpetual"] and (event["valid_until"] is None or event["valid_until"] > verified["valid_until"]):
+            raise ValueError("Rejestr praw: zgoda %s/%s wykracza poza termin licencji." % (sid, use))
+
+
+def evaluate(state, source_id, use, day):
+    """Czy dane użycie źródła jest dozwolone w danym dniu. Blokuje tylko to użycie, którego dotyczy przyczyna."""
+    src = state["sources"].get(source_id)
+    record = src["permissions"].get(use) if src else None
+    out = {"use": use, "class": USE_CLASS[use], "allowed": False}
+    if record is None:
+        return {**out, "reason": "NO_RECORD"}
+    out.update(seq=record["seq"], decision_ref=record["decision_ref"])
+    if record["kind"] == "REVOCATION":
+        return {**out, "reason": "REVOKED"}
+    out.update(basis=record["basis"], valid_until=record["valid_until"])
+    if not record["allowed"]:
+        return {**out, "reason": "DENIED"}
+    if day < _day(record["valid_from"], "valid_from"):
+        return {**out, "reason": "NOT_YET_VALID"}
+    if record["valid_until"] is not None and day > _day(record["valid_until"], "valid_until"):
+        return {**out, "reason": "EXPIRED"}
+    if src["terms"]["terms_sha256"] != record["terms_sha256"]:
+        if USE_CLASS[use] in OUTWARD:           # na zewnątrz tylko na warunkach, które oceniono przy decyzji
+            return {**out, "reason": "TERMS_CHANGED"}
+        return {**out, "allowed": True, "reason": "ALLOWED_TERMS_CHANGED_REVIEW"}
+    return {**out, "allowed": True, "reason": "ALLOWED"}
+
+
+def class_status(state, source_id, day):
+    result = {}
+    for name, uses in USE_CLASSES.items():
+        checks = {use: evaluate(state, source_id, use, day) for use in uses}
+        granted = [use for use, check in checks.items() if check["allowed"]]
+        result[name] = {"state": "ALLOWED" if len(granted) == len(uses) else "PARTIAL" if granted else "BLOCKED",
+                        "uses": {use: check["reason"] for use, check in checks.items()}}
+    return result
+
+
+def watch(state, day, horizon_days=14):
+    """Automatyczne wykrywanie: zgody wygasające w horyzoncie, wygasłe, zmienione warunki, warunki niezweryfikowane.
+    error = dozwolone dotąd użycie zewnętrzne stanęło na zmienionych warunkach (wymaga działania); wygaśnięcie zgodnie
+    z terminem to warning — samo użycie jest już zablokowane."""
+    alerts = []
+    for sid, src in sorted(state["sources"].items()):
+        changed_reported = False
+        for use in sorted(src["permissions"]):
+            check = evaluate(state, sid, use, day)
+            if check["allowed"] and check.get("valid_until"):
+                left = (_day(check["valid_until"], "valid_until") - day).days
+                if left <= horizon_days:
+                    alerts.append({"level": "warning", "code": "EXPIRING", "source_id": sid, "use": use,
+                                   "valid_until": check["valid_until"], "days_left": left})
+            elif check["reason"] == "EXPIRED":
+                alerts.append({"level": "warning", "code": "EXPIRED", "source_id": sid, "use": use,
+                               "valid_until": check["valid_until"]})
+            elif check["reason"] == "TERMS_CHANGED":
+                alerts.append({"level": "error", "code": "TERMS_CHANGED", "source_id": sid, "use": use})
+                changed_reported = True
+            if check["reason"] == "ALLOWED_TERMS_CHANGED_REVIEW" and not changed_reported:
+                alerts.append({"level": "warning", "code": "TERMS_CHANGED_REVIEW", "source_id": sid,
+                               "terms_sha256": src["terms"]["terms_sha256"]})
+                changed_reported = True
+        if src["terms"] is not None and src["terms"]["terms_sha256"] is None:
+            alerts.append({"level": "warning", "code": "TERMS_EVIDENCE_MISSING", "source_id": sid})
+        if src["verified"] is None and any(
+                record["kind"] == "PERMISSION" and record["allowed"] and record["basis"] == "CATALOG_IN_FORCE"
+                for record in src["permissions"].values()):
+            alerts.append({"level": "info", "code": "UNVERIFIED_TERMS", "source_id": sid,
+                           "checked_at": src["terms"]["checked_at"]})
+    return sorted(alerts, key=lambda alert: (_LEVELS[alert["level"]], alert["source_id"], alert.get("use", "")))
+
+
+def ledger_report(state, day, used_sources, horizon_days=14):
+    """Sekcja pakietu: stan klas użycia dla źródeł pakietu i alarmy całego rejestru (bez treści warunków)."""
+    sources = [{"source_id": sid, "classes": {name: status["state"] for name, status in class_status(state, sid, day).items()}}
+               for sid in sorted(used_sources)]
+    alerts = watch(state, day, horizon_days)
+    return {"schema": LEDGER_SCHEMA, "sha256_read": state["sha256_read"], "events": state["events"],
+            "edition_date": day.isoformat(), "horizon_days": horizon_days,
+            "allowed_sources": {name: sum(1 for row in sources if row["classes"][name] == "ALLOWED") for name in USE_CLASSES},
+            "sources": sources, "alerts": alerts}
+
+
+def private_permitted(state, day):
+    """Źródła, których rekordy mogą trafić do prywatnej dostawy: zbieranie i prywatne użycie dozwolone w całości."""
+    return {sid for sid in state["sources"]
+            if all(class_status(state, sid, day)[name]["state"] == "ALLOWED" for name in ("collection", "private_use"))}
+
+
+def append_event(raw, event, at, actor):
+    """Dopisuje jedno zdarzenie na końcu zweryfikowanego rejestru (numer i poprzednik liczone tutaj)."""
+    load_ledger(raw)
+    lines = raw[:-1].split(b"\n")
+    full = {**event, "seq": len(lines), "prev": sha256(lines[-1]).hexdigest(), "at": at, "actor": actor}
+    new = raw + canonical(full).encode() + b"\n"
+    check_extension(raw, new)
+    return new
+
+
+def bootstrap_ledger(catalog_raw, expected_sha, at, actor):
+    """Pierwsza wersja rejestru z katalogu sd-ecosystem-rights/1: obserwacje warunków każdego źródła i stan
+    obowiązujący dla zbierania i prywatnego użycia (profile PRODUCTION). Żadnych zgód redakcyjnych ani publicznych,
+    żadnych weryfikacji — tych katalog nie zawiera i silnik ich nie wymyśla."""
+    if sha256(catalog_raw).hexdigest() != expected_sha:
+        raise ValueError("Katalog praw GI nie zgadza się z przypiętą sumą.")
+    catalog = json.loads(catalog_raw)
+    if catalog.get("schema") != CATALOG_SCHEMA or catalog.get("active_owner_decisions") != []:
+        raise ValueError("Bootstrap tylko z katalogu bez aktywnych decyzji (decyzje wpisuje się jawnie).")
+    version = _text(catalog.get("version"), "version")
+    events = [{"kind": "LEDGER", "schema": LEDGER_SCHEMA,
+               "note": "Bootstrap z %s %s (sha256 %s): obserwacje warunków i stan obowiązujący zbierania oraz prywatnego "
+                       "użycia; zero zgód redakcyjnych i publicznych, zero weryfikacji." % (CATALOG_SCHEMA, version, expected_sha)}]
+    for profile in sorted(catalog["gi_profiles"], key=lambda item: item["source_id"]):
+        sid, terms = profile["source_id"], profile["publisher_terms"]
+        events.append({"kind": "TERMS_OBSERVED", "source_id": sid, "url": terms["url"], "terms_sha256": terms["sha256"],
+                       "checked_at": terms["checked_at"],
+                       "assessment": {use: text for use, text in (terms.get("assessment") or {}).items() if use in USE_CLASS},
+                       "attribution": profile.get("attribution") or "", "obligations": profile.get("obligations") or "",
+                       "basis_kind": profile.get("basis") or "",
+                       "evidence": "%s@sha256:%s#%s%s" % (CATALOG_SCHEMA, expected_sha, sid,
+                                                          "" if terms["sha256"] else " (katalog: brak sumy warunków)")})
+        if profile["stage"] != "PRODUCTION":
+            continue
+        for use in sorted(set(profile["in_force_today"]["allowed"])):
+            if use in USE_CLASS and USE_CLASS[use] not in OUTWARD:
+                events.append({"kind": "PERMISSION", "source_id": sid, "use": use, "allowed": True,
+                               "basis": "CATALOG_IN_FORCE", "decision_ref": "%s:in_force_today" % version,
+                               "terms_sha256": terms["sha256"], "valid_from": terms["checked_at"], "valid_until": None,
+                               "conditions": profile.get("obligations") or ""})
+    lines, prev = [], GENESIS
+    for seq, event in enumerate(events):
+        line = canonical({**event, "seq": seq, "prev": prev, "at": at, "actor": actor})
+        lines.append(line)
+        prev = sha256(line.encode()).hexdigest()
+    raw = ("\n".join(lines) + "\n").encode()
+    load_ledger(raw)
+    return raw
+
+
+def main(argv=None):
+    import argparse
+    from datetime import date
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="Rejestr praw źródeł GI (sd-source-rights-ledger/1).")
+    sub = parser.add_subparsers(dest="command", required=True)
+    boot = sub.add_parser("bootstrap", help="Pierwsza wersja rejestru z katalogu (wynik na stdout).")
+    boot.add_argument("--catalog", type=Path, required=True)
+    boot.add_argument("--catalog-sha256", required=True)
+    boot.add_argument("--at", required=True)
+    boot.add_argument("--actor", required=True)
+    for name in ("check", "watch"):
+        cmd = sub.add_parser(name)
+        cmd.add_argument("--ledger", type=Path, required=True)
+        cmd.add_argument("--sha256", required=True)
+        cmd.add_argument("--previous", type=Path, help="Poprzednia przypięta wersja: nowa musi ją przedłużać.")
+        if name == "watch":
+            cmd.add_argument("--date", type=date.fromisoformat, required=True)
+            cmd.add_argument("--horizon-days", type=int, default=14)
+    args = parser.parse_args(argv)
+    if args.command == "bootstrap":
+        import sys
+
+        sys.stdout.buffer.write(bootstrap_ledger(args.catalog.read_bytes(), args.catalog_sha256, args.at, args.actor))
+        return 0
+    raw = args.ledger.read_bytes()
+    if sha256(raw).hexdigest() != args.sha256:
+        raise SystemExit("Rejestr praw nie zgadza się z przypiętą sumą.")
+    state = check_extension(args.previous.read_bytes(), raw) if args.previous else load_ledger(raw)
+    if args.command == "check":
+        print(json.dumps({"schema": LEDGER_SCHEMA, "sha256_read": state["sha256_read"], "events": state["events"],
+                          "sources": len(state["sources"])}, ensure_ascii=False))
+        return 0
+    alerts = watch(state, args.date, args.horizon_days)
+    print(json.dumps({"date": args.date.isoformat(), "alerts": alerts}, ensure_ascii=False))
+    return 1 if any(alert["level"] == "error" for alert in alerts) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

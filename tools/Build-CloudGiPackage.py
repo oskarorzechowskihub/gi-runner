@@ -13,7 +13,7 @@ from time import sleep
 from zoneinfo import ZoneInfo
 
 from CloudGiWindow import edition_is_open, planned_window
-from gi_source_rights import CATALOG_PIN, SIDECAR, from_catalog, rights_status, seal
+from gi_source_rights import CATALOG_PIN, SIDECAR, from_catalog, ledger_report, load_ledger, private_permitted, rights_status, seal
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
@@ -103,7 +103,14 @@ def main():
     parser.add_argument('--previous-status', choices=sorted(PREVIOUS_STATUS_NOTES),
                         help='Wynik --fetch-previous bez pliku do porównania; pakiet podaje powód braku porównania.')
     parser.add_argument('--rights-catalog-sha256')
+    parser.add_argument('--rights-ledger', type=Path,
+                        help='Rejestr praw źródeł sd-source-rights-ledger/1 (prywatny); zawęża dostawę do źródeł ze zgodą na '
+                             'zbieranie i prywatne użycie w dniu wydania i podaje alarmy wygasania. Nigdy nie poszerza filtra.')
+    parser.add_argument('--rights-ledger-sha256')
     args = parser.parse_args()
+    if bool(args.rights_ledger) != bool(args.rights_ledger_sha256):
+        parser.error('Rejestr praw i jego dokładna suma SHA-256 są wymagane razem.')
+    ledger = load_ledger(args.rights_ledger.read_bytes(), args.rights_ledger_sha256) if args.rights_ledger else None
     if args.previous_package and args.previous_status:
         parser.error('Poprzedni pakiet i stan jego braku wykluczają się.')
     if bool(args.rights_catalog) != bool(args.rights_catalog_sha256):
@@ -187,6 +194,11 @@ def main():
               for sid, adapter in adapters.items()}
     production = ({p['source_id'] for p in rights_view['sources'] if p['stage'] == 'PRODUCTION'}
                   if rights_view is not None else None)
+    withheld = []
+    if ledger is not None:   # blokada tylko użycia bez zgody: źródło bez zgody prywatnej wypada z dostawy, reszta zostaje
+        permitted = private_permitted(ledger, args.date)
+        withheld = sorted(sid for sid, rule in policy.items() if rule['public'] and sid not in permitted)
+        policy = {sid: {**rule, 'public': rule['public'] and sid in permitted} for sid, rule in policy.items()}
     package = build(feed, policy, production)
     gaps = []
     for source, last, status, backoff in clock:
@@ -212,6 +224,9 @@ def main():
         package[CATALOG_PIN] = rights_view['view_of']
     # INT-002: stan praw wydania czytelny dla redakcji także wtedy, gdy katalogu praw nie przypięto (np. od 23 XII)
     package['rights_catalog_status'] = rights_status(rights_view, args.date)
+    if ledger is not None:
+        package['source_rights_ledger'] = {**ledger_report(ledger, args.date, [s['source_id'] for s in package['sources']]),
+                                           'withheld_sources': withheld}
     files = {'GI_PAKIET.json': (json.dumps(package, ensure_ascii=False, indent=1) + '\n').encode(),
              'GI_PAKIET.md': render(package).encode()}
     if rights_view is not None:

@@ -144,6 +144,43 @@ def unrecovered_lines(pkg: dict) -> list[str]:
     return lines + [""]
 
 
+LEDGER_CLASSES = (("collection", "zbieranie"), ("private_use", "prywatne użycie"), ("editorial", "opracowanie redakcyjne"),
+                  ("public", "publikacja publiczna"))
+
+
+def ledger_alert_line(alert: dict) -> str:
+    """Jeden wiersz alarmu rejestru praw (ten sam tekst sprawdza samokontrola pakietu)."""
+    where = alert["source_id"] + ("/" + alert["use"] if alert.get("use") else "")
+    detail = {"EXPIRING": lambda a: "zgoda wygasa %s (za %d dni)" % (a["valid_until"], a["days_left"]),
+              "EXPIRED": lambda a: "zgoda wygasła %s — to użycie zablokowane" % a["valid_until"],
+              "TERMS_CHANGED": lambda a: "zmienione warunki źródła — użycie zablokowane do ponownej decyzji",
+              "TERMS_CHANGED_REVIEW": lambda a: "zmienione warunki źródła — do przeglądu",
+              "TERMS_EVIDENCE_MISSING": lambda a: "warunki bez dowodu (brak sumy) — publikacja niemożliwa do czasu uzupełnienia"}[alert["code"]](alert)
+    return "- %s `%s`: %s." % (alert["level"].upper(), where, detail)
+
+
+def ledger_lines(ledger: dict | None) -> list[str]:
+    """Rejestr praw źródeł (sd-source-rights-ledger/1): klasy użycia dla źródeł pakietu i alarmy wygasania."""
+    if not ledger:
+        return []
+    total = len(ledger["sources"])
+    lines = ["## Rejestr praw źródeł", "",
+             "- Rejestr %s: zdarzeń %d, sha256 %s…, stan na %s." % (ledger["schema"], ledger["events"], ledger["sha256_read"][:12],
+                                                                   ledger["edition_date"]),
+             "- Źródła pakietu z pełną zgodą: " + ", ".join("%s %d/%d" % (label, ledger["allowed_sources"][name], total)
+                                                          for name, label in LEDGER_CLASSES) + "."]
+    if ledger.get("withheld_sources"):
+        lines.append("- Wstrzymane w tej dostawie (brak zgody na zbieranie lub prywatne użycie): %s." % ", ".join(ledger["withheld_sources"]))
+    shown = [a for a in ledger["alerts"] if a["level"] != "info"]
+    lines += [ledger_alert_line(a) for a in shown]
+    unverified = sum(1 for a in ledger["alerts"] if a["code"] == "UNVERIFIED_TERMS")
+    if unverified:
+        lines.append("- Warunki niezweryfikowane (stan z katalogu, bez terminu): źródeł %d." % unverified)
+    if not shown:
+        lines.append("- Brak wygasających i wygasłych zgód w horyzoncie %d dni." % ledger["horizon_days"])
+    return lines + [""]
+
+
 def pick(item: dict, keys) -> dict:
     return {k: item[k] for k in keys if k in item and item[k] is not None}
 
@@ -224,6 +261,7 @@ def render(pkg: dict) -> str:
     rights = pkg.get("rights_catalog_status")
     if rights:          # INT-002: stan praw wydania widoczny na początku pakietu, także gdy katalogu praw nie przypięto
         lines += ["## Prawa źródeł", "", "- Stan: **%s** — %s" % (rights["status"], rights["note"]), ""]
+    lines += ledger_lines(pkg.get("source_rights_ledger"))
     ch = pkg.get("changes_vs_previous") or {}
     if ch.get("previous_date"):
         lines += ["## Zmiany względem poprzedniego pakietu (%s)" % ch["previous_date"], "",

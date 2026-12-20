@@ -57,3 +57,43 @@ python -m runner.local_runtime --data-dir /private/gi-local status
 ```sh
 python -m unittest discover -s tests -p test_codex_local_runtime.py -v
 ```
+
+### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
+
+`tools/gi_source_rights.py` prowadzi ewidencję warunków i decyzji dla każdego źródła jako dopisywany łańcuch zdarzeń JSONL. Każde zdarzenie jest zapisane kanonicznie i wskazuje SHA-256 poprzedniego wiersza. Nowa wersja rejestru musi bajt w bajt zawierać poprzednią (`check --previous`), więc historii decyzji, dowodów i zmian warunków nie da się usunąć ani przepisać. Dane rejestru leżą prywatnie, obok katalogu praw. To repozytorium zawiera tylko kod i dane syntetyczne w testach.
+
+**Cztery klasy użycia** (kanały katalogu `sd-ecosystem-rights/1`):
+
+| Klasa | Kanały katalogu |
+|---|---|
+| zbieranie | `automatic_fetch`, `storage`, `history` |
+| prywatne użycie | `processing`, `combining`, `derived_analysis` |
+| opracowanie redakcyjne | `editorial_use` |
+| publikacja publiczna | `public_display`, `redistribution`, `customer_export`, `paid_gi_use` |
+
+**Rodzaje zdarzeń:**
+- `TERMS_OBSERVED` — warunki wydawcy z adresem, sumą, datą i oceną. Suma `null` oznacza jawny brak dowodu.
+- `TERMS_VERIFIED` — rodzaj licencji; bezterminowa albo z datą końca.
+- `PERMISSION` — decyzja o jednym użyciu z podstawą `CATALOG_IN_FORCE`, `VERIFIED_TERMS` albo `OWNER_DECISION`.
+- `REVOCATION` — odwołanie decyzji.
+
+**Reguły (silnik ich pilnuje, nie tworzy praw):**
+- Opracowanie redakcyjne i publikacja są dozwolone wyłącznie jawną decyzją właściciela (`OWNER_DECISION`), opartą na warunkach z dowodem.
+- Zweryfikowana licencja bezterminowa nie dostaje daty końca. Sztuczny termin jest błędem. Licencja terminowa ogranicza zgodę.
+- Wygaśnięcie, odwołanie albo zmiana warunków blokuje tylko użycie, którego dotyczy. Zmienione warunki blokują użycie zewnętrzne. Prywatne trwa z alarmem do przeglądu.
+- `watch` wykrywa zgody wygasające w horyzoncie (domyślnie 14 dni), zgody wygasłe, zmienione warunki, brak dowodu i warunki niezweryfikowane.
+
+**Dostawa prywatna:**
+- `Build-CloudGiPackage.py --rights-ledger PLIK --rights-ledger-sha256 SUMA` tylko zawęża dostawę do źródeł ze zgodą na zbieranie i prywatne użycie w dniu wydania. Nigdy nie poszerza dotychczasowego filtra.
+- W `GI_PAKIET.json/md` dopisuje stan klas użycia i alarmy; samokontrola sprawdza, czy alarmy są w Markdownie.
+- Bez rejestru pakiet jest dokładnie taki jak dotąd.
+
+**Przygotowanie rejestru:**
+- `bootstrap` tworzy pierwszą wersję z przypiętego katalogu. Zawiera obserwacje warunków i stan obowiązujący dla zbierania i prywatnego użycia; żadnych zgód redakcyjnych ani publicznych, żadnych weryfikacji.
+- Przypięcie rejestru w produkcyjnej dostawie należy do właściciela.
+
+```
+python tools/gi_source_rights.py bootstrap --catalog KATALOG_PRAW.json --catalog-sha256 SUMA --at 2026-12-21T00:00:00Z --actor ktoś > REJESTR.jsonl
+python tools/gi_source_rights.py check --ledger REJESTR.jsonl --sha256 SUMA [--previous POPRZEDNI.jsonl]
+python tools/gi_source_rights.py watch --ledger REJESTR.jsonl --sha256 SUMA --date 2026-12-23   # kod 1 tylko przy błędach
+```
