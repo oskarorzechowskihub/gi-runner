@@ -14,9 +14,8 @@ from __future__ import annotations
 import xml.etree.ElementTree as ElementTree
 from email.utils import parsedate_to_datetime
 from xml.parsers import expat
-from urllib.parse import urlsplit
 
-from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text
+from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, link_parts
 from ..store import Record
 
 SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
@@ -96,7 +95,7 @@ class FedPressReleases(SourceAdapter):
             for index, item in enumerate(items):
                 where = "fed[%d]" % index
                 link = item["link"] or item["guid"]
-                parts = urlsplit(link or "")
+                parts = link_parts(link)
                 if parts.scheme != "https" or parts.hostname not in self.allowed_hosts or not parts.path.startswith("/newsevents/"):
                     ctx.reject(where, "LINK")
                     continue
@@ -154,7 +153,7 @@ class EcPressCorner(SourceAdapter):
             for index, item in enumerate(items):
                 where = "ec[%d]" % index
                 link = item["link"] or item["guid"]
-                parts = urlsplit(link or "")
+                parts = link_parts(link)
                 if parts.scheme != "https" or parts.hostname != "ec.europa.eu" or "/presscorner/detail/" not in parts.path:
                     ctx.reject(where, "LINK")
                     continue

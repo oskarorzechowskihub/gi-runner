@@ -249,7 +249,8 @@ class GusDbwIndicators(SourceAdapter):
             data, _response = ctx.get_json("%s/dictionaries/way-of-presentation?page-size=5&filters=id-sposob-prezentacji-miara==%d&lang=pl"
                                            % (API, presentation_id))
             rows = data.get("data") if isinstance(data, dict) else None
-            if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("id-sposob-prezentacji-miara") != presentation_id:
+            if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                    or rows[0].get("id-sposob-prezentacji-miara") != presentation_id):
                 raise SchemaError("PRESENTATION_UNKNOWN", str(presentation_id))
             cache[str(presentation_id)] = presentation_facts(rows[0])
             ctx.set_checkpoint("presentations", cache)

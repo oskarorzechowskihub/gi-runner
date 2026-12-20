@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta
 from urllib.parse import parse_qs, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
-from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text
+from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text, link_parts
 from ..store import Record, utc_text
 from .press import rss_items
 
@@ -138,14 +138,18 @@ class FederalRegisterDocuments(SourceAdapter):
             with ctx.unit():
                 for index, row in enumerate(rows):
                     where = "fr[%d.%d]" % (pages, index)
+                    if not isinstance(row, dict):
+                        ctx.reject(where, "ROW_TYPE")         # one entry that is not an object, not an AttributeError
+                        continue
                     number, kind, link = row.get("document_number"), row.get("type"), row.get("html_url")
                     try:
                         day = date_text(row.get("publication_date"), where + ".publication_date")
                     except SchemaError as error:
                         ctx.reject(where, error.code)
                         continue
-                    parts = urlsplit(link or "")
-                    if not (isinstance(number, str) and number) or parts.hostname != "www.federalregister.gov" or kind not in self.TYPES:
+                    parts = link_parts(link)
+                    if (not (isinstance(number, str) and number) or parts.hostname != "www.federalregister.gov"
+                            or not isinstance(kind, str) or kind not in self.TYPES):
                         ctx.reject(where, "IDENTITY")
                         continue
                     if day is None:
@@ -239,7 +243,7 @@ class AustraliaPmMedia(SourceAdapter):
             for index, item in enumerate(items):
                 where = "aupm[%d]" % index
                 link, guid = item["link"], item["guid"] or ""
-                parts = urlsplit(link or "")
+                parts = link_parts(link)
                 node = re.fullmatch(r"https://www\.pm\.gov\.au/node/(\d{1,9})", guid)
                 if parts.scheme != "https" or parts.hostname != "www.pm.gov.au" or not parts.path.startswith("/media/") or not node:
                     ctx.reject(where, "LINK")
@@ -300,7 +304,7 @@ class JapanPmNews(SourceAdapter):
         with ctx.unit():
             for index, item in enumerate(items):
                 where = "jppm[%d]" % index
-                parts = urlsplit(item["link"] or "")
+                parts = link_parts(item["link"])
                 path = re.fullmatch(r"/(\d{2,3})/([a-z_]+)/(\d{6})/([A-Za-z0-9_\-]+)\.html", parts.path or "")
                 if parts.scheme != "https" or parts.hostname != "japan.kantei.go.jp" or not path:
                     ctx.reject(where, "LINK")
