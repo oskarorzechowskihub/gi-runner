@@ -886,9 +886,14 @@ class SejmLegislation(_SejmBase):
                response_sha256: str, where: str) -> tuple[Record, list[Link]]:
         title = clean_text(require(item, "title", str, where), 600)
         base = "%s/term%d/prints/%s" % (API, term, quote(number, safe=""))
-        attachments = [{"name": name, "url": base + "/" + quote(name, safe="")}
-                       for name in item.get("attachments") or []
-                       if isinstance(name, str) and re.match(r"^[0-9A-Za-z._-]{1,80}$", name)][:20]
+        # The API lists the attachments in no fixed order (3399: "3399.pdf" first on 25 XI, last on 27 XI). Taken as given,
+        # the print's official link followed the first one, so it jumped to "…-uzasadnienie.docx" or "…-ustawa.docx" and
+        # each reordering stored a revision with no change at the source. Fixed order: the print itself ("<number>.pdf")
+        # first, then other PDFs, then the rest by name — the link is the print whenever the source has it.
+        names = sorted({name for name in item.get("attachments") or []
+                        if isinstance(name, str) and re.match(r"^[0-9A-Za-z._-]{1,80}$", name)},
+                       key=lambda name: (name.lower() != number.lower() + ".pdf", not name.lower().endswith(".pdf"), name))
+        attachments = [{"name": name, "url": base + "/" + quote(name, safe="")} for name in names[:20]]
         process_prints = [value for value in item.get("processPrint") or [] if isinstance(value, str) and _NUMBER.match(value)][:10]
         payload = {"term": term, "number": number, "document_date": date_text(item.get("documentDate"), where),
                    "delivery_date": delivery, "attachments": attachments, "process_prints": process_prints,
