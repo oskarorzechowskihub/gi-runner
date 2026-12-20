@@ -740,7 +740,8 @@ class SourceStore:
             "SELECT * FROM observations WHERE series_id=? AND is_current=1 ORDER BY period_start DESC LIMIT ?",
             (series_id, count))]
 
-    def changes(self, *, since: str | None = None, source_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    def changes(self, *, since: str | None = None, source_id: str | None = None, limit: int = 100,
+                entity_kind: str | None = None) -> list[dict[str, Any]]:
         sql = "SELECT c.*, " + REREAD_SQL + " AS reader_changed FROM changes c WHERE 1=1"
         params: list[Any] = []
         if since:
@@ -749,6 +750,9 @@ class SourceStore:
         if source_id:
             sql += " AND source_id=?"
             params.append(source_id)
+        if entity_kind:
+            sql += " AND entity_kind=?"
+            params.append(entity_kind)
         sql += " ORDER BY change_id DESC LIMIT ?"
         params.append(limit)
         result = []
