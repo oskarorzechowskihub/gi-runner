@@ -286,6 +286,15 @@ def check(pkg: dict, md: str, module_https=None, pl=None, previous=None) -> dict
             if f"- Stan: **{status}** — {rights.get('note')}" not in md:
                 findings["rights_status_missing_in_md"].append(status)
 
+    # --- R39: rejestr praw źródeł — każdy alarm (poza informacyjnymi) podany redakcji w Markdownie
+    ledger = pkg.get("source_rights_ledger")
+    if ledger is not None:
+        from gi_editorial_handoff import ledger_alert_line
+
+        for alert in ledger.get("alerts", []):
+            if alert.get("level") != "info" and ledger_alert_line(alert) not in md:
+                findings["rights_ledger_alert_missing_in_md"].append(alert.get("code"))
+
     # --- v7: porównanie z poprzednim pakietem (gi-runner #32)
     comparison = None
     if previous is not None or pl is not None:
