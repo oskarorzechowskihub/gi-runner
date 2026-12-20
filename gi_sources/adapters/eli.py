@@ -52,14 +52,16 @@ def act_record(item: Any, response_sha256: str, where: str) -> tuple[Record, lis
     if not _ADDRESS.match(address):
         raise SchemaError("ADDRESS_FORMAT", where)
     title = clean_text(require(item, "title", str, where), 700)
-    in_force = item.get("inForce") if item.get("inForce") in IN_FORCE else "UNKNOWN"
+    raw_in_force = item.get("inForce")
+    # a value of another type (a list, an object) is unknown, not a TypeError that would end the whole source
+    in_force = raw_in_force if isinstance(raw_in_force, str) and raw_in_force in IN_FORCE else "UNKNOWN"
     change_local = optional(item, "changeDate", str, where)
     base = "%s/acts/%s/%s/%s" % (API, publisher, year_text, position_text)
     texts = []
     for text in item.get("texts") or []:
         if isinstance(text, dict) and isinstance(text.get("fileName"), str) and _FILE.match(text["fileName"]):
             kind = text.get("type")
-            if kind not in TEXT_KINDS:
+            if not isinstance(kind, str) or kind not in TEXT_KINDS:
                 continue
             texts.append({"kind": kind, "label": TEXT_KINDS[kind], "file": text["fileName"],
                           "url": "%s/text/%s/%s" % (base, kind, quote(text["fileName"], safe=""))})
