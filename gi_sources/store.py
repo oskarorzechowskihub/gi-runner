@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -25,6 +26,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")       # ASCII lowercase hex, as hashlib writes it
 
 SCHEMA_VERSION = 1
 
@@ -437,6 +440,13 @@ class SourceStore:
                 "elapsed_ms,response_sha256,etag,last_modified) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_id, source_id, url, requested_at, attempt, status, outcome, byte_length, elapsed_ms,
                  response_sha256, etag, last_modified))
+
+    def receipt_bound(self, source_id: str, response_sha256: Any, until: str) -> bool:
+        """GI-057: the digest names a response this source's own fetch receipt recorded no later than `until`."""
+        if not isinstance(response_sha256, str) or not _SHA256.fullmatch(response_sha256):
+            return False
+        return self.db.execute("SELECT 1 FROM fetch_receipts WHERE source_id=? AND response_sha256=? AND requested_at<=? LIMIT 1",
+                               (source_id, response_sha256, until)).fetchone() is not None
 
     def requests_since(self, source_id: str, since: str) -> int:
         return self.db.execute("SELECT COUNT(*) FROM fetch_receipts WHERE source_id=? AND requested_at>=?",

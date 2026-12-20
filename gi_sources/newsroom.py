@@ -113,6 +113,30 @@ def after_first_import(store: SourceStore, imported: dict[str, str | None], chan
     return first is not None and change["detected_at"] > first
 
 
+def not_after_window(value: str | None, until: str) -> bool:
+    """GI-061: the event happened by the cutoff (a date-only time: by the cutoff's calendar day in Warsaw)."""
+    if not value:
+        return False
+    if len(value) == 10:
+        return value <= parse_utc(until).astimezone(WARSAW).date().isoformat()
+    return value <= until
+
+
+_UTC_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _stamp(value: Any) -> bool:
+    """GI-058: a real UTC moment in the store's format (2026-02-30, hour 25 or a missing value prove nothing)."""
+    if not isinstance(value, str) or not _UTC_STAMP.fullmatch(value):
+        return False
+    try:
+        parse_utc(value)
+    except ValueError:
+        return False
+    return True
+
+
 def at_least_window(value: str | None, since: str) -> bool:
     """Date-only source times ('2026-11-24') count by calendar day in Warsaw."""
     if not value:
@@ -147,12 +171,19 @@ class _Cases:
 
 def verify(item: dict[str, Any], adapter: SourceAdapter | None, state: Mapping[str, Any] | None, now: datetime, until: str,
            confirmations: int) -> dict[str, Any]:
+    """VERIFIED only on full evidence. GI-056: the record's own validation is VALID (PARTIAL, missing or unknown is not).
+    GI-057: the digest is 64 hex characters and a fetch receipt of the same source recorded it (evidence.receipt, set by
+    classify() from the store; a bare item without it proves nothing). GI-058: detected_at is a real UTC moment, by the cutoff."""
+    evidence = item.get("evidence") or {}
+    detected = item.get("detected_at")
     checks = {
         "rights_public": bool(adapter and adapter.rights.public_projection == "ALLOW"),
         "official_link": official(item.get("official_url")),
         "source_fresh": bool(adapter and freshness(state or {}, adapter, now) == "FRESH"),
-        "evidence_sha256": bool(item.get("evidence", {}).get("response_sha256")),
-        "before_cutoff": (item.get("detected_at") or "") <= until,
+        "validation_valid": item.get("validation_status") == "VALID",
+        "evidence_sha256": bool(isinstance(evidence.get("response_sha256"), str) and _SHA256.fullmatch(evidence["response_sha256"])
+                                and evidence.get("receipt") is True),
+        "before_cutoff": _stamp(detected) and detected <= until,
     }
     if not checks["rights_public"]:
         status = "BLOCKED_RIGHTS"
@@ -162,6 +193,38 @@ def verify(item: dict[str, Any], adapter: SourceAdapter | None, state: Mapping[s
         status = "NEEDS_CHECK"
     return {"status": status, "checks": checks, "confirmations": confirmations,
             "missing": [name for name, ok in checks.items() if not ok]}
+
+
+def _hosts(adapter: SourceAdapter | None) -> set[str]:
+    return {host.lower() for host in (adapter.allowed_hosts if adapter else ())}
+
+
+def confirmation(store: SourceStore, adapters: Mapping[str, SourceAdapter], other_id: str, own_source: str, until: str,
+                 now: datetime) -> str | None:
+    """GI-062: the source of a linked record when it really confirms the event, else None. It counts only as known at the
+    cutoff (the record as of `until`), VALID, with a digest a receipt of its own source recorded, from a FRESH source
+    whose data may be shown, and independent: another source reading the same hosts (the same provenance, e.g. two
+    services of one API) is a second reference to one origin, not a confirmation."""
+    other = store.record_at(other_id, until)
+    if other is None or other["source_id"] == own_source or other.get("validation_status") != "VALID":
+        return None
+    adapter, own = adapters.get(other["source_id"]), adapters.get(own_source)
+    if adapter is None or adapter.rights.public_projection != "ALLOW":
+        return None
+    if freshness(store.source_state(other["source_id"]) or {}, adapter, now) != "FRESH":
+        return None
+    if not store.receipt_bound(other["source_id"], other["response_sha256"], until):
+        return None
+    if _hosts(adapter) & _hosts(own):
+        return None
+    return other["source_id"]
+
+
+def _revision(store: SourceStore, series_id: str, detail: Mapping[str, Any], change_id: int) -> dict[str, Any]:
+    flag_before, flag_after = store.revision_flags(series_id, detail.get("period"), detail.get("revision"))
+    return {"change_id": change_id, "period": detail.get("period"), "before": detail.get("before"), "after": detail.get("after"),
+            "status_before": flag_before, "status_after": flag_after,
+            "value_changed": comparison.value_changed(detail.get("before"), detail.get("after"))}
 
 
 def _num(text: Any) -> float | None:
@@ -178,7 +241,11 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
     # więc sąsiednie pakiety nie dzielą ani jednej sekundy i nie zostawiają luki (znaczniki mają dokładność 1 s).
     rows = store.db.execute("SELECT c.*, " + REREAD_SQL + " AS reader_changed FROM changes c WHERE detected_at>? ORDER BY change_id",
                             (since,)).fetchall()
-    seen: set[tuple[str, str]] = set()
+    # GI-060: the window is decided before deduplication, and each side has its own: a later change of the same kind and
+    # entity after the cutoff is still listed in AFTER_CUTOFF (for the next edition), never swallowed by the earlier one.
+    seen: set[tuple[Any, ...]] = set()
+    seen_after: set[tuple[Any, ...]] = set()
+    revised: dict[str, dict[str, Any]] = {}
     ahead: list[tuple[str, str, dict[str, Any]]] = []
     ahead_ids: set[str] = set()
     recent = days_before(since, 7)   # the same 7 days as for an update of an event (EVENT_UPDATE)
@@ -194,14 +261,25 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
             # the source only rounded a time (GOV.UK drops the seconds): not a correction; before `seen`, like above
             out["BACKFILL"].append({"canonical_id": entity, "reason": "źródło zaokrągliło czas (mniej niż minuta) — treść bez zmian"})
             continue
-        if (kind, entity) in seen:
-            continue
-        seen.add((kind, entity))
         detail = json.loads(change["detail_json"] or "{}")
-        base = {"change_kind": kind, "detected_at": change["detected_at"], "source_id": change["source_id"]}
-        if change["detected_at"] > until:
-            out["AFTER_CUTOFF"].append({**base, "entity_id": entity})
+        key = (kind, entity)
+        base = {"change_kind": kind, "detected_at": change["detected_at"], "source_id": change["source_id"],
+                "change_id": change["change_id"]}
+        if kind == "OBSERVATION_REVISED" and key in seen and change["detected_at"] <= until:
+            # GI-059: one item per series (the presentation groups), but every revision stays in it: each period and each
+            # revision of a period with its change_id, and a count. Formerly the second period vanished behind the first.
+            revised[entity]["revisions"].append(_revision(store, entity, detail, change["change_id"]))
+            revised[entity]["revisions_count"] += 1
+            revised[entity]["value_changed"] = any(r["value_changed"] for r in revised[entity]["revisions"])
             continue
+        if change["detected_at"] > until:
+            if key not in seen_after:
+                seen_after.add(key)
+                out["AFTER_CUTOFF"].append({**base, "entity_id": entity})
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
         if change["entity_kind"] == "record":
             record = store.record_at(entity, until)
             if not record or record["record_type"] in REFERENCE_TYPES:
@@ -209,7 +287,9 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
             item = {**base, "canonical_id": entity, "record_type": record["record_type"], "title": record["title"],
                     "status": record["status"], "occurred_at": record["occurred_at"], "published_at": record["published_at"],
                     "official_url": record["document_url"], "payload": record["payload"],
-                    "evidence": {"response_sha256": record["response_sha256"], "revision": record["revision"]}}
+                    "validation_status": record.get("validation_status"),
+                    "evidence": {"response_sha256": record["response_sha256"], "revision": record["revision"],
+                                 "receipt": store.receipt_bound(record["source_id"], record["response_sha256"], until)}}
             if record["record_type"] in AHEAD_TYPES:
                 # „Terminy w najbliższych dniach” = po zamknięciu wydania (until), jak w briefing.py. Posiedzenie z okna
                 # (zakończone albo „PLANNED” z minioną godziną) już się odbyło — nie jest terminem na przyszłość.
@@ -228,6 +308,16 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                     out["BACKFILL"].append({**item, "reason": "posiedzenie w oknie albo wcześniej — nie jest terminem na przyszłość"})
             elif record["record_type"] not in EVENT_TYPES:
                 out["BACKFILL"].append({**item, "reason": "typ rekordu poza katalogiem wydarzeń"})
+            elif not not_after_window(event_time(record), until) and event_time(record):
+                # GI-061: dated after the cutoff (an announcement, an embargoed or mis-dated entry): never an EVENT of this
+                # edition. A date ahead when the date readers see (occurred_at) is the future one; otherwise accounted
+                # with its reason (a legal act signed earlier but dated for publication later is checked, not announced).
+                if (record["occurred_at"] or "") > until:
+                    if entity not in ahead_ids:
+                        ahead_ids.add(entity)
+                        ahead.append((record["occurred_at"], entity, item))
+                else:
+                    out["BACKFILL"].append({**item, "reason": "data zdarzenia po zamknięciu wydania — do sprawdzenia, nie wydarzenie"})
             elif kind == "REVISED":
                 item["changed"] = [c.get("field") for c in detail.get("changed", [])][:8]
                 out["EVENT_UPDATE" if at_least_window(event_time(record), recent) else "BACKFILL"].append(item)
@@ -251,10 +341,12 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
             if kind == "OBSERVATION_REVISED":
                 # status_before/after from the kept revisions: a revision that changed only the flag (Eurostat 'p' → final)
                 # keeps its value — the redakcja must see that, not a "5.1 → 5.1" correction
-                flag_before, flag_after = store.revision_flags(entity, detail.get("period"), detail.get("revision"))
-                out["STAT_REVISION"].append({**item, "period": detail.get("period"), "before": detail.get("before"), "after": detail.get("after"),
-                                             "status_before": flag_before, "status_after": flag_after,
-                                             "value_changed": comparison.value_changed(detail.get("before"), detail.get("after"))})
+                first = _revision(store, entity, detail, change["change_id"])
+                entry = {**item, "period": first["period"], "before": first["before"], "after": first["after"],
+                         "status_before": first["status_before"], "status_after": first["status_after"],
+                         "value_changed": first["value_changed"], "revisions": [first], "revisions_count": 1}
+                revised[entity] = entry
+                out["STAT_REVISION"].append(entry)
                 continue
             before = store.db.execute("SELECT MAX(period_start) FROM observations WHERE series_id=? AND recorded_at<=?", (entity, since)).fetchone()[0]
             latest = store.latest_observations(entity, 2, until=until)
@@ -409,10 +501,11 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
         ):
             cases.join(row["from_id"], row["to_id"])
             if row["relation"] == "SAME_EVENT_AS":
-                other = store.record(row["to_id"] if row["from_id"] == canonical_id else row["from_id"])
+                other_id = row["to_id"] if row["from_id"] == canonical_id else row["from_id"]
                 own = by_id[canonical_id]["source_id"]
-                if other is not None and other["source_id"] != own:
-                    confirming.setdefault(canonical_id, set()).add(other["source_id"])
+                other = confirmation(store, adapters, other_id, own, effective_until, now)
+                if other is not None:
+                    confirming.setdefault(canonical_id, set()).add(other)
     confirmations = {canonical_id: len(sources) for canonical_id, sources in confirming.items()}
     for event in events:
         adapter = adapters.get(event["source_id"])

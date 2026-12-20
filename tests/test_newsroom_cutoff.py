@@ -31,7 +31,8 @@ class NewsroomCutoffTests(unittest.TestCase):
             self.assertEqual(event['title'], source.title)
             self.assertEqual(event['official_url'], source.document_url)
             self.assertEqual(event['payload'], source.payload)
-            self.assertEqual(event['evidence'], {'response_sha256': source.response_sha256, 'revision': 1})
+            # GI-057: dowód mówi też, czy pokwitowanie pobrania tego źródła zarejestrowało ten skrót (w fixture brak pokwitowań)
+            self.assertEqual(event['evidence'], {'response_sha256': source.response_sha256, 'revision': 1, 'receipt': False})
             self.assertEqual(len(feed['AFTER_CUTOFF']), 1)
 
     def test_new_period_and_revised_value_after_cutoff_are_excluded(self):
