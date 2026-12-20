@@ -307,6 +307,9 @@ def require(mapping: Any, key: str, kind: type | tuple[type, ...], where: str) -
 
 
 def optional(mapping: Mapping[str, Any], key: str, kind: type | tuple[type, ...], where: str) -> Any:
+    if not isinstance(mapping, Mapping):
+        # an entry that is not an object (null, a list, a string) is one malformed record, as in require()
+        raise SchemaError("FIELD_MISSING", where + "." + key)
     value = mapping.get(key)
     if value is None:
         return None

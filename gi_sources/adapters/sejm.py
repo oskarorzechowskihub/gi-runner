@@ -23,6 +23,7 @@ from ..transport import TransportError
 
 API = "https://api.sejm.gov.pl/sejm"
 LINK_HOSTS = ("sejm.gov.pl", "eli.gov.pl", "rcl.gov.pl", "gov.pl")
+SQLITE_MAX_INTEGER = 2 ** 63 - 1
 VOTE_VALUES = frozenset({"YES", "NO", "ABSTAIN", "NO_VOTE", "ABSENT", "VOTE_VALID", "VOTE_INVALID", "PRESENT"})
 _NUMBER = re.compile(r"^[0-9A-Za-z][0-9A-Za-z-]{0,15}$")
 _ELI = re.compile(r"^(DU|MP)/\d{4}/\d{1,5}$")
@@ -78,6 +79,10 @@ def current_term(ctx: RunContext) -> int:
 
 
 def non_negative(mapping: Mapping[str, Any], key: str, where: str, default: int | None = None) -> int:
+    if not isinstance(mapping, Mapping):
+        # a list entry that is not an object (null, a list, a string): one malformed record, never an AttributeError
+        # that would end the whole source as FAILED_INTERNAL
+        raise SchemaError("FIELD_MISSING", where + "." + key)
     value = mapping.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise SchemaError("FIELD_TYPE", where + "." + key)
@@ -386,6 +391,8 @@ class SejmVotings(_SejmBase):
             spot = "%s.votes[%d]" % (where, position)
             try:
                 mp_id = require(vote, "MP", int, spot)
+                if not 0 <= mp_id <= SQLITE_MAX_INTEGER:
+                    raise SchemaError("VALUE_RANGE", spot + ".MP")     # a number SQLite cannot hold is one bad vote
                 value = require(vote, "vote", str, spot)
                 if value not in VOTE_VALUES:
                     raise SchemaError("VOTE_VALUE", spot)
