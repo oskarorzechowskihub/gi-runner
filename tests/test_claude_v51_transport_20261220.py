@@ -48,8 +48,10 @@ class Reply:
     def __exit__(self, *a):
         return False
 
-    def read(self):
-        return self.body
+    def read(self, size=-1):
+        if size < 0: size = len(self.body)
+        part, self.body = self.body[:size], self.body[size:]
+        return part
 
 
 

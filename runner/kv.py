@@ -1,6 +1,6 @@
 """Magazyn runnera przez pośrednika gi-store (dostęp tylko do przestrzeni KV GI; bez tokenu Cloudflare). Biblioteka standardowa.
 Zmienne: GI_STORE_URL, GI_STORE_TOKEN. Test lokalny: KV_MOCK_DIR=<katalog> zamiast pośrednika."""
-import email.utils, os, re, time, urllib.error, urllib.parse, urllib.request
+import email.utils, http.client, os, re, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 
@@ -35,6 +35,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+VALUE_READ_LIMIT = 25 * 1024 * 1024
+READ_CHUNK = 64 * 1024
 ATTEMPTS = 4
 ATTEMPT_TIMEOUT = 300.0
 RETRY_AFTER_MAX = 60.0        # dłuższe Retry-After = limit pośrednika na dłużej niż cykl może czekać: od razu KVRateLimited
@@ -85,6 +87,38 @@ class KV:
     def left(self):
         return float('inf') if self.deadline is None else self.deadline - self.monotonic()
 
+    def _check_deadline(self, method, key):
+        if self.left() <= 0:
+            raise KVTimeout(f'{method} {key}: termin operacji KV minął w trakcie odpowiedzi')
+
+    def _read_value(self, response, method, key):
+        # urllib's socket timeout is not a full body deadline. Use bounded
+        # reads and check elapsed time on every chunk, including EOF.
+        # A blocking platform resolver/socket may return late: never mark
+        # that response as success. Hard cancellation is a separate concern.
+        headers = getattr(response, 'headers', None)
+        declared = headers.get('Content-Length') if headers is not None else None
+        if declared is not None:
+            if not re.fullmatch(r'[0-9]{1,10}', declared) or int(declared) > VALUE_READ_LIMIT:
+                raise KVError(f'{method} {key}: nieprawidłowa długość wartości KV')
+            declared = int(declared)
+        pieces = []
+        total = 0
+        read = getattr(response, 'read1', response.read)
+        while True:
+            self._check_deadline(method, key)
+            chunk = read(min(READ_CHUNK, VALUE_READ_LIMIT - total + 1))
+            self._check_deadline(method, key)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > VALUE_READ_LIMIT:
+                raise KVError(f'{method} {key}: odpowiedź przekracza limit wartości KV')
+            pieces.append(chunk)
+        if declared is not None and total != declared:
+            raise KVError(f'{method} {key}: ucięta odpowiedź KV')
+        return b''.join(pieces)
+
     def _req(self, method, key, data=None, headers=None):
         req = urllib.request.Request(f'{self.url}/v/{urllib.parse.quote(key, safe="/")}', data=data, method=method,
                                      headers={'Authorization': f'Bearer {self.token}', 'User-Agent': 'gi-runner/1', **(headers or {})})
@@ -95,28 +129,37 @@ class KV:
             wait = 5.0 * (attempt + 1)
             try:
                 with self._open(req, timeout=min(ATTEMPT_TIMEOUT, left)) as r:
-                    return r.status, r.read()
+                    self._check_deadline(method, key)
+                    # No caller consumes PUT or failure payloads; do not read
+                    # arbitrary error bodies. A late write is not an ACK.
+                    body = self._read_value(r, method, key) if method == 'GET' and r.status == 200 else b''
+                    self._check_deadline(method, key)
+                    return r.status, body
             except urllib.error.HTTPError as e:
-                if 300 <= e.code < 400:
-                    raise KVRedirectRefused(f'{method} {key}: przekierowanie HTTP {e.code} odrzucone (żądanie z tokenem)', e.code)
-                if e.code == 429:
-                    hinted = retry_after_seconds(e.headers.get('Retry-After') if e.headers else None, self.clock())
-                    if hinted is not None and hinted > RETRY_AFTER_MAX:
-                        raise KVRateLimited(f'{method} {key}: HTTP 429, Retry-After {round(hinted)} s ponad '
-                                            f'{round(RETRY_AFTER_MAX)} s', 429)
-                    if attempt == ATTEMPTS - 1:
-                        raise KVRateLimited(f'{method} {key}: HTTP 429 po {ATTEMPTS} próbach', 429)
-                    wait = wait if hinted is None else hinted
-                elif e.code < 500 or attempt == ATTEMPTS - 1:
-                    return e.code, e.read()
-            except urllib.error.URLError as e:
-                if attempt == ATTEMPTS - 1:
-                    raise
-                if isinstance(getattr(e, 'reason', None), TimeoutError) and self.left() <= 0:
-                    raise KVTimeout(f'{method} {key}: termin operacji KV minął w trakcie próby') from e
+                try:
+                    self._check_deadline(method, key)
+                    if 300 <= e.code < 400:
+                        raise KVRedirectRefused(f'{method} {key}: przekierowanie HTTP {e.code} odrzucone (żądanie z tokenem)', e.code)
+                    if e.code == 429:
+                        hinted = retry_after_seconds(e.headers.get('Retry-After') if e.headers else None, self.clock())
+                        if hinted is not None and hinted > RETRY_AFTER_MAX:
+                            raise KVRateLimited(f'{method} {key}: HTTP 429, Retry-After {round(hinted)} s ponad '
+                                                f'{round(RETRY_AFTER_MAX)} s', 429)
+                        if attempt == ATTEMPTS - 1:
+                            raise KVRateLimited(f'{method} {key}: HTTP 429 po {ATTEMPTS} próbach', 429)
+                        wait = wait if hinted is None else hinted
+                    elif e.code < 500 or attempt == ATTEMPTS - 1:
+                        return e.code, b''
+                finally:
+                    e.close()
             except TimeoutError as e:
                 if self.left() <= 0 or attempt == ATTEMPTS - 1:
                     raise KVTimeout(f'{method} {key}: brak odpowiedzi w terminie') from e
+            except (OSError, http.client.HTTPException) as e:
+                if self.left() <= 0:
+                    raise KVTimeout(f'{method} {key}: termin KV minął') from e
+                if attempt == ATTEMPTS - 1:
+                    raise KVError(f'{method} {key}: błąd transportu KV ({type(e).__name__})') from e
             if wait >= self.left():         # czekanie przekroczyłoby termin: bez snu i bez kolejnej próby
                 raise KVTimeout(f'{method} {key}: kolejna próba nie zmieści się w terminie')
             self.sleep(wait)
