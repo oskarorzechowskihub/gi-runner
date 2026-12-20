@@ -98,7 +98,7 @@ class Api:
             (re.compile(r"^/editorial/newsroom$"), self.editorial_newsroom, ("date",)),
             (re.compile(r"^/overview/current$"), self.overview_current, ("date",)),
             (re.compile(r"^/coverage$"), self.coverage, ()),
-            (re.compile(r"^/ecosystem/audit$"), self.ecosystem_audit, ("since", "limit", "offset")),
+            (re.compile(r"^/ecosystem/audit$"), self.ecosystem_audit, ("since", "limit", "offset", "schema")),
             (re.compile(r"^/ecosystem/module-status$"), self.ecosystem_module_status, ()),
             (re.compile(r"^/search$"), self.search, ("q", "limit", "offset")),
             (re.compile(r"^/records/history$"), self.history, ("id",)),
@@ -457,6 +457,10 @@ class Api:
         V51 GI-066: `events` = zakończone przebiegi (RUNNING odfiltrowane w SQL przed LIMIT) z `total` i kursorem
         `offset`/`next_offset`; trwające osobno w `running`. GI-067: `retry_count_unknown` — log_id bez pełnego dowodu prób."""
         from .audit_export import audit_page
+        from . import AUDIT_CONTRACT, AUDIT_CONTRACT_V2
+        schema = query.get("schema", AUDIT_CONTRACT)
+        if schema not in (AUDIT_CONTRACT, AUDIT_CONTRACT_V2):
+            raise ApiError(400, "INVALID_AUDIT_SCHEMA")
         since = self.since(query.get("since"), time_required=True)
         try:
             limit = int(query.get("limit", 500))
@@ -465,7 +469,7 @@ class Api:
             raise ApiError(400, "INVALID_PAGING") from exc
         if not 1 <= limit <= 5000 or not 0 <= offset <= 1_000_000:
             raise ApiError(400, "INVALID_PAGING")
-        return audit_page(store, since=since, limit=limit, offset=offset), ()
+        return audit_page(store, since=since, limit=limit, offset=offset, schema=schema), ()
 
     def ecosystem_module_status(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         from .audit_export import module_status

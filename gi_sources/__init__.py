@@ -10,4 +10,5 @@ READ_CONTRACT = "gi-read/1"
 # Shared ecosystem contracts defined in swiat-dzisiaj-portal/packages/ecosystem-contracts.
 # GI exports conform to them instead of defining parallel ones.
 AUDIT_CONTRACT = "sd-audit/1"
+AUDIT_CONTRACT_V2 = "sd-audit/2"
 MODULE_STATUS_CONTRACT = "sd-module-status/1"

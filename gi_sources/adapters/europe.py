@@ -11,6 +11,7 @@ annual and monthly rate of change) is its own series; values are stored exactly 
 from __future__ import annotations
 
 import csv
+import math
 import io
 import re
 from datetime import date, timedelta
@@ -31,10 +32,10 @@ _CELL_INDEX = re.compile(r"[0-9]{1,15}")        # a JSON-stat value key: the fla
 def decimal_text(raw: str, where: str) -> str:
     text = raw.strip()
     try:
-        float(text)
+        number = float(text)
     except ValueError as exc:
         raise SchemaError("FIELD_TYPE", where) from exc
-    if not text or text.lower() in ("nan", "inf", "-inf"):
+    if not text or not math.isfinite(number):      # R31: także „Infinity”, „+inf”, „1e999” (lista nan/inf/-inf ich nie łapała)
         raise SchemaError("FIELD_TYPE", where)
     return text
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -590,6 +591,8 @@ class SourceStore:
             value: float | None = float(observation.value_text)
         except ValueError:
             value = None
+        if value is not None and not math.isfinite(value):
+            raise StoreError("VALUE_NOT_FINITE")   # R31: observations.value skończone albo NULL (RunContext odrzuca wcześniej)
         with self.unit():
             current = self.db.execute(
                 "SELECT revision,value_text,status_flag,source_ref FROM observations WHERE series_id=? AND period=? AND is_current=1",

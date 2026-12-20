@@ -30,6 +30,7 @@ import tempfile
 import time
 
 from .kv import KVError
+from .dbstore import strict_json_loads, XZ_MEMORY_LIMIT, READ_VALUE_LIMIT, RAW_READ_LIMIT
 
 KEEP_DAYS = 35
 PROTECT_SUCCESS_BEFORE = timedelta(days=2)
@@ -147,13 +148,22 @@ def read_archive(blob):
     GI-023: rekordy rozdziela wyłącznie fizyczny LF (json.dumps zawsze ucieka LF/CR/TAB w wartościach); str.splitlines()
     cięło też na U+0085, U+2028, U+2029 i innych znakach, które json.dumps(ensure_ascii=False) zostawia w treści.
     Jedno końcowe LF jest zakończeniem ostatniego rekordu; każda inna pusta linia = uszkodzenie."""
-    text = lzma.decompress(blob, format=lzma.FORMAT_XZ).decode('utf-8')
+    if len(blob) > READ_VALUE_LIMIT:
+        raise ValueError('archiwum przekracza limit skompresowanych bajtów')
+    try:
+        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_MEMORY_LIMIT)
+        raw = decoder.decompress(blob, max_length=RAW_READ_LIMIT + 1)
+        if len(raw) > RAW_READ_LIMIT or not decoder.eof or decoder.unused_data:
+            raise ValueError('zbyt duże, niepełne albo wielostrumieniowe archiwum')
+        text = raw.decode('utf-8')
+    except (lzma.LZMAError, EOFError, UnicodeError) as error:
+        raise ValueError('uszkodzone archiwum') from error
     lines = text.split('\n')
     if lines and lines[-1] == '':
         lines.pop()
     if not lines or any(not line for line in lines):
         raise ValueError('archiwum z pustą linią albo bez nagłówka')
-    header, rows = json.loads(lines[0]), [json.loads(line) for line in lines[1:]]
+    header, rows = strict_json_loads(lines[0]), [strict_json_loads(line) for line in lines[1:]]
     if not isinstance(header, dict) or header.get('schema') != ARCHIVE_SCHEMA:
         raise ValueError('nieznane archiwum')
     found = {name: 0 for name, *_ in TABLES}
@@ -161,7 +171,9 @@ def read_archive(blob):
         if not isinstance(item, dict) or item.get('table') not in found or not isinstance(item.get('row'), dict):
             raise ValueError('nieznany wiersz archiwum')
         found[item['table']] += 1
-    if found != header.get('rows'):
+    declared = header.get('rows')
+    if (not isinstance(declared, dict) or any(type(n) is not int or n < 0 for n in declared.values())
+            or found != declared):
         raise ValueError('archiwum niezgodne z nagłówkiem')
     return header, rows
 
@@ -232,21 +244,35 @@ def restore(db_path, blob):
       (decyzja operatora), a `conflicts` wymienia tabelę i klucz (najwyżej 50);
     Każde naruszenie ograniczenia (NOT NULL, CHECK, UNIQUE, klucz obcy), nieznana kolumna albo niezgodny odczyt zwrotny =
     ROLLBACK całości i RestoreFailed: baza dokładnie taka jak przed wywołaniem."""
-    _, rows = read_archive(blob)
+    try:
+        _, rows = read_archive(blob)
+    except (ValueError, RecursionError) as error:
+        raise RestoreFailed('nieprawidłowe archiwum') from error
     keys = {name: key for name, _column, key, _extra in TABLES}
-    con = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        con = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=rw', uri=True, isolation_level=None)
+    except sqlite3.Error as error:
+        raise RestoreFailed('nie da się otworzyć istniejącej bazy do restore') from error
     try:
         con.execute('PRAGMA foreign_keys = ON')
         con.execute('BEGIN IMMEDIATE')
         known = {name: {row[1] for row in con.execute(f'PRAGMA table_info("{name}")')} for name in keys}
         report = {'rows': len(rows), 'inserted': 0, 'identical': 0, 'conflict': 0, 'conflicts': []}
         written = []
+        seen_keys = set()
         for item in rows:
             table, row = item['table'], item['row']
             columns = sorted(row)
             key = keys[table]
-            if key not in row or not set(columns) <= known[table]:
-                raise RestoreFailed(f'{table}: wiersz bez klucza albo z kolumną spoza bazy')
+            if key not in row or set(columns) != known[table]:
+                raise RestoreFailed(f'{table}: wiersz bez kompletu kolumn schematu')
+            value = row[key]
+            if type(value) not in (str, int) or value == '':
+                raise RestoreFailed(f'{table}: nieprawidłowy klucz')
+            identity = (table, value)
+            if identity in seen_keys:
+                raise RestoreFailed(f'{table}: duplikat klucza w jednym archiwum')
+            seen_keys.add(identity)
             names = ', '.join(f'"{column}"' for column in columns)
             values = tuple(row[column] for column in columns)
             current = con.execute(f'SELECT {names} FROM "{table}" WHERE "{key}" = ?', (row[key],)).fetchone()

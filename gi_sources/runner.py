@@ -85,7 +85,8 @@ class _RunContext(RunContext):
 
     def put_observation(self, observation: Observation) -> str:
         outcome = super().put_observation(observation)
-        self.observations_seen += 1
+        if outcome != "REJECTED":              # odrzucona obserwacja nie dotarła do magazynu
+            self.observations_seen += 1
         return outcome
 
     def _tallies(self) -> Any:
