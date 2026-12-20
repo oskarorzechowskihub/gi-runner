@@ -94,6 +94,7 @@ class Api:
             (re.compile(r"^/events$"), self.events, ("since", "class", "limit", "offset")),
             (re.compile(r"^/calendar$"), self.calendar, ("from", "to")),
             (re.compile(r"^/editorial/brief$"), self.editorial_brief, ("since",)),
+            (re.compile(r"^/editorial/brief/list$"), self.editorial_brief_list, ("list", "since", "until", "limit", "offset")),
             (re.compile(r"^/editorial/newsroom$"), self.editorial_newsroom, ("date",)),
             (re.compile(r"^/overview/current$"), self.overview_current, ("date",)),
             (re.compile(r"^/coverage$"), self.coverage, ()),
@@ -409,6 +410,22 @@ class Api:
         since = self.since(query.get("since"), time_required=True) or edition_window(self._edition({}))[0]
         try:
             return build_brief(store, self.adapters, since=since, now=self.now()), tuple(self.adapters)
+        except ValueError as error:
+            raise ApiError(400, "INVALID_SINCE", str(error)) from error
+
+    def editorial_brief_list(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
+        """GI-050/053: the whole of a list the package shows only in part (lists_cut[].name), for the package's own window."""
+        from .briefing import LIST_NAMES, brief_list
+        name = query.get("list") or ""
+        if name not in LIST_NAMES:
+            raise ApiError(400, "UNKNOWN_LIST", ", ".join(LIST_NAMES))
+        since = self.since(query.get("since"), time_required=True)
+        until = self.since(query.get("until"), "until", time_required=True)
+        if not since or not until:
+            raise ApiError(400, "INVALID_DATE", "since i until są wymagane (okno pakietu)")
+        limit, offset = self.page(query, 100)
+        try:
+            return brief_list(store, self.adapters, name=name, since=since, until=until, offset=offset, limit=limit), tuple(self.adapters)
         except ValueError as error:
             raise ApiError(400, "INVALID_SINCE", str(error)) from error
 
