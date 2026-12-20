@@ -72,8 +72,10 @@ class BriefListsAreWholeOrSaySo(unittest.TestCase):
             self.put(store, Record("sejm:10:process:999", "sejm_process", "sejm-legislative-processes", "10/999",
                                    {"stages": stages, "eli": None}, "c" * 64, title="Projekt ustawy 999"))
         brief = self.brief()
-        self.assertEqual(brief.get("lists_cut"), [{"list": "etapy procesów legislacyjnych", "shown": 300, "total": 301},
-                                                  {"list": "akty ogłoszone", "shown": 200, "total": 201}])
+        # GI-050: każdy wpis ma też nazwę listy, pod którą brief_list / /editorial/brief/list zwraca całość
+        self.assertEqual(brief.get("lists_cut"), [{"list": "etapy procesów legislacyjnych", "shown": 300, "total": 301,
+                                                   "name": "process_steps"},
+                                                  {"list": "akty ogłoszone", "shown": 200, "total": 201, "name": "acts_published"}])
         self.assertEqual(len(brief["legislation"]["process_steps"]), 300)
         self.assertEqual(len(brief["legislation"]["acts_published"]), 200)
         what = [entry["what"] for entry in brief["needs_verification"]]

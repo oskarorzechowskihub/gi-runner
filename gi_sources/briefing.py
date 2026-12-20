@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -28,6 +28,8 @@ CONTRACT = "gi-editorial-brief/1"
 HEADLINE_SERIES = frozenset({"nbp:A:EUR", "nbp:A:USD", "nbp:A:CHF", "nbp:A:GBP", "nbp:gold"})
 _STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 CHANGES_LIMIT = 3000            # change rows read per window, newest first; a cut is stated in the package, never silent
+STEPS_LIMIT = 300               # legislative steps; whole lists are paged with brief_list (GI-050)
+VALIDATION_LIMIT = 50           # records with incomplete validation listed in "Do dalszej weryfikacji" (GI-053)
 REUSE = {"ALLOW": "można wykorzystać z podaniem źródła",
          "LINK_ONLY": "tylko tytuł, data i odsyłacz",
          "DENY_PENDING_REVIEW": "przed publikacją potrzebna decyzja o prawach do danych"}
@@ -45,25 +47,125 @@ def _item(record: Mapping[str, Any], adapters: Mapping[str, SourceAdapter], **ex
             "validation_status": record["validation_status"], **extra}
 
 
-def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since: str, now: datetime,
-                days_ahead: int = 14) -> dict[str, Any]:
+# Every capped list of the package (GI-050): one definition serves the package (first `cap` rows, true COUNT) and the
+# complete pager brief_list(), in the same order with a unique last key, so the pages recover every row exactly once.
+# name: (label, record_type or None = any type, where, params(window), order, cap)
+def _lists(w: Mapping[str, str]) -> dict[str, tuple[str, str | None, str, tuple, str, int]]:
+    late_read = ("(first_fetched_at>=? AND first_fetched_at<? AND published_at>=? AND published_at<? AND first_fetched_at>(SELECT MIN(finished_at) "
+                 "FROM runs WHERE runs.source_id=records.source_id AND runs.status IN ('OK','OK_NO_CHANGE')))")
+    ahead = "effective_from>? AND effective_from<=?"
+    return {
+        "sejm_sittings": ("posiedzenia Sejmu w oknie", "sejm_sitting", "effective_to>=? AND effective_from<=? AND status!='PLANNED'",
+                          (w["since_day"], w["today"]), "effective_from, canonical_id", 200),
+        "acts_published": ("akty ogłoszone", "legal_act", "((published_at>=? AND published_at<=?) OR " + late_read + ")",
+                           (w["since_day"], w["today"], w["since"], w["until"], w["recent_day"], w["since_day"]),
+                           "published_at, json_extract(payload_json,'$.position'), canonical_id", 200),
+        "acts_ahead": ("akty wchodzące w życie (terminy)", "legal_act", ahead, (w["today"], w["horizon"]), "effective_from, canonical_id", 200),
+        "sittings_ahead": ("posiedzenia Sejmu (terminy)", "sejm_sitting", ahead, (w["today"], w["horizon"]), "effective_from, canonical_id", 200),
+        "committee_sittings_ahead": ("posiedzenia komisji (terminy)", "sejm_committee_sitting", ahead, (w["today"], w["horizon"]),
+                                     "occurred_at, canonical_id", 200),
+        # GI-053: whole window [since, until), every record type, a stable order; VALID records never mix in
+        "needs_validation": ("rekordy z niepełną walidacją", None, "validation_status!='VALID' AND last_changed_at>=? AND last_changed_at<?",
+                             (w["since"], w["until"]), "last_changed_at, canonical_id", VALIDATION_LIMIT),
+    }
+
+
+_STEPS = ("FROM records r, json_each(r.payload_json,'$.stages') s WHERE r.record_type='sejm_process' "
+          "AND json_extract(s.value,'$.date')>=? AND json_extract(s.value,'$.date')<=? AND json_extract(s.value,'$.depth')=0")
+_STEPS_ORDER = " ORDER BY day, r.canonical_id, CAST(s.key AS INTEGER)"
+
+
+def _window(since: str, now: datetime, days_ahead: int) -> dict[str, str]:
     if not _STAMP.match(since):
         raise ValueError("since must look like 2026-11-24T16:15:00Z")
     until = utc_text(now)
     if since >= until:
         raise ValueError("since must be earlier than now")
-    since_day = parse_utc(since).astimezone(WARSAW).date().isoformat()
     # An entry dated before the window but read only in it (Dz.U. acts of a Friday appear in the ELI API on Monday) is new
     # here: no earlier package carried it. 7 days, as in newsroom; never the first import of a source's register.
     recent = days_before(since, 7)
-    recent_day = parse_utc(recent).astimezone(WARSAW).date().isoformat()
-    late_read = ("(first_fetched_at>=? AND first_fetched_at<=? AND published_at>=? AND published_at<? AND first_fetched_at>(SELECT MIN(finished_at) "
-                 "FROM runs WHERE runs.source_id=records.source_id AND runs.status IN ('OK','OK_NO_CHANGE')))")
     today = now.astimezone(WARSAW).date()
-    horizon = (today + timedelta(days=days_ahead)).isoformat()
+    return {"since": since, "until": until, "since_day": parse_utc(since).astimezone(WARSAW).date().isoformat(),
+            "recent": recent, "recent_day": parse_utc(recent).astimezone(WARSAW).date().isoformat(),
+            "today": today.isoformat(), "horizon": (today + timedelta(days=days_ahead)).isoformat()}
 
-    def records(record_type: str, where: str, params: tuple, order: str, limit: int = 200) -> list[dict[str, Any]]:
-        return store.records(record_type, where=where, params=params, order=order, limit=limit)
+
+def _list_rows(store: SourceStore, w: Mapping[str, str], name: str, *, limit: int, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
+    """(rows, true total) of one capped list. Steps are rows of process stages, the rest are records."""
+    if name == "process_steps":
+        total = store.db.execute("SELECT COUNT(*) " + _STEPS, (w["since_day"], w["today"])).fetchone()[0]
+        rows = [dict(row) for row in store.db.execute(
+            "SELECT r.canonical_id, json_extract(s.value,'$.name') AS stage, json_extract(s.value,'$.date') AS day,"
+            "json_extract(s.value,'$.decision') AS decision " + _STEPS + _STEPS_ORDER + " LIMIT ? OFFSET ?",
+            (w["since_day"], w["today"], limit, offset))]
+        return rows, total
+    _label, record_type, where, params, order, _cap = _lists(w)[name]
+    if record_type is None:
+        total = store.db.execute("SELECT COUNT(*) FROM records WHERE " + where, params).fetchone()[0]
+        rows = [store.record(row[0]) for row in store.db.execute(
+            "SELECT canonical_id FROM records WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*params, limit, offset))]
+        return [row for row in rows if row], total
+    total = store.count_records(record_type, where=where, params=params)
+    return store.records(record_type, where=where, params=params, order=order, limit=limit, offset=offset), total
+
+
+LIST_NAMES = ("process_steps", "sejm_sittings", "acts_published", "acts_ahead", "sittings_ahead", "committee_sittings_ahead",
+              "needs_validation")
+
+
+def brief_list(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, name: str, since: str, until: str,
+               offset: int = 0, limit: int = 100, days_ahead: int = 14) -> dict[str, Any]:
+    """One page of a whole package list (GI-050/053): the package shows the first rows and says how many there are;
+    this returns all of them for the same window, in the same order, without duplicates."""
+    if name not in LIST_NAMES:
+        raise ValueError("unknown list")
+    if not _STAMP.match(until):
+        raise ValueError("until must look like 2026-11-24T16:15:00Z")
+    w = _window(since, parse_utc(until), days_ahead)
+    with _snapshot(store):
+        rows, total = _list_rows(store, w, name, limit=limit, offset=offset)
+        if name == "process_steps":
+            items = [_step(store.record(row["canonical_id"]), adapters, row) for row in rows]
+        else:
+            items = [_item(record, adapters, **({"still_listed": store.still_listed(record)} if name.endswith("_ahead")
+                                                 and record["record_type"] != "legal_act" else {})) for record in rows]
+    return {"list": name, "window": {"since": w["since"], "until": w["until"]}, "total": total, "offset": offset,
+            "items": items, "next_offset": offset + len(rows) if offset + len(rows) < total else None}
+
+
+def _step(record: Mapping[str, Any], adapters: Mapping[str, SourceAdapter], row: Mapping[str, Any]) -> dict[str, Any]:
+    return _item(record, adapters, stage=row["stage"], stage_date=row["day"], decision=row["decision"], eli=record["payload"].get("eli"))
+
+
+class _snapshot:
+    """GI-051: the whole package is read in one read transaction (in WAL one consistent snapshot): a run that writes
+    meanwhile is either entirely in this package or not in it, never half (counts from one moment, lists from another)."""
+
+    def __init__(self, store: SourceStore) -> None:
+        self.db = store.db
+        self.own = False
+
+    def __enter__(self) -> None:
+        if not self.db.in_transaction:
+            self.db.execute("BEGIN")
+            self.db.execute("SELECT COUNT(*) FROM meta").fetchone()       # the first read fixes the snapshot
+            self.own = True
+
+    def __exit__(self, *exc: object) -> None:
+        if self.own:
+            self.db.execute("ROLLBACK")                                   # read only: nothing to keep
+
+
+def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since: str, now: datetime,
+                days_ahead: int = 14) -> dict[str, Any]:
+    w = _window(since, now, days_ahead)
+    with _snapshot(store):
+        return _build(store, adapters, w, now)
+
+
+def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping[str, str], now: datetime) -> dict[str, Any]:
+    since, until, recent = w["since"], w["until"], w["recent"]
+    today = date.fromisoformat(w["today"])
 
     sources = []
     unavailable = []
@@ -78,50 +180,41 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
 
     # Lists read with a cap say so (lists_cut, "Do dalszej weryfikacji"); counts are true counts. Two days of votings
     # (3-4 XII 2026) held 229: the cap of 200 reported "200" and dropped 4 of the 22 votings on whole bills.
+    # GI-050: every capped list, with the name under which brief_list() / GET /editorial/brief/list returns all of it.
     cut: list[dict[str, Any]] = []
+    totals: dict[str, int] = {}
 
-    def capped(label: str, shown: int, total: int) -> None:
-        if total > shown:
-            cut.append({"list": label, "shown": shown, "total": total})
+    def listed(name: str) -> list[dict[str, Any]]:
+        cap = STEPS_LIMIT if name == "process_steps" else _lists(w)[name][5]
+        rows, total = _list_rows(store, w, name, limit=cap)
+        totals[name] = total
+        if total > len(rows):
+            label = "etapy procesów legislacyjnych" if name == "process_steps" else _lists(w)[name][0]
+            cut.append({"list": label, "shown": len(rows), "total": total, "name": name})
+        return rows
 
     in_votings = "record_type='sejm_voting' AND occurred_at>=? AND occurred_at<?"
     votings_total = store.db.execute("SELECT COUNT(*) FROM records WHERE " + in_votings, (since, until)).fetchone()[0]
     whole = [store.record(row[0]) for row in store.db.execute(
         "SELECT canonical_id, json_extract(payload_json,'$.topic') FROM records WHERE " + in_votings
         + " ORDER BY occurred_at, canonical_id", (since, until)) if "całoś" in (row[1] or "").lower()]
-    sittings = records("sejm_sitting", "effective_to>=? AND effective_from<=? AND status!='PLANNED'",
-                       (since_day, today.isoformat()), "effective_from")
-
-    steps = []
-    in_steps = ("FROM records r, json_each(r.payload_json,'$.stages') s WHERE r.record_type='sejm_process' "
-                "AND json_extract(s.value,'$.date')>=? AND json_extract(s.value,'$.date')<=? AND json_extract(s.value,'$.depth')=0")
-    for row in store.db.execute(
-            "SELECT r.canonical_id, json_extract(s.value,'$.name') AS stage, json_extract(s.value,'$.date') AS day,"
-            "json_extract(s.value,'$.decision') AS decision " + in_steps + " ORDER BY day, r.canonical_id LIMIT 300",
-            (since_day, today.isoformat())):
-        record = store.record(row["canonical_id"])
-        steps.append(_item(record, adapters, stage=row["stage"], stage_date=row["day"], decision=row["decision"],
-                           eli=record["payload"].get("eli")))
-
-    acts_where = "((published_at>=? AND published_at<=?) OR " + late_read + ")"
-    acts_params = (since_day, today.isoformat(), since, until, recent_day, since_day)
-    acts_new = records("legal_act", acts_where, acts_params, "published_at, json_extract(payload_json,'$.position')")
-    capped("etapy procesów legislacyjnych", len(steps),
-           store.db.execute("SELECT COUNT(*) " + in_steps, (since_day, today.isoformat())).fetchone()[0])
-    capped("akty ogłoszone", len(acts_new), store.db.execute(
-        "SELECT COUNT(*) FROM records WHERE record_type='legal_act' AND " + acts_where, acts_params).fetchone()[0])
-    acts_ahead = records("legal_act", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from")
+    sittings = listed("sejm_sittings")
+    steps = [_step(store.record(row["canonical_id"]), adapters, row) for row in listed("process_steps")]
+    acts_new = listed("acts_published")
+    acts_ahead = listed("acts_ahead")
 
     # Records and series are read with separate caps: one bulk revision of a statistical database (World Bank WDI: up
     # to 1628 observation revisions in one run, 16-17 XII, minutes before the cutoff) must not push the day's record
     # changes - government entries, corrections of acts and announcements - out of the package.
     read, in_window, truncated, oldest_read = [], 0, False, None
-    kinds = [row[0] for row in store.db.execute("SELECT DISTINCT entity_kind FROM changes WHERE detected_at>=? ORDER BY 1", (since,))]
+    # GI-051: window [since, until) for changes too: a change stamped at `until` or later belongs to the next edition.
+    kinds = [row[0] for row in store.db.execute("SELECT DISTINCT entity_kind FROM changes WHERE detected_at>=? AND detected_at<? "
+                                                "ORDER BY 1", (since, until))]
     for entity_kind in kinds:
-        part = store.changes(since=since, limit=CHANGES_LIMIT, entity_kind=entity_kind)
-        # rows of the window up to the newest one read (a run may add rows meanwhile): more than read = the oldest were cut
-        total = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>=? AND entity_kind=? AND change_id<=?",
-                                 (since, entity_kind, part[0]["change_id"])).fetchone()[0] if part else 0
+        part = store.changes(since=since, until=until, limit=CHANGES_LIMIT, entity_kind=entity_kind)
+        # rows of the window up to the newest one read: more than read = the oldest were cut
+        total = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>=? AND detected_at<? AND entity_kind=? AND change_id<=?",
+                                 (since, until, entity_kind, part[0]["change_id"])).fetchone()[0] if part else 0
         if total > len(part):
             truncated = True
             oldest_read = max(oldest_read or "", part[-1]["detected_at"])
@@ -210,27 +303,39 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
     ahead = []
     # Only what the source still lists: a planned sitting that got its number, or a renumbered or cancelled committee
     # sitting, stays in the store but is not a date ahead (it was shown twice: "Planowane posiedzenie" and "72.").
-    for record in records("sejm_sitting", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from"):
+    # GI-054: an entry is one record (canonical_id): two different sittings or acts with the same date, kind and title
+    # stay two entries, each with its own link; only a copy of the same record is dropped. Statistics announcements are
+    # one per publication: the same source, day and indicator (or the same series name when there is no indicator key).
+    for record in listed("sittings_ahead"):
         if not store.still_listed(record):
             continue
         ahead.append({"date": record["effective_from"], "date_to": record["effective_to"], "kind": "Posiedzenie Sejmu",
                       "title": record["title"], "certainty": "termin planowany" if record["status"] == "PLANNED" else "w harmonogramie",
-                      "official_url": record["document_url"]})
-    for record in records("sejm_committee_sitting", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "occurred_at"):
+                      "official_url": record["document_url"], "canonical_id": record["canonical_id"],
+                      "_key": ("record", record["canonical_id"])})
+    for record in listed("committee_sittings_ahead"):
         if not store.still_listed(record):
             continue
         ahead.append({"date": record["effective_from"], "kind": "Posiedzenie komisji " + str(record["payload"].get("committee_code")),
-                      "title": record["title"], "certainty": "w harmonogramie", "official_url": record["document_url"]})
+                      "title": record["title"], "certainty": "w harmonogramie", "official_url": record["document_url"],
+                      "canonical_id": record["canonical_id"], "_key": ("record", record["canonical_id"])})
     for record in acts_ahead:
         ahead.append({"date": record["effective_from"], "kind": "Wejście aktu w życie", "title": record["title"],
-                      "certainty": "data ze źródła ELI", "official_url": record["document_url"]})
+                      "certainty": "data ze źródła ELI", "official_url": record["document_url"],
+                      "canonical_id": record["canonical_id"], "_key": ("record", record["canonical_id"])})
     for series in store.series_list():
         upcoming = series["metadata"].get("next_update")
-        if upcoming and today.isoformat() <= upcoming <= horizon:
+        if upcoming and today.isoformat() <= upcoming <= w["horizon"]:
+            indicator = series["metadata"].get("indicator_key")
             ahead.append({"date": upcoming, "kind": "Publikacja danych GUS", "title": series["name"],
-                          "certainty": "termin zapowiedziany przez GUS", "official_url": series["source_url"]})
-    unique = {(entry["date"], entry["kind"], entry["title"]): entry for entry in ahead}
-    ahead = sorted(unique.values(), key=lambda entry: (entry["date"], entry["kind"]))
+                          "certainty": "termin zapowiedziany przez GUS", "official_url": series["source_url"],
+                          "canonical_id": series["series_id"],
+                          "_key": ("publication", upcoming, series["source_id"],
+                                   "indicator:" + indicator if indicator else "name:" + str(series["name"]))})
+    unique: dict[tuple, dict[str, Any]] = {}
+    for entry in ahead:
+        unique.setdefault(entry.pop("_key"), entry)
+    ahead = sorted(unique.values(), key=lambda entry: (entry["date"], entry["kind"], str(entry["title"]), entry["canonical_id"]))
 
     to_verify: list[dict[str, Any]] = []
     if truncated:
@@ -240,9 +345,18 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
                           "official_url": None})
     for entry in cut:
         to_verify.append({"what": "Lista skrócona: %s — pokazano %d z %d" % (entry["list"], entry["shown"], entry["total"]),
-                          "why": "Pokazano najwcześniejsze pozycje okna; dalsze nie są ujęte w tym pakiecie. "
-                                 "Zawęź okno albo sprawdź je w aplikacji GI.",
+                          "why": "Pokazano pierwsze pozycje; pozostałe %d nie są ujęte w tym pakiecie. Pełna lista: aplikacja GI, "
+                                 "/editorial/brief/list?list=%s&since=%s&until=%s (strony z offset)."
+                                 % (entry["total"] - entry["shown"], entry["name"], since, until),
                           "official_url": None})
+    # GI-051: a run still writing when the package was read may stamp changes before `until` after this read; such rows
+    # reach no edition silently. Name it instead.
+    for source_id, started in store.db.execute("SELECT source_id, MIN(started_at) FROM runs WHERE status='RUNNING' AND started_at>=? "
+                                               "AND started_at<? GROUP BY source_id ORDER BY source_id", (since, until)):
+        to_verify.append({"what": "Przebieg źródła %s trwał w chwili zamknięcia pakietu" % source_id,
+                          "why": "Przebieg rozpoczęty %s (UTC) nie był zakończony; jego zmiany mogą nie być ujęte w żadnym wydaniu. "
+                                 "Sprawdź je w strumieniu zmian aplikacji GI." % started,
+                          "official_url": adapters[source_id].homepage if source_id in adapters else None})
     for source_id in unavailable:
         to_verify.append({"what": "Źródło nie jest aktualne: " + adapters[source_id].title,
                           "why": "Brak pozycji z tego źródła nie oznacza, że nic się nie wydarzyło. Sprawdź u instytucji.",
@@ -250,17 +364,16 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
     # Całe okno, nie ostatnie przebiegi: doba to ok. 340 przebiegów źródeł, a dawny limit 60 widział tylko ostatnie ~4 h.
     incomplete = store.db.execute(
         "SELECT source_id, COUNT(*), SUM(status='PARTIAL'), SUM(rejected) FROM runs "
-        "WHERE started_at>=? AND (status='PARTIAL' OR rejected>0) GROUP BY source_id ORDER BY source_id", (since,))
+        "WHERE started_at>=? AND started_at<? AND (status='PARTIAL' OR rejected>0) GROUP BY source_id ORDER BY source_id", (since, until))
     for source_id, runs, partial_runs, rejected in incomplete:
         to_verify.append({"what": "Niepełny przebieg źródła " + source_id,
                           "why": "niepełnych przebiegów w oknie: %d (PARTIAL: %d), odrzuconych rekordów: %d — dane mogą być niekompletne"
                                  % (runs, partial_runs or 0, rejected or 0),
                           "official_url": adapters[source_id].homepage if source_id in adapters else None})
-    partial = store.db.execute("SELECT canonical_id FROM records WHERE validation_status!='VALID' AND last_changed_at>=? LIMIT 50", (since,))
-    for row in partial:
-        record = store.record(row[0])
+    # GI-053: the first VALIDATION_LIMIT in a stable order, the true total, and where the rest is (lists_cut above)
+    for record in listed("needs_validation"):
         to_verify.append({"what": "Rekord z niepełną walidacją: " + str(record["title"]), "why": record["validation_status"],
-                          "official_url": record["document_url"]})
+                          "official_url": record["document_url"], "canonical_id": record["canonical_id"]})
     for step in steps:
         if step["decision"] and "uchwal" in step["decision"].lower() and not step["eli"]:
             to_verify.append({"what": "Uchwalono, ale brak identyfikatora ogłoszenia: " + str(step["title"]),
@@ -271,7 +384,8 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
                           "why": "Wpis w wykazie nie oznacza uchwalenia ani wejścia przepisów w życie.",
                           "official_url": "https://www.gov.pl/web/premier/wplip-rm"})
 
-    to_verify = list({entry["what"]: entry for entry in to_verify}.values())      # one line per issue
+    # one line per issue; records with incomplete validation are one line each even under the same title
+    to_verify = list({(entry["what"], entry.get("canonical_id")): entry for entry in to_verify}.values())
 
     return {
         "contract": CONTRACT, "app_version": APP_VERSION, "generated_at": until, "window": {"since": since, "until": until},
@@ -291,7 +405,8 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
         "dates_ahead": ahead, "needs_verification": to_verify,
         "truncated": truncated, "oldest_change_read": oldest_read, "lists_cut": cut,
         "counts": {"changes_in_window": len(changes), "changes_in_window_total": in_window, "new_records": len(by_kind.get("NEW", [])),
-                   "revised_records": len(by_kind.get("REVISED", [])), "other_series_updated": other_series},
+                   "revised_records": len(by_kind.get("REVISED", [])), "other_series_updated": other_series,
+                   "lists_total": totals},
     }
 
 

@@ -658,7 +658,14 @@ class SourceStore:
             latest = self.db.execute("SELECT MAX(last_fetched_at) FROM records WHERE record_type=? AND effective_from=?",
                                      (record["record_type"], record["effective_from"])).fetchone()[0]
         else:
-            latest = (self.source_state(record["source_id"]) or {}).get("last_success_at")
+            # GI-052: evidence of a whole listing = a complete run (OK, OK_NO_CHANGE). A PARTIAL run counts as a success
+            # in source_state, but it may have stopped before it refreshed every entry. Stores without a run journal
+            # (older copies, fixtures) keep the previous rule: the last successful run.
+            latest, any_run = self.db.execute(
+                "SELECT MAX(CASE WHEN status IN ('OK','OK_NO_CHANGE') THEN finished_at END), COUNT(*) FROM runs "
+                "WHERE source_id=?", (record["source_id"],)).fetchone()
+            if not any_run:
+                latest = (self.source_state(record["source_id"]) or {}).get("last_success_at")
         if not latest:
             return True
         since = utc_text(parse_utc(latest) - timedelta(hours=1))
@@ -667,9 +674,11 @@ class SourceStore:
         # GI-039/052: a source-wide listing is evidence only if it listed entries of this kind at all. A successful run
         # that returned an empty list (API glitch) refreshed nothing — formerly every sitting, past and planned, then
         # counted as cancelled. With no entry of this kind refreshed since, absence is not evidence: the entry stays.
+        # Only that listing counts (up to its end): an entry refreshed later by a PARTIAL run is no evidence (GI-052).
         if record["record_type"] != "sejm_committee_sitting":
             refreshed = self.db.execute("SELECT 1 FROM records WHERE record_type=? AND source_id=? AND last_fetched_at>=? "
-                                        "LIMIT 1", (record["record_type"], record["source_id"], since)).fetchone()
+                                        "AND last_fetched_at<=? LIMIT 1",
+                                        (record["record_type"], record["source_id"], since, latest)).fetchone()
             return refreshed is None
         return False
 
@@ -754,9 +763,10 @@ class SourceStore:
 
     def changes(self, *, since: str | None = None, source_id: str | None = None, limit: int = 100,
                 entity_kind: str | None = None, offset: int = 0,
-                exclude_types: Sequence[str] | None = None) -> list[dict[str, Any]]:
+                exclude_types: Sequence[str] | None = None, until: str | None = None) -> list[dict[str, Any]]:
         """Newest first (change_id DESC: unique, so pages never overlap). `exclude_types` leaves record types out in SQL,
-        before LIMIT/OFFSET (GI-036); series changes have no record type and always stay."""
+        before LIMIT/OFFSET (GI-036); series changes have no record type and always stay. `until` is exclusive
+        (window [since, until), GI-051)."""
         sql = "SELECT c.*, " + REREAD_SQL + " AS reader_changed FROM changes c WHERE 1=1"
         params: list[Any] = []
         if exclude_types:
@@ -765,6 +775,9 @@ class SourceStore:
         if since:
             sql += " AND detected_at>=?"
             params.append(since)
+        if until:
+            sql += " AND detected_at<?"
+            params.append(until)
         if source_id:
             sql += " AND source_id=?"
             params.append(source_id)
