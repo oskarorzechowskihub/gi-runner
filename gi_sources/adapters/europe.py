@@ -113,10 +113,9 @@ def jsonstat_values(data: dict[str, Any]) -> list[tuple[dict[str, str], Any, str
         raise SchemaError("JSONSTAT_SHAPE", "dimension")
     categories: list[dict[int, str]] = []
     for dim, size in zip(ids, sizes):
-        entry = dimensions.get(dim)
-        category = entry.get("category") if isinstance(entry, dict) else None
-        index = category.get("index") if isinstance(category, dict) else None
-        if (not isinstance(index, dict) or not all(type(position) is int for position in index.values())
+        index = _category_index(data, dim)
+        # the count is compared first, so the 0..size-1 check never builds a list longer than the answer itself
+        if (index is None or len(index) != size or not all(type(position) is int for position in index.values())
                 or sorted(index.values()) != list(range(size))):
             raise SchemaError("JSONSTAT_SHAPE", "dimension." + dim)
         categories.append({position: code for code, position in index.items()})
@@ -141,8 +140,19 @@ def jsonstat_values(data: dict[str, Any]) -> list[tuple[dict[str, str], Any, str
         if not 0 <= flat < total:
             raise SchemaError("JSONSTAT_SHAPE", "value.%d" % flat)
         coords = {dim: cats[(flat // stride) % size] for dim, stride, cats, size in zip(ids, strides, categories, sizes)}
-        rows.append((coords, value, status.get(str(flat)) if isinstance(status, dict) else None))
+        flag = status.get(str(flat)) if isinstance(status, dict) else None
+        if flag is not None and not isinstance(flag, str):
+            raise SchemaError("JSONSTAT_SHAPE", "status.%d" % flat)     # never a list bound into SQLite
+        rows.append((coords, value, flag))
     return rows
+
+
+def _category_index(data: Any, dim: str) -> dict[str, Any] | None:
+    """data["dimension"][dim]["category"]["index"] when every level is an object, else None."""
+    node: Any = data
+    for key in ("dimension", dim, "category", "index"):
+        node = node.get(key) if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else None
 
 
 class EurostatHicpEuroArea(SourceAdapter):
@@ -276,7 +286,7 @@ class EurostatEuCore(SourceAdapter):
             data, response = ctx.get_json(url)
             if not isinstance(data, dict) or data.get("class") != "dataset":
                 raise SchemaError("ROOT_TYPE", "eurostat." + dataset)
-            geos = set((((data.get("dimension") or {}).get("geo") or {}).get("category") or {}).get("index") or {})
+            geos = set(_category_index(data, "geo") or {})
             if not set(EU27) <= geos:
                 raise SchemaError("MEMBER_SET", "eurostat." + dataset)       # a cut-off answer must not shrink coverage
             checked.append((key, data, response, jsonstat_values(data)))

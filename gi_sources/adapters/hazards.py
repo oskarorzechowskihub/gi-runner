@@ -137,7 +137,10 @@ class EmscFeltEarthquakes(SourceAdapter):
             for index, feature in enumerate(features):
                 where = "emsc[%d]" % index
                 props = feature.get("properties") if isinstance(feature, dict) else None
-                coords = ((feature.get("geometry") or {}).get("coordinates") if isinstance(feature, dict) else None) or []
+                geometry = feature.get("geometry") if isinstance(feature, dict) else None
+                coords = geometry.get("coordinates") if isinstance(geometry, dict) else None
+                if not isinstance(coords, list):
+                    coords = []                                # geometry of another type: one rejected feature
                 evid = props.get("evid") if isinstance(props, dict) else None
                 if not (isinstance(evid, str) and evid.isdigit()) or len(coords) < 2:
                     ctx.reject(where, "IDENTITY")

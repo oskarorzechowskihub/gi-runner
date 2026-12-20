@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Iterator, Mapping
+from urllib.parse import SplitResult, urlsplit
 from zoneinfo import ZoneInfo
 
 from .store import Link, Observation, Record, Series, SourceStore, StoreError, utc_text
@@ -357,6 +358,18 @@ def warsaw_local_to_utc(value: Any, where: str) -> str | None:
     except ValueError as exc:
         raise SchemaError("DATETIME_FORMAT", where) from exc
     return utc_text(local.astimezone(timezone.utc))
+
+
+def link_parts(value: Any) -> SplitResult:
+    """urlsplit() of a link taken from source data, for host/path checks. A value that is not text, or text urlsplit
+    refuses (an unclosed "[" host raises ValueError), gives empty parts: the caller's check then rejects that one
+    record instead of the ValueError/TypeError ending the whole source as FAILED_INTERNAL."""
+    if isinstance(value, str):
+        try:
+            return urlsplit(value)
+        except ValueError:
+            pass
+    return urlsplit("")
 
 
 def https_url(value: Any, allowed_hosts: Iterable[str], where: str) -> str | None:
