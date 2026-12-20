@@ -428,7 +428,9 @@ class Api:
         payload = record["payload"]
         return {**brief(record), **{key: payload.get(key) for key in (
             "sitting", "sitting_day", "voting_number", "date_local", "topic", "description", "yes", "no", "abstain",
-            "not_participating", "total_voted", "majority_type", "majority_votes", "motion_majority_reached", "kind")},
+            "not_participating", "total_voted", "majority_type", "majority_votes", "motion_majority_reached", "kind",
+            # Głosowanie na liście: wynik to głosy na pozycje (options) i „przeciw wszystkim”; kworum: obecni (present).
+            "present", "against_all", "options")},
                 "agenda_title": payload.get("title")}
 
     @staticmethod
