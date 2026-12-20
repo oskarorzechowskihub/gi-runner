@@ -32,7 +32,7 @@ EVENT_KEYS = ("canonical_id", "title", "record_type", "event_kind", "topic", "ge
               "official_url", "source", "source_id", "status", "change_kind", "draft_sentence", "importance_reasons")
 STAT_KEYS = ("series_id", "name", "geo", "unit", "period", "value", "status_flag", "previous_period", "previous_value", "official_url",
              "human_url", "source", "source_id", "draft_sentence", "headline", "before", "after",
-             "status_before", "status_after", "value_changed")
+             "status_before", "status_after", "value_changed", "revisions_count")   # V51 GI-059: ile rewizji ma seria w oknie
 AHEAD_KEYS = ("canonical_id", "title", "record_type", "occurred_at", "published_at", "official_url", "source_id", "status")
 RULES = [
     "Pakiet jest wejściem dla redakcji, nie wydaniem. Plan i szkice wymagają zatwierdzenia; niezatwierdzone wydanie pozostaje prywatne (HOLD).",

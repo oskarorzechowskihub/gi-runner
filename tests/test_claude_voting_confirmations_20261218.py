@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from gi_sources.adapter import Rights, SchedulePolicy, SourceAdapter
 from gi_sources.newsroom import _sentence, build_feed
 from gi_sources.store import Link, Record, SourceStore
 
@@ -40,10 +41,28 @@ def quake(canonical_id, source_id, mag=4.0):
                   'a' * 64, title='Trzęsienie ' + canonical_id, occurred_at='2026-12-17T09:00:00Z', status='FELT')
 
 
+def source(source_id):
+    """Niezależne źródło z kompletem dowodów (V51 GI-062: potwierdzenie liczy się tylko od sprawdzonego rekordu)."""
+    return type('Fixture', (SourceAdapter,), {
+        'source_id': source_id, 'title': source_id, 'allowed_hosts': (source_id + '.example.gov.pl',),
+        'rights': Rights('fixture', source_id, 'https://example.gov.pl/terms', 'ALLOW'),
+        'schedule': SchedulePolicy(interval_seconds=900, freshness_seconds=86400)})()
+
+
+ADAPTERS = {source_id: source(source_id) for source_id in ('src-a', 'src-b', 'src-c')}
+
+
 class ConfirmationTests(unittest.TestCase):
     def feed(self, links):
         with TemporaryDirectory() as temp, closing(SourceStore(Path(temp) / 'gi.sqlite', data_nature='TEST_FIXTURE')) as store:
             put = lambda record, at: store.put_record(record, run_id='fixture', now=at, parser_version='1', rights_ref='fixture')
+            for source_id in ADAPTERS:
+                store.ensure_source(source_id, 900)
+                store.update_state_after_run(source_id, status='OK', now='2026-12-17T19:00:00Z', success=True, changed=True,
+                                             next_due_at='2026-12-17T19:15:00Z', backoff_until=None)
+                store.record_fetch(run_id='fixture', source_id=source_id, url='https://%s.example.gov.pl/' % source_id,
+                                   requested_at='2026-12-17T09:30:00Z', attempt=1, status=200, outcome='OK', byte_length=1,
+                                   elapsed_ms=1, response_sha256='a' * 64, etag=None, last_modified=None)
             put(quake('q:a:1', 'src-a'), '2026-12-17T10:00:00Z')
             put(quake('q:a:1', 'src-a', mag=4.2), '2026-12-17T11:00:00Z')          # ten sam rekord: NOWY i POPRAWIONY w oknie
             for record in (quake('q:b:1', 'src-b'), quake('q:b:2', 'src-b'), quake('q:c:1', 'src-c')):
@@ -51,7 +70,7 @@ class ConfirmationTests(unittest.TestCase):
             for source, target in links:
                 store.put_link(Link(source, 'SAME_EVENT_AS', target, {'rule': 'fixture'}, status='CANDIDATE_BY_PROXIMITY'),
                                source_id='fixture', now='2026-12-17T10:30:00Z')
-            return build_feed(store, {}, edition=date(2026, 12, 17), now=NOW)
+            return build_feed(store, ADAPTERS, edition=date(2026, 12, 17), now=NOW)
 
     def reasons(self, feed, canonical_id):
         found = [e for e in feed['events'] if e['canonical_id'] == canonical_id]
