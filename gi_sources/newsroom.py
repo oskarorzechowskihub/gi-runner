@@ -4,8 +4,10 @@ Contract gi-newsroom-feed/1. Private editorial support: it PUBLISHES NOTHING, ap
 says. Every item keeps its official link, the SHA-256 of the response it came from and the reason for its classification.
 
 Rules that keep statistics from becoming false news:
-* A record NEW to the store is an EVENT only when the source itself dates it inside the edition window; a first import of an
-  older register is BACKFILL ("new to the store" is not "new at the source").
+* A record NEW to the store is an EVENT when the source itself dates it inside the edition window, or up to 7 days earlier when
+  it was found by a later run of an already running source (no earlier edition could carry it: Dz.U. acts of Friday appear in
+  the ELI API on Monday, an item dated minutes before a cutoff is read after it). A first import of an older register — older
+  than 7 days, or read by the source's first complete run — is BACKFILL ("new to the store" is not "new at the source").
 * A series update is a STAT_RELEASE only when it brings a period later than anything stored before the window; older periods are
   STAT_BACKFILL and corrections of published periods are STAT_REVISION — revisions never become news of the day.
 * A STAT_RELEASE is a news candidate only for headline series (or an actual change of a policy-rate level); all others go to
@@ -87,6 +89,20 @@ def event_time(record: Mapping[str, Any]) -> str | None:
     return record.get("occurred_at") or record.get("published_at")
 
 
+def _after_first_import(store: SourceStore, imported: dict[str, str | None], change: Mapping[str, Any]) -> bool:
+    """True when the change was detected after the source's first complete run (OK / OK_NO_CHANGE) had finished.
+
+    Everything read before that is the initial import of the source's register. If the runs table no longer holds that
+    first run, the earliest kept complete run stands in for it — never more is called news than before."""
+    source = change["source_id"]
+    if source not in imported:
+        row = store.db.execute("SELECT MIN(finished_at) FROM runs WHERE source_id=? AND status IN ('OK','OK_NO_CHANGE') "
+                               "AND finished_at IS NOT NULL", (source,)).fetchone()
+        imported[source] = row[0] if row else None
+    first = imported[source]
+    return first is not None and change["detected_at"] > first
+
+
 def at_least_window(value: str | None, since: str) -> bool:
     """Date-only source times ('2026-11-24') count by calendar day in Warsaw."""
     if not value:
@@ -155,6 +171,8 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
     seen: set[tuple[str, str]] = set()
     ahead: list[tuple[str, str, dict[str, Any]]] = []
     ahead_ids: set[str] = set()
+    recent = utc_text(parse_utc(since) - timedelta(days=7))   # the same 7 days as for an update of an event (EVENT_UPDATE)
+    imported: dict[str, str | None] = {}
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
         if change["reader_changed"] and change["record_type"] in EVENT_TYPES and change["detected_at"] <= until:
@@ -202,8 +220,14 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 out["BACKFILL"].append({**item, "reason": "typ rekordu poza katalogiem wydarzeń"})
             elif kind == "REVISED":
                 item["changed"] = [c.get("field") for c in detail.get("changed", [])][:8]
-                out["EVENT_UPDATE" if at_least_window(event_time(record), utc_text(parse_utc(since) - timedelta(days=7))) else "BACKFILL"].append(item)
+                out["EVENT_UPDATE" if at_least_window(event_time(record), recent) else "BACKFILL"].append(item)
             elif at_least_window(event_time(record), since):
+                out["EVENT"].append(item)
+            elif at_least_window(event_time(record), recent) and _after_first_import(store, imported, change):
+                # Dated before the window but read only now by a source that had already completed a run: no earlier
+                # edition carried it (each change belongs to exactly one window by detected_at), so it is new here.
+                # Measured on the 17 XII copy: 49 Dz.U. acts of a Friday or of a day before read on Monday or two days
+                # later, and items dated minutes before a cutoff and read after it, appeared in no edition at all.
                 out["EVENT"].append(item)
             else:
                 out["BACKFILL"].append({**item, "reason": "pierwszy import starszej pozycji (źródło datuje ją przed oknem)"})
