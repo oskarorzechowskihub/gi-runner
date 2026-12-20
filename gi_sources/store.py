@@ -251,23 +251,30 @@ class SourceStore:
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA foreign_keys=ON")
-        if not readonly:
-            self.db.execute("PRAGMA journal_mode=WAL")
-            self.db.execute("PRAGMA synchronous=FULL")
-            version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0:
-                if data_nature not in ("REAL_PUBLIC_SOURCES", "TEST_FIXTURE"):
-                    raise StoreError("DATA_NATURE_INVALID")
-                # The nature of a store is fixed at creation: fixture data can never pass for real data.
-                self.db.executescript(
-                    "BEGIN IMMEDIATE;" + SCHEMA + "INSERT INTO meta VALUES('data_nature','%s');" % data_nature +
-                    "PRAGMA user_version=%d;COMMIT;" % SCHEMA_VERSION)
-            elif version != SCHEMA_VERSION:
+        # A store that cannot be opened (another schema version, refused data nature, damaged file) closes its
+        # connection here: the read API opens one per request, and a connection left to the garbage collector keeps
+        # the file handle (on Windows: blocks replacing the store file) after the 503 was already answered.
+        try:
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA foreign_keys=ON")
+            if not readonly:
+                self.db.execute("PRAGMA journal_mode=WAL")
+                self.db.execute("PRAGMA synchronous=FULL")
+                version = self.db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    if data_nature not in ("REAL_PUBLIC_SOURCES", "TEST_FIXTURE"):
+                        raise StoreError("DATA_NATURE_INVALID")
+                    # The nature of a store is fixed at creation: fixture data can never pass for real data.
+                    self.db.executescript(
+                        "BEGIN IMMEDIATE;" + SCHEMA + "INSERT INTO meta VALUES('data_nature','%s');" % data_nature +
+                        "PRAGMA user_version=%d;COMMIT;" % SCHEMA_VERSION)
+                elif version != SCHEMA_VERSION:
+                    raise StoreError("STORE_SCHEMA_UNSUPPORTED")
+            elif self.db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
                 raise StoreError("STORE_SCHEMA_UNSUPPORTED")
-        elif self.db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-            raise StoreError("STORE_SCHEMA_UNSUPPORTED")
+        except BaseException:
+            self.db.close()
+            raise
 
     def close(self) -> None:
         self.db.close()
