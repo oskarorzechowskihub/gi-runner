@@ -209,7 +209,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Content-Type", "").lower() not in ("application/json", "application/json; charset=utf-8"):
             raise HttpError(400, "JSON_CONTENT_TYPE_REQUIRED")
         sizes = self.headers.get_all("Content-Length") or []
-        if len(sizes) != 1 or not sizes[0].isdigit() or int(sizes[0]) > MAX_BODY:
+        # ASCII digits only: a Latin-1 header byte 0xB2 decodes to "²", which isdigit() accepts and int() refuses.
+        if len(sizes) != 1 or not (sizes[0].isascii() and sizes[0].isdigit()) or int(sizes[0]) > MAX_BODY:
             raise HttpError(400, "CONTENT_LENGTH_INVALID")
         self.connection.settimeout(5)
         try:
