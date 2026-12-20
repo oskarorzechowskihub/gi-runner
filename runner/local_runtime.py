@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import sys
 import time
@@ -39,6 +40,23 @@ class LocalRuntimeError(RuntimeError):
 
 class RuntimeBusy(LocalRuntimeError):
     pass
+
+
+class StopRequested(KeyboardInterrupt):
+    """Routine SIGTERM stop (systemd stop, host shutdown, timeout) handled like Ctrl+C."""
+
+
+def _stop_requested(signum, _frame):
+    raise StopRequested(signum)
+
+
+def install_stop_signal():
+    # Without a handler, SIGTERM ends Python without running finally blocks: the
+    # scheduler lease (30 min) and the source lease stay in the store and the next
+    # slots report BLOCKED until they expire. As with Ctrl+C, the source unit rolls
+    # back (BaseException) and both leases are released; the RUNNING slot becomes
+    # INTERRUPTED on the next start, never SUCCESS.
+    signal.signal(signal.SIGTERM, _stop_requested)
 
 
 def now_utc():
@@ -273,6 +291,7 @@ def main(argv=None):
     # Private artifacts on the owner's Linux host. Never write production
     # secrets or configure a service from this CLI.
     os.umask(0o077)
+    install_stop_signal()
     try:
         bounded(args.poll, 1, 60, "poll")
         if args.command == "status":
