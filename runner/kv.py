@@ -194,6 +194,16 @@ class KV:
         code, _ = self._req('PUT', key, data, {'Content-Type': 'application/octet-stream',
                                               **({'If-Generation': str(if_generation)} if if_generation is not None else {})})
         if code == 409:
+            if if_generation is not None:
+                # R31-A: _req ponawia PUT po utraconej odpowiedzi; jeśli pierwsza próba została zatwierdzona,
+                # ponowienie trafia na nową generację i dostaje 409. Odczyt zwrotny identycznych bajtów
+                # dowodzi, że magazyn zawiera dokładnie ten zapis — bez tego cykl zgłaszał fałszywy konflikt.
+                try:
+                    current = self.get(key)
+                except KVError:
+                    current = None
+                if current == data:
+                    return
             raise Conflict(key)
         if code != 204:
             raise KVError(f'zapis {key}: HTTP {code}', code)
