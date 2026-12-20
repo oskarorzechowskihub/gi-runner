@@ -401,7 +401,7 @@ class Api:
         sitting = None
         for record in store.records("sejm_sitting", where="effective_from<=? AND effective_to>=? AND status!='PLANNED'",
                                     params=(day, day), order="effective_from DESC", limit=1):
-            sitting = {**brief(record), "dates": record["payload"]["dates"], "agenda": record["payload"]["agenda"][:60],
+            sitting = {**brief(record), "dates": record["payload"]["dates"], "agenda": record["payload"]["agenda"],
                        "agenda_intro": record["payload"].get("agenda_intro", []), "number": record["payload"]["number"]}
         votings = self._votings_on(store, day, 400)
         last_voting_day = store.db.execute(
@@ -471,7 +471,8 @@ class Api:
         payload = record["payload"]
         return {**brief(record), "committee_code": payload.get("committee_code"), "start_local": payload.get("start_local"),
                 "room": payload.get("room"), "remote": payload.get("remote"), "closed": payload.get("closed"),
-                "agenda": payload.get("agenda", [])[:12], "source_status": payload.get("source_status")}
+                # whole agenda (stored up to 140 lines): the client decides how much to show and says that there is more
+                "agenda": payload.get("agenda", []), "lists_cut": payload.get("lists_cut"), "source_status": payload.get("source_status")}
 
     def sejm_sittings(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         scope = query.get("scope", "upcoming")
@@ -709,7 +710,7 @@ class Api:
             rows = store.records("sejm_interpellation", where=clause, params=params, order=order, limit=limit, offset=offset)
         return ({"total": total, "limit": limit, "offset": offset, "interpellations": [
             {**brief(row), **{key: row["payload"].get(key) for key in ("number", "receipt_date", "to", "replies",
-                                                                        "answer_delayed_days", "from_mp_ids")}}
+                                                                        "answer_delayed_days", "from_mp_ids", "lists_cut")}}
             for row in rows]}, ("sejm-interpellations",))
 
     # ----------------------------------------------------------------------- law

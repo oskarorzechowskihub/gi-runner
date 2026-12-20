@@ -17,7 +17,7 @@ from typing import Any, Mapping
 from urllib.parse import quote
 
 from ..adapter import (_LOCAL_DATETIME, WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter,
-                       clean_text, date_text, html_agenda, html_to_lines, https_url, optional, require, warsaw_local_to_utc)
+                       capped, clean_text, date_text, html_agenda, html_to_lines, https_url, optional, require, warsaw_local_to_utc)
 from ..lifecycle import latest_stage
 from ..store import Link, Record, SourceStore, parse_utc, utc_text
 from ..transport import TransportError
@@ -28,6 +28,7 @@ SQLITE_MAX_INTEGER = 2 ** 63 - 1
 VOTE_VALUES = frozenset({"YES", "NO", "ABSTAIN", "NO_VOTE", "ABSENT", "VOTE_VALID", "VOTE_INVALID", "PRESENT"})
 _NUMBER = re.compile(r"^[0-9A-Za-z][0-9A-Za-z-]{0,15}$")
 _ELI = re.compile(r"^(DU|MP)/\d{4}/\d{1,5}$")
+COMMITTEE_AGENDA_LINES = 140
 _CODE = re.compile(r"^[A-Za-z0-9ĄĆĘŁŃÓŚŹŻąćęłńóśźż_.-]{1,24}$")
 # Errors of the run or of the whole source, not of one voting's detail: they still end the run.
 _RUN_WIDE_TRANSPORT_ERRORS = frozenset({"REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET_EXHAUSTED", "TIME_BUDGET_EXHAUSTED",
@@ -428,7 +429,7 @@ class SejmVotings(_SejmBase):
 class SejmProceedings(_SejmBase):
     source_id = "sejm-proceedings"
     title = "Sejm RP — posiedzenia, porządek obrad, komisje"
-    parser_version = "sejm-proceedings/1"
+    parser_version = "sejm-proceedings/2"   # /2: full committee agendas (up to 140 lines)
     schedule = SchedulePolicy(interval_seconds=3 * 3600, freshness_seconds=2 * 86400)
     keep_past_days = 45
     committee_days_ahead = 7
@@ -526,7 +527,10 @@ class SejmProceedings(_SejmBase):
         number = non_negative(item, "num", where)
         day = date_text(require(item, "date", str, where), where + ".date")
         start = optional(item, "startDateTime", str, where)
-        agenda = html_to_lines(item.get("agenda"), max_lines=30, max_length=500)
+        # The whole 10th term (4891 committee sittings, API measured 20 XII 2026): 135 agendas longer than 30 lines, the
+        # longest 82. The former limit of 30 cut them silently; 140 = the limit of a plenary agenda (html_agenda).
+        cut: dict[str, int] = {}
+        agenda = capped(html_to_lines(item.get("agenda"), max_lines=100_000, max_length=500), COMMITTEE_AGENDA_LINES, "agenda", cut)
         joint = [entry.get("code") for entry in item.get("jointWith") or []
                  if isinstance(entry, dict) and isinstance(entry.get("code"), str) and _CODE.match(entry["code"])]
         payload = {"term": term, "committee_code": code, "number": number, "date": day, "start_local": start,
@@ -534,6 +538,8 @@ class SejmProceedings(_SejmBase):
                    "city": clean_text(item.get("city"), 80), "closed": item.get("closed") is True,
                    "remote": item.get("remote") is True, "source_status": clean_text(item.get("status"), 40),
                    "joint_with": joint[:10], "agenda": agenda}
+        if cut:
+            payload["lists_cut"] = cut                   # only when cut: other payloads (and their hashes) stay as they were
         api_url = "%s/term%d/committees/%s/sittings/%d" % (API, term, quote(code, safe=""), number)
         return Record(
             canonical_id=tid(term, "committee-sitting", code, number), record_type="sejm_committee_sitting",
@@ -978,7 +984,7 @@ class SejmMembers(_SejmBase):
 class SejmInterpellations(_SejmBase):
     source_id = "sejm-interpellations"
     title = "Sejm RP — interpelacje i odpowiedzi"
-    parser_version = "sejm-interpellations/1"
+    parser_version = "sejm-interpellations/2"   # /2: full lists of authors, addressees and replies
     schedule = SchedulePolicy(interval_seconds=6 * 3600, freshness_seconds=3 * 86400, partial_retry_seconds=600)
     limits = Limits(minimum_interval_seconds=1.0, max_requests_per_run=8, max_response_bytes=3_000_000,
                     max_bytes_per_run=12_000_000)
@@ -1058,16 +1064,22 @@ class SejmInterpellations(_SejmBase):
                             "only_attachment": reply.get("onlyAttachment") is True,
                             "url": links_by_rel(reply).get("web-body") or links_by_rel(reply).get("body")})
         answered = [reply for reply in replies if not reply["prolongation"]]
+        cut: dict[str, int] = {}
         status = "ANSWERED" if answered else ("PROLONGED" if replies else "AWAITING_REPLY")
         modified = require(item, "lastModified", str, where)
         rel = links_by_rel(item)
         api_url = "%s/term%d/interpellations/%d" % (API, term, number)
         payload = {"term": term, "number": number, "receipt_date": date_text(item.get("receiptDate"), where),
                    "sent_date": date_text(item.get("sentDate"), where),
-                   "from_mp_ids": [value for value in item.get("from") or [] if isinstance(value, str) and value.isdigit()][:40],
-                   "to": [clean_text(value, 200) for value in item.get("to") or [] if isinstance(value, str)][:12],
-                   "replies": replies[:20],
+                   # Measured 20 XII 2026: interpellations signed by 42-49 MPs (stored 40), 18055 addressed to 18 ministers
+                   # with 25 replies (stored 12 and 20). Limits now: every MP of the Sejm, 60 addressees, 200 replies.
+                   "from_mp_ids": capped([value for value in item.get("from") or [] if isinstance(value, str) and value.isdigit()],
+                                         460, "from_mp_ids", cut),
+                   "to": capped([clean_text(value, 200) for value in item.get("to") or [] if isinstance(value, str)], 60, "to", cut),
+                   "replies": capped(replies, 200, "replies", cut),
                    "answer_delayed_days": item.get("answerDelayedDays") if isinstance(item.get("answerDelayedDays"), int) else None}
+        if cut:
+            payload["lists_cut"] = cut
         return Record(
             canonical_id=tid(term, "interpellation", number), record_type="sejm_interpellation",
             source_id="sejm-interpellations", source_record_id="%d/%d" % (term, number), payload=payload,

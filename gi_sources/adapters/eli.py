@@ -19,7 +19,7 @@ from datetime import date, timedelta
 from typing import Any
 from urllib.parse import quote
 
-from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text,
+from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, capped, clean_text, date_text,
                        optional, require, warsaw_local_to_utc)
 from ..store import Link, Record
 from .sejm import local_stamp, tid
@@ -94,7 +94,8 @@ def act_record(item: Any, response_sha256: str, where: str) -> tuple[Record, lis
             prints.append({"term": term, "number": number, "process_id": tid(term, "process", number)})
             links.append(Link(tid(term, "process", number), "PUBLISHED_AS", canonical,
                               {"basis": "print reference in the ELI act record", "term": term, "print": number}))
-    directives = []
+    directives: list[dict[str, Any]] = []
+    cut: dict[str, int] = {}
     for entry in item.get("directives") or []:
         if isinstance(entry, dict):
             directives.append({"address": clean_text(entry.get("address"), 40), "title": clean_text(entry.get("title"), 300),
@@ -115,8 +116,11 @@ def act_record(item: Any, response_sha256: str, where: str) -> tuple[Record, lis
         "comments": clean_text(item.get("comments"), 700), "texts": texts[:8],
         "has_pdf": item.get("textPDF") is True, "has_html": item.get("textHTML") is True,
         "pdf_url": base + "/text.pdf" if item.get("textPDF") is True else None,
-        "prints": prints[:10], "references": references, "directives": directives[:20],
+        # DU/2026/1324 and DU/2026/1421 (consolidated texts) list 25 and 38 directives (API, 20 XII 2026); 20 were stored.
+        "prints": prints[:10], "references": references, "directives": capped(directives, 200, "directives", cut),
     }
+    if cut:
+        payload["lists_cut"] = cut
     record = Record(
         canonical_id=canonical, record_type="legal_act", source_id="sejm-eli-legal-acts", source_record_id=eli,
         payload=payload, response_sha256=response_sha256, title=title,
@@ -135,7 +139,7 @@ class EliLegalActs(SourceAdapter):
     homepage = "https://eli.gov.pl/"
     documentation_url = "https://api.sejm.gov.pl/eli_pl.html"
     allowed_hosts = ("api.sejm.gov.pl",)
-    parser_version = "eli-acts/1"
+    parser_version = "eli-acts/2"   # /2: full list of implemented directives (up to 200)
     rights = ELI_RIGHTS
     domain = "poland-law"
     schedule = SchedulePolicy(interval_seconds=2 * 3600, freshness_seconds=3 * 86400, partial_retry_seconds=600)
