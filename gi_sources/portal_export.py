@@ -23,7 +23,7 @@ from .api import process_lifecycle
 from .coverage import AREAS, country
 from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT
 from .newsroom import build_feed, event_time
-from .runner import freshness
+from .runner import coverage, freshness
 from .store import SourceStore, utc_text
 
 CONTRACT = "gi-portal-current/1"
@@ -39,6 +39,7 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
         state = store.source_state(sid) or {}
         sources[sid] = {"title": adapter.title, "attribution": adapter.cite(state.get("last_success_at")), "terms_url": adapter.rights.terms_url,
                         "freshness": freshness(state, adapter, now), "last_success_at": state.get("last_success_at"),
+                        "coverage": coverage(state), "last_full_success_at": state.get("last_full_success_at"),   # V51 GI-068
                         "last_run_id": state.get("last_run_id"), "last_status": state.get("last_status")}
     countries: dict[str, dict[str, Any]] = {}
     marks = ",".join("?" * len(public)) or "''"

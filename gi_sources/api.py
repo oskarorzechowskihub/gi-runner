@@ -13,7 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 from . import APP_VERSION, READ_CONTRACT, comparison
 from .adapter import WARSAW, SourceAdapter
 from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT, LABELS as LIFECYCLE_LABELS, PHASES as LIFECYCLE_PHASES, build_lifecycle, latest_stage
-from .runner import freshness, utc_now
+from .runner import coverage, freshness, utc_now
 from .store import SourceStore, StoreError, parse_utc, utc_text
 
 PREFIX = "/api/gi/v1"
@@ -98,7 +98,7 @@ class Api:
             (re.compile(r"^/editorial/newsroom$"), self.editorial_newsroom, ("date",)),
             (re.compile(r"^/overview/current$"), self.overview_current, ("date",)),
             (re.compile(r"^/coverage$"), self.coverage, ()),
-            (re.compile(r"^/ecosystem/audit$"), self.ecosystem_audit, ("since", "limit")),
+            (re.compile(r"^/ecosystem/audit$"), self.ecosystem_audit, ("since", "limit", "offset")),
             (re.compile(r"^/ecosystem/module-status$"), self.ecosystem_module_status, ()),
             (re.compile(r"^/search$"), self.search, ("q", "limit", "offset")),
             (re.compile(r"^/records/history$"), self.history, ("id",)),
@@ -146,7 +146,7 @@ class Api:
         now = self.now()
         nature = store.db.execute("SELECT value FROM meta WHERE key='data_nature'").fetchone()
         return {"contract": READ_CONTRACT, "app_version": APP_VERSION, "generated_at": utc_text(now),
-                "data_nature": nature[0] if nature else "REAL_PUBLIC_SOURCES",
+                "data_nature": nature[0] if nature and nature[0] in ("REAL_PUBLIC_SOURCES", "TEST_FIXTURE") else "UNKNOWN",  # V51 GI-065
                 "sources": [self.source_block(store, source_id, now) for source_id in sources if source_id in self.adapters],
                 "data": data}
 
@@ -155,6 +155,7 @@ class Api:
         state = store.source_state(source_id) or {}
         return {"source_id": source_id, "title": adapter.title, "publisher": adapter.publisher,
                 "freshness": freshness(state, adapter, now), "last_success_at": state.get("last_success_at"),
+                "coverage": coverage(state), "last_full_success_at": state.get("last_full_success_at"),
                 "last_attempt_at": state.get("last_attempt_at"), "last_status": state.get("last_status"),
                 "attribution": adapter.cite(state.get("last_success_at")), "terms_url": adapter.rights.terms_url,
                 "public_projection": adapter.rights.public_projection}
@@ -228,7 +229,8 @@ class Api:
             runs = store.runs(source_id, 1)
             sources.append({**adapter.descriptor(), "enabled": bool(state.get("enabled", 1)),
                             "interval_seconds": state.get("interval_seconds", adapter.schedule.interval_seconds),
-                            "freshness": freshness(state, adapter, now),
+                            "freshness": freshness(state, adapter, now), "coverage": coverage(state),
+                            "last_full_success_at": state.get("last_full_success_at"),
                             "last_success_at": state.get("last_success_at"), "last_attempt_at": state.get("last_attempt_at"),
                             "last_status": state.get("last_status"), "last_change_at": state.get("last_change_at"),
                             "next_due_at": state.get("next_due_at"), "backoff_until": state.get("backoff_until"),
@@ -450,16 +452,20 @@ class Api:
         return coverage_matrix(store, self.now(), self.adapters), tuple(self.adapters)
 
     def ecosystem_audit(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
-        """Source runs as sd-audit/1 events for the central journal (statuses and digests only)."""
-        from .audit_export import audit_events
+        """Source runs as sd-audit/1 events for the central journal (statuses and digests only).
+
+        V51 GI-066: `events` = zakończone przebiegi (RUNNING odfiltrowane w SQL przed LIMIT) z `total` i kursorem
+        `offset`/`next_offset`; trwające osobno w `running`. GI-067: `retry_count_unknown` — log_id bez pełnego dowodu prób."""
+        from .audit_export import audit_page
         since = self.since(query.get("since"), time_required=True)
         try:
             limit = int(query.get("limit", 500))
+            offset = int(query.get("offset", 0))
         except ValueError as exc:
             raise ApiError(400, "INVALID_PAGING") from exc
-        if not 1 <= limit <= 5000:
+        if not 1 <= limit <= 5000 or not 0 <= offset <= 1_000_000:
             raise ApiError(400, "INVALID_PAGING")
-        return {"events": audit_events(store, since=since, limit=limit)}, ()
+        return audit_page(store, since=since, limit=limit, offset=offset), ()
 
     def ecosystem_module_status(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         from .audit_export import module_status
