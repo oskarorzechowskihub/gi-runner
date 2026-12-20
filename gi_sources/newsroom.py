@@ -182,7 +182,12 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 # (zakończone albo „PLANNED” z minioną godziną) już się odbyło — nie jest terminem na przyszłość.
                 # Porównanie tekstowe ISO: data bez godziny z dnia wydania jest „mniejsza” od until tego dnia.
                 when = record["effective_from"] or record["occurred_at"] or ""
-                if when > until:
+                if when > until and not store.still_listed(record):
+                    # Gone from the source's listing before the edition was built: a committee sitting listed once and
+                    # dropped (ASW 156 next to ASW 153 on 10 XII 2026, FPB 395 next to FPB 374 on 14 XII — the same
+                    # sitting twice in "Terminy"), a cancelled one, or a planned sitting that got its number.
+                    out["BACKFILL"].append({**item, "reason": "termin zniknął z listy źródła przed zamknięciem wydania"})
+                elif when > until:
                     if entity not in ahead_ids:   # NOWY i POPRAWIONY w oknie to ten sam stan rekordu na cutoff — jeden termin
                         ahead_ids.add(entity)
                         ahead.append((when, entity, item))

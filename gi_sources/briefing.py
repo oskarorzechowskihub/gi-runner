@@ -168,11 +168,17 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
                             "status_before": flag_before, "status_after": flag_after, "changed": changed})
 
     ahead = []
+    # Only what the source still lists: a planned sitting that got its number, or a renumbered or cancelled committee
+    # sitting, stays in the store but is not a date ahead (it was shown twice: "Planowane posiedzenie" and "72.").
     for record in records("sejm_sitting", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from"):
+        if not store.still_listed(record):
+            continue
         ahead.append({"date": record["effective_from"], "date_to": record["effective_to"], "kind": "Posiedzenie Sejmu",
                       "title": record["title"], "certainty": "termin planowany" if record["status"] == "PLANNED" else "w harmonogramie",
                       "official_url": record["document_url"]})
     for record in records("sejm_committee_sitting", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "occurred_at"):
+        if not store.still_listed(record):
+            continue
         ahead.append({"date": record["effective_from"], "kind": "Posiedzenie komisji " + str(record["payload"].get("committee_code")),
                       "title": record["title"], "certainty": "w harmonogramie", "official_url": record["document_url"]})
     for record in acts_ahead:
