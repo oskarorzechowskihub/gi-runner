@@ -12,7 +12,7 @@ Generacja przywrócona (restore-prev / restore-file) ma w meta `data_at` = czas 
 porównują z nim. Zwykły cykl usuwa pola przywrócenia (`restored_*`, `data_at`); prev_store niesie `data_at` swojej generacji.
 Tylko biblioteka standardowa.
 """
-import gzip, hashlib, json, lzma, time
+import gzip, hashlib, json, lzma, re, time, zlib
 
 LEGACY_DB, LEGACY_PREV, META = 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/meta.json'
 FORMAT = 'gi-db/2'
@@ -37,12 +37,59 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def layout(meta):
-    store = (meta or {}).get('store')
-    if not store:
-        return 'gzip-legacy'
-    if store.get('format') != FORMAT or store.get('encoding') != 'xz' or store.get('slot') not in ('A', 'B') or not store.get('parts'):
+HEX64 = re.compile(r'[0-9a-f]{64}')
+HISTORY_KEYS = (META, LEGACY_DB, LEGACY_PREV, 'gi/db/A/0.xz', 'gi/db/B/0.xz')   # ślady istniejącego magazynu (GI-007)
+
+
+def _hex64(value):
+    return isinstance(value, str) and HEX64.fullmatch(value) is not None
+
+
+def _count(value):
+    """Jawna dodatnia liczba całkowita — nie bool, nie tekst, nie ułamek (GI-002, GI-005)."""
+    return type(value) is int and value > 0
+
+
+def parse_meta(blob):
+    """Meta z KV jako obiekt z dodatnią generacją albo Inconsistent (GI-006): urwany lub nie-UTF-8 JSON, korzeń inny niż obiekt,
+    brak generacji. Ponawia load_consistent; trwałe uszkodzenie = HOLD (kod 3 cyklu), nigdy bootstrap."""
+    try:
+        meta = json.loads(blob)
+    except ValueError as e:                # JSONDecodeError i UnicodeDecodeError
+        raise Inconsistent('meta nie jest poprawnym JSON') from e
+    if not isinstance(meta, dict):
+        raise Inconsistent('meta nie jest obiektem JSON')
+    if type(meta.get('generation')) is not int or meta['generation'] < 1:
+        raise Inconsistent('meta bez dodatniej generacji')
+    return meta
+
+
+def check_store(store):
+    """Manifest xz-ab (GI-003/004/005): obiekt w znanym formacie, części dokładnie gi/db/<slot>/0..n-1 w tej kolejności (bez luk,
+    duplikatów i kluczy spoza slotu), każda z dodatnim rozmiarem i SHA-256, stored_bytes = suma rozmiarów części.
+    Sprawdzany przed pobraniem czegokolwiek — czytelnik nie sięga po klucze spoza przestrzeni manifestu."""
+    if not isinstance(store, dict) or store.get('format') != FORMAT or store.get('encoding') != 'xz' \
+            or store.get('slot') not in ('A', 'B'):
         raise Inconsistent('nieznany opis magazynu w meta')
+    parts = store.get('parts')
+    if not isinstance(parts, list) or not parts:
+        raise Inconsistent('manifest xz bez listy części')
+    for i, p in enumerate(parts):
+        if not isinstance(p, dict) or p.get('key') != part_key(store['slot'], i) or not _count(p.get('bytes')) \
+                or not _hex64(p.get('sha256')):
+            raise Inconsistent(f'część {i} manifestu: zły klucz, kolejność, rozmiar albo SHA-256')
+    if not _count(store.get('stored_bytes')) or store['stored_bytes'] != sum(p['bytes'] for p in parts):
+        raise Inconsistent('stored_bytes niezgodne z sumą rozmiarów części')
+
+
+def layout(meta):
+    """'gzip-legacy' tylko przy braku pola `store` (świadomie wspierany układ sprzed DEC-17); `store` w każdej innej postaci
+    (null, lista, tekst, nieznana wersja, niepełny obiekt) = Inconsistent, bez cichego powrotu do legacy (GI-003)."""
+    if not isinstance(meta, dict):
+        raise Inconsistent('meta nie jest obiektem')
+    if 'store' not in meta:
+        return 'gzip-legacy'
+    check_store(meta['store'])
     return 'xz-ab'
 
 
@@ -51,14 +98,19 @@ def part_key(slot, i):
 
 
 def read_db(get, meta):
-    """Zwraca surowe bajty SQLite dla generacji opisanej w meta albo zgłasza Inconsistent. `get(key) -> bytes | None`."""
-    if layout(meta) == 'gzip-legacy':
+    """Zwraca surowe bajty SQLite dla generacji opisanej w meta albo zgłasza Inconsistent. `get(key) -> bytes | None`.
+    Meta musi nieść SHA-256 (64 znaki hex) i rozmiar (dodatnia liczba całkowita) całej rozpakowanej bazy — sprawdzane przed
+    pobraniem danych, a zgodność przed zwróceniem bajtów (nikt nie otwiera SQLite z niezweryfikowanych danych; GI-001/002)."""
+    kind = layout(meta)
+    if not _hex64(meta.get('sha256')) or not _count(meta.get('bytes')):
+        raise Inconsistent('meta bez prawidłowej sumy SHA-256 lub rozmiaru bazy')
+    if kind == 'gzip-legacy':
         blob = get(LEGACY_DB)
         if blob is None:
             raise Inconsistent('brak gi/db.sqlite3.gz')
         try:
             raw = gzip.decompress(blob)
-        except (OSError, EOFError) as e:
+        except (OSError, EOFError, zlib.error) as e:   # BadGzipFile, urwany strumień, uszkodzony deflate (GI-008)
             raise Inconsistent('uszkodzony gzip') from e
     else:
         chunks = []
@@ -69,23 +121,35 @@ def read_db(get, meta):
             chunks.append(data)
         try:
             raw = lzma.decompress(b''.join(chunks), format=lzma.FORMAT_XZ)
-        except lzma.LZMAError as e:
+        except (lzma.LZMAError, EOFError) as e:
             raise Inconsistent('uszkodzony strumień xz') from e
-    if meta.get('sha256') and (sha(raw) != meta['sha256'] or len(raw) != meta.get('bytes', len(raw))):
+    if len(raw) != meta['bytes'] or sha(raw) != meta['sha256']:
         raise Inconsistent('suma lub rozmiar bazy niezgodne z meta')
     return raw
 
 
-def load_consistent(get, tries=4, wait=20.0, sleep=time.sleep):
-    """Stabilna para (meta, baza): meta przed i po odczycie identyczna, wszystkie sumy zgodne. Ponawia przy Inconsistent."""
+def history(get):
+    """Czy w magazynie są ślady istniejącej bazy (meta, gzip, prev, pierwsza część slotu A/B) — dowód niezależny od meta."""
+    return any(get(key) is not None for key in HISTORY_KEYS)
+
+
+def load_consistent(get, tries=4, wait=20.0, sleep=time.sleep, bootstrap=False):
+    """Stabilna para (meta, baza): meta przed i po odczycie identyczna, wszystkie sumy zgodne. Ponawia przy Inconsistent.
+    Brak meta to nie pusty magazyn (GI-007): ponowienie, a pusty start ({}, None) wyłącznie przy jawnym `bootstrap` i braku
+    jakiegokolwiek śladu historii; inaczej po ostatniej próbie Inconsistent (cykl: HOLD bez zapisu)."""
     last = None
     for attempt in range(tries):
-        meta = json.loads(get(META) or b'{}')
-        if not meta.get('generation'):
-            return meta, None
         try:
+            blob = get(META)
+            if blob is None:
+                if bootstrap and not history(get):
+                    return {}, None
+                raise Inconsistent('brak gi/meta.json' + (' przy śladach istniejącej bazy' if bootstrap else
+                                                          ' — pusty start tylko jawnie (bootstrap)'))
+            meta = parse_meta(blob)
             raw = read_db(get, meta)
-            if json.loads(get(META) or b'{}') == meta:
+            again = get(META)
+            if again is not None and parse_meta(again) == meta:
                 return meta, raw
             last = Inconsistent('meta zmieniła się w trakcie odczytu')
         except Inconsistent as e:
@@ -171,47 +235,132 @@ def writers_stopped(run=None, workflow='gi.yml'):
     return state.startswith('disabled') and not any(active.values()), info
 
 
+GI_NATURE = 'REAL_PUBLIC_SOURCES'
+RESTORE_CURSORS = ('last_brief_date', 'last_brief_until', 'last_retention_date')
+
+
+def check_gi_db(raw, nature=GI_NATURE):
+    """Kopia przywracana musi być bazą gi_sources (GI-009/018), sprawdzana na kopii tymczasowej tylko do odczytu, zanim cokolwiek
+    zostanie zapisane: PRAGMA user_version = gi_sources.store.SCHEMA_VERSION, każda tabela schematu z tymi samymi kolumnami
+    (nazwa, typ, NOT NULL, domyślna, klucz), indeksy i wyzwalacze schematu, PRAGMA integrity_check = ok, pusty
+    foreign_key_check i charakter danych `nature` (meta.data_nature). Obca baza o wersji 0 dostałaby od gi_sources nowy, pusty
+    schemat — cała historia zniknęłaby po cichu. Zwraca raport zgodności {user_version, tables: {nazwa: wiersze}, extra_tables}."""
+    import sqlite3, tempfile
+    from pathlib import Path
+    from gi_sources.store import SCHEMA, SCHEMA_VERSION
+    ref = sqlite3.connect(':memory:')
+    try:
+        ref.executescript(SCHEMA)
+        objects = {(kind, name): table for kind, name, table in
+                   ref.execute("SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+        columns = {name: ref.execute(f'PRAGMA table_info("{name}")').fetchall() for (kind, name) in objects if kind == 'table'}
+    finally:
+        ref.close()
+    with tempfile.TemporaryDirectory() as t:
+        p = Path(t) / 'kopia.sqlite3'
+        p.write_bytes(raw)
+        try:
+            con = sqlite3.connect(p.as_uri() + '?mode=ro', uri=True)
+        except sqlite3.Error as e:
+            raise Inconsistent(f'kopia nie otwiera się jako SQLite ({type(e).__name__})') from e
+        try:
+            version = con.execute('PRAGMA user_version').fetchone()[0]
+            if version != SCHEMA_VERSION:
+                raise Inconsistent(f'kopia ma wersję schematu {version}, obsługiwana {SCHEMA_VERSION}')
+            have = {(kind, name): table for kind, name, table in
+                    con.execute("SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+            missing = sorted(f'{kind}:{name}' for key, table in objects.items() for kind, name in [key] if have.get(key) != table)
+            if missing:
+                raise Inconsistent('kopii brakuje elementów schematu GI: ' + ', '.join(missing[:8]))
+            for name, cols in columns.items():
+                if con.execute(f'PRAGMA table_info("{name}")').fetchall() != cols:
+                    raise Inconsistent(f'tabela {name} ma inne kolumny niż schemat GI')
+            check = con.execute('PRAGMA integrity_check').fetchone()[0]
+            if check != 'ok':
+                raise Inconsistent('kopia nie przechodzi PRAGMA integrity_check')
+            if con.execute('PRAGMA foreign_key_check').fetchone() is not None:
+                raise Inconsistent('kopia narusza klucze obce (PRAGMA foreign_key_check)')
+            row = con.execute("SELECT value FROM meta WHERE key='data_nature'").fetchone()
+            if not row or row[0] != nature:
+                raise Inconsistent(f'charakter danych kopii {row[0] if row else None!r} zamiast {nature}')
+            tables = {name: con.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in sorted(columns)}
+            extra = sorted(name for kind, name in have if kind == 'table' and name not in columns)
+        except sqlite3.Error as e:
+            raise Inconsistent(f'kopii nie da się sprawdzić ({type(e).__name__})') from e
+        finally:
+            con.close()
+    return {'user_version': version, 'tables': tables, 'extra_tables': extra}
+
+
+def restore_summary(mode, raw, store, report, data_at, now):
+    """Bieżące metryki odzyskanej bazy (GI-011) — nie odziedziczone `summary` wycofywanej generacji."""
+    return {'restore': mode, 'restored_at': now, 'data_at': data_at, 'db_bytes': len(raw), 'stored_bytes': store['stored_bytes'],
+            'parts': len(store['parts']), 'tables': report['tables'], 'extra_tables': report['extra_tables']}
+
+
+def generation_cursors(meta):
+    """Kursory meta zapisane razem z generacją w prev_store (GI-010): przywrócenie bierze kursor retencji generacji danych."""
+    return {k: meta[k] for k in RESTORE_CURSORS if meta.get(k)}
+
+
+def _restored(meta, now, run, store, prev_store, sha256, nbytes, data_at, cursors):
+    """Nowa meta przywrócenia jako jedna jednostka (GI-010/011): dane, kursor retencji generacji danych (brak zapisu = brak
+    kursora: retencja policzy się na nowo zamiast uznać się za wykonaną na innych danych), kursor dziennika bez zmian — wydania
+    dziennika są już opublikowane; dane starsze od niego blokuje main() (próg ciągłości) bez decyzji właściciela."""
+    new = {**meta, 'generation': meta['generation'] + 1 if meta.get('generation') else 1, 'sha256': sha256, 'bytes': nbytes,
+           'at': now, 'run': run, 'store': store, 'data_at': data_at, 'restored_replaced_summary': meta.get('summary')}
+    new.pop('summary', None); new.pop('size_state', None)
+    if cursors.get('last_retention_date'):
+        new['last_retention_date'] = cursors['last_retention_date']
+    else:
+        new.pop('last_retention_date', None)
+    if prev_store is None:
+        new.pop('prev_store', None)
+    else:
+        new['prev_store'] = prev_store
+    return new
+
+
+def _current_as_prev(meta):
+    try:
+        ok = layout(meta) == 'xz-ab' and _hex64(meta.get('sha256')) and _count(meta.get('bytes'))
+    except Inconsistent:
+        ok = False
+    if not ok:
+        return None
+    return {**meta['store'], 'generation': meta['generation'], 'sha256': meta['sha256'], 'bytes': meta['bytes'],
+            'data_at': meta.get('data_at') or meta.get('at'), 'cursors': generation_cursors(meta)}
+
+
 def restore_prev_meta(meta, now):
     """Meta przywracająca poprzednią generację z drugiego slotu (xz-ab). Nowa generacja = bieżąca + 1 (CAS jak przy zwykłym zapisie);
     bieżąca (wycofywana) zostaje w prev_store, więc przywrócenie też da się cofnąć. Nic nie zapisuje."""
     p = meta.get('prev_store')
-    if layout(meta) != 'xz-ab' or not p or not p.get('sha256'):
+    if layout(meta) != 'xz-ab' or not isinstance(p, dict) or not _hex64(p.get('sha256')) or not _count(p.get('bytes')) \
+            or type(p.get('generation')) is not int:
         raise Inconsistent('brak poprzedniej generacji xz w drugim slocie')
-    store = {k: p[k] for k in ('format', 'encoding', 'slot', 'stored_bytes', 'parts')}
-    cur = {**meta['store'], 'generation': meta['generation'], 'sha256': meta.get('sha256'), 'bytes': meta.get('bytes'),
-           'data_at': meta.get('data_at') or meta.get('at')}
-    new = {**meta, 'generation': meta['generation'] + 1, 'sha256': p['sha256'], 'bytes': p['bytes'], 'at': now,
-           'run': 'restore-prev', 'store': store, 'prev_store': cur, 'restored_generation': p['generation'], 'data_at': p.get('data_at')}
+    store = {k: p.get(k) for k in ('format', 'encoding', 'slot', 'stored_bytes', 'parts')}
+    check_store(store)
+    new = _restored(meta, now, 'restore-prev', store, _current_as_prev(meta), p['sha256'], p['bytes'], p.get('data_at'),
+                    p.get('cursors') or {})
+    new['restored_generation'] = p['generation']
     new.pop('restored_from', None)
     return new
 
 
-def restore_file_plan(raw, meta, now):
-    """Odtworzenie z kopii niezależnej (plik .sqlite3 / .xz / .gz): (nowa meta, [(klucz, dane)]) w wolnym slocie xz-ab.
-    Wymaga czytelników zgodnych z xz-ab. Bieżąca generacja (jeśli xz-ab) zostaje w prev_store. Nic nie zapisuje."""
-    import sqlite3, tempfile
-    from pathlib import Path
-    with tempfile.TemporaryDirectory() as t:
-        p = Path(t) / 'kopia.sqlite3'
-        p.write_bytes(raw)
-        con = sqlite3.connect(p.as_uri() + '?mode=ro', uri=True)
-        try:
-            check = con.execute('PRAGMA integrity_check').fetchone()[0]
-        finally:
-            con.close()
-    if check != 'ok':
-        raise Inconsistent('kopia nie przechodzi PRAGMA integrity_check')
-    store, parts = stage_xz(raw, meta)
-    gen = int(meta.get('generation', 0))
-    new = {**meta, 'generation': gen + 1, 'sha256': sha(raw), 'bytes': len(raw), 'at': now, 'run': 'restore-file',
-           'store': store, 'restored_from': 'file', 'data_at': data_time(raw)}
+def restore_file_plan(raw, meta, now, nature=GI_NATURE):
+    """Odtworzenie z kopii niezależnej (plik .sqlite3 / .xz / .gz): (nowa meta, [(klucz, dane)], raport zgodności) w wolnym slocie
+    xz-ab. Kopia musi przejść check_gi_db (schemat GI, integralność, klucze obce, charakter danych). Wymaga czytelników zgodnych
+    z xz-ab. Bieżąca generacja (jeśli poprawna xz-ab) zostaje w prev_store. Nic nie zapisuje."""
+    report = check_gi_db(raw, nature)
+    store, parts = stage_xz(raw, meta if _current_as_prev(meta) else {})
+    data_at = data_time(raw)
+    new = _restored(meta, now, 'restore-file', store, _current_as_prev(meta), sha(raw), len(raw), data_at, {})
+    new['restored_from'] = 'file'
     new.pop('restored_generation', None)
-    if layout(meta) == 'xz-ab' and meta.get('sha256'):
-        new['prev_store'] = {**meta['store'], 'generation': gen, 'sha256': meta['sha256'], 'bytes': meta.get('bytes'),
-                             'data_at': meta.get('data_at') or meta.get('at')}
-    else:
-        new.pop('prev_store', None)
-    return new, parts
+    new['summary'] = restore_summary('restore-file', raw, store, report, data_at, now)
+    new['size_state'] = size_alarm(max(p['bytes'] for p in store['parts']), store['stored_bytes'], 'xz-ab')
+    return new, parts, report
 
 
 def main(argv=None):
@@ -258,28 +407,45 @@ def main(argv=None):
             report['legacy_rollback'] = 'over-kv-limit' if gz > KV_VALUE_LIMIT else size_alarm(gz, gz)
         print(json.dumps(report))
         return
-    meta = json.loads(kv.get(META) or b'{}')  # bieżąca generacja może być uszkodzona — właśnie dlatego przywracamy
+    blob = kv.get(META)  # bieżąca generacja może być uszkodzona (dane) — właśnie dlatego przywracamy; meta musi być czytelna (CAS)
+    if blob is None:
+        raise SystemExit('brak gi/meta.json — przywrócenie wymaga bieżącej meta (warunkowy zapis po generacji); nic nie zapisano')
+    try:
+        meta = parse_meta(blob)
+    except Inconsistent as e:
+        raise SystemExit(f'gi/meta.json nieczytelna ({e}) — potrzebna procedura odzyskania meta; nic nie zapisano') from e
     now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     if args[0] == 'restore-prev':
         new, puts = restore_prev_meta(meta, now), []
         raw = read_db(kv.get, new)  # poprzednia generacja musi być w całości czytelna i zgodna, zanim meta na nią wskaże
+        report = check_gi_db(raw)   # i być bazą GI o obsługiwanym schemacie, bez naruszeń kluczy obcych
         new['data_at'] = new.get('data_at') or data_time(raw)  # prev_store sprzed tej zmiany nie ma data_at
+        new['summary'] = restore_summary('restore-prev', raw, new['store'], report, new['data_at'], now)
+        new['size_state'] = size_alarm(max(p['bytes'] for p in new['store']['parts']), new['store']['stored_bytes'], 'xz-ab')
     else:
         path = Path(args[1])
         data = path.read_bytes()
-        raw = lzma.decompress(data) if path.suffix == '.xz' else gzip.decompress(data) if path.suffix == '.gz' else data
-        new, puts = restore_file_plan(raw, meta, now)
-    older = floor is not None and (not new.get('data_at') or _when(new['data_at']) < _when(floor))
+        try:
+            raw = lzma.decompress(data) if path.suffix == '.xz' else gzip.decompress(data) if path.suffix == '.gz' else data
+        except (lzma.LZMAError, OSError, EOFError, zlib.error) as e:
+            raise SystemExit(f'plik kopii nie rozpakowuje się ({type(e).__name__}) — nic nie zapisano') from e
+        new, puts, report = restore_file_plan(raw, meta, now)
+    # próg ciągłości: jawny --not-before operatora i (zawsze) koniec okna ostatniego dziennika z meta — dane starsze od
+    # opublikowanego dziennika wróciłyby w nim jako nowe; ostrzejszy z dwóch progów (GI-010)
+    floors = [f for f in (floor, meta.get('last_brief_until')) if f]
+    effective = max(floors, key=_when) if floors else None
+    older = effective is not None and (not new.get('data_at') or _when(new['data_at']) < _when(effective))
     if apply:
         if older and not allow_older:
-            raise SystemExit(f"przywracane dane sięgają {new.get('data_at')} — wcześniej niż --not-before {floor}: fakty z dostarczonego "
-                             'wydania wróciłyby jako nowe; potrzebna decyzja właściciela (--allow-older) — nic nie zapisano')
+            raise SystemExit(f"przywracane dane sięgają {new.get('data_at')} — wcześniej niż próg ciągłości {effective}: fakty z "
+                             'dostarczonego wydania wróciłyby jako nowe; potrzebna decyzja właściciela (--allow-older) — nic nie zapisano')
         for key, data in puts:
             kv.put(key, data)
-        kv.put(META, json.dumps(new).encode(), if_generation=meta.get('generation', 0))
+        kv.put(META, json.dumps(new).encode(), if_generation=meta['generation'])
     print(json.dumps({'mode': args[0], 'from_generation': meta.get('generation'), 'new_generation': new['generation'],
                       'restored_generation': new.get('restored_generation'), 'data_at': new.get('data_at'), 'not_before': floor,
-                      'older_than_not_before': older, 'parts': len(puts), 'applied': apply}))
+                      'brief_until': meta.get('last_brief_until'), 'continuity_floor': effective,
+                      'older_than_not_before': older, 'parts': len(puts), 'schema': report, 'applied': apply}))
 
 
 if __name__ == '__main__':
