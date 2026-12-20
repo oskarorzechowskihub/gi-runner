@@ -161,6 +161,11 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
             # before `seen`: a later real change of the same document in this window still counts
             out["BACKFILL"].append({"canonical_id": entity, "reason": "zmiana sposobu odczytu w GI — brak dowodu zmiany u źródła"})
             continue
+        if kind == "REVISED" and change["record_type"] in EVENT_TYPES and change["detected_at"] <= until \
+                and comparison.time_rounding_only(json.loads(change["detail_json"] or "{}").get("changed")):
+            # the source only rounded a time (GOV.UK drops the seconds): not a correction; before `seen`, like above
+            out["BACKFILL"].append({"canonical_id": entity, "reason": "źródło zaokrągliło czas (mniej niż minuta) — treść bez zmian"})
+            continue
         if (kind, entity) in seen:
             continue
         seen.add((kind, entity))

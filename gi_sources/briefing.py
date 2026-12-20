@@ -167,6 +167,8 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
     for change in by_kind.get("REVISED", []):
         if change["record_type"] in ("sejm_voting_votes", "sejm_mp", "sejm_club", "sejm_committee"):
             continue
+        if comparison.time_rounding_only(change["detail"].get("changed")):     # e.g. GOV.UK dropping the seconds
+            continue
         record = store.record(change["entity_id"])
         if record:
             corrections.append(_item(record, adapters, changed=change["detail"].get("changed", [])[:8],

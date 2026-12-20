@@ -8,6 +8,7 @@ A publication date the source does not give is reported as missing, never filled
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any, Mapping
 
 CONTRACT = "gi-series-comparison/1"
@@ -89,6 +90,37 @@ def flag_label(flag: Any) -> str:
     if raw.startswith("trading_date="):
         return "dzień notowania " + raw.split("=", 1)[1][:20]
     return _FLAG_PL.get(raw.lower()) or "oznaczenie źródła „%s”" % raw[:40]
+
+
+_RECORD_TIMES = frozenset({"occurred_at", "published_at", "source_updated_at"})
+
+
+def _stamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else None
+
+
+def time_rounding_only(changed: Any) -> bool:
+    """A record revision that only moved its times by less than a minute: no change of content.
+
+    GOV.UK drops the seconds of `public_timestamp` some time after publication (07:01:07 -> 07:01:00): 42 of the 57
+    revisions of its press releases from 25 XI to 17 XII 2026 were only that, and each one was reported to the newsroom
+    as "korekta wcześniejszej informacji" (about 5 per edition). The revision stays in the store and the change stream.
+    """
+    if not isinstance(changed, list) or not changed:
+        return False
+    for entry in changed:
+        if not isinstance(entry, Mapping) or entry.get("field") not in _RECORD_TIMES:
+            return False
+        before, after = _stamp(entry.get("before")), _stamp(entry.get("after"))
+        if before is None or after is None or abs((after - before).total_seconds()) >= 60:
+            return False
+    return True
 
 
 def value_changed(before: Any, after: Any) -> bool:
