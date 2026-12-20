@@ -450,4 +450,8 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    main()
+    from .kv import KVError
+    try:
+        main()
+    except KVError as e:       # GI-026: granica CLI — komunikat i kod 1 jak dawny SystemExit z runner.kv
+        raise SystemExit(f'magazyn KV: {e}') from None

@@ -8,9 +8,10 @@ class Conflict(Exception):
     pass
 
 
-class KVError(SystemExit):
-    """Błąd magazynu z typem (GI-020/021/022/026). Podklasa SystemExit: nieobsłużony kończy proces komunikatem jak dotąd,
-    a wywołujący, który chce go obsłużyć (retencja, odczyt zwrotny pakietu), łapie KVError, nie każde SystemExit."""
+class KVError(Exception):
+    """Błąd operacji magazynu z typem (GI-020/021/022/026). Zwykły wyjątek, nie SystemExit: biblioteka nie kończy procesu.
+    Kroki, które mogą trwać mimo błędu (retencja, odczyt zwrotny pakietu), łapią KVError; granice CLI (`python -m
+    runner.cycle`, `python -m runner.dbstore`, tools/Build-CloudGiPackage.py) zamieniają go na komunikat i kod 1 jak dotąd."""
 
     def __init__(self, message, code=None):
         super().__init__(message)
@@ -78,7 +79,7 @@ class KV:
         if os.environ.get('KV_MOCK_DIR'):
             return cls(mock=os.environ['KV_MOCK_DIR'], **kw)
         if not os.environ.get('GI_STORE_URL') or not os.environ.get('GI_STORE_TOKEN'):
-            raise SystemExit('brak zmiennych GI_STORE_URL / GI_STORE_TOKEN')
+            raise KVError('brak zmiennych GI_STORE_URL / GI_STORE_TOKEN')
         return cls(os.environ['GI_STORE_URL'], os.environ['GI_STORE_TOKEN'], **kw)
 
     def left(self):

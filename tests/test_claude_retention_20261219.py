@@ -112,7 +112,7 @@ class Plan(Fixture):
         # runs: a60 (A, starszy niż chroniony ostatni udany a50) i b44 (B) — nie: a50, a40 (ostatni A), b45 (last_run_id),
         # c70 (niezakończony), c69 (ostatni udany C sprzed 2 dni; c1 jest świeższy), świeże; zdarzenia: e60, e36 (> 35 dni)
         self.assertEqual(result['rows'], {'runs': 2, 'fetch_receipts': 2, 'event_log': 2})
-        self.assertEqual(result['cutoff'], at(35))
+        self.assertEqual(result['cutoff'], at(35)[:10] + 'T00:00:00Z')     # GI-027: granica = początek doby UTC
 
     def test_build_package_clock_sees_the_same_last_success_after_retention(self):
         query = ("SELECT source_id, MAX(finished_at) FROM runs WHERE status IN ('OK','OK_NO_CHANGE') AND finished_at <= ? "
@@ -136,8 +136,9 @@ class Apply(Fixture):
         before = self.snapshot()
         result = retention.apply(self.db, NOW, put=self.kv.put, get=self.kv.get, generation=7)
         self.assertEqual(result['status'], 'ARCHIVED')
-        self.assertEqual(result['archive'], f'gi/archive/ops/{at(35)[:10]}-g7.jsonl.xz')
         blob = self.kv.get(result['archive'])
+        # GI-027: adres z sumą treści
+        self.assertEqual(result['archive'], f'gi/archive/ops/{at(35)[:10]}-g7-{hashlib.sha256(blob).hexdigest()}.jsonl.xz')
         self.assertEqual(hashlib.sha256(blob).hexdigest(), result['archive_sha256'])
         header, archived = retention.read_archive(blob)
         self.assertEqual(header['rows'], {'runs': 2, 'fetch_receipts': 2, 'event_log': 2})
@@ -158,7 +159,7 @@ class Apply(Fixture):
             raise OSError('KV niedostępne')
         cases = {
             'zapis': dict(put=boom, get=self.kv.get),
-            'odczyt zwrotny': dict(put=self.kv.put, get=lambda key: b'inne'),
+            'odczyt zwrotny': dict(put=self.kv.put, get=self.absent_then(b'inne')),
             'brak po zapisie': dict(put=lambda *_: None, get=lambda key: None),
         }
         for name, io in cases.items():
@@ -168,12 +169,22 @@ class Apply(Fixture):
                 self.assertEqual(self.snapshot(), before)
         self.assertEqual(waits, [10.0, 10.0] * 2)            # odczyt zwrotny ponawiany jak load_consistent
 
+    @staticmethod
+    def absent_then(value):
+        """Klucza nie ma przed zapisem (kontrola istnienia, GI-027); każdy odczyt po nim zwraca `value`."""
+        calls = []
+
+        def get(key):
+            calls.append(key)
+            return None if len(calls) == 1 else value
+        return get
+
     def test_eventual_consistency_second_read_succeeds(self):
         reads = []
 
         def lagging(key):
             reads.append(key)
-            return None if len(reads) == 1 else self.kv.get(key)
+            return None if len(reads) <= 2 else self.kv.get(key)      # 1: kontrola istnienia (GI-027), 2: pierwszy odczyt zwrotny
         result = retention.apply(self.db, NOW, put=self.kv.put, get=lagging, generation=7, sleep=lambda s: None)
         self.assertEqual(result['status'], 'ARCHIVED')
 
