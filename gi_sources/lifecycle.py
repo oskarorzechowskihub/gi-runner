@@ -34,6 +34,26 @@ ELI_SOURCE = "sejm-eli-legal-acts"
 VOTE_SOURCE = "sejm-votings"
 
 
+def latest_stage(stages: Sequence[Mapping[str, Any]] | None) -> Mapping[str, Any] | None:
+    """Ostatni etap procesu: etap z najpóźniejszą datą. Kilka etapów z tą samą datą (II i III czytanie jednego dnia,
+    praca komisji nad stanowiskiem Senatu i jego rozpatrzenie) — ostatni w kolejności źródła spośród etapów najwyższego
+    poziomu tego dnia; etap podrzędny ("Skierowanie", "Sprawozdanie komisji") tylko wtedy, gdy tego dnia nie ma etapu
+    nadrzędnego. Wcześniej brany był pierwszy z równych dat: "II czytanie — niezwłocznie przystąpiono do III czytania"
+    zamiast "III czytanie — uchwalono"."""
+    dated = [stage for stage in stages or () if isinstance(stage, Mapping) and isinstance(stage.get("date"), str)
+             and stage["date"]]
+    if not dated:
+        return None
+    latest = max(stage["date"] for stage in dated)
+    same_day = [stage for stage in dated if stage["date"] == latest]
+
+    def depth(stage: Mapping[str, Any]) -> int:
+        return stage["depth"] if isinstance(stage.get("depth"), int) else 0
+
+    level = min(depth(stage) for stage in same_day)
+    return [stage for stage in same_day if depth(stage) == level][-1]
+
+
 def _phase(code: str, state: str, *, date: str | None = None, source_id: str | None = None, **evidence: Any) -> dict[str, Any]:
     return {"phase": code, "label": LABELS[code], "state": state, "date": date, "source_id": source_id,
             "evidence": {k: v for k, v in evidence.items() if v not in (None, "", [], {})}}

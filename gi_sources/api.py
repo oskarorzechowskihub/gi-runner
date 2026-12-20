@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping
 
 from . import APP_VERSION, READ_CONTRACT, comparison
 from .adapter import WARSAW, SourceAdapter
-from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT, LABELS as LIFECYCLE_LABELS, PHASES as LIFECYCLE_PHASES, build_lifecycle
+from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT, LABELS as LIFECYCLE_LABELS, PHASES as LIFECYCLE_PHASES, build_lifecycle, latest_stage
 from .runner import freshness, utc_now
 from .store import SourceStore, StoreError, parse_utc, utc_text
 
@@ -550,9 +550,14 @@ class Api:
     @staticmethod
     def _process_brief(record: Mapping[str, Any]) -> dict[str, Any]:
         payload = record["payload"]
-        return {**brief(record), **{key: payload.get(key) for key in (
+        item = {**brief(record), **{key: payload.get(key) for key in (
             "number", "document_type", "document_type_code", "title_final", "description", "passed", "closure_date",
             "process_start_date", "eli", "display_address", "rcl_number", "urgency_status", "last_stage", "stage_count")}}
+        # Zapisane rekordy mają last_stage liczony starą regułą (pierwszy z etapów o tej samej dacie) do najbliższej
+        # zmiany procesu u źródła; lista etapów jest w każdym rekordzie, więc ostatni etap liczymy z niej.
+        if isinstance(payload.get("stages"), list):
+            item["last_stage"] = latest_stage(payload["stages"])
+        return item
 
     def sejm_process(self, store: SourceStore, _query: Mapping[str, str], number: str) -> tuple[Any, tuple[str, ...]]:
         term = self._term(store)

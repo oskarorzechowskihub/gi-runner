@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 from ..adapter import (_LOCAL_DATETIME, WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter,
                        clean_text, date_text, html_agenda, html_to_lines, https_url, optional, require, warsaw_local_to_utc)
+from ..lifecycle import latest_stage
 from ..store import Link, Record, SourceStore, parse_utc, utc_text
 from ..transport import TransportError
 
@@ -606,7 +607,6 @@ def process_record(term: int, item: Any, response_sha256: str, where: str, *,
     rcl_number = clean_text(item.get("rclNum"), 40)
     rcl_url = https_url(item.get("rclLink"), LINK_HOSTS, where + ".rclLink")
     change_local = header_mark or optional(item, "changeDate", str, where)
-    dated = [stage for stage in stages if stage.get("date")]
     payload: dict[str, Any] = {
         "term": term, "number": number, "document_type": clean_text(item.get("documentType"), 80),
         "document_type_code": clean_text(item.get("documentTypeEnum"), 40),
@@ -621,7 +621,7 @@ def process_record(term: int, item: Any, response_sha256: str, where: str, *,
         "prints_considered_jointly": [value for value in item.get("printsConsideredJointly") or []
                                       if isinstance(value, str) and _NUMBER.match(value)][:30],
         "links": links_by_rel(item), "stages": stages, "stage_count": len(stages),
-        "last_stage": max(dated, key=lambda stage: stage["date"]) if dated else None,
+        "last_stage": latest_stage(stages),
         "source_change_local": change_local,
     }
     canonical = tid(term, "process", number)
