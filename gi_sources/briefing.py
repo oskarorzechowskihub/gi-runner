@@ -69,23 +69,40 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
         if fresh != "FRESH":
             unavailable.append(source_id)
 
-    votings = records("sejm_voting", "occurred_at>=? AND occurred_at<?", (since, until), "occurred_at")
-    whole = [voting for voting in votings if "całoś" in (voting["payload"].get("topic") or "").lower()]
+    # Lists read with a cap say so (lists_cut, "Do dalszej weryfikacji"); counts are true counts. Two days of votings
+    # (3-4 XII 2026) held 229: the cap of 200 reported "200" and dropped 4 of the 22 votings on whole bills.
+    cut: list[dict[str, Any]] = []
+
+    def capped(label: str, shown: int, total: int) -> None:
+        if total > shown:
+            cut.append({"list": label, "shown": shown, "total": total})
+
+    in_votings = "record_type='sejm_voting' AND occurred_at>=? AND occurred_at<?"
+    votings_total = store.db.execute("SELECT COUNT(*) FROM records WHERE " + in_votings, (since, until)).fetchone()[0]
+    whole = [store.record(row[0]) for row in store.db.execute(
+        "SELECT canonical_id, json_extract(payload_json,'$.topic') FROM records WHERE " + in_votings
+        + " ORDER BY occurred_at, canonical_id", (since, until)) if "całoś" in (row[1] or "").lower()]
     sittings = records("sejm_sitting", "effective_to>=? AND effective_from<=? AND status!='PLANNED'",
                        (since_day, today.isoformat()), "effective_from")
 
     steps = []
+    in_steps = ("FROM records r, json_each(r.payload_json,'$.stages') s WHERE r.record_type='sejm_process' "
+                "AND json_extract(s.value,'$.date')>=? AND json_extract(s.value,'$.date')<=? AND json_extract(s.value,'$.depth')=0")
     for row in store.db.execute(
             "SELECT r.canonical_id, json_extract(s.value,'$.name') AS stage, json_extract(s.value,'$.date') AS day,"
-            "json_extract(s.value,'$.decision') AS decision FROM records r, json_each(r.payload_json,'$.stages') s "
-            "WHERE r.record_type='sejm_process' AND json_extract(s.value,'$.date')>=? AND json_extract(s.value,'$.date')<=? "
-            "AND json_extract(s.value,'$.depth')=0 ORDER BY day, r.canonical_id LIMIT 300", (since_day, today.isoformat())):
+            "json_extract(s.value,'$.decision') AS decision " + in_steps + " ORDER BY day, r.canonical_id LIMIT 300",
+            (since_day, today.isoformat())):
         record = store.record(row["canonical_id"])
         steps.append(_item(record, adapters, stage=row["stage"], stage_date=row["day"], decision=row["decision"],
                            eli=record["payload"].get("eli")))
 
     acts_new = records("legal_act", "published_at>=? AND published_at<=?", (since_day, today.isoformat()),
                        "published_at, json_extract(payload_json,'$.position')")
+    capped("etapy procesów legislacyjnych", len(steps),
+           store.db.execute("SELECT COUNT(*) " + in_steps, (since_day, today.isoformat())).fetchone()[0])
+    capped("akty ogłoszone", len(acts_new), store.db.execute(
+        "SELECT COUNT(*) FROM records WHERE record_type='legal_act' AND published_at>=? AND published_at<=?",
+        (since_day, today.isoformat())).fetchone()[0])
     acts_ahead = records("legal_act", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from")
 
     read = store.changes(since=since, limit=CHANGES_LIMIT)
@@ -198,6 +215,11 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
                           "why": "Zmiany wykryte przed %s (UTC), w tym ewentualne korekty u źródła, nie są ujęte w listach "
                                  "tego pakietu. Sprawdź je w strumieniu zmian aplikacji GI." % oldest_read,
                           "official_url": None})
+    for entry in cut:
+        to_verify.append({"what": "Lista skrócona: %s — pokazano %d z %d" % (entry["list"], entry["shown"], entry["total"]),
+                          "why": "Pokazano najwcześniejsze pozycje okna; dalsze nie są ujęte w tym pakiecie. "
+                                 "Zawęź okno albo sprawdź je w aplikacji GI.",
+                          "official_url": None})
     for source_id in unavailable:
         to_verify.append({"what": "Źródło nie jest aktualne: " + adapters[source_id].title,
                           "why": "Brak pozycji z tego źródła nie oznacza, że nic się nie wydarzyło. Sprawdź u instytucji.",
@@ -235,7 +257,7 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
                    "oficjalnych źródeł. Zdarzenia po zamknięciu wydania trafiają do następnego wydania albo osobnej aktualizacji."),
         "sources": sources,
         "sejm": {"sittings": [_item(record, adapters, dates=record["payload"]["dates"]) for record in sittings],
-                 "votings_total": len(votings),
+                 "votings_total": votings_total,
                  "votings_on_whole_bills": [_item(v, adapters, yes=v["payload"]["yes"], no=v["payload"]["no"],
                                                   abstain=v["payload"]["abstain"],
                                                   motion_majority_reached=v["payload"].get("motion_majority_reached")) for v in whole]},
@@ -244,7 +266,7 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
                                                  entry_into_force=a["effective_from"], act_type=a["payload"].get("type")) for a in acts_new]},
         "government": government, "indicators": indicators, "corrections_since_previous_edition": corrections,
         "dates_ahead": ahead, "needs_verification": to_verify,
-        "truncated": truncated, "oldest_change_read": oldest_read,
+        "truncated": truncated, "oldest_change_read": oldest_read, "lists_cut": cut,
         "counts": {"changes_in_window": len(changes), "changes_in_window_total": in_window, "new_records": len(by_kind.get("NEW", [])),
                    "revised_records": len(by_kind.get("REVISED", [])), "other_series_updated": other_series},
     }
@@ -267,6 +289,9 @@ def render_markdown(brief: Mapping[str, Any]) -> str:
              "Okno: **%s → %s** (UTC). %s" % (brief["window"]["since"], brief["window"]["until"], brief["notice"]), "",
              *(["**Pakiet niepełny:** zmiany wykryte przed %s nie są ujęte — zob. „Do dalszej weryfikacji”." % brief["oldest_change_read"], ""]
                if brief.get("truncated") else []),
+             *(["**Listy skrócone:** %s — zob. „Do dalszej weryfikacji”." % "; ".join(
+                 "%s (%d z %d)" % (entry["list"], entry["shown"], entry["total"]) for entry in brief["lists_cut"]), ""]
+               if brief.get("lists_cut") else []),
              "## Stan źródeł", ""]
     for source in brief["sources"]:
         lines.append("- %s — **%s**, ostatnie udane pobranie: %s; %s" % (
