@@ -18,6 +18,7 @@ from typing import Any
 
 from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text
 from ..store import Observation, Series
+from ..transport import TransportError
 
 ECB_API = "https://data-api.ecb.europa.eu/service/data/FM/"
 EUROSTAT_API = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_minr"
@@ -70,7 +71,10 @@ class EcbKeyInterestRates(SourceAdapter):
         start = (date.fromisoformat(last) - timedelta(days=14)) if last else today - timedelta(days=self.HISTORY_DAYS)
         url = ECB_API + "D.U2.EUR.4F.KR.MRR_FR+DFR+MLFR.LEV?startPeriod=%s&format=csvdata" % start.isoformat()
         response = ctx.get_bytes(url, accept="text/csv")
-        rows = list(csv.DictReader(io.StringIO(response.body.decode("utf-8"))))
+        try:                                                        # the same rule as the KPRM register (govpl.parse_register)
+            rows = list(csv.DictReader(io.StringIO(response.body.decode("utf-8-sig"))))
+        except (UnicodeDecodeError, csv.Error) as exc:
+            raise TransportError("MALFORMED_RESPONSE") from exc
         if rows and not {"KEY", "TIME_PERIOD", "OBS_VALUE"} <= set(rows[0]):
             raise SchemaError("CSV_HEADER", "ecb")
         newest = last
