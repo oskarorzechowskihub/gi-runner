@@ -21,7 +21,7 @@ from typing import Any, Mapping
 from . import APP_VERSION, comparison
 from .adapter import WARSAW, SourceAdapter
 from .newsroom import after_first_import, days_before
-from .runner import freshness
+from .runner import coverage, freshness
 from .store import SourceStore, parse_utc, utc_text
 
 CONTRACT = "gi-editorial-brief/1"
@@ -172,7 +172,8 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
     for source_id, adapter in adapters.items():
         state = store.source_state(source_id) or {}
         fresh = freshness(state, adapter, now)
-        sources.append({"source_id": source_id, "title": adapter.title, "freshness": fresh,
+        sources.append({"source_id": source_id, "title": adapter.title, "freshness": fresh, "coverage": coverage(state),
+                        "last_full_success_at": state.get("last_full_success_at"),
                         "last_success_at": state.get("last_success_at"), "last_status": state.get("last_status"),
                         "attribution": adapter.rights.attribution, "reuse": REUSE.get(adapter.rights.public_projection)})
         if fresh != "FRESH":

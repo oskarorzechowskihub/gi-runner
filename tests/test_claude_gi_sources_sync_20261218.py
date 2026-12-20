@@ -50,7 +50,9 @@ class RereadTests(unittest.TestCase):
 class PortalV2Tests(unittest.TestCase):
     INDEX = {'contract': 'gi-portal-current/1', 'generated_at': '2026-12-18T19:52:07Z', 'generation': 1740, 'sources': {},
              'overview': [{'case_id': 'gi-case:x', 'title': 'Tytuł', 'links': ['https://isap.sejm.gov.pl/x'],
-                           'sources': ['Źródło: Sejm RP']}]}
+                           'sources': ['Źródło: Sejm RP'],
+                           # V51 GI-064: pełny element przeglądu (temat, kraje, fakty), jak czyta go portal
+                           'topic': 'prawo-polska', 'geo': ['PL'], 'facts': ['Fakt.']}]}
 
     def test_valid_index_upgrades(self):
         v2 = upgrade(self.INDEX)

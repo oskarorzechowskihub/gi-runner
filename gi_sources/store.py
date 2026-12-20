@@ -331,12 +331,17 @@ class SourceStore:
             self.db.execute("INSERT OR IGNORE INTO source_state(source_id,enabled,interval_seconds) VALUES(?,?,?)",
                             (source_id, int(enabled), interval_seconds))
 
+    # V51 GI-068: last_success_at obejmuje PARTIAL (świeżość części danych); ostatni PEŁNY sukces (OK/OK_NO_CHANGE) jest
+    # liczony z przebiegów, bez zmiany schematu magazynu, i podawany obok, żeby odbiorca nie brał PARTIAL za pełne pokrycie.
+    _STATE = ("SELECT s.*, (SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id "
+              "AND r.status IN ('OK','OK_NO_CHANGE')) AS last_full_success_at FROM source_state s")
+
     def source_state(self, source_id: str) -> dict[str, Any] | None:
-        row = self.db.execute("SELECT * FROM source_state WHERE source_id=?", (source_id,)).fetchone()
+        row = self.db.execute(self._STATE + " WHERE s.source_id=?", (source_id,)).fetchone()
         return dict(row) if row else None
 
     def source_states(self) -> list[dict[str, Any]]:
-        return [dict(row) for row in self.db.execute("SELECT * FROM source_state ORDER BY source_id")]
+        return [dict(row) for row in self.db.execute(self._STATE + " ORDER BY s.source_id")]
 
     def configure_source(self, source_id: str, *, enabled: bool | None = None, interval_seconds: int | None = None) -> None:
         with self.unit():

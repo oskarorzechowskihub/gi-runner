@@ -306,6 +306,15 @@ def freshness(state: Mapping[str, Any] | None, adapter: SourceAdapter, now: date
     return "FRESH"
 
 
+def coverage(state: Mapping[str, Any] | None) -> str:
+    """V51 GI-068: FULL — ostatni sukces był pełny (OK/OK_NO_CHANGE); PARTIAL — po ostatnim pełnym sukcesie (albo bez
+    niego) były tylko częściowe; NONE — brak sukcesu. Świeżość (freshness) mówi o wieku danych, to pole o ich kompletności."""
+    if not state or not state.get("last_success_at"):
+        return "NONE"
+    full = state.get("last_full_success_at")
+    return "FULL" if full and full >= state["last_success_at"] else "PARTIAL"
+
+
 class Scheduler:
     """Sequential scheduler: at most one source runs at a time, one scheduler per store."""
 
