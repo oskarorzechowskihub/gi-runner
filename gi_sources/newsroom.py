@@ -246,12 +246,31 @@ def _closed(text: Any) -> str:
     return text if text.rstrip().endswith(_FINAL_PUNCTUATION) else text + "."
 
 
+def _voting_result(p: Mapping[str, Any]) -> str:
+    """Wynik głosowania w postaci, jaką ma w źródle. Nie każde głosowanie to za/przeciw: na liście (ON_LIST, np. wybór
+    przedstawiciela spośród kandydatów) liczą się głosy na pozycje listy, a w głosowaniu kworum posłowie potwierdzają
+    tylko obecność. Pakiet 18 XII 2026 podał oba jako „za 0, przeciw 0, wstrzymało się 0” (72/129 i 72/28)."""
+    options = [option for option in p.get("options") or [] if isinstance(option, dict) and option.get("option")]
+    if options:
+        parts = ["%s — %s" % (option["option"], option["votes"] if option.get("votes") is not None else "brak liczby w źródle")
+                 for option in options]
+        if p.get("against_all") is not None:
+            parts.append("przeciw wszystkim — %s" % p["against_all"])
+        if p.get("abstain"):
+            parts.append("wstrzymało się — %s" % p["abstain"])
+        need = (" (wymagane: %s)" % p["majority_votes"]) if p.get("majority_votes") else ""
+        return "głosowanie na liście%s: %s" % (need, ", ".join(parts))
+    if not (p.get("yes") or p.get("no") or p.get("abstain")) and p.get("present"):
+        return "sprawdzenie kworum — obecnych %s" % p["present"]
+    return "za %s, przeciw %s, wstrzymało się %s" % (p.get("yes"), p.get("no"), p.get("abstain"))
+
+
 def _sentence(item: Mapping[str, Any]) -> str:
     rt, p = item.get("record_type"), item.get("payload") or {}
     if rt == "sejm_voting":
         # Temat głosowania ze źródła bywa zakończony kropką („… — głosowanie nad całością projektu.”): wynik jest osobnym zdaniem,
         # więc nie powstaje „projektu. — za 419”, a kropki skrótu („2026 r.”) nie trzeba odróżniać od kropki zdania.
-        return "Sejm głosował: %s Wynik: za %s, przeciw %s, wstrzymało się %s." % (_closed(item["title"]), p.get("yes"), p.get("no"), p.get("abstain"))
+        return "Sejm głosował: %s Wynik: %s." % (_closed(item["title"]), _voting_result(p))
     if rt == "legal_act":
         return "Opublikowano: %s (%s), wejście w życie: %s." % (item["title"], p.get("display_address") or "adres publikacyjny w źródle",
                                                                p.get("entry_into_force") or "według aktu")
