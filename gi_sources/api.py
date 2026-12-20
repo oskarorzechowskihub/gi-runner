@@ -19,6 +19,10 @@ from .store import SourceStore, StoreError, parse_utc, utc_text
 PREFIX = "/api/gi/v1"
 MAX_LIMIT = 200
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# Days the API accepts. The edition window takes a day off and the calendar adds up to 400 days, so a date at the
+# edge of Python's calendar (0001-01-01, 9999-12-31) overflowed into a 500; no source here has records outside.
+_FIRST_DAY, _LAST_DAY = date(1800, 1, 1), date(2999, 12, 31)
+_SITTING = re.compile(r"[0-9]{1,6}")       # ASCII only: str.isdigit() also accepts "²", which int() refuses
 _ID = re.compile(r"^(?!.*\.\.)[A-Za-z0-9ĄĆĘŁŃÓŚŹŻąćęłńóśźż_.:/-]{1,120}$")
 FEATURED_SERIES = ("nbp:A:EUR", "nbp:A:USD", "nbp:A:CHF", "nbp:A:GBP",
                    "nbp:gold")
@@ -168,9 +172,11 @@ class Api:
         if not _DATE.match(value):
             raise ApiError(400, "INVALID_DATE", name)
         try:
-            date.fromisoformat(value)
+            parsed = date.fromisoformat(value)
         except ValueError as exc:
             raise ApiError(400, "INVALID_DATE", name) from exc
+        if not _FIRST_DAY <= parsed <= _LAST_DAY:
+            raise ApiError(400, "INVALID_DATE", name)
         return value
 
     def today(self) -> date:
@@ -449,7 +455,7 @@ class Api:
         limit, offset = self.page(query)
         where, params = [], []
         if query.get("sitting"):
-            if not query["sitting"].isdigit():
+            if not _SITTING.fullmatch(query["sitting"]):
                 raise ApiError(400, "INVALID_SITTING")
             where.append("json_extract(payload_json,'$.sitting')=?")
             params.append(int(query["sitting"]))
