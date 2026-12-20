@@ -76,7 +76,10 @@ def utc_text(value: Any, where: str) -> str:
         raise SchemaError("FIELD_TYPE", where) from exc
     if moment.tzinfo is None:
         raise SchemaError("NO_TIMEZONE", where)
-    return (moment - moment.utcoffset()).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+    try:
+        return (moment - moment.utcoffset()).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+    except OverflowError as exc:                                    # a time past either end of the calendar
+        raise SchemaError("FIELD_TYPE", where) from exc
 
 
 def parse_utc(text: Any) -> datetime | None:
@@ -85,7 +88,10 @@ def parse_utc(text: Any) -> datetime | None:
         moment = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
     except ValueError:
         return None
-    return (moment - moment.utcoffset()).replace(tzinfo=None) if moment.tzinfo else None
+    try:
+        return (moment - moment.utcoffset()).replace(tzinfo=None) if moment.tzinfo else None
+    except OverflowError:
+        return None
 
 
 def same_event_candidates(db: Any, *, source_id: str, occurred_at: str, lat: float, lon: float, mag: float | None) -> list[dict[str, Any]]:

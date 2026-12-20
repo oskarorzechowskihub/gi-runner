@@ -355,9 +355,9 @@ def warsaw_local_to_utc(value: Any, where: str) -> str | None:
         raise SchemaError("DATETIME_FORMAT", where)
     try:
         local = datetime.fromisoformat(value.split(".", 1)[0]).replace(tzinfo=WARSAW)
-    except ValueError as exc:
+        return utc_text(local.astimezone(timezone.utc))
+    except (ValueError, OverflowError) as exc:                      # OverflowError: 0001-01-01T00:xx is before UTC day one
         raise SchemaError("DATETIME_FORMAT", where) from exc
-    return utc_text(local.astimezone(timezone.utc))
 
 
 def link_parts(value: Any) -> SplitResult:

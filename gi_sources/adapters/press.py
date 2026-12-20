@@ -38,8 +38,8 @@ def _declares_dtd(body: bytes) -> bool:
         probe.Parse(body, True)
     except _DeclaresDtd:
         return True
-    except expat.ExpatError:
-        return False                                                # malformed XML is refused by the parser below
+    except (expat.ExpatError, ValueError, LookupError):
+        return False                                                # malformed XML or an unreadable encoding: refused below
     return False
 
 
@@ -48,7 +48,7 @@ def rss_items(body: bytes, where: str) -> list[dict[str, str | None]]:
         raise SchemaError("XML_DTD_REFUSED", where)                 # no entity expansion from a feed
     try:
         root = ElementTree.fromstring(body)
-    except ElementTree.ParseError as exc:
+    except (ElementTree.ParseError, ValueError, LookupError) as exc:   # unknown or multi-byte declared encoding
         raise SchemaError("XML_PARSE", where) from exc
     channel = root.find("channel")
     if root.tag != "rss" or channel is None:
@@ -66,7 +66,10 @@ def rfc822_utc(value: str | None) -> str | None:
         return None
     if moment is None or moment.tzinfo is None:
         return None
-    return (moment - moment.utcoffset()).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+    try:
+        return (moment - moment.utcoffset()).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+    except OverflowError:                                           # e.g. 31 Dec 9999 23:59 -0100: past the last UTC day
+        return None
 
 
 class FedPressReleases(SourceAdapter):

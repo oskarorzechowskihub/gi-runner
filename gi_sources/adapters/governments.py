@@ -90,7 +90,12 @@ def _utc_timestamp(value: object) -> str | None:
         moment = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
     except ValueError:
         return None
-    return utc_text(moment) if moment.tzinfo is not None else None
+    if moment.tzinfo is None:
+        return None
+    try:
+        return utc_text(moment)
+    except OverflowError:                                           # 9999-12-31T23:59-01:00 or 0001-01-01T00:00+01:00
+        return None
 
 
 class FederalRegisterDocuments(SourceAdapter):
@@ -311,12 +316,13 @@ class JapanPmNews(SourceAdapter):
                     continue
                 try:
                     moment = datetime.fromisoformat(item["pubDate"] or "")
-                except ValueError:
-                    moment = None
-                if moment is None or moment.tzinfo is None:
+                    published = (moment - moment.utcoffset()).replace(tzinfo=None).isoformat(timespec="seconds") + "Z" \
+                        if moment.tzinfo is not None else None
+                except (ValueError, OverflowError):                  # OverflowError: a time past either end of the calendar
+                    published = None
+                if published is None:
                     ctx.reject(where, "DATE")
                     continue
-                published = (moment - moment.utcoffset()).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
                 if published > now:
                     ctx.reject(where, "DATE")
                     continue
