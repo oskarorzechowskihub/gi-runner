@@ -18,7 +18,9 @@ from .store import SourceStore, StoreError, parse_utc, utc_text
 
 PREFIX = "/api/gi/v1"
 MAX_LIMIT = 200
-_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+# GI-037: one validator for every `since` — ASCII digits, a real calendar day and time, UTC written as Z (no offsets)
+_SINCE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$")
 # Days the API accepts. The edition window takes a day off and the calendar adds up to 400 days, so a date at the
 # edge of Python's calendar (0001-01-01, 9999-12-31) overflowed into a 500; no source here has records outside.
 _FIRST_DAY, _LAST_DAY = date(1800, 1, 1), date(2999, 12, 31)
@@ -29,6 +31,8 @@ FEATURED_SERIES = ("nbp:A:EUR", "nbp:A:USD", "nbp:A:CHF", "nbp:A:GBP",
 SEJM_SOURCES = ("sejm-proceedings", "sejm-votings", "sejm-legislative-processes")
 TECHNICAL_TYPES = frozenset({"sejm_voting_votes", "sejm_mp", "sejm_club", "sejm_committee"})
 GOVERNMENT_SOURCE = "gov-rm-legislative-agenda"
+PROCESS_EVENTS_CAP = 300        # processes of one day in the Sejm overview (each with all its stages); more = stated
+COMMITTEES_CAP = 200            # committee sittings of one day in the Sejm overview; more = stated
 GOVERNMENT_STATES = {"active": "ACTIVE", "adopted": "ADOPTED", "withdrawn": "WITHDRAWN"}
 
 
@@ -84,10 +88,10 @@ class Api:
         self.now = now
         self.routes: list[tuple[re.Pattern[str], Callable[..., Any], tuple[str, ...]]] = [
             (re.compile(r"^/status$"), self.status, ()),
-            (re.compile(r"^/changes$"), self.changes, ("since", "source", "limit", "all")),
+            (re.compile(r"^/changes$"), self.changes, ("since", "source", "limit", "offset", "all")),
             (re.compile(r"^/poland/government/projects$"), self.government_projects, ("q", "kind", "state", "limit", "offset")),
             (re.compile(r"^/poland/government/project$"), self.government_project, ("id",)),
-            (re.compile(r"^/events$"), self.events, ("since", "class", "limit")),
+            (re.compile(r"^/events$"), self.events, ("since", "class", "limit", "offset")),
             (re.compile(r"^/calendar$"), self.calendar, ("from", "to")),
             (re.compile(r"^/editorial/brief$"), self.editorial_brief, ("since",)),
             (re.compile(r"^/editorial/newsroom$"), self.editorial_newsroom, ("date",)),
@@ -95,7 +99,7 @@ class Api:
             (re.compile(r"^/coverage$"), self.coverage, ()),
             (re.compile(r"^/ecosystem/audit$"), self.ecosystem_audit, ("since", "limit")),
             (re.compile(r"^/ecosystem/module-status$"), self.ecosystem_module_status, ()),
-            (re.compile(r"^/search$"), self.search, ("q", "limit")),
+            (re.compile(r"^/search$"), self.search, ("q", "limit", "offset")),
             (re.compile(r"^/records/history$"), self.history, ("id",)),
             (re.compile(r"^/poland/sejm/overview$"), self.sejm_overview, ("date",)),
             (re.compile(r"^/poland/sejm/sittings$"), self.sejm_sittings, ("scope",)),
@@ -179,6 +183,27 @@ class Api:
             raise ApiError(400, "INVALID_DATE", name)
         return value
 
+    @staticmethod
+    def since(value: str | None, name: str = "since", *, time_required: bool = False) -> str | None:
+        """GI-037: `since` as a real moment — 2026-02-30, month 13, hour 25, an offset or a non-ASCII digit is 400, never an
+        empty list or a 500. A day alone (YYYY-MM-DD) stays accepted where the contract allowed it."""
+        if value is None or value == "":
+            return None
+        match = _SINCE.match(value)
+        if not match or (time_required and not match.group(1)):
+            raise ApiError(400, "INVALID_DATE", name)
+        try:
+            moment = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ" if match.group(1) else "%Y-%m-%d")
+        except ValueError as exc:
+            raise ApiError(400, "INVALID_DATE", name) from exc
+        if not _FIRST_DAY <= moment.date() <= _LAST_DAY:
+            raise ApiError(400, "INVALID_DATE", name)
+        return value
+
+    @staticmethod
+    def next_offset(offset: int, limit: int, more: bool) -> int | None:
+        return offset + limit if more else None
+
     def today(self) -> date:
         return self.now().astimezone(WARSAW).date()
 
@@ -215,17 +240,17 @@ class Api:
                  "store_ok": store.integrity()}, tuple(self.adapters))
 
     def changes(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
-        limit, _offset = self.page(query, 60)
-        since = query.get("since")
-        if since and not re.match(r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?$", since):
-            raise ApiError(400, "INVALID_DATE", "since")
+        limit, offset = self.page(query, 60)
+        since = self.since(query.get("since"))
         source = query.get("source")
         if source and source not in self.adapters:
             raise ApiError(400, "UNKNOWN_SOURCE")
-        rows = store.changes(since=since, source_id=source, limit=limit * 4 if query.get("all") != "1" else limit)
-        if query.get("all") != "1":
-            # Bookkeeping records (per-voting vote sheets, reference lists) would drown the reader's feed.
-            rows = [row for row in rows if row["record_type"] not in TECHNICAL_TYPES][:limit]
+        # GI-036: bookkeeping records (per-voting vote sheets, reference lists) would drown the reader's feed — they are left
+        # out in SQL, before LIMIT/OFFSET (formerly limit x 4 rows were read and filtered: 100 technical changes on top hid
+        # every visible one). all=1 keeps the full audit view. GI-042: offset pages; change_id DESC is a stable order.
+        rows = store.changes(since=since, source_id=source, limit=limit + 1, offset=offset,
+                             exclude_types=TECHNICAL_TYPES if query.get("all") != "1" else None)
+        more, rows = len(rows) > limit, rows[:limit]
         for row in rows:
             if row["entity_kind"] == "record":
                 record = store.record(row["entity_id"])
@@ -234,16 +259,18 @@ class Api:
                 series = store.series(row["entity_id"])
                 row["title"] = series["name"] if series else row["entity_id"]
                 row["document_url"] = series["source_url"] if series else None
-        return {"changes": rows}, tuple(self.adapters)
+        return ({"changes": rows, "limit": limit, "offset": offset, "next_offset": self.next_offset(offset, limit, more)},
+                tuple(self.adapters))
 
     def events(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
-        limit, _offset = self.page(query, 100)
+        limit, offset = self.page(query, 100)
         log_class = query.get("class")
         if log_class and log_class not in ("operational", "audit", "security"):
             raise ApiError(400, "INVALID_CLASS")
-        if query.get("since") and not re.match(r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?$", query["since"]):
-            raise ApiError(400, "INVALID_DATE", "since")
-        return {"events": store.events(since=query.get("since"), log_class=log_class, limit=limit)}, ()
+        since = self.since(query.get("since"))
+        rows = store.events(since=since, log_class=log_class, limit=limit + 1, offset=offset)
+        return ({"events": rows[:limit], "limit": limit, "offset": offset,
+                 "next_offset": self.next_offset(offset, limit, len(rows) > limit)}, ())
 
     def history(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         canonical_id = query.get("id", "")
@@ -270,79 +297,116 @@ class Api:
         needle = self.needle(query)
         if needle is None:
             raise ApiError(400, "INVALID_QUERY", "Wpisz od 2 do 80 znaków.")
-        limit, _offset = self.page(query, 40)
-        hits = []
+        limit, offset = self.page(query, 40)
+        hits, skipped = [], 0
         for row in store.db.execute(
                 "SELECT canonical_id,record_type,source_id,title,status,occurred_at,published_at,document_url "
                 "FROM records WHERE title IS NOT NULL AND record_type IN "
                 "('sejm_process','legal_act','sejm_voting','sejm_interpellation','sejm_print','sejm_mp','government_project') "
-                "ORDER BY COALESCE(source_updated_at,published_at,occurred_at,last_changed_at) DESC"):
+                "ORDER BY COALESCE(source_updated_at,published_at,occurred_at,last_changed_at) DESC, canonical_id"):
             if matches(row["title"], needle):
+                if skipped < offset:          # GI-042: offset counts matches, in a stable order (ties by canonical_id)
+                    skipped += 1
+                    continue
                 hits.append(dict(row))
-                if len(hits) >= limit:
+                if len(hits) > limit:
                     break
-        return {"query": query.get("q"), "results": hits}, tuple(self.adapters)
+        return ({"query": query.get("q"), "results": hits[:limit], "limit": limit, "offset": offset,
+                 "next_offset": self.next_offset(offset, limit, len(hits) > limit)}, tuple(self.adapters))
+
+    # (kind, record type, order, cap, range condition, single-day condition) — a long range can hold hundreds of committee
+    # sittings (207 for 15 XI-30 XII 2026)
+    CALENDAR_KINDS = (
+        ("SEJM_SITTING", "sejm_sitting", "effective_from, canonical_id", 60, "effective_to>=? AND effective_from<=?",
+         "effective_to>=? AND effective_from<=?"),
+        ("COMMITTEE_SITTING", "sejm_committee_sitting", "occurred_at, canonical_id", 120,
+         "effective_from>=? AND effective_from<=?", "effective_from>=? AND effective_from<=?"),
+        ("ACT_ENTERS_INTO_FORCE", "legal_act", "effective_from, canonical_id", 150, "effective_from>=? AND effective_from<=?",
+         "effective_from>=? AND effective_from<=?"),
+    )
+    CALENDAR_DAY_CAP = 5000
 
     def calendar(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         start = self.day(query.get("from"), "from") or self.today().isoformat()
         end = self.day(query.get("to"), "to") or (date.fromisoformat(start) + timedelta(days=45)).isoformat()
         if end < start or (date.fromisoformat(end) - date.fromisoformat(start)).days > 400:
             raise ApiError(400, "INVALID_RANGE")
-        entries: list[dict[str, Any]] = []
-        # Each kind has a cap (a long range can hold hundreds of committee sittings: 207 for 15 XI-30 XII 2026). A capped
-        # kind used to be cut silently: its entries stopped mid-range while other kinds went on, so the end of the range
-        # looked free of committee sittings. Now the whole calendar ends before the first day a capped kind could not
-        # return in full, and says so (complete_to, truncated).
+        today = self.today().isoformat()
+        # A capped kind used to be cut silently mid-range (#73: the calendar now ends before the first day a capped kind could
+        # not return in full and says so: complete_to, truncated; the reader asks again from complete_to + 1 day).
+        # GI-038: when that first day is `from` itself (one day holds more than the cap), the answer used to be empty with
+        # complete_to = from - 1 — a reader paging on could never get past that day. That day is now read whole (up to
+        # CALENDAR_DAY_CAP per kind) and complete_to = from, so every page moves forward and no day is cut.
+        read: dict[str, list[dict[str, Any]]] = {}
         cut: list[str] = []
-
-        def bounded(record_type: str, order: str, limit: int, where: str) -> list[dict[str, Any]]:
-            rows = store.records(record_type, where=where, params=(start, end), order=order, limit=limit + 1)
-            if len(rows) > limit:
-                cut.append(rows[limit]["effective_from"])
-            return rows[:limit]
-
-        for record in bounded("sejm_sitting", "effective_from", 60, "effective_to>=? AND effective_from<=?"):
-            if not self._still_listed(store, record):
+        for kind, record_type, order, cap, where, _day in self.CALENDAR_KINDS:
+            rows = store.records(record_type, where=where, params=(start, end), order=order, limit=cap + 1)
+            if len(rows) > cap:
+                cut.append(max(rows[cap]["effective_from"], start))
+            read[kind] = rows[:cap]
+        complete_to, day_overflow = end, False
+        if cut:
+            first_short = min(cut)
+            if first_short > start:
+                complete_to = (date.fromisoformat(first_short) - timedelta(days=1)).isoformat()
+                read = {kind: [row for row in rows if row["effective_from"] < first_short] for kind, rows in read.items()}
+            else:
+                complete_to = start
+                for kind, record_type, order, _cap, _where, day_where in self.CALENDAR_KINDS:
+                    rows = store.records(record_type, where=day_where, params=(start, start), order=order,
+                                         limit=self.CALENDAR_DAY_CAP + 1)
+                    day_overflow = day_overflow or len(rows) > self.CALENDAR_DAY_CAP
+                    read[kind] = rows[:self.CALENDAR_DAY_CAP]
+        entries: list[dict[str, Any]] = []
+        for record in read["SEJM_SITTING"]:
+            if not self._listed_or_held(store, record, today):
                 continue
             entries.append({"date": record["effective_from"], "date_to": record["effective_to"], "kind": "SEJM_SITTING",
                             "title": record["title"], "canonical_id": record["canonical_id"],
                             "document_url": record["document_url"], "certainty": record["status"]})
-        for record in bounded("sejm_committee_sitting", "occurred_at", 120, "effective_from>=? AND effective_from<=?"):
+        for record in read["COMMITTEE_SITTING"]:
             if not self._still_listed(store, record):
                 continue
             entries.append({"date": record["effective_from"], "kind": "COMMITTEE_SITTING", "title": record["title"],
                             "canonical_id": record["canonical_id"], "document_url": record["document_url"],
                             "detail": record["payload"].get("committee_code"), "starts_at": record["occurred_at"]})
-        for record in bounded("legal_act", "effective_from", 150, "effective_from>=? AND effective_from<=?"):
+        for record in read["ACT_ENTERS_INTO_FORCE"]:
             entries.append({"date": record["effective_from"], "kind": "ACT_ENTERS_INTO_FORCE", "title": record["title"],
                             "canonical_id": record["canonical_id"], "document_url": record["document_url"],
                             "detail": record["payload"].get("display_address")})
         # Government plans name a quarter, not a day, so they are not calendar entries; they are listed
         # with their planned period in the government view.
-        announced: set[tuple[str, str]] = set()
+        # GI-040: one entry per announced publication. Series of one publication share the source's indicator key; a series
+        # without one is its own publication (formerly every series without the key on one day collapsed into one entry).
+        announced: set[tuple[str, str, str]] = set()
         for series in store.series_list():
             upcoming = series["metadata"].get("next_update")
-            key = (str(upcoming), str(series["metadata"].get("indicator_key")))
-            if isinstance(upcoming, str) and start <= upcoming <= end and key not in announced:
+            indicator = series["metadata"].get("indicator_key")
+            key = (str(upcoming), str(series["source_id"]),
+                   "indicator:" + str(indicator) if indicator not in (None, "") else "series:" + str(series["series_id"]))
+            if isinstance(upcoming, str) and start <= upcoming <= complete_to and key not in announced:
                 announced.add(key)
                 entries.append({"date": upcoming, "kind": "STATISTICS_RELEASE", "title": series["name"].split(" — ")[0],
                                 "canonical_id": series["series_id"], "document_url": series["source_url"],
                                 "certainty": "ANNOUNCED_BY_SOURCE"})
-        complete_to = end
-        if cut:
-            first_short = min(cut)
-            entries = [entry for entry in entries if entry["date"] < first_short]
-            complete_to = (date.fromisoformat(first_short) - timedelta(days=1)).isoformat()
-        entries.sort(key=lambda entry: (entry["date"], entry["kind"]))
-        return ({"from": start, "to": end, "complete_to": complete_to, "truncated": bool(cut), "entries": entries},
+        entries.sort(key=lambda entry: (entry["date"], entry["kind"], entry["canonical_id"]))
+        return ({"from": start, "to": end, "complete_to": complete_to, "truncated": bool(cut) and complete_to < end,
+                 "day_overflow": day_overflow, "entries": entries},
                 ("sejm-proceedings", "sejm-eli-legal-acts", "gov-rm-legislative-agenda", "gus-dbw-indicators"))
+
+    def _listed_or_held(self, store: SourceStore, record: Mapping[str, Any], today: str) -> bool:
+        """GI-039: a Sejm sitting that already took place (numbered, ended before today) is history and stays in the
+        calendar whatever later listings say; the evidence of the listing (still_listed) applies to plans and dates ahead."""
+        if record["status"] != "PLANNED" and (record["effective_to"] or record["effective_from"] or "") < today:
+            return True
+        return self._still_listed(store, record)
 
     def editorial_brief(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         """Private newsroom package, computed on request; nothing is published or stored."""
         from .briefing import build_brief
         from .newsroom import edition_window
         # Default start = the previous edition's cutoff, the same as in the edition plan (not "24 hours ago").
-        since = query.get("since") or edition_window(self._edition({}))[0]
+        since = self.since(query.get("since"), time_required=True) or edition_window(self._edition({}))[0]
         try:
             return build_brief(store, self.adapters, since=since, now=self.now()), tuple(self.adapters)
         except ValueError as error:
@@ -371,9 +435,7 @@ class Api:
     def ecosystem_audit(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         """Source runs as sd-audit/1 events for the central journal (statuses and digests only)."""
         from .audit_export import audit_events
-        since = query.get("since")
-        if since and not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", since):
-            raise ApiError(400, "INVALID_DATE", "since")
+        since = self.since(query.get("since"), time_required=True)
         try:
             limit = int(query.get("limit", 500))
         except ValueError as exc:
@@ -407,21 +469,27 @@ class Api:
         last_voting_day = store.db.execute(
             "SELECT MAX(substr(json_extract(payload_json,'$.date_local'),1,10)) FROM records "
             "WHERE record_type='sejm_voting' AND substr(json_extract(payload_json,'$.date_local'),1,10)<=?", (day,)).fetchone()[0]
-        committees = [self._committee_brief(record) for record in store.records(
-            "sejm_committee_sitting", where="effective_from=?", params=(day,), order="occurred_at", limit=80)
-            if self._still_listed(store, record)]
+        committee_rows = store.records("sejm_committee_sitting", where="effective_from=?", params=(day,),
+                                       order="occurred_at, canonical_id", limit=COMMITTEES_CAP + 1)
+        committees_cut = len(committee_rows) > COMMITTEES_CAP           # stated, never silent (formerly LIMIT 80 alone)
+        committees = [self._committee_brief(record) for record in committee_rows[:COMMITTEES_CAP]
+                      if self._still_listed(store, record)]
         # One entry per PROCESS. `stages` is the source's flattened tree (depth 0 = stage, depth 1+ = sub-stage, e.g. a
         # referral to each committee), so a process with several stages on one day used to come back once per stage and
         # was listed as several projects (GI-02A). Grouped by canonical_id, in source order; nothing is dropped.
+        # GI-041: whole processes only — at most PROCESS_EVENTS_CAP processes of the day, each with ALL its stages that day,
+        # and the true number of processes; formerly LIMIT 400 stage rows could cut one process's stages in half silently.
+        in_day = ("FROM records r, json_each(r.payload_json,'$.stages') s "
+                  "WHERE r.record_type='sejm_process' AND json_extract(s.value,'$.date')=?")
+        processes_total = store.db.execute("SELECT COUNT(DISTINCT r.canonical_id) " + in_day, (day,)).fetchone()[0]
         stage_events: list[dict[str, Any]] = []
         by_process: dict[str, dict[str, Any]] = {}
         for row in store.db.execute(
                 "SELECT r.canonical_id,r.title,r.status,r.document_url,CAST(s.key AS INTEGER) AS position,"
                 "json_extract(s.value,'$.name') AS stage,json_extract(s.value,'$.decision') AS decision,"
                 "coalesce(json_extract(s.value,'$.depth'),0) AS depth,json_extract(s.value,'$.committee_code') AS committee_code "
-                "FROM records r, json_each(r.payload_json,'$.stages') s "
-                "WHERE r.record_type='sejm_process' AND json_extract(s.value,'$.date')=? "
-                "ORDER BY r.canonical_id, position LIMIT 400", (day,)):
+                + in_day + " AND r.canonical_id IN (SELECT DISTINCT r.canonical_id " + in_day
+                + " ORDER BY r.canonical_id LIMIT ?) ORDER BY r.canonical_id, position", (day, day, PROCESS_EVENTS_CAP)):
             item = by_process.get(row["canonical_id"])
             if item is None:
                 item = by_process[row["canonical_id"]] = {
@@ -449,7 +517,10 @@ class Api:
         return ({"date": day, "is_today": day == today, "sitting": sitting,
                  "votings": {"count": len(votings), "items": votings[:60]},
                  "last_voting_day": last_voting_day, "committee_sittings": committees,
-                 "process_events": stage_events, "upcoming_sittings": upcoming[:4]}, SEJM_SOURCES)
+                 "committee_sittings_truncated": committees_cut,
+                 "process_events": stage_events, "process_events_total": processes_total,
+                 "process_events_truncated": processes_total > len(stage_events),
+                 "upcoming_sittings": upcoming[:4]}, SEJM_SOURCES)
 
     def _votings_on(self, store: SourceStore, day: str, limit: int) -> list[dict[str, Any]]:
         rows = store.records("sejm_voting", where="substr(json_extract(payload_json,'$.date_local'),1,10)=?",
