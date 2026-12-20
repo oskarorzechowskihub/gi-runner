@@ -277,22 +277,31 @@ class Api:
         if end < start or (date.fromisoformat(end) - date.fromisoformat(start)).days > 400:
             raise ApiError(400, "INVALID_RANGE")
         entries: list[dict[str, Any]] = []
-        for record in store.records("sejm_sitting", where="effective_to>=? AND effective_from<=?", params=(start, end),
-                                    order="effective_from", limit=60):
+        # Each kind has a cap (a long range can hold hundreds of committee sittings: 207 for 15 XI-30 XII 2026). A capped
+        # kind used to be cut silently: its entries stopped mid-range while other kinds went on, so the end of the range
+        # looked free of committee sittings. Now the whole calendar ends before the first day a capped kind could not
+        # return in full, and says so (complete_to, truncated).
+        cut: list[str] = []
+
+        def bounded(record_type: str, order: str, limit: int, where: str) -> list[dict[str, Any]]:
+            rows = store.records(record_type, where=where, params=(start, end), order=order, limit=limit + 1)
+            if len(rows) > limit:
+                cut.append(rows[limit]["effective_from"])
+            return rows[:limit]
+
+        for record in bounded("sejm_sitting", "effective_from", 60, "effective_to>=? AND effective_from<=?"):
             if not self._still_listed(store, record):
                 continue
             entries.append({"date": record["effective_from"], "date_to": record["effective_to"], "kind": "SEJM_SITTING",
                             "title": record["title"], "canonical_id": record["canonical_id"],
                             "document_url": record["document_url"], "certainty": record["status"]})
-        for record in store.records("sejm_committee_sitting", where="effective_from>=? AND effective_from<=?",
-                                    params=(start, end), order="occurred_at", limit=120):
+        for record in bounded("sejm_committee_sitting", "occurred_at", 120, "effective_from>=? AND effective_from<=?"):
             if not self._still_listed(store, record):
                 continue
             entries.append({"date": record["effective_from"], "kind": "COMMITTEE_SITTING", "title": record["title"],
                             "canonical_id": record["canonical_id"], "document_url": record["document_url"],
                             "detail": record["payload"].get("committee_code"), "starts_at": record["occurred_at"]})
-        for record in store.records("legal_act", where="effective_from>=? AND effective_from<=?", params=(start, end),
-                                    order="effective_from", limit=150):
+        for record in bounded("legal_act", "effective_from", 150, "effective_from>=? AND effective_from<=?"):
             entries.append({"date": record["effective_from"], "kind": "ACT_ENTERS_INTO_FORCE", "title": record["title"],
                             "canonical_id": record["canonical_id"], "document_url": record["document_url"],
                             "detail": record["payload"].get("display_address")})
@@ -307,9 +316,14 @@ class Api:
                 entries.append({"date": upcoming, "kind": "STATISTICS_RELEASE", "title": series["name"].split(" — ")[0],
                                 "canonical_id": series["series_id"], "document_url": series["source_url"],
                                 "certainty": "ANNOUNCED_BY_SOURCE"})
+        complete_to = end
+        if cut:
+            first_short = min(cut)
+            entries = [entry for entry in entries if entry["date"] < first_short]
+            complete_to = (date.fromisoformat(first_short) - timedelta(days=1)).isoformat()
         entries.sort(key=lambda entry: (entry["date"], entry["kind"]))
-        return {"from": start, "to": end, "entries": entries}, ("sejm-proceedings", "sejm-eli-legal-acts", "gov-rm-legislative-agenda",
-                                                                 "gus-dbw-indicators")
+        return ({"from": start, "to": end, "complete_to": complete_to, "truncated": bool(cut), "entries": entries},
+                ("sejm-proceedings", "sejm-eli-legal-acts", "gov-rm-legislative-agenda", "gus-dbw-indicators"))
 
     def editorial_brief(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         """Private newsroom package, computed on request; nothing is published or stored."""
