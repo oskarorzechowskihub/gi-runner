@@ -440,13 +440,20 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
         # (e.g. the print that started a law, an earlier stage). Only stored links are used — nothing is inferred.
         in_window = {m["canonical_id"] for m in members}
         earlier = []
-        for row in store.db.execute("SELECT DISTINCT CASE WHEN from_id=? THEN to_id ELSE from_id END AS other, relation FROM links "
-                                    "WHERE (from_id=? OR to_id=?) AND first_seen_at<=? AND relation IN (%s)"
-                                    % ",".join("?" * len(CASE_RELATIONS)),
-                                    (key, key, key, effective_until, *CASE_RELATIONS)):
-            rec = store.record_at(row[0], effective_until) if row[0] not in in_window else None
+        # Ten sam rekord bywa połączony ze sprawą w obu kierunkach (proces → druk INITIATED_BY_PRINT i druk → proces
+        # PART_OF_PROCESS): jeden wpis na rekord, relacja w stałej kolejności CASE_RELATIONS — niezależnie od kolejności wierszy.
+        rows = store.db.execute("SELECT DISTINCT CASE WHEN from_id=? THEN to_id ELSE from_id END AS other, relation FROM links "
+                                "WHERE (from_id=? OR to_id=?) AND first_seen_at<=? AND relation IN (%s)"
+                                % ",".join("?" * len(CASE_RELATIONS)),
+                                (key, key, key, effective_until, *CASE_RELATIONS)).fetchall()
+        listed: set[str] = set()
+        for other, relation in sorted(((row[0], row[1]) for row in rows), key=lambda r: (r[0], CASE_RELATIONS.index(r[1]))):
+            if other in listed or other in in_window:
+                continue
+            listed.add(other)
+            rec = store.record_at(other, effective_until)
             if rec:
-                earlier.append({"id": row[0], "relation": row[1], "title": rec.get("title"), "date": rec.get("published_at") or rec.get("occurred_at")})
+                earlier.append({"id": other, "relation": relation, "title": rec.get("title"), "date": rec.get("published_at") or rec.get("occurred_at")})
         earlier.sort(key=lambda r: r.get("date") or "")
         case_list.append({
             "case_id": "gi-case:" + key, "anchor": key,
