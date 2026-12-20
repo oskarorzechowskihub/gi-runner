@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import secrets
 import sys
 import threading
@@ -29,6 +30,9 @@ WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/styles.css": ("styles.css", "text/css; charset=utf-8")}
 MAX_BODY = 4096
+# GI-044: the shape of every token this server issues (secrets.token_urlsafe(32)): anything else is refused before the
+# constant-time compare, which raises TypeError on non-ASCII text
+_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 
@@ -54,6 +58,12 @@ class Worker(threading.Thread):
         self.holds_schedule = False
         self.queued: set[str] = set()
         self.lock = threading.Lock()
+
+    def snapshot(self) -> dict[str, Any]:
+        """GI-046: the running source and the queue read under the same lock as their changes (request, run), so a reader
+        never iterates the set while the worker or another request changes it; serialization happens after release."""
+        with self.lock:
+            return {"auto": self.auto, "running": self.current, "queued": sorted(self.queued)}
 
     def request(self, source_id: str, correlation_id: str) -> bool:
         with self.lock:
@@ -200,7 +210,10 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.session_lock:
             session = self.server.sessions.get(sid) if sid else None
         tokens = self.headers.get_all("X-CSRF-Token") or []
-        if not session or session[1] < time.time() or len(tokens) != 1 or not secrets.compare_digest(tokens[0], session[0]):
+        # GI-044: a token of another shape (non-ASCII, empty, too long) is refused like a wrong one — 403, never a TypeError
+        # from compare_digest (500); the token itself is never logged or echoed
+        if (not session or session[1] < time.time() or len(tokens) != 1 or not _TOKEN.fullmatch(tokens[0])
+                or not secrets.compare_digest(tokens[0].encode("ascii"), session[0].encode("ascii"))):
             raise HttpError(403, "CSRF_REJECTED")
 
     def body(self) -> dict[str, Any]:
@@ -210,13 +223,24 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(400, "JSON_CONTENT_TYPE_REQUIRED")
         sizes = self.headers.get_all("Content-Length") or []
         # ASCII digits only: a Latin-1 header byte 0xB2 decodes to "²", which isdigit() accepts and int() refuses.
-        if len(sizes) != 1 or not (sizes[0].isascii() and sizes[0].isdigit()) or int(sizes[0]) > MAX_BODY:
+        # GI-043: the length is bounded before int() — 5000 ASCII digits made int() raise ValueError (a 500).
+        size = sizes[0].strip() if len(sizes) == 1 else ""
+        significant = size.lstrip("0") or "0"
+        if not (size.isascii() and size.isdigit()) or len(significant) > len(str(MAX_BODY)) or int(significant) > MAX_BODY:
             raise HttpError(400, "CONTENT_LENGTH_INVALID")
+        length = int(significant)
         self.connection.settimeout(5)
         try:
-            raw = self.rfile.read(int(sizes[0]))
+            raw = self.rfile.read(length)
+        except (TimeoutError, OSError) as exc:
+            raise HttpError(400, "BODY_INCOMPLETE") from exc
+        # GI-045: exactly the declared bytes — a client that sends "{}" after declaring 10 and closes its side is refused
+        # before parsing, so a short valid JSON is never taken as the whole request
+        if len(raw) != length:
+            raise HttpError(400, "BODY_INCOMPLETE")
+        try:
             data = json.loads(raw.decode("utf-8")) if raw else {}
-        except (ValueError, UnicodeError, TimeoutError, RecursionError) as exc:
+        except (ValueError, UnicodeError, RecursionError) as exc:
             raise HttpError(400, "INVALID_JSON") from exc
         if not isinstance(data, dict):
             raise HttpError(400, "INVALID_JSON")
@@ -235,15 +259,14 @@ class Handler(BaseHTTPRequestHandler):
             if query:
                 raise HttpError(400, "UNKNOWN_PARAMETER")
             sid, token = self.session()
-            worker = self.server.worker
-            return self.respond(200, {"csrfToken": token, "auto": worker.auto, "running": worker.current,
+            worker = self.server.worker.snapshot()
+            return self.respond(200, {"csrfToken": token, "auto": worker["auto"], "running": worker["running"],
                                       "note": "Aplikacja lokalna jednego użytkownika, dostępna tylko z tego komputera."},
                                 extra={"Set-Cookie": "gi_sources_session=%s; Path=/; HttpOnly; SameSite=Strict" % sid})
         if route.startswith(PREFIX + "/"):
             status, payload = self.server.api.get(route, query)
             if status == 200 and route == PREFIX + "/status":
-                payload["data"]["worker"] = {"auto": self.server.worker.auto, "running": self.server.worker.current,
-                                             "queued": sorted(self.server.worker.queued)}
+                payload["data"]["worker"] = self.server.worker.snapshot()
             return self.respond(status, payload)
         if route == "/favicon.ico":
             return self.respond(204, b"", "image/x-icon")

@@ -659,7 +659,19 @@ class SourceStore:
                                      (record["record_type"], record["effective_from"])).fetchone()[0]
         else:
             latest = (self.source_state(record["source_id"]) or {}).get("last_success_at")
-        return not latest or record["last_fetched_at"] >= utc_text(parse_utc(latest) - timedelta(hours=1))
+        if not latest:
+            return True
+        since = utc_text(parse_utc(latest) - timedelta(hours=1))
+        if record["last_fetched_at"] >= since:
+            return True
+        # GI-039/052: a source-wide listing is evidence only if it listed entries of this kind at all. A successful run
+        # that returned an empty list (API glitch) refreshed nothing — formerly every sitting, past and planned, then
+        # counted as cancelled. With no entry of this kind refreshed since, absence is not evidence: the entry stays.
+        if record["record_type"] != "sejm_committee_sitting":
+            refreshed = self.db.execute("SELECT 1 FROM records WHERE record_type=? AND source_id=? AND last_fetched_at>=? "
+                                        "LIMIT 1", (record["record_type"], record["source_id"], since)).fetchone()
+            return refreshed is None
+        return False
 
     def count_records(self, record_type: str, *, where: str = "", params: Sequence[Any] = ()) -> int:
         sql = "SELECT COUNT(*) FROM records WHERE record_type=?" + (" AND " + where if where else "")
@@ -741,9 +753,15 @@ class SourceStore:
             (series_id, count))]
 
     def changes(self, *, since: str | None = None, source_id: str | None = None, limit: int = 100,
-                entity_kind: str | None = None) -> list[dict[str, Any]]:
+                entity_kind: str | None = None, offset: int = 0,
+                exclude_types: Sequence[str] | None = None) -> list[dict[str, Any]]:
+        """Newest first (change_id DESC: unique, so pages never overlap). `exclude_types` leaves record types out in SQL,
+        before LIMIT/OFFSET (GI-036); series changes have no record type and always stay."""
         sql = "SELECT c.*, " + REREAD_SQL + " AS reader_changed FROM changes c WHERE 1=1"
         params: list[Any] = []
+        if exclude_types:
+            sql += " AND (record_type IS NULL OR record_type NOT IN (%s))" % ",".join("?" * len(exclude_types))
+            params.extend(sorted(exclude_types))
         if since:
             sql += " AND detected_at>=?"
             params.append(since)
@@ -753,8 +771,8 @@ class SourceStore:
         if entity_kind:
             sql += " AND entity_kind=?"
             params.append(entity_kind)
-        sql += " ORDER BY change_id DESC LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY change_id DESC LIMIT ? OFFSET ?"
+        params += [limit, offset]
         result = []
         for row in self.db.execute(sql, params):
             item = dict(row)
@@ -763,7 +781,8 @@ class SourceStore:
             result.append(item)
         return result
 
-    def events(self, *, since: str | None = None, log_class: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    def events(self, *, since: str | None = None, log_class: str | None = None, limit: int = 200,
+               offset: int = 0) -> list[dict[str, Any]]:
         sql = "SELECT * FROM event_log WHERE 1=1"
         params: list[Any] = []
         if since:
@@ -772,8 +791,8 @@ class SourceStore:
         if log_class:
             sql += " AND log_class=?"
             params.append(log_class)
-        sql += " ORDER BY occurred_at DESC,rowid DESC LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY occurred_at DESC,rowid DESC LIMIT ? OFFSET ?"
+        params += [limit, offset]
         result = []
         for row in self.db.execute(sql, params):
             item = dict(row)
