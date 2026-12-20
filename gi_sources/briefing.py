@@ -112,12 +112,22 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
         "SELECT COUNT(*) FROM records WHERE record_type='legal_act' AND " + acts_where, acts_params).fetchone()[0])
     acts_ahead = records("legal_act", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from")
 
-    read = store.changes(since=since, limit=CHANGES_LIMIT)
-    # rows of the window up to the newest one read (a run may add rows meanwhile): more than read = the oldest were cut
-    in_window = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>=? AND change_id<=?",
-                                 (since, read[0]["change_id"])).fetchone()[0] if read else 0
-    truncated = in_window > len(read)
-    oldest_read = read[-1]["detected_at"] if truncated else None
+    # Records and series are read with separate caps: one bulk revision of a statistical database (World Bank WDI: up
+    # to 1628 observation revisions in one run, 16-17 XII, minutes before the cutoff) must not push the day's record
+    # changes - government entries, corrections of acts and announcements - out of the package.
+    read, in_window, truncated, oldest_read = [], 0, False, None
+    kinds = [row[0] for row in store.db.execute("SELECT DISTINCT entity_kind FROM changes WHERE detected_at>=? ORDER BY 1", (since,))]
+    for entity_kind in kinds:
+        part = store.changes(since=since, limit=CHANGES_LIMIT, entity_kind=entity_kind)
+        # rows of the window up to the newest one read (a run may add rows meanwhile): more than read = the oldest were cut
+        total = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>=? AND entity_kind=? AND change_id<=?",
+                                 (since, entity_kind, part[0]["change_id"])).fetchone()[0] if part else 0
+        if total > len(part):
+            truncated = True
+            oldest_read = max(oldest_read or "", part[-1]["detected_at"])
+        read += part
+        in_window += total
+    read.sort(key=lambda change: change["change_id"], reverse=True)
     # a document GI only read differently is not a correction at the source
     changes = [change for change in read if not change["reader_changed"]]
     by_kind: dict[str, list[dict[str, Any]]] = {}

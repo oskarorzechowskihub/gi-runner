@@ -552,15 +552,17 @@ class F10BriefStatesItsCut(StoreCase):
         self.assertIsNone(complete["oldest_change_read"])
         self.assertEqual(complete["counts"]["changes_in_window_total"], complete["counts"]["changes_in_window"])
         with self.store.unit():                                                       # then a large statistics refresh
-            for number in range(3000):
+            for number in range(3001):                                        # one more than the series cap
                 self.store.add_change(now="2026-11-25T07:30:00Z", run_id="wb", source_id="worldbank-wdi-core", kind="OBSERVATION_NEW",
                                       entity_kind="series", entity_id="worldbank:X:%04d" % number, record_type=None, title=None,
                                       detail={"period_start": "2025-01-01", "value": "1"})
         brief = build_brief(self.store, {}, since=self.SINCE, now=self.clock.now())
         self.assertTrue(brief["truncated"])
         self.assertEqual(brief["oldest_change_read"], "2026-11-25T07:30:00Z")
-        self.assertEqual(brief["counts"]["changes_in_window_total"], 3001)
-        self.assertEqual(brief["counts"]["changes_in_window"], 3000)
+        self.assertEqual(brief["counts"]["changes_in_window_total"], 3002)
+        # records and series have separate caps: the act read before the refresh is still in the package
+        self.assertEqual(brief["counts"]["changes_in_window"], 3001)
+        self.assertEqual(brief["counts"]["new_records"], 1)
         self.assertTrue(brief["needs_verification"][0]["what"].startswith("Pakiet niepełny"))
         self.assertIn("Pakiet niepełny", render_markdown(brief))
 
