@@ -6,6 +6,7 @@ world through RunContext, which enforces the limits and records provenance.
 """
 from __future__ import annotations
 
+import math
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -252,6 +253,16 @@ class RunContext:
                               rights_ref=self.adapter.rights.ref)
 
     def put_observation(self, observation: Observation) -> str:
+        try:
+            number = float(observation.value_text)
+        except (TypeError, ValueError):
+            number = None                      # tekst nieliczbowy: value NULL, jak dotąd w magazynie
+        if number is not None and not math.isfinite(number):
+            # R31: GI-029 odrzuca 1e309/NaN tylko jako liczby JSON; liczba podana TEKSTEM („Infinity”, „1e999”, „+inf” —
+            # CSV EBC, tekstowe pola Skarbu USA) dawała observations.value = ±Inf, a API (json.dumps) zwracało `Infinity`,
+            # którego JSON.parse nie przyjmuje. Jeden rekord: odrzucony i policzony, nie zapisany, nie wywraca źródła.
+            self.reject("%s@%s" % (observation.series_id, observation.period), "VALUE_RANGE")
+            return "REJECTED"
         outcome = self.store.put_observation(observation, run_id=self.run_id, now=self.now_text())
         if outcome == "NEW":
             self.counters.observations_new += 1
