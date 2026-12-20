@@ -79,6 +79,9 @@ jobs:
     timeout-minutes: 18
     outputs:
       edition: ${{ steps.window.outputs.edition }}
+      # Brak pinów poza zatwierdzonym oknem => prywatna dostawa nadal działa, automatyczna projekcja HOLD.
+      rights_catalog_commit: ${{ steps.rights.outputs.commit }}
+      rights_catalog_sha256: ${{ steps.rights.outputs.sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 — SHA rozwiązany przez GitHub w przebiegach produkcyjnych 17 XII 2026
         with:
@@ -197,7 +200,8 @@ jobs:
       (
         (inputs.fresh_projection_generation == '' && inputs.fresh_projection_input_commit == '' &&
          inputs.fresh_projection_input_sha256 == '' &&
-         ((inputs.staged_projection_generation == '' && vars.GI_PUBLIC_PROJECTION_ENABLED == 'true') ||
+         ((inputs.staged_projection_generation == '' && vars.GI_PUBLIC_PROJECTION_ENABLED == 'true' &&
+           needs.drive.outputs.rights_catalog_commit != '' && needs.drive.outputs.rights_catalog_sha256 != '') ||
           (github.event_name == 'workflow_dispatch' && vars.GI_PUBLIC_PROJECTION_ENABLED == 'false' &&
            inputs.staged_projection_generation != '' &&
            inputs.staged_projection_generation == vars.GI_STAGED_PROJECTION_PERMIT &&
