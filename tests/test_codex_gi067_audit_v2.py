@@ -46,6 +46,24 @@ class AuditV2(Store):
         for event in v1["events"]:
             jsonschema.validate(event, audit.load_schema("audit-event.v1.json"))
 
+    def test_redirect_hops_do_not_inflate_logical_retries(self):
+        source="sejm-votings"
+        self.run_("redirect",source,"2026-12-17T10:00:00Z","OK",requests=5)
+        for url, attempt, outcome in (
+            ("a",1,"REDIRECT"),("b",1,"HTTP_503"),
+            ("a",2,"REDIRECT"),("b",2,"REDIRECT"),("c",2,"HTTP_200"),
+        ):
+            self.store.record_fetch(run_id="redirect",source_id=source,url="https://api.sejm.gov.pl/"+url,
+                requested_at="2026-12-17T10:00:00Z",attempt=attempt,status=200,outcome=outcome,
+                byte_length=1,elapsed_ms=1,response_sha256="a"*64,etag=None,last_modified=None)
+        self.run_("orphan",source,"2026-12-17T10:01:00Z","OK",requests=1)
+        self.receipt("orphan",source,"https://api.sejm.gov.pl/a",2)
+        self.run_("repeated",source,"2026-12-17T10:02:00Z","OK",requests=3)
+        for attempt in (1,2,2):
+            self.receipt("repeated",source,"https://api.sejm.gov.pl/a",attempt)
+        self.assertEqual([e["retry_count"] for e in audit.audit_events(self.store,schema=V2)],
+                         [1,"UNKNOWN","UNKNOWN"])
+
     def test_api_opt_in_and_bad_version(self):
         self.populate()
         api = Api(self.path, self.adapters, now=lambda: NOW)

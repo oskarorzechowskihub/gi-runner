@@ -71,22 +71,44 @@ def execution_of(store: SourceStore) -> str:
 
 
 def retry_counts(store: SourceStore, runs: list[Mapping[str, Any]]) -> dict[str, int | None]:
-    """V51 GI-067: ponowienia przebiegu z paragonów pobrań (fetch_receipts.attempt > 1 = kolejna próba tego samego żądania).
+    """Count logical retry attempts, not the redirect hops charged to the wire request budget.
 
-    None (nieznane), gdy liczba paragonów różni się od liczby prób w runs.requests albo paragon ma zły numer próby
-    lub pochodzi z innego źródła: bez pełnego dowodu nie podajemy 0. Przebieg bez żądań ma 0 ponowień."""
+    Receipts must cover exactly runs.requests and belong to the same source. fetch_id gives
+    observer order. Every later attempt starts with the original URL; consecutive receipts
+    with the same attempt after REDIRECT are hops of that attempt, not further retries.
+    Invalid/incomplete evidence stays UNKNOWN (None), never a guessed zero.
+    """
     ids = [run["run_id"] for run in runs]
-    seen: dict[str, tuple[int, int, int]] = {}
+    seen: dict[str, tuple[int, int, bool]] = {}
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
-        for run_id, attempts, retries, invalid in store.db.execute(
-                "SELECT f.run_id, COUNT(*), SUM(f.attempt>1), SUM(f.attempt<1 OR f.source_id!=r.source_id) "
-                "FROM fetch_receipts f JOIN runs r ON r.run_id=f.run_id WHERE f.run_id IN (%s) GROUP BY f.run_id"
-                % ",".join("?" * len(chunk)), chunk):
-            seen[run_id] = (attempts, int(retries or 0), int(invalid or 0))
+        rows = store.db.execute(
+            "SELECT f.run_id, f.source_id, r.source_id, f.url, f.attempt, f.outcome "
+            "FROM fetch_receipts f JOIN runs r ON r.run_id=f.run_id "
+            "WHERE f.run_id IN (%s) ORDER BY f.run_id, f.fetch_id" % ",".join("?" * len(chunk)), chunk)
+        previous_run = None
+        previous_attempt = 0
+        previous_outcome = ""
+        root_url = ""
+        for run_id, source_id, expected_source, url, attempt, outcome in rows:
+            count, retries, invalid = seen.get(run_id, (0, 0, False))
+            if run_id != previous_run:
+                previous_attempt, previous_outcome, root_url = 0, "", ""
+            if source_id != expected_source or type(attempt) is not int or attempt < 1:
+                invalid = True
+            elif previous_outcome == "REDIRECT" and attempt == previous_attempt:
+                pass  # another wire hop of the same logical attempt
+            elif attempt == 1:
+                root_url = url
+            elif attempt == previous_attempt + 1 and previous_attempt >= 1 and root_url == url:
+                retries += 1
+            else:
+                invalid = True
+            seen[run_id] = (count + 1, retries, invalid)
+            previous_run, previous_attempt, previous_outcome = run_id, attempt, outcome
     out: dict[str, int | None] = {}
     for run in runs:
-        attempts, retries, invalid = seen.get(run["run_id"], (0, 0, 0))
+        attempts, retries, invalid = seen.get(run["run_id"], (0, 0, False))
         requests = run.get("requests")
         out[run["run_id"]] = retries if type(requests) is int and attempts == requests and requests >= 0 and not invalid else None
     return out
