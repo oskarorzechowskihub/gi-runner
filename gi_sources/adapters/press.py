@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ElementTree
 from email.utils import parsedate_to_datetime
 from xml.parsers import expat
 
-from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, link_parts
+from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, capped, clean_text, link_parts
 from ..store import Record
 
 SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
@@ -136,7 +136,7 @@ class EcPressCorner(SourceAdapter):
     homepage = "https://ec.europa.eu/commission/presscorner/home/en"
     documentation_url = "https://ec.europa.eu/commission/presscorner/api/rss?language=en"
     allowed_hosts = ("ec.europa.eu",)
-    parser_version = "ec-press/1"
+    parser_version = "ec-press/2"   # /2: policy areas as a sorted set (the feed reorders them between fetches)
     domain = "eu-institutions"
     rights = Rights(ref=SUPPLEMENT + "ec-press-corner", attribution="Źródło: Komisja Europejska, Press Corner (© Unia Europejska, CC BY 4.0)",
                     terms_url="https://commission.europa.eu/legal-notice_en", public_projection="ALLOW",
@@ -170,9 +170,15 @@ class EcPressCorner(SourceAdapter):
                     ctx.reject(where, "IDENTITY")
                     continue
                 kind = slug.split("_", 1)[0].lower()
-                areas = [a for a in (item["category"] or "").replace("POLICY_AREA=", "").split(",") if a]
+                # The feed gives the same areas in a different order from one fetch to the next (ip_26_2617: DIGAG,AI,TECH
+                # then AI,DIGAG,TECH on 1 XII 2026): stored in feed order, that was a false REVISED and an "update" of the
+                # release in the edition. The order carries nothing, so the areas are kept sorted (GI-KOLEJNOSC-ZBIORU).
+                cut: dict[str, int] = {}
+                areas = capped(sorted({a for a in (item["category"] or "").replace("POLICY_AREA=", "").split(",") if a}), 8,
+                               "policy_areas", cut)
                 ctx.put_record(Record(canonical_id="ec:press:" + slug, record_type="eu_press_release", source_id=self.source_id,
                                       source_record_id=slug, payload={"institution": "Komisja Europejska", "geo": "EU", "kind": EC_KINDS.get(kind, kind),
-                                                                      "policy_areas": areas[:8], "excerpt": clean_text(item["description"], 400)},
+                                                                      "policy_areas": areas, "excerpt": clean_text(item["description"], 400),
+                                                                      **({"lists_cut": cut} if cut else {})},
                                       response_sha256=response.sha256, title=title, document_url=link, api_url=self.FEED,
                                       published_at=published, occurred_at=published, status=EC_KINDS.get(kind, kind)))
