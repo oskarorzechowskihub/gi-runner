@@ -13,7 +13,7 @@ from time import sleep
 from zoneinfo import ZoneInfo
 
 from CloudGiWindow import edition_is_open, planned_window
-from gi_source_rights import CATALOG_PIN, SIDECAR, from_catalog, seal
+from gi_source_rights import CATALOG_PIN, SIDECAR, from_catalog, rights_status, seal
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
@@ -210,6 +210,8 @@ def main():
     }
     if rights_view is not None:
         package[CATALOG_PIN] = rights_view['view_of']
+    # INT-002: stan praw wydania czytelny dla redakcji także wtedy, gdy katalogu praw nie przypięto (np. od 23 XII)
+    package['rights_catalog_status'] = rights_status(rights_view, args.date)
     files = {'GI_PAKIET.json': (json.dumps(package, ensure_ascii=False, indent=1) + '\n').encode(),
              'GI_PAKIET.md': render(package).encode()}
     if rights_view is not None:

@@ -221,6 +221,9 @@ def render(pkg: dict) -> str:
              f"Okno {w['since']} → {w['until']} (UTC), cutoff {w['cutoff_local']}. Stan planu: **{pkg['plan_status']}**. "
              "To nie jest wydanie — wymaga zatwierdzenia redakcji; nic nie zostało opublikowane.", "", "## Zasady", ""]
     lines += ["- " + r for r in pkg["rules"]] + [""]
+    rights = pkg.get("rights_catalog_status")
+    if rights:          # INT-002: stan praw wydania widoczny na początku pakietu, także gdy katalogu praw nie przypięto
+        lines += ["## Prawa źródeł", "", "- Stan: **%s** — %s" % (rights["status"], rights["note"]), ""]
     ch = pkg.get("changes_vs_previous") or {}
     if ch.get("previous_date"):
         lines += ["## Zmiany względem poprzedniego pakietu (%s)" % ch["previous_date"], "",
