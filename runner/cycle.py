@@ -5,12 +5,19 @@ Kroki i zabezpieczenia:
 - pobierz bazę + meta; zgodność sumy SHA-256 z meta (inaczej STOP, nic nie zapisuje);
 - `gi_sources run --due` — gi_sources sam pilnuje terminów źródeł (wznowienie po przerwie = zaległe źródła są „due”),
   deduplikacji (stałe identyfikatory rekordów) i ponowień z odstępem po błędach źródeł;
-- przed zapisem PRAGMA integrity_check; poprzednia baza zostaje jako gi/db.prev.sqlite3.gz; meta zapisywana warunkowo
-  (If-Generation = generacja z początku cyklu; inny zapisujący → 409 → nic nie nadpisuje);
+- przed zapisem pełny checkpoint WAL (busy=0, log=checkpointed), PRAGMA integrity_check, a na dokładnych bajtach do zapisu
+  dbstore.check_gi_db (integrity, pusty foreign_key_check, wersja i komplet schematu gi_sources, data_nature) — inaczej kod 5
+  bez zapisu bazy; poprzednia baza zostaje jako gi/db.prev.sqlite3.gz; meta zapisywana warunkowo
+  (If-Generation = generacja z początku cyklu; inny zapisujący → 409 → meta nie zmieniona);
+- ślad skutków (kv_written / kv_written_keys): każdy komunikat o porażce po pierwszym zapisie wymienia zapisane klucze
+  (bez wartości) — „nic nie zapisano” tylko przy zerze zapisów;
 - po 20:45 Europe/Warsaw (z czasem letnim; data warszawska, jak w tools/Check-GiRunner24h.py) raz dziennie pakiet
   `gi_sources brief` od końca okna poprzedniego pakietu → gi/brief/<data>.json/.md (okna ciągłe: since = poprzednie until);
-  jawne GI_BRIEF_AFTER_UTC=HH:MM zachowuje dawny zegar UTC;
-- budżet czasu (gi.yml: timeout-minutes 30): run i pakiet dostają limity, które zostawiają czas na zapis; `run --due` dostaje
+  jawne GI_BRIEF_AFTER_UTC=HH:MM zachowuje dawny zegar UTC; para trafia do KV dopiero po kontrolach bazy i częściach bazy,
+  oba pliki potwierdzone odczytem zwrotnym, a wskazuje ją meta.brief_refs[<data>] (generacja, okno, klucze, SHA-256, rozmiary)
+  — bez potwierdzenia kursor okna stoi; GI_BRIEF_LAYOUT=generation (kandydat): niezmienne klucze gi/brief/<data>/g<N>.*;
+- budżet czasu (gi.yml: timeout-minutes 30): run i pakiet dostają limity, które zostawiają czas na zapis (poniżej RUN_MIN s
+  po rezerwie `run` nie startuje: summary.run_skipped, kod 1); `run --due` dostaje
   termin (--deadline-seconds) i nie zaczyna źródła, które by się w nim nie zmieściło (summary.deferred, zostaje należne);
   przekroczenie limitu `run --due` nie przepada — gi_sources zatwierdza każdą zakończoną jednostkę, więc postęp jest
   sprawdzany i zapisywany (kod 1);
@@ -60,7 +67,14 @@ CYCLE_BUDGET, SAVE_RESERVE, RUN_TIMEOUT, BRIEF_TIMEOUT, BRIEF_MIN = 1500, 240, 1
 # nie zaczyna źródła, którego najgorszy przypadek by go przekroczył — limit procesu zabija go tylko wtedy, gdy pojedyncze
 # zapytanie wyjdzie poza własne granice (wynik takiego zabicia: brak statusów źródeł i czerwony cykl bez wskazania źródła)
 RUN_MARGIN = 30
+# GI-019: `run --due` nie startuje, gdy po rezerwie na zapis (i pakiet) zostaje mniej niż RUN_MIN s — dawny wymuszony minimum
+# 60 s potrafił przekroczyć budżet cyklu (limit zadania gi.yml zabija wtedy zapis w połowie części)
+RUN_MIN = 60
 DEFERRED_STATUS = 'DEFERRED_CYCLE_TIME'
+# GI-012/013: pakiet dnia wskazuje meta (brief_refs: data → generacja, okno, klucze, SHA-256 i rozmiary pary JSON/MD);
+# meta trzyma odnośniki z ostatnich BRIEF_REFS_KEEP dat (kontrola 24 h i odbiór dostawy patrzą najwyżej kilka dni wstecz)
+BRIEF_REFS_KEEP = 14
+BRIEF_READBACK_TRIES, BRIEF_READBACK_WAIT = 3, 5.0
 
 
 def brief_clock(now=None):
@@ -239,6 +253,51 @@ def current_generation(kv):
         return None
 
 
+class BriefNotPublished(Exception):
+    """Para JSON/MD pakietu nie potwierdzona odczytem zwrotnym: meta nie wskaże pakietu tej daty (GI-012/013)."""
+
+
+def brief_keys(day, generation, layout='date'):
+    """Klucze pary pakietu. 'date' (domyślnie, zgodne z dotychczasowymi czytelnikami): gi/brief/<data>.json/.md.
+    'generation' (GI_BRIEF_LAYOUT=generation — kandydat do decyzji właściciela, bo podwaja miejsce zajmowane przez pakiety
+    w KV): niezmienne gi/brief/<data>/g<generacja>.json/.md; kopia pod kluczem daty dopiero po zatwierdzeniu meta."""
+    if layout == 'generation':
+        return f'gi/brief/{day}/g{generation}.json', f'gi/brief/{day}/g{generation}.md'
+    return f'gi/brief/{day}.json', f'gi/brief/{day}.md'
+
+
+def publish_brief(put, get, day, generation, pending, layout='date', tries=BRIEF_READBACK_TRIES, wait=BRIEF_READBACK_WAIT,
+                  sleep=time.sleep):
+    """Zapisuje parę JSON/MD i potwierdza OBA pliki odczytem zwrotnym (dokładne bajty). Zwraca odnośnik do meta
+    {generation, since, until, json: {key, sha256, bytes}, md: {...}}. Para nie potwierdzona → BriefNotPublished: meta nie
+    wskazuje wtedy pakietu tej daty, kursor okna (last_brief_*) się nie przesuwa, a następny cykl buduje pakiet od nowa."""
+    files = list(zip(('json', 'md'), brief_keys(day, generation, layout), (pending['json'], pending['md'])))
+    ref = {'generation': generation, 'since': pending['since'], 'until': pending['until']}
+    for kind, key, data in files:
+        put(key, data)
+        ref[kind] = {'key': key, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+    for kind, key, data in files:
+        for attempt in range(tries):
+            try:
+                same = get(key) == data
+            except SystemExit as e:     # runner.kv zgłasza błąd HTTP odczytu jako SystemExit
+                raise BriefNotPublished(f'{kind}: odczyt zwrotny — {e}') from None
+            if same:
+                break
+            if attempt + 1 < tries:
+                sleep(wait)
+        else:
+            raise BriefNotPublished(f'{kind}: odczyt zwrotny niezgodny z zapisanymi bajtami')
+    return ref
+
+
+def keep_brief_refs(refs, day, ref, keep=BRIEF_REFS_KEEP):
+    """Odnośniki pakietów w meta: dopisany `day`, najwyżej `keep` najnowszych dat."""
+    out = {k: v for k, v in (refs if isinstance(refs, dict) else {}).items() if isinstance(k, str)}
+    out[day] = ref
+    return {k: out[k] for k in sorted(out)[-keep:]}
+
+
 def gi(*args, timeout=RUN_TIMEOUT):
     return subprocess.run([sys.executable, '-m', 'gi_sources', '--data-dir', str(DATA), *args], capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=timeout)
@@ -249,6 +308,24 @@ def main() -> int:
     budget = float(os.environ.get('GI_CYCLE_BUDGET_SECONDS') or CYCLE_BUDGET)
     left = lambda: budget - (time.monotonic() - started)  # noqa: E731
     kv = KV.from_env()
+    written = []        # GI-014: klucze faktycznie zapisane w tym cyklu (bez wartości) — każdy komunikat o skutkach z tej listy
+
+    def put(key, data, **kw):
+        try:
+            kv.put(key, data, **kw)
+        except Conflict:
+            raise
+        except BaseException:           # runner.kv: błąd zapisu = SystemExit; ślad wcześniejszych zapisów przed wyjściem
+            print(json.dumps({'error': f'zapis {key} nieudany', **effects()}))
+            raise
+        written.append(key)
+
+    def effects():
+        return {'kv_written': len(written), 'kv_written_keys': list(written)}
+
+    def nothing_written(what):
+        return f'{what} — nic nie zapisano' if not written else \
+            f'{what} — baza i meta bez zmian; wcześniej w tym cyklu zapisano {len(written)} kluczy (kv_written_keys)'
     if kv.mock is None and os.environ.get('GITHUB_ACTIONS') != 'true' and os.environ.get('GI_CYCLE_LOCAL_WRITER') != '1':
         print(json.dumps({'error': 'cykl poza GitHub Actions zapisywałby do produkcyjnego KV równolegle z harmonogramem — '
                                    'wstrzymaj workflow „GI — cykl źródeł” i ustaw GI_CYCLE_LOCAL_WRITER=1; nic nie zapisuję'}))
@@ -273,21 +350,35 @@ def main() -> int:
         if not same:
             blob = gzip.compress(prev_raw, 6)
     if prev_raw is not None:
+        # GI-017: pliki -wal/-shm/-journal z wcześniejszego przebiegu w tym katalogu (np. odrzucony zapis lokalnego operatora)
+        # należą do innego, niezweryfikowanego stanu — SQLite odtworzyłby je na pobranej generacji
+        for side in ('-wal', '-shm', '-journal'):
+            Path(f'{DB}{side}').unlink(missing_ok=True)
         DB.write_bytes(prev_raw)
     today, brief_due = brief_clock()
     want_brief = brief_due and meta.get('last_brief_date') != today and os.environ.get('GI_BRIEF', '1') == '1'
-    run_timeout = max(60.0, min(RUN_TIMEOUT, left() - SAVE_RESERVE - (BRIEF_TIMEOUT if want_brief else 0)))
+    # GI-019: limit procesu nigdy nie wychodzi poza budżet cyklu minus rezerwa na zapis (i pakiet); za mało czasu = bez
+    # nowych zapytań do źródeł (źródła zostają należne), a cykl kończy się uczciwie kodem 1, nie zabiciem w trakcie zapisu
+    run_timeout = min(RUN_TIMEOUT, left() - SAVE_RESERVE - (BRIEF_TIMEOUT if want_brief else 0))
     run_args = os.environ.get('GI_RUN_ARGS', 'run --due').split()
     if '--due' in run_args and '--deadline-seconds' not in run_args:
         run_args += ['--deadline-seconds', str(max(0, int(run_timeout) - RUN_MARGIN))]
     t0 = time.time()
     run_since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t0 - 1))
-    try:
-        r = gi(*run_args, timeout=run_timeout)
-    except subprocess.TimeoutExpired:
-        # zakończone jednostki są już zatwierdzone w lokalnej bazie: sprawdzić (integrity_check) i zapisać, nie wyrzucać
-        r = subprocess.CompletedProcess(run_args, 124, stdout='', stderr=f'przekroczony limit {round(run_timeout)} s')
+    run_skipped = run_timeout < RUN_MIN
+    if run_skipped:
+        r = subprocess.CompletedProcess(run_args, 1, stdout='[]', stderr='')
+    else:
+        try:
+            r = gi(*run_args, timeout=run_timeout)
+        except subprocess.TimeoutExpired:
+            # zakończone jednostki są już zatwierdzone w lokalnej bazie: sprawdzić (integrity_check) i zapisać, nie wyrzucać
+            r = subprocess.CompletedProcess(run_args, 124, stdout='', stderr=f'przekroczony limit {round(run_timeout)} s')
     summary = {'exit': r.returncode, 'seconds': round(time.time() - t0, 1)}
+    if run_skipped:
+        summary['run_skipped'] = {'reason': 'TIME_BUDGET', 'run_seconds_left': max(0, math.floor(run_timeout)),
+                                  'min_seconds': RUN_MIN}
+        print('::warning::Cykl GI: za mało czasu na `run --due` po rezerwie na zapis — bez zapytań do źródeł (zostają należne)')
     if r.returncode == 124:
         summary['timeout_seconds'] = round(run_timeout)
         cleared = clear_dead_leases(DB)
@@ -376,7 +467,10 @@ def main() -> int:
         summary['stdout_bytes'] = len(r.stdout)
     # pakiet dzienny (raz na datę warszawską, po zamknięciu dnia redakcyjnego)
     today, brief_due = brief_clock()
-    brief_key = f'gi/brief/{today}.json'
+    pending_brief = None    # GI-012: pakiet zbudowany lokalnie; do KV dopiero po kontrolach bazy, przed zatwierdzeniem meta
+    brief_layout = os.environ.get('GI_BRIEF_LAYOUT') or 'date'
+    if brief_layout not in ('date', 'generation'):
+        print(json.dumps({'error': f'nieznany GI_BRIEF_LAYOUT={brief_layout}'})); return 2
     if brief_due and meta.get('last_brief_date') != today and os.environ.get('GI_BRIEF', '1') == '1':
         since = meta.get('last_brief_until') or os.environ.get('GI_BRIEF_SINCE', '')
         brief_timeout = min(BRIEF_TIMEOUT, left() - SAVE_RESERVE)
@@ -397,15 +491,13 @@ def main() -> int:
                 except (OSError, ValueError, KeyError, TypeError) as e:
                     summary['brief_error'] = type(e).__name__
                 else:
-                    kv.put(brief_key, brief_json)
-                    kv.put(f'gi/brief/{today}.md', brief_md)
-                    meta['last_brief_date'], meta['last_brief_until'] = today, until
-                    summary['brief'] = info.get('counts')
+                    pending_brief = {'json': brief_json, 'md': brief_md, 'since': since, 'until': until,
+                                     'counts': info.get('counts')}
             elif b is not None:
                 summary['brief_error'] = b.returncode
     compact = os.environ.get('GI_DB_COMPACT') == '1'
     kept = retention.run(DB, os.environ.get('GI_DB_RETENTION') or 'off', compact_enabled=compact, layout=want_layout,
-                         now=retention.now_utc(), put=kv.put, get=kv.get, generation=gen + 1,
+                         now=retention.now_utc(), put=put, get=kv.get, generation=gen + 1,
                          last_date=meta.get('last_retention_date'))
     if kept is not None:                 # przed integrity_check: zmiana retencji przechodzi tę samą kontrolę co cykl
         if kept.get('date'):
@@ -414,35 +506,53 @@ def main() -> int:
         if str(kept.get('status', '')).startswith('HOLD_'):
             print(f"::warning::Retencja bazy GI (DEC-17 krok 2): {kept['status']} — nic nie usunięto")
     con = sqlite3.connect(DB)
-    con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-    check = con.execute('PRAGMA integrity_check').fetchone()[0]
-    con.close()
+    try:
+        # GI-017: plik główny zawiera wszystkie zatwierdzone strony tylko po pełnym checkpoincie (busy=0, log=checkpointed)
+        busy, log, done = con.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+        check = con.execute('PRAGMA integrity_check').fetchone()[0]
+    finally:
+        con.close()
+    wal = Path(f'{DB}-wal')
+    if busy or log != done or (wal.exists() and wal.stat().st_size):
+        print(json.dumps({**summary, 'error': nothing_written(f'wal_checkpoint niepełny (busy={busy}, log={log}, '
+                                                              f'checkpointed={done}) — obraz bazy niepełny'), **effects()}))
+        return 5
     if check != 'ok':
-        print(json.dumps({**summary, 'error': 'integrity_check: ' + str(check)[:80] + ' — nie zapisuję'})); return 5
+        print(json.dumps({**summary, 'error': nothing_written('integrity_check: ' + str(check)[:80] + ' — nie zapisuję'),
+                          **effects()})); return 5
     raw = DB.read_bytes()
-    if r.returncode and hashlib.sha256(raw).hexdigest() == meta.get('sha256') and 'brief' not in summary:
-        print(json.dumps({**summary, 'note': 'błąd cyklu bez zmian w bazie — nic nie zapisuję'})); return 1
+    if r.returncode and hashlib.sha256(raw).hexdigest() == meta.get('sha256') and pending_brief is None:
+        print(json.dumps({**summary, 'note': nothing_written('błąd cyklu bez zmian w bazie'), **effects()})); return 1
     if current_generation(kv) != gen:
-        print(json.dumps({**summary, 'error': 'ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'})); return 4
+        print(json.dumps({**summary, 'error': nothing_written('ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'),
+                          **effects()})); return 4
     if compact and want_layout == 'xz-ab':   # po sprawdzeniu „bez zmian” (porównuje bajty bazy, nie kopii po VACUUM)
         try:
             raw = retention.compact(DB)
             summary['compacted'] = True
         except (sqlite3.Error, ValueError, OSError) as e:
             summary['compact_error'] = type(e).__name__     # zapis bazy bez kompakcji, jak dotąd
+    try:
+        # GI-017/018: kontrola dokładnie tych bajtów, które pójdą do KV — integrity_check, pusty foreign_key_check,
+        # wersja schematu gi_sources, komplet tabel/indeksów/wyzwalaczy i data_nature; sieroty nie są naprawiane ani usuwane
+        # (produkcyjne KV przyjmuje tylko REAL_PUBLIC_SOURCES; atrapa KV_MOCK_DIR w testach także TEST_FIXTURE)
+        dbstore.check_gi_db(raw, dbstore.GI_NATURE if kv.mock is None else (dbstore.GI_NATURE, 'TEST_FIXTURE'))
+    except dbstore.Inconsistent as e:
+        print(json.dumps({**summary, 'error': nothing_written(f'obraz bazy odrzucony przed zapisem ({e})'), **effects()}))
+        return 5
     new_meta = {**meta, 'generation': gen + 1, 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
                 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'run': os.environ.get('GITHUB_RUN_ID', 'local'), 'summary': summary}
     for k in ('restored_generation', 'restored_from', 'data_at', 'restored_replaced_summary'):   # zwykła generacja = dane bieżące, nie przywrócone
         new_meta.pop(k, None)
-    writes = (2 if 'brief' in summary else 0) + (1 if (summary.get('retention') or {}).get('archive') else 0)
     if want_layout == 'xz-ab':
         try:
             store, parts = dbstore.stage_xz(raw, meta, preset=retention.COMPACT_PRESET if summary.get('compacted') else 6)
         except dbstore.TooLarge as e:
-            print(f'::error::Baza GI za duża na budżet części KV ({e}) — nic nie zapisano; potrzebny krok 2 magazynu')
-            print(json.dumps({**summary, 'error': 'baza za duża na budżet części — nic nie zapisano'})); return 7
+            print(f'::error::Baza GI za duża na budżet części KV ({e}) — {nothing_written("baza bez zmian")}; '
+                  'potrzebny krok 2 magazynu')
+            print(json.dumps({**summary, 'error': nothing_written('baza za duża na budżet części'), **effects()})); return 7
         for key, data in parts:          # części najpierw, do slotu, na który nie wskazuje bieżąca meta
-            kv.put(key, data)
+            put(key, data)
         new_meta['store'] = store
         new_meta.pop('prev', None)      # w xz-ab proweniencję poprzedniej generacji niesie prev_store
         if meta.get('store'):
@@ -451,18 +561,18 @@ def main() -> int:
                                       'cursors': dbstore.generation_cursors(meta)}   # kursory tej generacji (GI-010)
         else:
             new_meta.pop('prev_store', None)
-        largest, total, writes = max(p['bytes'] for p in store['parts']), store['stored_bytes'], writes + len(parts) + 1
+        largest, total = max(p['bytes'] for p in store['parts']), store['stored_bytes']
     else:
         gz = gzip.compress(raw, 6)
         prev_gz = gzip.compress(prev_raw, 6) if blob is None and prev_raw is not None else None  # powrót z xz-ab
         if max(len(gz), len(prev_gz or b'')) > dbstore.KV_VALUE_LIMIT:  # sprawdzone przed pierwszym zapisem
-            print(f'::error::Baza GI jako gzip ({len(gz)} B) przekracza limit wartości KV — nic nie zapisano; '
+            print(f'::error::Baza GI jako gzip ({len(gz)} B) przekracza limit wartości KV — {nothing_written("baza bez zmian")}; '
                   'gzip-legacy (także powrót z xz-ab) niemożliwy, potrzebny układ xz-ab (DEC-17)')
-            print(json.dumps({**summary, 'error': 'gzip powyżej limitu wartości KV — nic nie zapisano'})); return 7
+            print(json.dumps({**summary, 'error': nothing_written('gzip powyżej limitu wartości KV'), **effects()})); return 7
         if blob is not None:
-            kv.put(KEY_PREV, blob)
+            put(KEY_PREV, blob)
         elif prev_gz is not None:       # powrót z xz-ab: poprzednia generacja jako gzip, czytelnicy legacy znów mają prev
-            kv.put(KEY_PREV, prev_gz)
+            put(KEY_PREV, prev_gz)
         written_prev = blob if blob is not None else prev_gz
         if written_prev is not None and meta.get('sha256'):  # proweniencja prev w meta (jak prev_store w xz-ab)
             new_meta['prev'] = {'generation': gen, 'sha256': meta['sha256'], 'bytes': meta.get('bytes'),
@@ -470,13 +580,24 @@ def main() -> int:
                                 'data_at': meta.get('data_at') or meta.get('at')}
         else:
             new_meta.pop('prev', None)
-        kv.put(KEY_DB, gz)
+        put(KEY_DB, gz)
         new_meta.pop('store', None); new_meta.pop('prev_store', None)
         largest = total = len(gz)
-        writes += (2 if prev_raw is not None else 1) + 1
+    if pending_brief is not None:
+        # GI-012/013: para pakietu po kontrolach bazy i po częściach bazy, przed meta; oba pliki potwierdzone odczytem
+        # zwrotnym, a meta (jedyny punkt zatwierdzenia) wskazuje ją razem z generacją — inaczej kursor stoi w miejscu
+        try:
+            ref = publish_brief(put, kv.get, today, gen + 1, pending_brief, brief_layout)
+        except BriefNotPublished as e:
+            summary['brief_error'] = f'publikacja: {e}'
+            print(f'::warning::Pakiet GI {today}: para JSON/MD nie potwierdzona ({e}) — meta go nie wskazuje; następny cykl')
+        else:
+            new_meta['last_brief_date'], new_meta['last_brief_until'] = today, pending_brief['until']
+            new_meta['brief_refs'] = keep_brief_refs(meta.get('brief_refs'), today, ref)
+            summary['brief'] = pending_brief['counts']
     new_meta['size_state'] = state = dbstore.size_alarm(largest, total, want_layout)
     try:
-        kv.put(KEY_META, json.dumps(new_meta).encode(), if_generation=gen)
+        put(KEY_META, json.dumps(new_meta).encode(), if_generation=gen)
     except Conflict:
         try:
             current = dbstore.parse_meta(kv.get(KEY_META) or b'{}')
@@ -486,10 +607,18 @@ def main() -> int:
         # zapisujący zatwierdził własną bazę, gi/db.sqlite3.gz jest jego — nadpisanie zniszczyłoby spójny stan
         # (w xz-ab części w drugim slocie nie są przez nikogo wskazane)
         if want_layout == 'gzip-legacy' and blob is not None and current.get('sha256') == meta.get('sha256'):
-            kv.put(KEY_DB, blob)
-        print(json.dumps({**summary, 'error': 'konflikt generacji przy zapisie meta — bieżąca baza nienaruszona'})); return 4
+            put(KEY_DB, blob)
+        # GI-014: brak promocji ≠ brak zapisów — lista kluczy zapisanych przed konfliktem (części, pakiet, archiwum)
+        print(json.dumps({**summary, 'error': 'konflikt generacji przy zapisie meta — meta nie zmieniona przez ten cykl, '
+                                              'wskazywana baza nienaruszona', **effects()})); return 4
+    if pending_brief is not None and 'brief' in summary and brief_layout == 'generation':
+        try:   # kopia zgodności pod kluczem daty — po zatwierdzeniu; odnośnik w meta wskazuje klucze generacji
+            for key, data in zip(brief_keys(today, gen + 1), (pending_brief['json'], pending_brief['md'])):
+                put(key, data)
+        except SystemExit as e:
+            summary['brief_compat_error'] = str(e)[:120]
     print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw), 'layout': want_layout, 'stored_bytes': total,
-                      'largest_value': largest, 'kv_writes': writes, 'size_state': state}))
+                      'largest_value': largest, 'kv_writes': len(written), 'size_state': state}))
     if state == 'alarm':
         print(f'::error::Magazyn GI ({want_layout}): największa wartość {largest} B, razem {total} B — próg alarmu (DEC-17); wymagany następny krok')
         return 6

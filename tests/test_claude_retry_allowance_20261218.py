@@ -200,6 +200,8 @@ class CycleSummary(Base):
 
     def run_cycle(self, results, returncode):
         def fake(*args, timeout=0):
+            if not cycle.DB.exists():   # prawdziwy schemat gi_sources (cykl sprawdza obraz bazy przed zapisem — GI-018)
+                SourceStore(cycle.DB).close()
             con = sqlite3.connect(cycle.DB)
             con.execute('CREATE TABLE IF NOT EXISTS t (i INTEGER PRIMARY KEY, txt TEXT)')
             con.execute('INSERT INTO t (txt) VALUES (?)', ('zmiana',))

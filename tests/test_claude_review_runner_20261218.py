@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / 'tests'))
 from runner import cycle, dbstore  # noqa: E402
 from runner.kv import KV  # noqa: E402
 from test_dbstore import Base, cli_run_output  # noqa: E402
+from gi_sources.store import SourceStore  # noqa: E402
 
 import gi_editorial_handoff  # noqa: E402
 import gi_source_rights  # noqa: E402
@@ -67,6 +68,8 @@ class Timeouts(Base):
         def fake(*args, timeout=0):
             calls.append((args[0], timeout))
             if args[0] == 'run':
+                if not cycle.DB.exists():   # prawdziwy schemat gi_sources (cykl sprawdza obraz bazy przed zapisem — GI-018)
+                    SourceStore(cycle.DB).close()
                 con = sqlite3.connect(cycle.DB)
                 con.execute('CREATE TABLE IF NOT EXISTS t (i INTEGER PRIMARY KEY, txt TEXT)')
                 con.execute('INSERT INTO t (txt) VALUES (?)', ('jednostka zatwierdzona przed przekroczeniem limitu',))
@@ -157,13 +160,24 @@ class Timeouts(Base):
         self.assertEqual(self.meta()['generation'], 2)
 
     def test_brief_deferred_when_the_budget_is_spent(self):
+        # Zamknięcie dnia mija w trakcie `run`, który zużywa cały swój limit (bez rezerwy na pakiet): pakiet nie startuje.
+        # (Dawniej test dawał budżet SAVE_RESERVE + 30 s i polegał na wymuszonych 60 s dla `run` — ponad budżet; GI-019:
+        # przy takim budżecie `run` w ogóle nie startuje — tests/test_claude_v51_cykl_20261220.py.)
         self.assertEqual(self.cycle('xz-ab'), 0)
-        calls, patch = self.gi_with(brief=self.expire)
-        env = {**self.brief_env(), 'GI_CYCLE_BUDGET_SECONDS': str(cycle.SAVE_RESERVE + 30)}
-        with mock.patch.dict(os.environ, env), patch:
+        clock = [1000.0]
+
+        def run(args, timeout):
+            clock[0] += timeout
+            return subprocess.CompletedProcess(args, 0, stdout=cli_run_output(1), stderr='')
+        calls, patch = self.gi_with(run=run, brief=self.expire)
+        due = iter([('2026-12-20', False), ('2026-12-20', True)])
+        with mock.patch.dict(os.environ, self.brief_env()), patch, \
+                mock.patch.object(cycle, 'brief_clock', side_effect=lambda: next(due)), \
+                mock.patch.object(cycle.time, 'monotonic', side_effect=lambda: clock[0]):
             self.assertEqual(cycle.main(), 0)
         self.assertNotIn('brief', [name for name, _ in calls])
         self.assertIn('brief_deferred', self.meta()['summary'])
+        self.assertLessEqual(dict(calls)['run'], cycle.CYCLE_BUDGET - cycle.SAVE_RESERVE)
 
 
 class LocalWriterGuard(unittest.TestCase):
