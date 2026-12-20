@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from datetime import date, timedelta
 from typing import Any
 
@@ -21,6 +22,9 @@ from ..store import Observation, Series
 ECB_API = "https://data-api.ecb.europa.eu/service/data/FM/"
 EUROSTAT_API = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_minr"
 CATALOG = "reference/identity/source_policy/SOURCE_INGESTION_CATALOG_V4.json#"
+
+
+_CELL_INDEX = re.compile(r"[0-9]{1,15}")        # a JSON-stat value key: the flat cell number
 
 
 def decimal_text(raw: str, where: str) -> str:
@@ -94,27 +98,49 @@ class EcbKeyInterestRates(SourceAdapter):
 
 
 def jsonstat_values(data: dict[str, Any]) -> list[tuple[dict[str, str], Any, str | None]]:
-    """Flattens a JSON-stat 2.0 dataset into (coordinates, value, status) rows using the declared dimension order and sizes."""
+    """Flattens a JSON-stat 2.0 dataset into (coordinates, value, status) rows using the declared dimension order and sizes.
+
+    Every declared shape is checked before it is used: a value index must lie inside the declared cube (an index past it
+    would otherwise wrap round by the modulo and land on another period as a silent "revision"), each category index must
+    number its categories 0..size-1, and a malformed declaration is a JSONSTAT_SHAPE format error of the source, never a
+    TypeError, ValueError, ZeroDivisionError or StopIteration that would end the run as FAILED_INTERNAL."""
     ids, sizes = data.get("id"), data.get("size")
-    if not isinstance(ids, list) or not isinstance(sizes, list) or len(ids) != len(sizes):
+    if (not isinstance(ids, list) or not isinstance(sizes, list) or len(ids) != len(sizes)
+            or not all(isinstance(dim, str) for dim in ids) or not all(type(size) is int and size >= 0 for size in sizes)):
         raise SchemaError("JSONSTAT_SHAPE", "id/size")
-    categories = []
-    for dim in ids:
-        index = (((data.get("dimension") or {}).get(dim) or {}).get("category") or {}).get("index")
-        if not isinstance(index, dict):
+    dimensions = data.get("dimension")
+    if not isinstance(dimensions, dict):
+        raise SchemaError("JSONSTAT_SHAPE", "dimension")
+    categories: list[dict[int, str]] = []
+    for dim, size in zip(ids, sizes):
+        entry = dimensions.get(dim)
+        category = entry.get("category") if isinstance(entry, dict) else None
+        index = category.get("index") if isinstance(category, dict) else None
+        if (not isinstance(index, dict) or not all(type(position) is int for position in index.values())
+                or sorted(index.values()) != list(range(size))):
             raise SchemaError("JSONSTAT_SHAPE", "dimension." + dim)
-        categories.append(sorted(index.items(), key=lambda kv: kv[1]))
+        categories.append({position: code for code, position in index.items()})
+    total = 1
+    for size in sizes:
+        total *= size
     values, status = data.get("value") or {}, data.get("status") or {}
+    if isinstance(values, dict):
+        cells = values.items()
+    elif isinstance(values, list):
+        cells = enumerate(values)
+    else:
+        raise SchemaError("JSONSTAT_SHAPE", "value")
     strides = [1] * len(sizes)
     for i in range(len(sizes) - 2, -1, -1):
         strides[i] = strides[i + 1] * sizes[i + 1]
     rows = []
-    for flat_text, value in (values.items() if isinstance(values, dict) else enumerate(values)):
+    for flat_text, value in cells:
+        if isinstance(flat_text, str) and not _CELL_INDEX.fullmatch(flat_text):
+            raise SchemaError("JSONSTAT_SHAPE", "value." + flat_text[:20])
         flat = int(flat_text)
-        coords = {}
-        for dim, stride, cats, size in zip(ids, strides, categories, sizes):
-            position = (flat // stride) % size
-            coords[dim] = next(code for code, pos in cats if pos == position)
+        if not 0 <= flat < total:
+            raise SchemaError("JSONSTAT_SHAPE", "value.%d" % flat)
+        coords = {dim: cats[(flat // stride) % size] for dim, stride, cats, size in zip(ids, strides, categories, sizes)}
         rows.append((coords, value, status.get(str(flat)) if isinstance(status, dict) else None))
     return rows
 
