@@ -249,6 +249,8 @@ def render(pkg: dict) -> str:
                                                                  ", odroczone" if g["in_backoff"] else "") for g in gaps] + [""]
     lines += unrecovered_lines(pkg)
     lines += ["## Kandydaci do Ekspresu", ""]
+    if not pkg["edition_plan"]["ekspres_candidates"]:
+        lines += ["- brak", ""]
     for case_id in pkg["edition_plan"]["ekspres_candidates"]:
         c = cases[case_id]
         lines.append(f"### {c['title']}  \n*{c['topic']} · ważność {c['importance']} · {', '.join(c['geo']) or '—'} · {c['verification']}*")
@@ -259,6 +261,20 @@ def render(pkg: dict) -> str:
     lines += [f"- {cases[i]['title']} ({cases[i]['topic']}, {', '.join(cases[i]['geo']) or '—'}) — {cases[i]['draft']['links'][0] if cases[i]['draft']['links'] else 'bez odsyłacza'}"
               for i in others[:MD_KONESER]]
     lines += omitted_line(len(others), min(len(others), MD_KONESER), "edition_plan.koneser_candidates")
+    # 20 XII (gen 2035): sprawy z pasów „tylko aplikacja” i „wstrzymane” nie były w MD — „nowe 12”, wypisane 11, jedyna sprawa
+    # z Polski niewidoczna. Każda sprawa planu jest w MD albo policzona w „pominięto tu”.
+    app_only = pkg["edition_plan"].get("app_only", [])
+    if app_only:
+        lines += ["", f"## Poza kandydatami — tylko w aplikacji ({len(app_only)})", ""]
+        lines += [f"- {cases[i]['title']} ({cases[i]['topic']}, {', '.join(cases[i]['geo']) or '—'}, ważność {cases[i]['importance']}) — "
+                  f"{cases[i]['draft']['links'][0] if cases[i]['draft']['links'] else 'bez odsyłacza'}" for i in app_only[:MD_KONESER]]
+        lines += omitted_line(len(app_only), min(len(app_only), MD_KONESER), "edition_plan.app_only")
+    held = pkg["edition_plan"].get("held_for_check", [])
+    if held:
+        lines += ["", f"## Wstrzymane do sprawdzenia ({len(held)})", ""]
+        lines += [f"- {cases[h['case_id']]['title']} ({cases[h['case_id']]['topic']}, {', '.join(cases[h['case_id']]['geo']) or '—'}) — "
+                  f"weryfikacja {h['verification']}" for h in held[:MD_KONESER]]
+        lines += omitted_line(len(held), min(len(held), MD_KONESER), "edition_plan.held_for_check")
     st = pkg["statistics"]
     lines += ["", "## Dane (aneks — nie są wiadomościami dnia, chyba że oznaczono nagłówek)", ""]
     lines += ["- " + s.get("draft_sentence", s.get("name", s["series_id"])) for s in st["releases"][:MD_RELEASES]] or ["- brak nowych odczytów"]

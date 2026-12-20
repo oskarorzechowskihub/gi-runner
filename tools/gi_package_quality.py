@@ -141,12 +141,16 @@ def md_list_findings(pkg: dict, md: str) -> list[dict]:
     plan = pkg.get("edition_plan") or {}
     others = [i for i in plan.get("koneser_candidates", []) if i not in plan.get("ekspres_candidates", [])]
     out = []
+    # Pasy „tylko aplikacja” i „wstrzymane” (20 XII, gen 2035: sprawa z Polski niewidoczna w MD): sekcja jest, gdy pas niepusty.
+    lanes = (("## Poza kandydatami — tylko w aplikacji", len(plan.get("app_only", [])), "edition_plan.app_only"),
+             ("## Wstrzymane do sprawdzenia", len(plan.get("held_for_check", [])), "edition_plan.held_for_check"))
     for heading, total, name in (("## Dane (aneks", len((pkg.get("statistics") or {}).get("releases", [])), "statistics.releases"),
                                  ("## Terminy w najbliższych dniach", len(pkg.get("dates_ahead", [])), "dates_ahead"),
-                                 ("## Pozostali kandydaci do Konesera", len(others), "edition_plan.koneser_candidates")):
+                                 ("## Pozostali kandydaci do Konesera", len(others), "edition_plan.koneser_candidates")) + lanes:
         items = md_list(md, heading)
         if items is None:
-            out.append({"list": name, "total": total, "section": "missing"})
+            if total or (heading, total, name) not in lanes:
+                out.append({"list": name, "total": total, "section": "missing"})
             continue
         notes = [OMITTED.match(item) for item in items if item.startswith("- … pominięto tu:")]
         listed = sum(1 for item in items if not item.startswith("- … pominięto tu:") and item not in EMPTY_ITEMS)
