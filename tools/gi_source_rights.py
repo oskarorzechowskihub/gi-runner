@@ -216,8 +216,12 @@ def check_extension(previous_raw, raw):
 
 def fold(events):
     sources = {}
+    genesis, bootstrap_open = events[0], True
     for event in events[1:]:
         kind, sid = event["kind"], _text(event["source_id"], "source_id")
+        # R40: blok bootstrapu = nieprzerwany początek rejestru z czasem i wykonawcą nagłówka. Tylko w nim wolno zapisać
+        # stan obowiązujący z katalogu (CATALOG_IN_FORCE); każda późniejsza zgoda wymaga weryfikacji albo decyzji właściciela.
+        bootstrap_open = bootstrap_open and event["at"] == genesis["at"] and event["actor"] == genesis["actor"]
         src = sources.setdefault(sid, {"terms": None, "verified": None, "permissions": {}, "history": []})
         if kind == "TERMS_OBSERVED":
             if not isinstance(event["url"], str) or not event["url"].startswith("https://"):
@@ -252,6 +256,9 @@ def fold(events):
             src["verified"] = event
         elif kind == "PERMISSION":
             _check_permission(event, src, sid)
+            if event["basis"] == "CATALOG_IN_FORCE" and event["allowed"] and not bootstrap_open:   # odmowa zawsze wolno
+                raise ValueError("Rejestr praw: podstawa CATALOG_IN_FORCE tylko w bloku bootstrapu z przypiętego katalogu (%s/%s)."
+                                 % (sid, event["use"]))
             src["permissions"][event["use"]] = event
         else:                                 # REVOCATION
             if event["use"] not in src["permissions"]:
@@ -351,6 +358,15 @@ def watch(state, day, horizon_days=14):
                 alerts.append({"level": "warning", "code": "TERMS_CHANGED_REVIEW", "source_id": sid,
                                "terms_sha256": src["terms"]["terms_sha256"]})
                 changed_reported = True
+        verified = src["verified"]
+        if verified is not None and not verified["perpetual"]:      # R40: termin samej zweryfikowanej licencji
+            left = (_day(verified["valid_until"], "valid_until") - day).days
+            if left < 0:
+                alerts.append({"level": "warning", "code": "LICENSE_EXPIRED", "source_id": sid,
+                               "valid_until": verified["valid_until"]})
+            elif left <= horizon_days:
+                alerts.append({"level": "warning", "code": "LICENSE_EXPIRING", "source_id": sid,
+                               "valid_until": verified["valid_until"], "days_left": left})
         if src["terms"] is not None and src["terms"]["terms_sha256"] is None:
             alerts.append({"level": "warning", "code": "TERMS_EVIDENCE_MISSING", "source_id": sid})
         if src["verified"] is None and any(
@@ -386,6 +402,56 @@ def append_event(raw, event, at, actor):
     new = raw + canonical(full).encode() + b"\n"
     check_extension(raw, new)
     return new
+
+
+RECORDABLE = frozenset({"TERMS_OBSERVED", "TERMS_VERIFIED", "PERMISSION", "REVOCATION"})
+
+
+def record_event(raw, event, at, actor):
+    """Jawny zapis jednego zdarzenia (obserwacja, weryfikacja, decyzja, odwołanie) z pełną walidacją rejestru.
+    Nie nadaje niczego sam: zgoda redakcyjna/publiczna nadal tylko decyzją właściciela na warunkach z dowodem,
+    VERIFIED_TERMS tylko po weryfikacji tych warunków, a stan z katalogu (CATALOG_IN_FORCE) tylko w bootstrapie."""
+    if not isinstance(event, dict) or event.get("kind") not in RECORDABLE:
+        raise ValueError("Rejestr praw: zapis tylko zdarzeń %s." % ", ".join(sorted(RECORDABLE)))
+    if set(event) & (_COMMON - {"kind"}):
+        raise ValueError("Rejestr praw: pola %s nadaje zapis, nie zdarzenie." % ", ".join(sorted(_COMMON - {"kind"})))
+    return append_event(raw, event, at, actor)
+
+
+def observe_terms(raw, source_id, url, terms_bytes, checked_at, at, actor):
+    """Automatyczna obserwacja warunków źródła z pobranego dokumentu. Zapisuje TERMS_OBSERVED tylko wtedy, gdy suma
+    różni się od ostatnio zaobserwowanej (idempotentnie). Ocena, uznanie autorstwa i obowiązki przechodzą bez zmian
+    z poprzedniej obserwacji; skutki zmiany liczy silnik: użycia zewnętrzne stają (TERMS_CHANGED), wewnętrzne trwają
+    z alarmem przeglądu, weryfikacja poprzednich warunków przestaje obowiązywać. Niczego nie nadaje."""
+    state = load_ledger(raw)
+    src = state["sources"].get(source_id)
+    if src is None or src["terms"] is None:
+        raise ValueError("Rejestr praw: pierwszą obserwację nowego źródła zapisuje się jawnie (append), nie automatycznie.")
+    digest = sha256(terms_bytes).hexdigest()
+    if src["terms"]["terms_sha256"] == digest and src["terms"]["url"] == url:
+        return raw, False
+    previous = src["terms"]
+    event = {"kind": "TERMS_OBSERVED", "source_id": source_id, "url": url, "terms_sha256": digest,
+             "checked_at": checked_at, "assessment": previous["assessment"], "attribution": previous["attribution"],
+             "obligations": previous["obligations"], "basis_kind": previous["basis_kind"],
+             "evidence": "automatic-fetch:%s@sha256:%s (poprzednio %s)" % (url, digest, previous["terms_sha256"] or "brak sumy")}
+    return append_event(raw, event, at, actor), True
+
+
+def verify_bootstrap(raw, catalog_raw, expected_sha):
+    """Początek rejestru musi być dokładnie bootstrapem z przypiętego katalogu (ten sam czas i wykonawca nagłówka)."""
+    lines = raw[:-1].split(b"\n")
+    first = json.loads(lines[0])
+    expected = bootstrap_ledger(catalog_raw, expected_sha, first["at"], first["actor"])
+    block = 0                     # długość bloku bootstrapu tak, jak liczy ją fold (ten sam czas i wykonawca nagłówka)
+    for line in lines:
+        event = json.loads(line)
+        if event["at"] != first["at"] or event["actor"] != first["actor"]:
+            break
+        block += 1
+    if not raw.startswith(expected) or block != expected.count(b"\n"):
+        raise ValueError("Rejestr praw: blok bootstrapu nie odpowiada przypiętemu katalogowi.")
+    return block
 
 
 def bootstrap_ledger(catalog_raw, expected_sha, at, actor):
@@ -440,14 +506,29 @@ def main(argv=None):
     boot.add_argument("--catalog-sha256", required=True)
     boot.add_argument("--at", required=True)
     boot.add_argument("--actor", required=True)
-    for name in ("check", "watch"):
+    for name in ("check", "watch", "append", "observe"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--ledger", type=Path, required=True)
         cmd.add_argument("--sha256", required=True)
-        cmd.add_argument("--previous", type=Path, help="Poprzednia przypięta wersja: nowa musi ją przedłużać.")
+        if name in ("check", "watch"):
+            cmd.add_argument("--previous", type=Path, help="Poprzednia przypięta wersja: nowa musi ją przedłużać.")
+        if name == "check":
+            cmd.add_argument("--catalog", type=Path, help="Katalog, z którego powstał bootstrap (porównanie bajt w bajt).")
+            cmd.add_argument("--catalog-sha256")
         if name == "watch":
             cmd.add_argument("--date", type=date.fromisoformat, required=True)
             cmd.add_argument("--horizon-days", type=int, default=14)
+        if name in ("append", "observe"):
+            cmd.add_argument("--at", required=True)
+            cmd.add_argument("--actor", required=True)
+            cmd.add_argument("--out", type=Path, required=True, help="Nowa wersja rejestru (stara zostaje nietknięta).")
+        if name == "append":
+            cmd.add_argument("--event", type=Path, required=True, help="Jedno zdarzenie JSON bez seq/prev/at/actor.")
+        if name == "observe":
+            cmd.add_argument("--source-id", required=True)
+            cmd.add_argument("--url", required=True)
+            cmd.add_argument("--terms-file", type=Path, required=True)
+            cmd.add_argument("--checked-at", required=True)
     args = parser.parse_args(argv)
     if args.command == "bootstrap":
         import sys
@@ -457,10 +538,26 @@ def main(argv=None):
     raw = args.ledger.read_bytes()
     if sha256(raw).hexdigest() != args.sha256:
         raise SystemExit("Rejestr praw nie zgadza się z przypiętą sumą.")
+    if args.command in ("append", "observe"):
+        if args.out.resolve() == args.ledger.resolve():
+            raise SystemExit("Nowa wersja rejestru musi trafić do innego pliku niż przypięta.")
+        if args.command == "append":
+            new, changed = record_event(raw, json.loads(args.event.read_bytes(), object_pairs_hook=_strict_object,
+                                                        parse_constant=_reject_constant), args.at, args.actor), True
+        else:
+            new, changed = observe_terms(raw, args.source_id, args.url, args.terms_file.read_bytes(), args.checked_at,
+                                         args.at, args.actor)
+        check_extension(raw, new)
+        args.out.write_bytes(new)
+        print(json.dumps({"changed": changed, "events": new.count(b"\n"), "sha256": sha256(new).hexdigest()}))
+        return 0
     state = check_extension(args.previous.read_bytes(), raw) if args.previous else load_ledger(raw)
     if args.command == "check":
+        if bool(args.catalog) != bool(args.catalog_sha256):
+            raise SystemExit("Katalog i jego suma SHA-256 są wymagane razem.")
+        bootstrap = verify_bootstrap(raw, args.catalog.read_bytes(), args.catalog_sha256) if args.catalog else None
         print(json.dumps({"schema": LEDGER_SCHEMA, "sha256_read": state["sha256_read"], "events": state["events"],
-                          "sources": len(state["sources"])}, ensure_ascii=False))
+                          "sources": len(state["sources"]), "bootstrap_events": bootstrap}, ensure_ascii=False))
         return 0
     alerts = watch(state, args.date, args.horizon_days)
     print(json.dumps({"date": args.date.isoformat(), "alerts": alerts}, ensure_ascii=False))

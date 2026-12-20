@@ -155,7 +155,10 @@ def ledger_alert_line(alert: dict) -> str:
               "EXPIRED": lambda a: "zgoda wygasła %s — to użycie zablokowane" % a["valid_until"],
               "TERMS_CHANGED": lambda a: "zmienione warunki źródła — użycie zablokowane do ponownej decyzji",
               "TERMS_CHANGED_REVIEW": lambda a: "zmienione warunki źródła — do przeglądu",
-              "TERMS_EVIDENCE_MISSING": lambda a: "warunki bez dowodu (brak sumy) — publikacja niemożliwa do czasu uzupełnienia"}[alert["code"]](alert)
+              "TERMS_EVIDENCE_MISSING": lambda a: "warunki bez dowodu (brak sumy) — publikacja niemożliwa do czasu uzupełnienia",
+              "LICENSE_EXPIRING": lambda a: "zweryfikowana licencja terminowa wygasa %s (za %d dni)" % (a["valid_until"], a["days_left"]),
+              "LICENSE_EXPIRED": lambda a: "zweryfikowana licencja terminowa wygasła %s — zgody oparte na niej nie obowiązują" % a["valid_until"],
+              }.get(alert["code"], lambda a: "alarm rejestru praw %s" % a["code"])(alert)   # nowy kod nie wywraca dostawy
     return "- %s `%s`: %s." % (alert["level"].upper(), where, detail)
 
 
