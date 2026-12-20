@@ -12,7 +12,7 @@ a bill comes from the legislative process record published by the Sejm.
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping
 from urllib.parse import quote
 
@@ -57,6 +57,31 @@ def tid(term: int, kind: str, *parts: Any) -> str:
 def local_stamp(moment: datetime) -> str:
     """Warsaw wall time in the form the API expects for modifiedSince."""
     return moment.astimezone(WARSAW).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def asked_since(cursor: str) -> str:
+    """The `since` to send for a Warsaw wall-time cursor (Sejm modifiedSince, ELI changes since).
+
+    On the last Sunday of October the hour 02:00-03:00 is lived twice: a change made in its second pass carries an
+    earlier wall time than a cursor set in its first pass, so asking from the cursor would skip that change for good.
+    A cursor inside the repeated hour is asked from one real hour earlier, before the repeated hour starts (entries
+    read again are UNCHANGED); every other cursor is sent as it is (GI-ZMIANA-CZASU)."""
+    try:
+        wall = datetime.fromisoformat(cursor.split(".", 1)[0])
+    except (AttributeError, TypeError, ValueError):
+        return cursor
+    first = wall.replace(tzinfo=WARSAW, fold=0)
+    repeated = first.utcoffset() - wall.replace(tzinfo=WARSAW, fold=1).utcoffset()
+    if repeated <= timedelta(0):
+        return cursor
+    return local_stamp(first.astimezone(timezone.utc) - repeated)
+
+
+def wall_ceiling(moment: datetime) -> str:
+    """The latest acceptable wall-time mark: Warsaw wall time now plus one hour of clock skew, counted on the wall clock.
+    Counted in real time, the hour before the autumn change would allow no skew at all (now + 1 h shows the same wall
+    time as now)."""
+    return (moment.astimezone(WARSAW).replace(tzinfo=None) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def current_term(ctx: RunContext) -> int:
@@ -709,7 +734,8 @@ class SejmLegislation(_SejmBase):
             if not ctx.can_fetch(reserve=1):
                 ctx.mark_partial("REQUEST_BUDGET")
                 return
-            url = "%s/term%d/processes?modifiedSince=%s&limit=%d&offset=%d" % (API, term, since, self.page_size, offset)
+            url = "%s/term%d/processes?modifiedSince=%s&limit=%d&offset=%d" % (API, term, asked_since(since),
+                                                                               self.page_size, offset)
             page, _response = ctx.get_json(url)
             if not isinstance(page, list):
                 raise SchemaError("ROOT_TYPE", "processes")
@@ -995,7 +1021,7 @@ class SejmInterpellations(_SejmBase):
         term = current_term(ctx)
         # A cursor mark must be a Warsaw wall time no later than now (+1 h of clock skew): a future-dated item would move
         # the cursor past every real change, a malformed one would break the next URL.
-        ceiling = local_stamp(ctx.now() + timedelta(hours=1))
+        ceiling = wall_ceiling(ctx.now())
         since = ctx.checkpoint("modified_since") or local_stamp(ctx.now() - timedelta(days=self.initial_days))
         offset = int(ctx.checkpoint("modified_offset") or 0)
         if not (isinstance(since, str) and _LOCAL_DATETIME.match(since) and since <= ceiling):
@@ -1008,7 +1034,7 @@ class SejmInterpellations(_SejmBase):
                 ctx.mark_partial("REQUEST_BUDGET")
                 return
             url = "%s/term%d/interpellations?modifiedSince=%s&limit=%d&offset=%d&sort_by=lastModified" % (
-                API, term, quote(since, safe=":"), self.page_size, offset)
+                API, term, quote(asked_since(since), safe=":"), self.page_size, offset)
             page, response = ctx.get_json(url)
             if not isinstance(page, list):
                 raise SchemaError("ROOT_TYPE", "interpellations")
