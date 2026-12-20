@@ -83,7 +83,12 @@ def build_lifecycle(process: Mapping[str, Any], *, government: Sequence[Mapping[
     phases.append(_phase("PRINT", "CONFIRMED", date=payload.get("document_date"), source_id=SEJM_SOURCE,
                          identifier="druk " + str(payload.get("number")), url=process.get("document_url")))
 
-    work = [s for s in top if (s.get("type") or "") in WORK_TYPES and (s.get("type") or "") != "SenatePositionConsideration"]
+    # Prace w Sejmie przed głosowaniem końcowym = etapy przed stanowiskiem Senatu. Etapy po nim („Praca w komisjach nad
+    # stanowiskiem Senatu”, rozpatrzenie stanowiska) dawały fazie SEJM_WORK datę późniejszą niż głosowanie i Senat
+    # (43 z 206 procesów); są dowodem fazy SENATE.
+    senate_at = next((i for i, s in enumerate(top) if s.get("type") == "SenatePosition"), len(top))
+    work = [s for s in top[:senate_at] if (s.get("type") or "") in WORK_TYPES and (s.get("type") or "") != "SenatePositionConsideration"]
+    after_senate = [{"name": s.get("name"), "date": s.get("date")} for s in top[senate_at + 1:] if (s.get("type") or "") in WORK_TYPES]
     end = (by_type.get("End") or [None])[-1]
     work_state = "CONFIRMED" if end else ("IN_PROGRESS" if work else "NOT_REACHED")
     phases.append(_phase("SEJM_WORK", work_state, date=max((s["date"] for s in work if s.get("date")), default=None),
@@ -108,7 +113,7 @@ def build_lifecycle(process: Mapping[str, Any], *, government: Sequence[Mapping[
     senate = by_type.get("SenatePosition") or []
     phases.append(_phase("SENATE", "CONFIRMED" if senate else "NOT_REACHED", date=senate[-1].get("date") if senate else None,
                          source_id=SEJM_SOURCE, stage=senate[-1].get("name") if senate else None,
-                         decision=senate[-1].get("decision") if senate else None))
+                         decision=senate[-1].get("decision") if senate else None, sejm_after_senate=after_senate))
     to_president = by_type.get("ToPresident") or []
     phases.append(_phase("TO_PRESIDENT", "CONFIRMED" if to_president else "NOT_REACHED",
                          date=to_president[-1].get("date") if to_president else None, source_id=SEJM_SOURCE))
