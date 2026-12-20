@@ -12,7 +12,7 @@ Generacja przywrócona (restore-prev / restore-file) ma w meta `data_at` = czas 
 porównują z nim. Zwykły cykl usuwa pola przywrócenia (`restored_*`, `data_at`); prev_store niesie `data_at` swojej generacji.
 Tylko biblioteka standardowa.
 """
-import gzip, hashlib, json, lzma, re, time, zlib
+import gzip, hashlib, io, json, lzma, re, time, zlib
 
 LEGACY_DB, LEGACY_PREV, META = 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/meta.json'
 FORMAT = 'gi-db/2'
@@ -22,6 +22,16 @@ MAX_PARTS = 3                   # budżet zapisów konta (GI_MAGAZYN_KROKI_0_1_0
 WARN_BYTES, ALARM_BYTES = 15 * MIB, 20 * MIB   # gzip-legacy: próg na jedyną wartość bazy (limit KV 25 MiB) — alarm w chmurze
 CAP_WARN, CAP_ALARM = 0.75, 0.9                 # xz-ab: zajętość pułapu MAX_PARTS × PART_BYTES — alarm w chmurze
 KV_VALUE_LIMIT = 25 * MIB                       # twardy limit wartości Workers KV (jak runner/kv.py): gzip-legacy powyżej = odmowa przed zapisem
+# Read-side safety budgets, separate from the writer's three-part budget. The
+# 64-part ceiling preserves historical small-part fixtures; byte total stays at
+# the writer's full capacity. 512 MiB is a candidate safety ceiling (no rollout
+# before checking actual current/prev size and approved growth forecast).
+META_READ_LIMIT = 1024 * 1024
+RAW_READ_LIMIT = 512 * MIB
+READ_PART_LIMIT = 64
+STORED_READ_LIMIT = MAX_PARTS * PART_BYTES
+READ_VALUE_LIMIT = 25 * MIB   # read protocol ceiling; writer policy is KV_VALUE_LIMIT
+XZ_MEMORY_LIMIT = 128 * MIB  # supports the existing preset 9 / 64 MiB dictionary
 GH_ACTIVE = ('queued', 'in_progress', 'waiting', 'requested', 'pending')
 
 
@@ -50,12 +60,31 @@ def _count(value):
     return type(value) is int and value > 0
 
 
+def _unique_json(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError('duplicate JSON key')
+        obj[key] = value
+    return obj
+
+
+def _non_json_number(_value):
+    raise ValueError('non-finite JSON number')
+
+
+def strict_json_loads(blob):
+    return json.loads(blob, object_pairs_hook=_unique_json, parse_constant=_non_json_number)
+
+
 def parse_meta(blob):
     """Meta z KV jako obiekt z dodatnią generacją albo Inconsistent (GI-006): urwany lub nie-UTF-8 JSON, korzeń inny niż obiekt,
     brak generacji. Ponawia load_consistent; trwałe uszkodzenie = HOLD (kod 3 cyklu), nigdy bootstrap."""
     try:
-        meta = json.loads(blob)
-    except ValueError as e:                # JSONDecodeError i UnicodeDecodeError
+        if len(blob) > META_READ_LIMIT:
+            raise ValueError('meta over read budget')
+        meta = strict_json_loads(blob)
+    except (ValueError, RecursionError, TypeError) as e:                # JSONDecodeError i UnicodeDecodeError
         raise Inconsistent('meta nie jest poprawnym JSON') from e
     if not isinstance(meta, dict):
         raise Inconsistent('meta nie jest obiektem JSON')
@@ -72,13 +101,14 @@ def check_store(store):
             or store.get('slot') not in ('A', 'B'):
         raise Inconsistent('nieznany opis magazynu w meta')
     parts = store.get('parts')
-    if not isinstance(parts, list) or not parts:
+    if not isinstance(parts, list) or not 1 <= len(parts) <= READ_PART_LIMIT:
         raise Inconsistent('manifest xz bez listy części')
     for i, p in enumerate(parts):
         if not isinstance(p, dict) or p.get('key') != part_key(store['slot'], i) or not _count(p.get('bytes')) \
-                or not _hex64(p.get('sha256')):
+                or not _hex64(p.get('sha256')) or p['bytes'] > READ_VALUE_LIMIT:
             raise Inconsistent(f'część {i} manifestu: zły klucz, kolejność, rozmiar albo SHA-256')
-    if not _count(store.get('stored_bytes')) or store['stored_bytes'] != sum(p['bytes'] for p in parts):
+    if (not _count(store.get('stored_bytes')) or store['stored_bytes'] > STORED_READ_LIMIT
+            or store['stored_bytes'] != sum(p['bytes'] for p in parts)):
         raise Inconsistent('stored_bytes niezgodne z sumą rozmiarów części')
 
 
@@ -102,14 +132,18 @@ def read_db(get, meta):
     Meta musi nieść SHA-256 (64 znaki hex) i rozmiar (dodatnia liczba całkowita) całej rozpakowanej bazy — sprawdzane przed
     pobraniem danych, a zgodność przed zwróceniem bajtów (nikt nie otwiera SQLite z niezweryfikowanych danych; GI-001/002)."""
     kind = layout(meta)
-    if not _hex64(meta.get('sha256')) or not _count(meta.get('bytes')):
+    if not _hex64(meta.get('sha256')) or not _count(meta.get('bytes')) or meta['bytes'] > RAW_READ_LIMIT:
         raise Inconsistent('meta bez prawidłowej sumy SHA-256 lub rozmiaru bazy')
     if kind == 'gzip-legacy':
         blob = get(LEGACY_DB)
-        if blob is None:
-            raise Inconsistent('brak gi/db.sqlite3.gz')
+        if blob is None or len(blob) > READ_VALUE_LIMIT:
+            raise Inconsistent('brak lub nadmierna wielkość gi/db.sqlite3.gz')
         try:
-            raw = gzip.decompress(blob)
+            # Read at most declared + one byte; reaching the extra byte proves
+            # a mismatch without materialising the rest or trusting gzip ISIZE.
+            # GzipFile retains compatibility with valid concatenated members.
+            with gzip.GzipFile(fileobj=io.BytesIO(blob), mode='rb') as stream:
+                raw = stream.read(meta['bytes'] + 1)
         except (OSError, EOFError, zlib.error) as e:   # BadGzipFile, urwany strumień, uszkodzony deflate (GI-008)
             raise Inconsistent('uszkodzony gzip') from e
     else:
@@ -120,7 +154,12 @@ def read_db(get, meta):
                 raise Inconsistent(f'część {p["key"]} niezgodna z manifestem')
             chunks.append(data)
         try:
-            raw = lzma.decompress(b''.join(chunks), format=lzma.FORMAT_XZ)
+            decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_MEMORY_LIMIT)
+            raw = decoder.decompress(b''.join(chunks), max_length=meta['bytes'] + 1)
+            # GI writes precisely one XZ stream. Reject an incomplete stream,
+            # trailing bytes and expansion past the manifest size.
+            if not decoder.eof or decoder.unused_data:
+                raise Inconsistent('niepełny, zbyt duży albo wielostrumieniowy xz')
         except (lzma.LZMAError, EOFError) as e:
             raise Inconsistent('uszkodzony strumień xz') from e
     if len(raw) != meta['bytes'] or sha(raw) != meta['sha256']:
@@ -239,6 +278,18 @@ GI_NATURE = 'REAL_PUBLIC_SOURCES'
 RESTORE_CURSORS = ('last_brief_date', 'last_brief_until', 'last_retention_date')
 
 
+# Tokenize for comparison rather than removing all whitespace (whitespace inside
+# SQL string literals is significant). The v1 schema has no migration variants.
+# An equivalent but unrecognised definition needs an explicit compatibility
+# decision, not a silent bypass of constraints.
+_SQL_TOKENS = re.compile(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_][A-Za-z_0-9]*|\d+|[^\s]")
+
+
+def _schema_tokens(sql):
+    return tuple(token if token.startswith(("'", '"', '`', '[')) else token.lower()
+                 for token in _SQL_TOKENS.findall(sql or ''))
+
+
 def check_gi_db(raw, nature=GI_NATURE):
     """Kopia przywracana musi być bazą gi_sources (GI-009/018), sprawdzana na kopii tymczasowej tylko do odczytu, zanim cokolwiek
     zostanie zapisane: PRAGMA user_version = gi_sources.store.SCHEMA_VERSION, każda tabela schematu z tymi samymi kolumnami
@@ -251,8 +302,8 @@ def check_gi_db(raw, nature=GI_NATURE):
     ref = sqlite3.connect(':memory:')
     try:
         ref.executescript(SCHEMA)
-        objects = {(kind, name): table for kind, name, table in
-                   ref.execute("SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+        objects = {(kind, name): (table, _schema_tokens(sql)) for kind, name, table, sql in
+                   ref.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
         columns = {name: ref.execute(f'PRAGMA table_info("{name}")').fetchall() for (kind, name) in objects if kind == 'table'}
     finally:
         ref.close()
@@ -267,11 +318,15 @@ def check_gi_db(raw, nature=GI_NATURE):
             version = con.execute('PRAGMA user_version').fetchone()[0]
             if version != SCHEMA_VERSION:
                 raise Inconsistent(f'kopia ma wersję schematu {version}, obsługiwana {SCHEMA_VERSION}')
-            have = {(kind, name): table for kind, name, table in
-                    con.execute("SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+            have = {(kind, name): (table, _schema_tokens(sql)) for kind, name, table, sql in
+                    con.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
             missing = sorted(f'{kind}:{name}' for key, table in objects.items() for kind, name in [key] if have.get(key) != table)
             if missing:
-                raise Inconsistent('kopii brakuje elementów schematu GI: ' + ', '.join(missing[:8]))
+                raise Inconsistent('kopii brakuje elementów schematu GI lub zmieniono ich definicje: ' + ', '.join(missing[:8]))
+            extra_triggers = sorted(name for (kind, name), (table, _) in have.items()
+                                    if kind == 'trigger' and (kind, name) not in objects and table in columns)
+            if extra_triggers:
+                raise Inconsistent('nieznane triggery na tabelach GI: ' + ', '.join(extra_triggers[:8]))
             for name, cols in columns.items():
                 if con.execute(f'PRAGMA table_info("{name}")').fetchall() != cols:
                     raise Inconsistent(f'tabela {name} ma inne kolumny niż schemat GI')

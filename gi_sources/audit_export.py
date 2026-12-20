@@ -1,7 +1,7 @@
-"""Export of GI source activity to the shared ecosystem contracts sd-audit/1 and sd-module-status/1.
+"""Export of GI source activity to the shared ecosystem contracts sd-audit/1, opt-in sd-audit/2 and sd-module-status/1.
 
 The contracts are defined in swiat-dzisiaj-portal (packages/ecosystem-contracts); identical copies
-of the two schemas are vendored in gi_sources/contracts and pinned by SHA-256 below. Identifier
+of the schemas are vendored in gi_sources/contracts and pinned by SHA-256 below. Identifier
 derivation follows the portal's tools/ops/ops-journal.mjs, so events of the same day correlate
 across the portal's GI R1 runs and these source runs.
 
@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 from typing import Any, Mapping
 
-from . import AUDIT_CONTRACT, MODULE_STATUS_CONTRACT
+from . import AUDIT_CONTRACT, AUDIT_CONTRACT_V2, MODULE_STATUS_CONTRACT
 from .adapter import SourceAdapter
 from .store import SourceStore, canonical_json
 
@@ -25,6 +25,8 @@ CONTRACTS = Path(__file__).resolve().parent / "contracts"
 SCHEMA_PINS = {
     # SHA-256 of the git blobs at SCHEMA_ORIGIN (LF bytes, taken with `git cat-file blob`, not from a checkout).
     "audit-event.v1.json": "c177a2cd45b1ca7c455beb95d0027fbd9f152180654bbb5a3d803d58e90dbcaa",
+    # Separate versioned consumer candidate; the exact matching consumer commit is recorded in the private handoff.
+    "audit-event.v2.json": "4f769c208129fe1cfb1aaba6a51cddd0b26ac579a7136e3a56568795f30a09c0",
     "module-status.v1.json": "380d0f39d93fa3c9cd0415e9bb425697e4abaefcd1db52894af093a2d269b1fe",
 }
 SCHEMA_ORIGIN = "oskarorzechowskihub/swiat-dzisiaj-portal@3b179a3b1c69b682ad1255a595ad71c4562de820:packages/ecosystem-contracts/schemas/"
@@ -69,33 +71,62 @@ def execution_of(store: SourceStore) -> str:
 
 
 def retry_counts(store: SourceStore, runs: list[Mapping[str, Any]]) -> dict[str, int | None]:
-    """V51 GI-067: ponowienia przebiegu z paragonów pobrań (fetch_receipts.attempt > 1 = kolejna próba tego samego żądania).
+    """Count logical retry attempts, not the redirect hops charged to the wire request budget.
 
-    None (nieznane), gdy paragonów jest mniej, niż przebieg policzył żądań (runs.requests liczy każdą próbę): bez pełnego
-    dowodu nie podajemy 0. Przebieg bez żądań ma 0 ponowień."""
+    Receipts must cover exactly runs.requests and belong to the same source. fetch_id gives
+    observer order. Every later attempt starts with the original URL; consecutive receipts
+    with the same attempt after REDIRECT are hops of that attempt, not further retries.
+    Invalid/incomplete evidence stays UNKNOWN (None), never a guessed zero.
+    """
     ids = [run["run_id"] for run in runs]
-    seen: dict[str, tuple[int, int]] = {}
+    seen: dict[str, tuple[int, int, bool]] = {}
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
-        for run_id, attempts, retries in store.db.execute(
-                "SELECT run_id, COUNT(*), SUM(attempt>1) FROM fetch_receipts WHERE run_id IN (%s) GROUP BY run_id"
-                % ",".join("?" * len(chunk)), chunk):
-            seen[run_id] = (attempts, int(retries or 0))
+        rows = store.db.execute(
+            "SELECT f.run_id, f.source_id, r.source_id, f.url, f.attempt, f.outcome "
+            "FROM fetch_receipts f JOIN runs r ON r.run_id=f.run_id "
+            "WHERE f.run_id IN (%s) ORDER BY f.run_id, f.fetch_id" % ",".join("?" * len(chunk)), chunk)
+        previous_run = None
+        previous_attempt = 0
+        previous_outcome = ""
+        root_url = ""
+        for run_id, source_id, expected_source, url, attempt, outcome in rows:
+            count, retries, invalid = seen.get(run_id, (0, 0, False))
+            if run_id != previous_run:
+                previous_attempt, previous_outcome, root_url = 0, "", ""
+            if source_id != expected_source or type(attempt) is not int or attempt < 1:
+                invalid = True
+            elif previous_outcome == "REDIRECT" and attempt == previous_attempt:
+                pass  # another wire hop of the same logical attempt
+            elif attempt == 1:
+                root_url = url
+            elif attempt == previous_attempt + 1 and previous_attempt >= 1 and root_url == url:
+                retries += 1
+            else:
+                invalid = True
+            seen[run_id] = (count + 1, retries, invalid)
+            previous_run, previous_attempt, previous_outcome = run_id, attempt, outcome
     out: dict[str, int | None] = {}
     for run in runs:
-        attempts, retries = seen.get(run["run_id"], (0, 0))
+        attempts, retries, invalid = seen.get(run["run_id"], (0, 0, False))
         requests = run.get("requests")
-        out[run["run_id"]] = retries if isinstance(requests, int) and attempts >= requests else None
+        out[run["run_id"]] = retries if type(requests) is int and attempts == requests and requests >= 0 and not invalid else None
     return out
 
 
 def audit_from_run(run: Mapping[str, Any], *, execution: str, environment: str = "LOCAL",
-                   retries: int | None = 0) -> dict[str, Any]:
+                   retries: int | None = None, schema: str = AUDIT_CONTRACT) -> dict[str, Any]:
     """One finished (or interrupted) source run -> one GI/INGEST event.
 
     retries: ponowienia z paragonów (retry_counts); None = nieznane. sd-audit/1 wymaga liczby (0–100) w retry_count, więc
     przy nieznanej liczbie zdarzenie podaje dolną granicę 0 i jawny sygnał next_action=VERIFY_RETRY_EVIDENCE (o ile przebieg
-    nie ma już własnego następnego kroku), a ostrzeżenie zamiast INFO. Pełne UNKNOWN w polu wymaga sd-audit/2 (portal)."""
+    nie ma już własnego następnego kroku), a ostrzeżenie zamiast INFO. W opt-in sd-audit/2 pole zawiera dokładną liczbę lub jawne UNKNOWN."""
+    if schema not in (AUDIT_CONTRACT, AUDIT_CONTRACT_V2):
+        raise ValueError("INVALID_AUDIT_SCHEMA")
+    if retries is not None and (type(retries) is not int or not 0 <= retries <= 9007199254740991):
+        raise ValueError("INVALID_RETRY_COUNT")
+    if schema == AUDIT_CONTRACT_V2 and run["status"] == "RUNNING":
+        retries = None  # active run has no final count
     if environment not in ("PRODUCTION", "STAGING", "LOCAL", "CI") or execution not in EXECUTIONS:
         raise ValueError("INVALID_ENVIRONMENT_OR_EXECUTION")
     status = RUN_STATUS.get(run["status"], "FAIL")
@@ -103,14 +134,14 @@ def audit_from_run(run: Mapping[str, Any], *, execution: str, environment: str =
     counters = {key: run[key] for key in ("requests", "bytes_fetched", "records_seen", "records_new", "records_revised",
                                           "records_unchanged", "observations_new", "observations_revised", "rejected")}
     event: dict[str, Any] = {
-        "schema": AUDIT_CONTRACT,
+        "schema": schema,
         "log_id": id32("gi-source-run", run["run_id"]),
         "correlation_id": id32("gi-source-day", created[:10]),
         "domain": "GI", "environment": environment, "execution": execution,
         "scope": "OWNER", "actor": "OWNER" if run["trigger"] == "manual" else "SERVICE",
         "created_at": created, "event_type": "INGEST",
         "severity": "ERROR" if status == "FAIL" else "INFO" if status in ("PASS", "RUNNING") and run["status"] != "PARTIAL" else "WARN",
-        "status": status, "retry_count": min(retries or 0, 100), "risk": "R0",
+        "status": status, "retry_count": (retries if retries is not None else "UNKNOWN") if schema == AUDIT_CONTRACT_V2 else min(retries or 0, 100), "risk": "R0",
         "source": {"domain": "GI", "id": id32("gi-source", run["source_id"]), "revision": 1,
                    "sha256": digest({"source_id": run["source_id"], "parser_version": run["parser_version"]})},
         "evidence_sha256": digest({"run_id": run["run_id"], "source_id": run["source_id"], "status": run["status"],
@@ -130,10 +161,12 @@ def audit_from_run(run: Mapping[str, Any], *, execution: str, environment: str =
 
 
 def _events(store: SourceStore, rows: list[dict[str, Any]], environment: str,
-            retries: Mapping[str, int | None] | None = None) -> list[dict[str, Any]]:
+            retries: Mapping[str, int | None] | None = None, schema: str = AUDIT_CONTRACT) -> list[dict[str, Any]]:
+    if schema not in (AUDIT_CONTRACT, AUDIT_CONTRACT_V2):
+        raise ValueError("INVALID_AUDIT_SCHEMA")
     execution = execution_of(store)
     retries = retry_counts(store, rows) if retries is None else retries
-    return [audit_from_run(row, execution=execution, environment=environment, retries=retries[row["run_id"]]) for row in rows]
+    return [audit_from_run(row, execution=execution, environment=environment, retries=retries[row["run_id"]], schema=schema) for row in rows]
 
 
 def finished_runs(store: SourceStore, *, since: str | None = None, limit: int = 5000, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
@@ -146,22 +179,22 @@ def finished_runs(store: SourceStore, *, since: str | None = None, limit: int = 
 
 
 def audit_events(store: SourceStore, *, since: str | None = None, limit: int = 5000, environment: str = "LOCAL",
-                 offset: int = 0) -> list[dict[str, Any]]:
+                 offset: int = 0, schema: str = AUDIT_CONTRACT) -> list[dict[str, Any]]:
     rows, _total = finished_runs(store, since=since, limit=limit, offset=offset)
-    return _events(store, rows, environment)
+    return _events(store, rows, environment, schema=schema)
 
 
 def audit_page(store: SourceStore, *, since: str | None = None, limit: int = 500, offset: int = 0,
-               environment: str = "LOCAL") -> dict[str, Any]:
+               environment: str = "LOCAL", schema: str = AUDIT_CONTRACT) -> dict[str, Any]:
     """Strona zakończonych przebiegów z liczbą i kursorem oraz osobny widok trwających (RUNNING nie znika z eksportu)."""
     rows, total = finished_runs(store, since=since, limit=limit, offset=offset)
     retries = retry_counts(store, rows)
-    events = _events(store, rows, environment, retries)
+    events = _events(store, rows, environment, retries, schema)
     running = [dict(row) for row in store.db.execute("SELECT * FROM runs WHERE status='RUNNING' ORDER BY started_at, rowid")]
     unknown = [event["log_id"] for event, row in zip(events, rows) if retries[row["run_id"]] is None]
     return {"events": events, "total": total, "offset": offset,
             "next_offset": offset + len(events) if offset + len(events) < total else None,
-            "running": _events(store, running, environment), "retry_count_unknown": unknown}
+            "running": _events(store, running, environment, schema=schema), "retry_count_unknown": unknown}
 
 
 def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: str, *, environment: str = "LOCAL") -> dict[str, Any]:
