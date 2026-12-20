@@ -144,9 +144,14 @@ CREATE TRIGGER event_log_no_update BEFORE UPDATE ON event_log BEGIN SELECT RAISE
 
 # 1 for a REVISED change (table changes AS c) recorded when GI read the source with another parser than before:
 # the difference is then no evidence that the source changed the document.
-REREAD_SQL = ("(CASE WHEN c.kind='REVISED' THEN EXISTS(SELECT 1 FROM record_revisions n JOIN record_revisions p "
+# A revision is a reread when the record's previous reading came from another parser version. Since GI-ODCZYT-BEZ-ZMIAN the
+# store says so in the change itself (detail.reread): a record read unchanged by the new parser keeps its last revision
+# from the old one, so comparing the two revisions made the FIRST real change at the source after any parser update look
+# like a reread — out of the edition as "zmiana sposobu odczytu w GI". Changes recorded before carry no flag: compared as before.
+REREAD_SQL = ("(CASE WHEN c.kind='REVISED' THEN COALESCE(json_extract(c.detail_json,'$.reread'), "
+              "EXISTS(SELECT 1 FROM record_revisions n JOIN record_revisions p "
               "ON p.canonical_id=n.canonical_id AND p.revision=n.revision-1 WHERE n.canonical_id=c.entity_id "
-              "AND n.revision=json_extract(c.detail_json,'$.revision') AND n.parser_version<>p.parser_version) ELSE 0 END)")
+              "AND n.revision=json_extract(c.detail_json,'$.revision') AND n.parser_version<>p.parser_version)) ELSE 0 END)")
 
 RUN_COUNTERS = ("requests", "bytes_fetched", "records_seen", "records_new", "records_revised",
                 "records_unchanged", "observations_new", "observations_revised", "rejected")
@@ -505,9 +510,12 @@ class SourceStore:
             if before["source_id"] != record.source_id or before["record_type"] != record.record_type:
                 raise StoreError("CANONICAL_ID_CONFLICT")
             if before["content_sha256"] == content_sha:
+                # parser_version = the reader that last read the record (identical content): a later change is then the
+                # source's own, not a reread (REREAD_SQL, detail.reread).
                 self.db.execute(
-                    "UPDATE records SET last_fetched_at=?,source_updated_at=COALESCE(?,source_updated_at),api_url=? "
-                    "WHERE canonical_id=?", (now, record.source_updated_at, record.api_url, record.canonical_id))
+                    "UPDATE records SET last_fetched_at=?,source_updated_at=COALESCE(?,source_updated_at),api_url=?,"
+                    "parser_version=? WHERE canonical_id=?",
+                    (now, record.source_updated_at, record.api_url, parser_version, record.canonical_id))
                 return "UNCHANGED"
             changed = self._changed_fields(before, record, payload)
             revision = before["revision"] + 1
@@ -522,7 +530,8 @@ class SourceStore:
             self._revision(record, revision, content_sha, payload, parser_version, now, run_id, changed)
             self.add_change(now=now, run_id=run_id, source_id=record.source_id, kind="REVISED", entity_kind="record",
                             entity_id=record.canonical_id, record_type=record.record_type, title=record.title,
-                            detail={"revision": revision, "changed": changed[:12]})
+                            detail={"revision": revision, "changed": changed[:12],
+                                    "reread": before["parser_version"] != parser_version})
             return "REVISED"
 
     def _revision(self, record: Record, revision: int, content_sha: str, payload: str, parser_version: str,
