@@ -20,6 +20,7 @@ from typing import Any, Mapping
 
 from . import APP_VERSION, comparison
 from .adapter import WARSAW, SourceAdapter
+from .newsroom import after_first_import, days_before
 from .runner import freshness
 from .store import SourceStore, parse_utc, utc_text
 
@@ -52,6 +53,12 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
     if since >= until:
         raise ValueError("since must be earlier than now")
     since_day = parse_utc(since).astimezone(WARSAW).date().isoformat()
+    # An entry dated before the window but read only in it (Dz.U. acts of a Friday appear in the ELI API on Monday) is new
+    # here: no earlier package carried it. 7 days, as in newsroom; never the first import of a source's register.
+    recent = days_before(since, 7)
+    recent_day = parse_utc(recent).astimezone(WARSAW).date().isoformat()
+    late_read = ("(first_fetched_at>=? AND first_fetched_at<=? AND published_at>=? AND published_at<? AND first_fetched_at>(SELECT MIN(finished_at) "
+                 "FROM runs WHERE runs.source_id=records.source_id AND runs.status IN ('OK','OK_NO_CHANGE')))")
     today = now.astimezone(WARSAW).date()
     horizon = (today + timedelta(days=days_ahead)).isoformat()
 
@@ -96,13 +103,13 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
         steps.append(_item(record, adapters, stage=row["stage"], stage_date=row["day"], decision=row["decision"],
                            eli=record["payload"].get("eli")))
 
-    acts_new = records("legal_act", "published_at>=? AND published_at<=?", (since_day, today.isoformat()),
-                       "published_at, json_extract(payload_json,'$.position')")
+    acts_where = "((published_at>=? AND published_at<=?) OR " + late_read + ")"
+    acts_params = (since_day, today.isoformat(), since, until, recent_day, since_day)
+    acts_new = records("legal_act", acts_where, acts_params, "published_at, json_extract(payload_json,'$.position')")
     capped("etapy procesów legislacyjnych", len(steps),
            store.db.execute("SELECT COUNT(*) " + in_steps, (since_day, today.isoformat())).fetchone()[0])
     capped("akty ogłoszone", len(acts_new), store.db.execute(
-        "SELECT COUNT(*) FROM records WHERE record_type='legal_act' AND published_at>=? AND published_at<=?",
-        (since_day, today.isoformat())).fetchone()[0])
+        "SELECT COUNT(*) FROM records WHERE record_type='legal_act' AND " + acts_where, acts_params).fetchone()[0])
     acts_ahead = records("legal_act", "effective_from>? AND effective_from<=?", (today.isoformat(), horizon), "effective_from")
 
     read = store.changes(since=since, limit=CHANGES_LIMIT)
@@ -118,12 +125,16 @@ def build_brief(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, si
         by_kind.setdefault(change["kind"], []).append(change)
 
     government = []
+    imported: dict[str, str | None] = {}
     for change in changes:
         if change["record_type"] == "government_project" and change["entity_kind"] == "record":
             record = store.record(change["entity_id"])
             # "New to this store" is not "new at the source": a first import brings in the whole register.
-            # A new entry counts only when the register itself dates it inside the window.
-            if record and (change["kind"] == "REVISED" or (record["published_at"] or "") >= since):
+            # A new entry counts when the register itself dates it inside the window, or up to 7 days earlier when a
+            # later run of the source read it only now (no earlier package could carry it).
+            dated = (record["published_at"] or "") if record else ""
+            if record and (change["kind"] == "REVISED" or dated >= since
+                           or (dated >= recent and after_first_import(store, imported, change))):
                 government.append(_item(record, adapters, change=change["kind"],
                                         changed_fields=[entry["field"] for entry in change["detail"].get("changed", [])],
                                         planned_adoption=record["payload"].get("planned_adoption"),
