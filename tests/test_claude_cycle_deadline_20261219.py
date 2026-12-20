@@ -75,12 +75,12 @@ def slow_source(name: str) -> SourceAdapter:
 
 class WorstCase(unittest.TestCase):
     def test_default_limits(self) -> None:
-        # 240 s budżetu + próby 20/40/60 s + dwie przerwy do 30 s
-        self.assertEqual(worst_run_seconds(Limits()), 420)
+        # 240 s budżetu + próby 20/40/60 s + dwie przerwy do 30 s + odstęp 1 s przed każdą próbą (GI-034)
+        self.assertEqual(worst_run_seconds(Limits()), 420 + 3)
 
     def test_a_source_with_a_longer_own_limit_keeps_it(self) -> None:
-        self.assertEqual(worst_run_seconds(Limits(timeout_seconds=60.0)), 240 + 60 + 65 + 65 + 60)
-        self.assertEqual(worst_run_seconds(Limits(timeout_seconds=75.0, max_attempts=2)), 240 + 75 + 75 + 30)
+        self.assertEqual(worst_run_seconds(Limits(timeout_seconds=60.0)), 240 + 60 + 65 + 65 + 60 + 3)
+        self.assertEqual(worst_run_seconds(Limits(timeout_seconds=75.0, max_attempts=2)), 240 + 75 + 75 + 30 + 2)
 
 
 class SlowSourcesInOneCycle(StoreCase):

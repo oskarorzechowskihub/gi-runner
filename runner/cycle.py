@@ -67,6 +67,7 @@ CYCLE_BUDGET, SAVE_RESERVE, RUN_TIMEOUT, BRIEF_TIMEOUT, BRIEF_MIN = 1500, 240, 1
 # nie zaczyna źródła, którego najgorszy przypadek by go przekroczył — limit procesu zabija go tylko wtedy, gdy pojedyncze
 # zapytanie wyjdzie poza własne granice (wynik takiego zabicia: brak statusów źródeł i czerwony cykl bez wskazania źródła)
 RUN_MARGIN = 30
+KV_GRACE = 180
 # GI-019: `run --due` nie startuje, gdy po rezerwie na zapis (i pakiet) zostaje mniej niż RUN_MIN s — dawny wymuszony minimum
 # 60 s potrafił przekroczyć budżet cyklu (limit zadania gi.yml zabija wtedy zapis w połowie części)
 RUN_MIN = 60
@@ -307,7 +308,10 @@ def main() -> int:
     started = time.monotonic()
     budget = float(os.environ.get('GI_CYCLE_BUDGET_SECONDS') or CYCLE_BUDGET)
     left = lambda: budget - (time.monotonic() - started)  # noqa: E731
-    kv = KV.from_env()
+    # GI-020: wspólny termin wszystkich operacji KV — koniec budżetu cyklu + KV_GRACE (gi.yml: 30 min zadania, ~1 min
+    # przygotowania); po nim żadna próba ani czekanie, tylko typowany błąd KVTimeout z komunikatem, zamiast zabicia
+    # zadania przez limit GitHub w połowie zapisu
+    kv = KV.from_env(deadline=started + budget + KV_GRACE)
     written = []        # GI-014: klucze faktycznie zapisane w tym cyklu (bez wartości) — każdy komunikat o skutkach z tej listy
 
     def put(key, data, **kw):
