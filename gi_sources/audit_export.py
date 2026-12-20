@@ -57,14 +57,46 @@ def load_schema(name: str) -> dict[str, Any]:
     return json.loads(raw.decode("utf-8"))
 
 
+# V51 GI-065: rodzaj danych tylko z jawnego znacznika magazynu (meta.data_nature, ustawiany przy jego utworzeniu).
+# Brak, null albo nieznana wartość to UNKNOWN — nigdy REAL (sd-audit/1 i sd-module-status/1 mają UNKNOWN w enum execution).
+DATA_NATURE = {"REAL_PUBLIC_SOURCES": "REAL", "TEST_FIXTURE": "SYNTHETIC"}
+EXECUTIONS = ("REAL", "SYNTHETIC", "UNKNOWN")
+
+
 def execution_of(store: SourceStore) -> str:
     row = store.db.execute("SELECT value FROM meta WHERE key='data_nature'").fetchone()
-    return "REAL" if not row or row[0] == "REAL_PUBLIC_SOURCES" else "SYNTHETIC"
+    return DATA_NATURE.get(row[0], "UNKNOWN") if row and isinstance(row[0], str) else "UNKNOWN"
 
 
-def audit_from_run(run: Mapping[str, Any], *, execution: str, environment: str = "LOCAL") -> dict[str, Any]:
-    """One finished (or interrupted) source run -> one GI/INGEST event."""
-    if environment not in ("PRODUCTION", "STAGING", "LOCAL", "CI") or execution not in ("REAL", "SYNTHETIC"):
+def retry_counts(store: SourceStore, runs: list[Mapping[str, Any]]) -> dict[str, int | None]:
+    """V51 GI-067: ponowienia przebiegu z paragonów pobrań (fetch_receipts.attempt > 1 = kolejna próba tego samego żądania).
+
+    None (nieznane), gdy paragonów jest mniej, niż przebieg policzył żądań (runs.requests liczy każdą próbę): bez pełnego
+    dowodu nie podajemy 0. Przebieg bez żądań ma 0 ponowień."""
+    ids = [run["run_id"] for run in runs]
+    seen: dict[str, tuple[int, int]] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        for run_id, attempts, retries in store.db.execute(
+                "SELECT run_id, COUNT(*), SUM(attempt>1) FROM fetch_receipts WHERE run_id IN (%s) GROUP BY run_id"
+                % ",".join("?" * len(chunk)), chunk):
+            seen[run_id] = (attempts, int(retries or 0))
+    out: dict[str, int | None] = {}
+    for run in runs:
+        attempts, retries = seen.get(run["run_id"], (0, 0))
+        requests = run.get("requests")
+        out[run["run_id"]] = retries if isinstance(requests, int) and attempts >= requests else None
+    return out
+
+
+def audit_from_run(run: Mapping[str, Any], *, execution: str, environment: str = "LOCAL",
+                   retries: int | None = 0) -> dict[str, Any]:
+    """One finished (or interrupted) source run -> one GI/INGEST event.
+
+    retries: ponowienia z paragonów (retry_counts); None = nieznane. sd-audit/1 wymaga liczby (0–100) w retry_count, więc
+    przy nieznanej liczbie zdarzenie podaje dolną granicę 0 i jawny sygnał next_action=VERIFY_RETRY_EVIDENCE (o ile przebieg
+    nie ma już własnego następnego kroku), a ostrzeżenie zamiast INFO. Pełne UNKNOWN w polu wymaga sd-audit/2 (portal)."""
+    if environment not in ("PRODUCTION", "STAGING", "LOCAL", "CI") or execution not in EXECUTIONS:
         raise ValueError("INVALID_ENVIRONMENT_OR_EXECUTION")
     status = RUN_STATUS.get(run["status"], "FAIL")
     created = run["finished_at"] or run["started_at"]
@@ -78,7 +110,7 @@ def audit_from_run(run: Mapping[str, Any], *, execution: str, environment: str =
         "scope": "OWNER", "actor": "OWNER" if run["trigger"] == "manual" else "SERVICE",
         "created_at": created, "event_type": "INGEST",
         "severity": "ERROR" if status == "FAIL" else "INFO" if status in ("PASS", "RUNNING") and run["status"] != "PARTIAL" else "WARN",
-        "status": status, "retry_count": 0, "risk": "R0",
+        "status": status, "retry_count": min(retries or 0, 100), "risk": "R0",
         "source": {"domain": "GI", "id": id32("gi-source", run["source_id"]), "revision": 1,
                    "sha256": digest({"source_id": run["source_id"], "parser_version": run["parser_version"]})},
         "evidence_sha256": digest({"run_id": run["run_id"], "source_id": run["source_id"], "status": run["status"],
@@ -90,14 +122,46 @@ def audit_from_run(run: Mapping[str, Any], *, execution: str, environment: str =
         event["error_code"] = code if _CODE.match(code) else "PROVIDER_ERROR"
     if run["status"] in NEXT_ACTION:
         event["next_action"] = NEXT_ACTION[run["status"]]
+    if retries is None:
+        event.setdefault("next_action", "VERIFY_RETRY_EVIDENCE")
+        if event["severity"] == "INFO":
+            event["severity"] = "WARN"
     return event
 
 
-def audit_events(store: SourceStore, *, since: str | None = None, limit: int = 5000, environment: str = "LOCAL") -> list[dict[str, Any]]:
+def _events(store: SourceStore, rows: list[dict[str, Any]], environment: str,
+            retries: Mapping[str, int | None] | None = None) -> list[dict[str, Any]]:
     execution = execution_of(store)
-    sql = "SELECT * FROM runs" + (" WHERE started_at>=?" if since else "") + " ORDER BY started_at, rowid LIMIT ?"
-    rows = store.db.execute(sql, ((since, limit) if since else (limit,)))
-    return [audit_from_run(dict(row), execution=execution, environment=environment) for row in rows if row["status"] != "RUNNING"]
+    retries = retry_counts(store, rows) if retries is None else retries
+    return [audit_from_run(row, execution=execution, environment=environment, retries=retries[row["run_id"]]) for row in rows]
+
+
+def finished_runs(store: SourceStore, *, since: str | None = None, limit: int = 5000, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
+    """V51 GI-066: zakończone przebiegi (bez RUNNING) wybrane w SQL przed LIMIT, w stałym porządku; (strona, liczba wszystkich)."""
+    where = " WHERE status!='RUNNING'" + (" AND started_at>=?" if since else "")
+    params: tuple[Any, ...] = (since,) if since else ()
+    total = store.db.execute("SELECT COUNT(*) FROM runs" + where, params).fetchone()[0]
+    rows = store.db.execute("SELECT * FROM runs" + where + " ORDER BY started_at, rowid LIMIT ? OFFSET ?", params + (limit, offset))
+    return [dict(row) for row in rows], total
+
+
+def audit_events(store: SourceStore, *, since: str | None = None, limit: int = 5000, environment: str = "LOCAL",
+                 offset: int = 0) -> list[dict[str, Any]]:
+    rows, _total = finished_runs(store, since=since, limit=limit, offset=offset)
+    return _events(store, rows, environment)
+
+
+def audit_page(store: SourceStore, *, since: str | None = None, limit: int = 500, offset: int = 0,
+               environment: str = "LOCAL") -> dict[str, Any]:
+    """Strona zakończonych przebiegów z liczbą i kursorem oraz osobny widok trwających (RUNNING nie znika z eksportu)."""
+    rows, total = finished_runs(store, since=since, limit=limit, offset=offset)
+    retries = retry_counts(store, rows)
+    events = _events(store, rows, environment, retries)
+    running = [dict(row) for row in store.db.execute("SELECT * FROM runs WHERE status='RUNNING' ORDER BY started_at, rowid")]
+    unknown = [event["log_id"] for event, row in zip(events, rows) if retries[row["run_id"]] is None]
+    return {"events": events, "total": total, "offset": offset,
+            "next_offset": offset + len(events) if offset + len(events) < total else None,
+            "running": _events(store, running, environment), "retry_count_unknown": unknown}
 
 
 def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: str, *, environment: str = "LOCAL") -> dict[str, Any]:
@@ -125,6 +189,9 @@ def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: s
         result["next_action"] = "CHECK_PROVIDER"
     elif freshness_state == "NEVER_FETCHED":
         result["next_action"] = "RUN_FIRST_IMPORT"
+    elif state.get("last_success_at") and (state.get("last_full_success_at") or "") < state["last_success_at"]:
+        # V51 GI-068: świeże dane z częściowego przebiegu — kanał działa, ale pełne pokrycie wymaga kolejnego przebiegu
+        result["next_action"] = "CONTINUE_NEXT_RUN"
     return result
 
 

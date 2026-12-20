@@ -86,13 +86,19 @@ def source_gaps(at_text: str | None) -> list[dict] | None:
     at = datetime.fromisoformat(at_text.replace("Z", "+00:00"))
     db = sqlite3.connect("file:%s?mode=ro" % store.as_posix(), uri=True)
     gaps = []
-    for sid, last_ok, status, backoff in db.execute("SELECT source_id, last_success_at, last_status, backoff_until FROM source_state"):
+    # V51 GI-068: jak Build-CloudGiPackage.is_source_gap — dowodem świeżości jest ostatni PEŁNY sukces (OK/OK_NO_CHANGE)
+    # do chwili cutoffu; PARTIAL i porażka w chwili cutoffu są luką, nawet gdy częściowe dane są świeże.
+    rows = db.execute("SELECT s.source_id, (SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=? "
+                      "AND r.status IN ('OK','OK_NO_CHANGE')), s.last_status, s.backoff_until FROM source_state s",
+                      (at_text,)).fetchall()
+    for sid, last_ok, status, backoff in rows:
         adapter = adapters.get(sid)
         if adapter is None:
             continue
         age = (at - datetime.fromisoformat(last_ok.replace("Z", "+00:00"))).total_seconds() if last_ok else None
         in_backoff = bool(backoff) and datetime.fromisoformat(backoff.replace("Z", "+00:00")) > at
-        if age is None or age > adapter.schedule.freshness_seconds or in_backoff:
+        if age is None or age > adapter.schedule.freshness_seconds or in_backoff or status == "PARTIAL" \
+                or str(status or "").startswith("FAILED"):
             gaps.append({"source_id": sid, "title": adapter.title, "last_success_at": last_ok, "last_status": status, "in_backoff": in_backoff})
     db.close()
     return gaps
