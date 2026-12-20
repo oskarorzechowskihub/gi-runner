@@ -1,4 +1,4 @@
-name: diag — długość porządku obrad komisji w API Sejmu (jednorazowy pomiar, gałąź diagnostyczna)
+name: diag — długości list ucinanych przy zapisie (interpelacje, akty ELI; jednorazowy pomiar)
 on:
   push:
     branches: ['claude/diag-porzadek-komisji-20261220']
@@ -12,4 +12,4 @@ jobs:
         with:
           persist-credentials: false
       - name: Pomiar
-        run: python3 -I -B tools/diag/committee_agenda_lines.py
+        run: python3 -I -B tools/diag/interpellation_lists.py
