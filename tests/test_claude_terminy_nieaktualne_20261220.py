@@ -7,7 +7,11 @@ Kopia bazy produkcyjnej (stan 17 XII):
 - 15 z 65 posiedzeń komisji zapisanych na 17–18 XII nie było już na liście dnia: 7 przenumerowanych (ten sam tytuł
   i godzina, np. ZDR 189 → 188) i 8 odwołanych. Brief, kalendarz API i przegląd dnia Sejmu pokazywały je dalej.
 
-API miało już filtr dla posiedzeń Sejmu (kalendarz, nadchodzące), ale nie dla komisji ani dla briefu. Poprawka: jedno
+Pakiet redakcyjny (sekcja terminów) przyjmował wpis, który pojawił się w oknie wydania, nawet gdy źródło usunęło go przed
+budową pakietu: GI_PAKIET.md z 10 XII i 14 XII podawał to samo posiedzenie komisji dwa razy (ASW 153 i fantom ASW 156,
+podany przez API raz o 07:22 i usunięty przy następnej liście dnia; FPB 374 i FPB 395).
+
+API miało już filtr dla posiedzeń Sejmu (kalendarz, nadchodzące), ale nie dla komisji, briefu ani pakietu. Poprawka: jedno
 kryterium w magazynie (SourceStore.still_listed), wyłącznie z dowodu — późniejsze pobranie listy, w którym wpisu nie
 było; dzień, którego listy nie pobrano ponownie, zachowuje swoje wpisy. Rekordy zostają w magazynie (historia).
 
@@ -26,6 +30,7 @@ sys.path.insert(0, str(ROOT / 'tests'))
 from gi_sources.adapters.sejm import SejmProceedings  # noqa: E402
 from gi_sources.api import PREFIX, Api  # noqa: E402
 from gi_sources.briefing import build_brief  # noqa: E402
+from gi_sources.newsroom import build_feed, classify  # noqa: E402
 from gi_sources.store import utc_text  # noqa: E402
 from test_claude_review_sources_20261218 import SEJM, SejmCase, reply  # noqa: E402
 
@@ -99,6 +104,21 @@ class ScheduleListing(SejmCase):
         # historia zostaje w magazynie
         self.assertEqual(self.count("SELECT COUNT(*) FROM records WHERE record_type='sejm_committee_sitting'"), 5)
         self.assertEqual(self.count("SELECT COUNT(*) FROM records WHERE record_type='sejm_sitting'"), 2)
+
+    def test_the_package_dates_ahead_skip_entries_dropped_before_the_edition_was_built(self) -> None:
+        # oba przebiegi w oknie wydania 25 XI (24 XI 20:45 – 25 XI 20:45 w Warszawie); budowa 20 min po cutoffie
+        feed = build_feed(self.store, self.adapters, edition=self.clock.now().date(),
+                          now=self.clock.now().replace(hour=20, minute=5))
+        ahead = sorted(item["canonical_id"].split(":", 2)[-1] for item in feed["dates_ahead"])
+        # przed poprawką także committee-sitting:ZDR:189, committee-sitting:KFS:7 i proceeding:PLANNED-2026-11-28
+        self.assertEqual(ahead, ["committee-sitting:ABC:5", "committee-sitting:PET:11", "committee-sitting:ZDR:188",
+                                 "proceeding:72"])
+        # nie znikają bez śladu: rozliczone jako BACKFILL z powodem
+        found = classify(self.store, self.adapters, since=feed["window"]["since"],
+                         until=feed["window"]["effective_until"], now=self.clock.now())
+        dropped = sorted(item["canonical_id"].split(":", 2)[-1] for item in found["BACKFILL"]
+                         if item.get("reason") == "termin zniknął z listy źródła przed zamknięciem wydania")
+        self.assertEqual(dropped, ["committee-sitting:KFS:7", "committee-sitting:ZDR:189", "proceeding:PLANNED-2026-11-28"])
 
 
 if __name__ == "__main__":
