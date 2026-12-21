@@ -75,7 +75,8 @@ class WdiIdentity(review.StoreCase):
         code = list(adapter.INDICATORS)[0]
         other = "NY.GDP.MKTP.CD" if code != "NY.GDP.MKTP.CD" else "SP.POP.TOTL"
         # lata w zakresie każdego adaptera (transport: 2007–2022, pozostałe: ostatnie 6–10 lat)
-        rows = [wdi_row(code, "2021", 7.5),                                         # prawidłowy
+        # prawidłowy wiersz: liczba dopuszczalna dla każdego z tych wskaźników (GI-I39: indeks LPI ma skalę 1–5)
+        rows = [wdi_row(code, "2021", 3.5),                                         # prawidłowy
                 wdi_row(code, "2020", 500, indicator={"id": other, "value": "x"}),   # jawnie inny wskaźnik
                 wdi_row(code, "2022", 501),                                         # bez pola indicator (usunięte niżej)
                 wdi_row(code, "2020", 502, indicator=code),                         # indicator nie jest obiektem
@@ -83,7 +84,7 @@ class WdiIdentity(review.StoreCase):
         del rows[2]["indicator"]
         result, run, notes = self.go(adapter, {code: rows})
         self.assertEqual(result.status, "OK", run)
-        self.assertEqual(self.values(code), {"2021": "7.5"}, run)
+        self.assertEqual(self.values(code), {"2021": "3.5"}, run)
         self.assertEqual(run["rejected"], 4, run)
         reasons = sorted(entry["code"] for entry in notes["rejections"])
         self.assertEqual(reasons, ["SERIES_IDENTITY:country", "SERIES_IDENTITY:indicator", "SERIES_IDENTITY:indicator",
