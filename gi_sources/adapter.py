@@ -156,6 +156,8 @@ class RunContext:
         self.partial_reason: str | None = None
         self._series_updates: dict[str, tuple[str, str]] = {}
         self.observations_metadata = 0     # GI-I27: versions that only filled in or corrected metadata
+        # GI-I35: observations of the open outermost unit, by (series, period, response), written when the unit ends
+        self._pending: dict[tuple[str, str, str], list[Observation]] | None = None
         # (name, holder, ttl_seconds) of the source lease the runner took for this run; renewed while the run works
         self._lease = lease
         self._lease_renewed = now() if lease else None
@@ -218,12 +220,16 @@ class RunContext:
             return
         self._keep_lease()
         saved = self._tallies()
+        self._pending = {}
         try:
             with self.store.unit():
                 yield
+                self._write_pending()
         except BaseException:
             self._restore_tallies(saved)
             raise
+        finally:
+            self._pending = None
 
     def _tallies(self) -> Any:
         return ({name: getattr(self.counters, name) for name in self._UNIT_COUNTERS}, dict(self._series_updates),
@@ -255,6 +261,8 @@ class RunContext:
                               rights_ref=self.adapter.rights.ref)
 
     def put_observation(self, observation: Observation) -> str:
+        """Inside ctx.unit() the observation is kept until the unit ends (returns PENDING): only then is it known whether
+        the answer states its (series, period) once. Outside a unit it is written at once."""
         try:
             number = float(observation.value_text)
         except (TypeError, ValueError):
@@ -265,6 +273,26 @@ class RunContext:
             # którego JSON.parse nie przyjmuje. Jeden rekord: odrzucony i policzony, nie zapisany, nie wywraca źródła.
             self.reject("%s@%s" % (observation.series_id, observation.period), "VALUE_RANGE")
             return "REJECTED"
+        if self._pending is None:
+            return self._write_observation(observation)
+        self._pending.setdefault((observation.series_id, observation.period, observation.response_sha256), []).append(observation)
+        return "PENDING"
+
+    def _write_pending(self) -> None:
+        """GI-I35: one answer, one fact per (series, period). The same observation stated twice is one fact, written once.
+        Different statements of one key in one answer (another value, flag, date or document) carry no order of versions:
+        a conflict, so none of them is written — the value kept before stays, no revision and no change-feed entry is made,
+        and every statement is reported (DUPLICATE_CONFLICT). Before, each read stored them one after another as
+        corrections (100 → 200 → 100 …), and the order of the rows decided the current value."""
+        pending, self._pending = self._pending or {}, {}
+        for (series_id, period, _response), statements in pending.items():
+            if len(set(statements)) > 1:
+                for _statement in statements:
+                    self.reject("%s@%s" % (series_id, period), "DUPLICATE_CONFLICT")
+                continue
+            self._write_observation(statements[0])
+
+    def _write_observation(self, observation: Observation) -> str:
         outcome = self.store.put_observation(observation, run_id=self.run_id, now=self.now_text())
         if outcome == "NEW":
             self.counters.observations_new += 1

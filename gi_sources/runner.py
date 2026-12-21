@@ -83,10 +83,10 @@ class _RunContext(RunContext):
 
     observations_seen = 0
 
-    def put_observation(self, observation: Observation) -> str:
-        outcome = super().put_observation(observation)
-        if outcome != "REJECTED":              # odrzucona obserwacja nie dotarła do magazynu
-            self.observations_seen += 1
+    def _write_observation(self, observation: Observation) -> str:
+        # liczona dopiero przy zapisie: odrzucona (także sprzeczny duplikat, GI-I35) nie dotarła do magazynu
+        outcome = super()._write_observation(observation)
+        self.observations_seen += 1
         return outcome
 
     def _tallies(self) -> Any:
