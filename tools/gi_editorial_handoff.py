@@ -131,35 +131,37 @@ def public_rights() -> dict[str, dict]:
 
 def source_gaps(at_text: str | None) -> list[dict] | None:
     """Scheduled GI sources that were not fresh (or were in backoff) at the cutoff — places where GI may have missed news.
-    Read-only from the continuous-run store; None when the store cannot be read (never guessed)."""
-    import sqlite3
+    GI-I14: the whole configured population (an adapter without a state row was never read, so it is a gap too; a source
+    switched off is not scheduled) and the state AT the cutoff (SourceStore.source_states_at: a failure or a recovery after
+    the cutoff does not change it), as in Build-CloudGiPackage. Read-only from the continuous-run store; None when the store
+    cannot be read (never guessed)."""
+    from contextlib import closing
     store = GI_CODE.parent / "data" / "gi_sources.sqlite3"
     if not store.exists() or not at_text:
         return None
     sys.path.insert(0, str(GI_CODE))
     try:
         from gi_sources.registry import build_adapters
+        from gi_sources.store import SourceStore
         adapters = build_adapters()
     finally:
         sys.path.remove(str(GI_CODE))
     at = datetime.fromisoformat(at_text.replace("Z", "+00:00"))
-    db = sqlite3.connect("file:%s?mode=ro" % store.as_posix(), uri=True)
+    with closing(SourceStore(store, readonly=True)) as source_store:
+        states = {state["source_id"]: state for state in source_store.source_states_at(at_text)}
     gaps = []
-    # V51 GI-068: jak Build-CloudGiPackage.is_source_gap — dowodem świeżości jest ostatni PEŁNY sukces (OK/OK_NO_CHANGE)
-    # do chwili cutoffu; PARTIAL i porażka w chwili cutoffu są luką, nawet gdy częściowe dane są świeże.
-    rows = db.execute("SELECT s.source_id, (SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=? "
-                      "AND r.status IN ('OK','OK_NO_CHANGE')), s.last_status, s.backoff_until FROM source_state s",
-                      (at_text,)).fetchall()
-    for sid, last_ok, status, backoff in rows:
-        adapter = adapters.get(sid)
-        if adapter is None:
+    for sid, adapter in sorted(adapters.items()):
+        state = states.get(sid) or {}
+        if state and not state["enabled"]:
             continue
+        # V51 GI-068: jak Build-CloudGiPackage.is_source_gap — dowodem świeżości jest ostatni PEŁNY sukces (OK/OK_NO_CHANGE)
+        # do chwili cutoffu; PARTIAL i porażka w chwili cutoffu są luką, nawet gdy częściowe dane są świeże.
+        last_ok, status, backoff = state.get("last_full_success_at"), state.get("last_status"), state.get("backoff_until")
         age = (at - datetime.fromisoformat(last_ok.replace("Z", "+00:00"))).total_seconds() if last_ok else None
         in_backoff = bool(backoff) and datetime.fromisoformat(backoff.replace("Z", "+00:00")) > at
         if age is None or age > adapter.schedule.freshness_seconds or in_backoff or status == "PARTIAL" \
                 or str(status or "").startswith("FAILED"):
             gaps.append({"source_id": sid, "title": adapter.title, "last_success_at": last_ok, "last_status": status, "in_backoff": in_backoff})
-    db.close()
     return gaps
 
 
@@ -306,6 +308,8 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
                        "older_periods_backfilled": feed["statistics"]["older_periods_backfilled"]},
         "dates_ahead": ahead,
         "excluded": {**excluded, **feed["excluded"]},
+        # GI-I14: stan bieżący źródeł inny niż w chwili cutoffu — ostrzeżenie dla redakcji, bez wpływu na ocenę wydania
+        "source_state_after_cutoff": feed.get("source_state_after_cutoff", []),
         "sources": [{"source_id": sid, "attribution": rights[sid]["attribution"]} for sid in used_sources],
     }
 
@@ -344,6 +348,12 @@ def render(pkg: dict) -> str:
         lines += ["## Luki w źródłach GI w chwili cutoffu (uzupełnić researchem)", ""]
         lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy", g["last_status"],
                                                                  ", odroczone" if g["in_backoff"] else "") for g in gaps] + [""]
+    later = pkg.get("source_state_after_cutoff") or []
+    if later:
+        lines += ["## Stan źródeł GI po cutoffie (bieżący; ocena wydania pozostaje według stanu w chwili cutoffu)", ""]
+        lines += ["- `%s`: w chwili cutoffu %s, teraz %s (stan %s, ostatni sukces %s)" % (
+            s["source_id"], s["at_cutoff"], s["current"], s["current_status"] or "brak", s["current_last_success_at"] or "nigdy")
+            for s in later] + [""]
     lines += unrecovered_lines(pkg)
     lines += ["## Kandydaci do Ekspresu", ""]
     if not pkg["edition_plan"]["ekspres_candidates"]:

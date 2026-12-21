@@ -199,19 +199,20 @@ def _hosts(adapter: SourceAdapter | None) -> set[str]:
     return {host.lower() for host in (adapter.allowed_hosts if adapter else ())}
 
 
-def confirmation(store: SourceStore, adapters: Mapping[str, SourceAdapter], other_id: str, own_source: str, until: str,
-                 now: datetime) -> str | None:
+def confirmation(store: SourceStore, adapters: Mapping[str, SourceAdapter], other_id: str, own_source: str,
+                 until: str) -> str | None:
     """GI-062: the source of a linked record when it really confirms the event, else None. It counts only as known at the
-    cutoff (the record as of `until`), VALID, with a digest a receipt of its own source recorded, from a FRESH source
-    whose data may be shown, and independent: another source reading the same hosts (the same provenance, e.g. two
-    services of one API) is a second reference to one origin, not a confirmation."""
+    cutoff (the record as of `until`), VALID, with a digest a receipt of its own source recorded, from a source FRESH at
+    `until` (GI-I14: its state then, not at build time) whose data may be shown, and independent: another source reading
+    the same hosts (the same provenance, e.g. two services of one API) is a second reference to one origin, not a
+    confirmation."""
     other = store.record_at(other_id, until)
     if other is None or other["source_id"] == own_source or other.get("validation_status") != "VALID":
         return None
     adapter, own = adapters.get(other["source_id"]), adapters.get(own_source)
     if adapter is None or adapter.rights.public_projection != "ALLOW":
         return None
-    if freshness(store.source_state(other["source_id"]) or {}, adapter, now) != "FRESH":
+    if freshness(store.source_state_at(other["source_id"], until) or {}, adapter, parse_utc(until)) != "FRESH":
         return None
     if not store.receipt_bound(other["source_id"], other["response_sha256"], until):
         return None
@@ -488,6 +489,18 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     now_text = utc_text(now)
     open_plan = now_text < until
     effective_until = min(until, now_text)
+    # GI-I14: the edition is judged by the state of its sources at effective_until (the cutoff of a closed edition, now
+    # for an open plan), never by their state and the clock at build time: a failure minutes after the cutoff does not
+    # unverify the edition, a recovery after it does not verify a source unavailable at the cutoff, and a rebuild of the
+    # same edition gives the same judgement. The later current state is reported apart (source_state_after_cutoff).
+    as_of = parse_utc(effective_until)
+    states: dict[str, dict[str, Any]] = {}
+
+    def state_at(source_id: str) -> dict[str, Any]:
+        if source_id not in states:
+            states[source_id] = store.source_state_at(source_id, effective_until) or {}
+        return states[source_id]
+
     found = classify(store, adapters, since=since, until=effective_until, now=now)
     cases = _Cases()
     events = found["EVENT"] + found["EVENT_UPDATE"]
@@ -505,13 +518,13 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
             if row["relation"] == "SAME_EVENT_AS":
                 other_id = row["to_id"] if row["from_id"] == canonical_id else row["from_id"]
                 own = by_id[canonical_id]["source_id"]
-                other = confirmation(store, adapters, other_id, own, effective_until, now)
+                other = confirmation(store, adapters, other_id, own, effective_until)
                 if other is not None:
                     confirming.setdefault(canonical_id, set()).add(other)
     confirmations = {canonical_id: len(sources) for canonical_id, sources in confirming.items()}
     for event in events:
         adapter = adapters.get(event["source_id"])
-        event["verification"] = verify(event, adapter, store.source_state(event["source_id"]), now, effective_until,
+        event["verification"] = verify(event, adapter, state_at(event["source_id"]), as_of, effective_until,
                                        confirmations.get(event["canonical_id"], 0))
         event["source"] = adapter.rights.attribution if adapter else event["source_id"]
         event["topic"], event["event_kind"], base = EVENT_TYPES[event["record_type"]]
@@ -607,9 +620,8 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     stat_names = Counter(item["name"] for item in found["STAT_RELEASE"])
     for item in found["STAT_RELEASE"]:
         adapter = adapters.get(item["source_id"])
-        item["verification"] = verify(item, adapter, store.source_state(item["source_id"]), now, effective_until, 0)
-        item["source"] = (adapter.cite((store.source_state(item["source_id"]) or {}).get("last_success_at")) if adapter
-                          else item["source_id"])
+        item["verification"] = verify(item, adapter, state_at(item["source_id"]), as_of, effective_until, 0)
+        item["source"] = adapter.cite(state_at(item["source_id"]).get("last_success_at")) if adapter else item["source_id"]
         item["draft_sentence"] = _stat_sentence(item, with_geo=stat_names[item["name"]] > 1)
     headline_stats = [s for s in found["STAT_RELEASE"] if s.get("headline")]
     families: dict[str, list[dict[str, Any]]] = {}
@@ -628,6 +640,18 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     case_list.sort(key=lambda c: (-c["importance"], c["case_id"]))
     verified = [c for c in case_list if c["verification"] == "VERIFIED"]
     held = [c for c in case_list if c["verification"] != "VERIFIED"]
+    # GI-I14: sources whose current freshness differs from their freshness at the cutoff — a current warning for the
+    # editor, kept apart from the edition's own judgement (empty for an open plan: its moment is now).
+    after_cutoff = []
+    if effective_until < now_text:
+        for source_id, adapter in sorted(adapters.items()):
+            then = freshness(state_at(source_id), adapter, as_of)
+            current_state = store.source_state(source_id) or {}
+            current = freshness(current_state, adapter, now)
+            if current != then:
+                after_cutoff.append({"source_id": source_id, "at_cutoff": then, "current": current,
+                                     "current_status": current_state.get("last_status"),
+                                     "current_last_success_at": current_state.get("last_success_at")})
     return {
         "contract": CONTRACT, "generated_at": now_text, "edition_date": edition.isoformat(),
         "window": {"since": since, "until": until, "cutoff_local": cutoff.strftime("%H:%M") + " Europe/Warsaw", "effective_until": effective_until,
@@ -647,6 +671,7 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
         # tylko w oknie zmiany rekordu); MD pokazuje najbliższe z notką o reszcie, pozycja w pakiecie ~300 B
         "dates_ahead": found["AHEAD"],
         "excluded": {"backfill_first_import": len(found["BACKFILL"]), "after_cutoff_next_edition": len(found["AFTER_CUTOFF"])},
+        "source_state_after_cutoff": after_cutoff,
         "portal_projection": portal_projection(case_list, events, found["STAT_RELEASE"]),
     }
 

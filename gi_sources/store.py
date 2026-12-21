@@ -366,6 +366,47 @@ class SourceStore:
     def source_states(self) -> list[dict[str, Any]]:
         return [dict(row) for row in self.db.execute(self._STATE + " ORDER BY s.source_id")]
 
+    # GI-I14: stan źródła na chwilę `at` (cutoff zamkniętego wydania) z przebiegów zakończonych do tej chwili — sukces
+    # (z PARTIAL), pełny sukces, status ostatniego przebiegu i jego odroczenie. Późniejsza awaria ani późniejszy powrót
+    # źródła nie zmieniają oceny wydania, a przebudowa tego samego wydania daje tę samą ocenę. Kolejność ostatniego
+    # przebiegu jak w wykazie luk pakietu (Build-CloudGiPackage): finished_at malejąco, potem run_id.
+    _STATE_AT = (
+        "SELECT s.*, latest.run_id AS latest_run_id, latest.status AS latest_status, "
+        "EXISTS(SELECT 1 FROM runs r WHERE r.source_id=s.source_id) AS has_runs, "
+        "(SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=:at "
+        "AND r.status IN ('OK','OK_NO_CHANGE','PARTIAL')) AS run_success_at, "
+        "(SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=:at "
+        "AND r.status IN ('OK','OK_NO_CHANGE')) AS full_success_at "
+        "FROM source_state s LEFT JOIN runs latest ON latest.run_id=(SELECT r.run_id FROM runs r WHERE r.source_id=s.source_id "
+        "AND r.finished_at<=:at ORDER BY r.finished_at DESC, r.run_id LIMIT 1)")
+
+    @staticmethod
+    def _state_at(row: sqlite3.Row, at: str) -> dict[str, Any]:
+        stored = row["last_success_at"]
+        # Zapisany ostatni sukces jest najpóźniejszym w ogóle: gdy nie jest późniejszy niż `at`, jest też ostatnim do `at`
+        # (również gdy przebiegów do niego brak). Inaczej liczy się najpóźniejszy sukces z przebiegów do `at`.
+        success = stored if stored and stored <= at else row["run_success_at"]
+        if row["latest_run_id"] is not None:
+            status = row["latest_status"]
+            backoff = row["backoff_until"] if row["last_run_id"] == row["latest_run_id"] else None
+        elif not row["has_runs"]:
+            # Stan bez historii przebiegów: zapisany status tylko wtedy, gdy nie pochodzi z chwili po `at`.
+            anchor = row["last_attempt_at"] or stored
+            known = anchor is None or anchor <= at
+            status, backoff = (row["last_status"], row["backoff_until"]) if known else (None, None)
+        else:
+            status, backoff = None, None                 # są przebiegi, ale żaden nie zakończył się do `at`
+        return {"source_id": row["source_id"], "enabled": row["enabled"], "interval_seconds": row["interval_seconds"],
+                "last_success_at": success, "last_full_success_at": row["full_success_at"], "last_status": status,
+                "backoff_until": backoff, "last_run_id": row["latest_run_id"], "as_of": at}
+
+    def source_state_at(self, source_id: str, at: str) -> dict[str, Any] | None:
+        row = self.db.execute(self._STATE_AT + " WHERE s.source_id=:source_id", {"at": at, "source_id": source_id}).fetchone()
+        return self._state_at(row, at) if row else None
+
+    def source_states_at(self, at: str) -> list[dict[str, Any]]:
+        return [self._state_at(row, at) for row in self.db.execute(self._STATE_AT + " ORDER BY s.source_id", {"at": at})]
+
     def configure_source(self, source_id: str, *, enabled: bool | None = None, interval_seconds: int | None = None) -> None:
         with self.unit():
             if enabled is not None:
@@ -689,7 +730,11 @@ class SourceStore:
         snapshot = next((revision for revision in reversed(history) if revision["recorded_at"] <= until), None)
         if snapshot is None:
             return None
-        url = record["document_url"]
+        # Fields the revision table does not keep are rolled back through the later revisions' changed_fields, newest
+        # first: what was "before" the first change after the snapshot is the value at the snapshot. GI-I12: validation
+        # status is part of the content (content_sha256), so each of its changes made a revision that names it; without
+        # this the current status leaked into the version of the cutoff.
+        url, validation = record["document_url"], record["validation_status"]
         for revision in reversed(history):
             if revision["revision"] <= snapshot["revision"]:
                 break
@@ -698,7 +743,10 @@ class SourceStore:
                     before = change["before"]
                     # Long URLs are clipped in the audit history and cannot be recovered exactly.
                     url = before if isinstance(before, str) and not before.endswith("...") else None
-        return {**record, **snapshot, "document_url": url}
+                elif change["field"] == "validation_status":
+                    validation = change["before"]
+        return {**record, **snapshot, "document_url": url, "validation_status": validation,
+                "last_changed_at": snapshot["recorded_at"]}
 
     def records(self, record_type: str, *, where: str = "", params: Sequence[Any] = (), order: str = "occurred_at DESC",
                 limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:

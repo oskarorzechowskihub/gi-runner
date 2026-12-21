@@ -150,27 +150,10 @@ def main():
             if sql.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                 raise ValueError('Niespójna baza GI.')
             cutoff_utc = cutoff.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
-            clock = sql.execute(
-                """
-                SELECT state.source_id,
-                    (SELECT MAX(r.finished_at)
-                     FROM runs AS r
-                     WHERE r.source_id = state.source_id AND r.finished_at <= ?
-                       AND r.status IN ('OK', 'OK_NO_CHANGE')),
-                    latest.status,
-                    CASE WHEN state.last_run_id = latest.run_id THEN state.backoff_until END
-                FROM source_state AS state
-                LEFT JOIN runs AS latest ON latest.run_id = (
-                    SELECT r.run_id FROM runs AS r
-                    WHERE r.source_id = state.source_id AND r.finished_at <= ?
-                    ORDER BY r.finished_at DESC, r.run_id LIMIT 1
-                )
-                WHERE state.enabled = 1
-                """,
-                (cutoff_utc, cutoff_utc),
-            ).fetchall()
         adapters = build_adapters()
         with closing(SourceStore(db_path, readonly=True)) as store:
+            # GI-I14: luki źródeł i ocena wydania z jednego stanu — na chwilę cutoffu (SourceStore.source_states_at).
+            at_cutoff = {state['source_id']: state for state in store.source_states_at(cutoff_utc)}
             feed = build_feed(store, adapters, edition=args.date, now=now, cutoff=cutoff.time(), since_at=since)
             # Szczegóły porzucone po ponowieniach w oknie i nadal odłożone: raport dla redakcji, nigdy bramka dostawy.
             try:
@@ -201,9 +184,13 @@ def main():
         policy = {sid: {**rule, 'public': rule['public'] and sid in permitted} for sid, rule in policy.items()}
     package = build(feed, policy, production)
     gaps = []
-    for source, last, status, backoff in clock:
-        if source not in adapters:
+    # GI-I14: cała skonfigurowana populacja źródeł — źródło bez wiersza stanu nigdy nie było czytane, więc jest luką;
+    # źródło wyłączone nie jest w harmonogramie. Stan każdego na chwilę cutoffu, jak w ocenie wydania.
+    for source in sorted(adapters):
+        state = at_cutoff.get(source) or {}
+        if state and not state['enabled']:
             continue
+        last, status, backoff = state.get('last_full_success_at'), state.get('last_status'), state.get('backoff_until')
         gap, held = is_source_gap(last, status, backoff, cutoff, adapters[source].schedule.freshness_seconds)
         if gap:
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,

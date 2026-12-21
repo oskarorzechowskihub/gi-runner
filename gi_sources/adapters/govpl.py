@@ -21,8 +21,8 @@ import re
 from datetime import date, datetime
 from typing import Any
 
-from ..adapter import (WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text,
-                       https_url)
+from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text,
+                       https_url, warsaw_wall_to_utc)
 from ..store import Record, utc_text
 from ..transport import TransportError
 
@@ -132,9 +132,8 @@ def project_record(source_id: str, item: dict[str, str], response_sha256: str, w
     match = _PUBLISHED.match(item["published"].strip())
     if match:
         try:
-            local = datetime.fromisoformat("%sT%s:%s:00" % match.groups()).replace(tzinfo=WARSAW)
-            published = utc_text(local)
-        except ValueError:
+            published = utc_text(warsaw_wall_to_utc(datetime.fromisoformat("%sT%s:%s:00" % match.groups())))
+        except (ValueError, OverflowError):            # OverflowError: year 0001 is before UTC day one in Warsaw time
             validation = "PARTIAL"
     elif item["published"].strip():
         validation = "PARTIAL"
