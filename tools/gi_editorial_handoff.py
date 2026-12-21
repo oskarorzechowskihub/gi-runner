@@ -232,8 +232,26 @@ def ledger_alert_line(alert: dict) -> str:
               "EXPIRED": lambda a: "zgoda wygasła %s — to użycie zablokowane" % a["valid_until"],
               "TERMS_CHANGED": lambda a: "zmienione warunki źródła — użycie zablokowane do ponownej decyzji",
               "TERMS_CHANGED_REVIEW": lambda a: "zmienione warunki źródła — do przeglądu",
-              "TERMS_EVIDENCE_MISSING": lambda a: "warunki bez dowodu (brak sumy) — publikacja niemożliwa do czasu uzupełnienia"}[alert["code"]](alert)
+              "TERMS_EVIDENCE_MISSING": lambda a: "warunki bez dowodu (brak sumy) — publikacja niemożliwa do czasu uzupełnienia",
+              "LICENSE_EXPIRING": lambda a: "zweryfikowana licencja terminowa wygasa %s (za %d dni)" % (a["valid_until"], a["days_left"]),
+              "LICENSE_EXPIRED": lambda a: "zweryfikowana licencja terminowa wygasła %s — zgody oparte na niej nie obowiązują" % a["valid_until"],
+              }.get(alert["code"], lambda a: "alarm rejestru praw %s" % a["code"])(alert)   # nowy kod nie wywraca dostawy
     return "- %s `%s`: %s." % (alert["level"].upper(), where, detail)
+
+
+def ledger_knowledge_line(ledger: dict) -> str | None:
+    """GI-I04: chwila wiedzy rejestru praw (ten sam tekst sprawdza samokontrola). Pakiety sprzed R42 nie mają tych pól."""
+    if "knowledge" not in ledger:
+        return None
+    counts = "zdarzeń znanych %d z %d" % (ledger["events_known"], ledger["events"])
+    if ledger["knowledge"] == "AT_EDITION_CLOSE":
+        return ("- Wiedza rejestru: stan na zamknięcie wydania %s UTC (%s; zapisane później: %d — nie zmieniają tego stanu)."
+                % (ledger["known_as_of"], counts, ledger["events"] - ledger["events_known"]))
+    if ledger["knowledge"] == "LATER_RECONSTRUCTION":
+        return ("- UWAGA — rekonstrukcja z wiedzą późniejszą niż zamknięcie wydania (%s UTC): stan rejestru na %s UTC (%s)."
+                % (ledger["edition_close"], ledger["known_as_of"], counts))
+    return ("- Wiedza rejestru: stan sprzed zamknięcia wydania (%s UTC): na %s UTC (%s)."
+            % (ledger["edition_close"], ledger["known_as_of"], counts))
 
 
 def ledger_lines(ledger: dict | None) -> list[str]:
@@ -246,8 +264,14 @@ def ledger_lines(ledger: dict | None) -> list[str]:
                                                                    ledger["edition_date"]),
              "- Źródła pakietu z pełną zgodą: " + ", ".join("%s %d/%d" % (label, ledger["allowed_sources"][name], total)
                                                           for name, label in LEDGER_CLASSES) + "."]
+    knowledge = ledger_knowledge_line(ledger)
+    if knowledge:
+        lines.append(knowledge)
     if ledger.get("withheld_sources"):
         lines.append("- Wstrzymane w tej dostawie (brak zgody na zbieranie lub prywatne użycie): %s." % ", ".join(ledger["withheld_sources"]))
+    if ledger.get("withheld_after_close"):
+        lines.append("- W tym wstrzymane wyłącznie na podstawie wiedzy późniejszej niż zamknięcie wydania (rekonstrukcja, "
+                     "np. odwołanie): %s." % ", ".join(ledger["withheld_after_close"]))
     shown = [a for a in ledger["alerts"] if a["level"] != "info"]
     lines += [ledger_alert_line(a) for a in shown]
     unverified = sum(1 for a in ledger["alerts"] if a["code"] == "UNVERIFIED_TERMS")

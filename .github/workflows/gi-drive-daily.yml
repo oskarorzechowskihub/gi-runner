@@ -156,6 +156,26 @@ jobs:
           gh api "repos/$SD_PUBLISHER_REPOSITORY/contents/private-gi-rights/KATALOG_PRAW.json?ref=$RIGHTS_CATALOG_COMMIT" \
             -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/gi-rights-catalog.json"
           printf '%s  %s\n' "$RIGHTS_CATALOG_SHA256" "$RUNNER_TEMP/gi-rights-catalog.json" | sha256sum --check --status
+      # R40: rejestr praw źródeł (sd-source-rights-ledger/1) tylko zawęża prywatną dostawę i podaje redakcji alarmy wygasania.
+      # Bez zmiennych właściciela krok się nie uruchamia i dostawa działa jak dotąd; przypięty, ale niezgodny rejestr zatrzymuje
+      # dostawę (nie wolno dostarczyć bez zawężenia, które właściciel przypiął).
+      - name: Pobierz przypięty rejestr praw źródeł z prywatnego repozytorium
+        id: ledger
+        if: steps.existing_delivery.outputs.needs_package == 'true' && (vars.GI_DRIVE_RIGHTS_LEDGER_COMMIT != '' || vars.GI_DRIVE_RIGHTS_LEDGER_SHA256 != '')
+        env:
+          GH_TOKEN: ${{ secrets.GI_PORTAL_SOURCE_TOKEN }}
+          SD_PUBLISHER_REPOSITORY: ${{ secrets.GI_PORTAL_PUBLISHER_REPOSITORY }}
+          RIGHTS_LEDGER_COMMIT: ${{ vars.GI_DRIVE_RIGHTS_LEDGER_COMMIT }}
+          RIGHTS_LEDGER_SHA256: ${{ vars.GI_DRIVE_RIGHTS_LEDGER_SHA256 }}
+        run: |
+          [[ "$SD_PUBLISHER_REPOSITORY" == oskarorzechowskihub/swiat-dzisiaj-portal ]]
+          [[ "$RIGHTS_LEDGER_COMMIT" =~ ^[0-9a-f]{40}$ && "$RIGHTS_LEDGER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$(gh api "repos/$SD_PUBLISHER_REPOSITORY" --jq .private)" == true ]]
+          umask 077
+          gh api "repos/$SD_PUBLISHER_REPOSITORY/contents/private-gi-rights/REJESTR_PRAW_ZRODEL.jsonl?ref=$RIGHTS_LEDGER_COMMIT" \
+            -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/gi-rights-ledger.jsonl"
+          printf '%s  %s\n' "$RIGHTS_LEDGER_SHA256" "$RUNNER_TEMP/gi-rights-ledger.jsonl" | sha256sum --check --status
+          printf 'sha256=%s\n' "$RIGHTS_LEDGER_SHA256" >> "$GITHUB_OUTPUT"
       - name: Odbierz bazę i dostarcz pakiet redakcyjny
         if: steps.existing_delivery.outputs.needs_package == 'true'
         env:
@@ -165,12 +185,16 @@ jobs:
           GI_DRIVE_FIRST_CLOUD_EDITION: ${{ vars.GI_DRIVE_FIRST_CLOUD_EDITION }}
           SD_GI_EDITION: ${{ steps.window.outputs.edition }}
           RIGHTS_CATALOG_SHA256: ${{ steps.rights.outputs.sha256 }}
+          RIGHTS_LEDGER_SHA256: ${{ steps.ledger.outputs.sha256 }}
         run: |
           build_rights=()
           deliver_rights=()
           if [[ -n "${RIGHTS_CATALOG_SHA256:-}" ]]; then
             build_rights+=(--rights-catalog "$RUNNER_TEMP/gi-rights-catalog.json" --rights-catalog-sha256 "$RIGHTS_CATALOG_SHA256")
             deliver_rights+=(--expected-rights-catalog-sha256 "$RIGHTS_CATALOG_SHA256")
+          fi
+          if [[ -n "${RIGHTS_LEDGER_SHA256:-}" ]]; then
+            build_rights+=(--rights-ledger "$RUNNER_TEMP/gi-rights-ledger.jsonl" --rights-ledger-sha256 "$RIGHTS_LEDGER_SHA256")
           fi
           # Porównanie z poprzednim pakietem: tylko odczyt Drive; brak lub błąd nie zatrzymuje dostawy (narzędzie kończy się kodem 0).
           # Bez pliku pakiet podaje powód (brak dostawy w 7 dniach albo błąd odczytu), zamiast po cichu pominąć porównanie.
