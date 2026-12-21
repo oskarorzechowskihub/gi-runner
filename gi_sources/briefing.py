@@ -57,8 +57,14 @@ def _lists(w: Mapping[str, str]) -> dict[str, tuple[str, str | None, str, tuple,
     return {
         "sejm_sittings": ("posiedzenia Sejmu w oknie", "sejm_sitting", "effective_to>=? AND effective_from<=? AND status!='PLANNED'",
                           (w["since_day"], w["today"]), "effective_from, canonical_id", 200),
-        "acts_published": ("akty ogłoszone", "legal_act", "((published_at>=? AND published_at<=?) OR " + late_read + ")",
-                           (w["since_day"], w["today"], w["since"], w["until"], w["recent_day"], w["since_day"]),
+        # GI-I24: a date-only act belongs to one edition. Dated after the previous edition's day: here, once it was read
+        # by the cutoff. Dated on that day (the boundary): here only if read after the previous cutoff, else the
+        # previous edition carried it. Dated earlier and read only now: late_read.
+        "acts_published": ("akty ogłoszone", "legal_act",
+                           "((published_at>? AND published_at<=? AND first_fetched_at<=?) OR "
+                           "(published_at=? AND first_fetched_at>? AND first_fetched_at<=?) OR " + late_read + ")",
+                           (w["since_day"], w["today"], w["until"], w["since_day"], w["since"], w["until"],
+                            w["since"], w["until"], w["recent_day"], w["since_day"]),
                            "published_at, json_extract(payload_json,'$.position'), canonical_id", 200),
         "acts_ahead": ("akty wchodzące w życie (terminy)", "legal_act", ahead, (w["today"], w["horizon"]), "effective_from, canonical_id", 200),
         "sittings_ahead": ("posiedzenia Sejmu (terminy)", "sejm_sitting", ahead, (w["today"], w["horizon"]), "effective_from, canonical_id", 200),
@@ -194,7 +200,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
             cut.append({"list": label, "shown": len(rows), "total": total, "name": name})
         return rows
 
-    in_votings = "record_type='sejm_voting' AND occurred_at>=? AND occurred_at<?"
+    in_votings = "record_type='sejm_voting' AND occurred_at>? AND occurred_at<=?"      # GI-I24: the editions' (since, until]
     votings_total = store.db.execute("SELECT COUNT(*) FROM records WHERE " + in_votings, (since, until)).fetchone()[0]
     whole = [store.record(row[0]) for row in store.db.execute(
         "SELECT canonical_id, json_extract(payload_json,'$.topic') FROM records WHERE " + in_votings
