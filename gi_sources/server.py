@@ -140,8 +140,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, status: int, data: Any = None, content_type: str = "application/json; charset=utf-8",
                 extra: Mapping[str, str] | None = None) -> None:
-        body = data if isinstance(data, bytes) else json.dumps(
-            data if data is not None else {}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = data if isinstance(data, bytes) else json.dumps(       # GI-I26: never NaN/Infinity on the wire
+            data if data is not None else {}, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
