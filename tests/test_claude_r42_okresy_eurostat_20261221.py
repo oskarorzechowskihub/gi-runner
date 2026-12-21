@@ -11,12 +11,21 @@ from __future__ import annotations
 import re
 import unittest
 from datetime import date
+from urllib.parse import parse_qsl
 
 import test_claude_review_sources_20261218 as review
 from gi_sources.adapters.europe import EU27, EurostatEuCore, EurostatHicpEuroArea, period_bounds, period_ok
 
 reply = review.reply
 TODAY = date(2026, 11, 25)
+
+
+def declared(dataset: str, data: dict) -> dict:
+    """GI-I34 (rozszerzenie fikstury): Eurostat deklaruje każdy wymiar zbioru, także zawężone zapytaniem (jedna kategoria).
+    Wymiary rozmiaru 1 dodane z przodu nie zmieniają numerów komórek."""
+    asked = dict(parse_qsl(next(query for name, query, *_ in EurostatEuCore.DATASETS.values() if name == dataset)))
+    return dict(data, id=list(asked) + data["id"], size=[1] * len(asked) + data["size"],
+                dimension={**{name: {"category": {"index": {code: 0}}} for name, code in asked.items()}, **data["dimension"]})
 
 
 def cube(dims: list[tuple[str, list[str]]], cells: dict[tuple[str, ...], float]) -> dict:
@@ -82,7 +91,7 @@ class EuCoreKeepsTheGoodNeighbour(review.StoreCase):
         good, bad = self.TIMES[dataset]
         cells = {(geo, good): 1.5 for geo in geos}
         cells[("PL", bad)] = 9.9
-        return reply(cube([("geo", geos), ("time", [good, bad])], cells))
+        return reply(declared(dataset, cube([("geo", geos), ("time", [good, bad])], cells)))
 
     def test_one_impossible_period_per_dataset_is_rejected_alone(self) -> None:
         self.source.on(r"eurostat/api/dissemination/statistics/1\.0/data/(\w+)\?", self.answer)

@@ -138,6 +138,24 @@ class Editions(unittest.TestCase):
         status_doc['window']['since_utc'] = '2026-11-23T19:45:00Z'
         self.assertEqual(self.run_day('2026-11-25', status_doc=status_doc), (2, {'status': 'REFUSED_INVALID_INPUT', 'error': 'feed_window_mismatch'}))
 
+    def test_broken_planned_window_is_refused_before_any_write(self):
+        day = '2026-11-25'
+        planned = edition_status(day)['window']
+        for invalid in ({'since_utc': planned['since_utc']}, {'until_utc': planned['until_utc']},
+                        {**planned, 'until_utc': 'bad-date'}, [], {}, None):
+            with self.subTest(window=invalid):
+                self.assertEqual(self.run_day(day, status_doc=edition_status(day, window=invalid)),
+                                 (2, {'status': 'REFUSED_INVALID_INPUT', 'error': 'feed_window_invalid'}))
+                self.assertEqual(tree(self.drive), {})
+                self.assertEqual(tree(self.root / 'handoff'), {})
+                self.assertFalse((self.root / 'editions' / day / 'result.json').exists())
+
+    def test_legacy_status_without_planned_window_is_supported(self):
+        day = '2026-11-25'
+        status = edition_status(day)
+        del status['window']
+        self.assertEqual(self.run_day(day, status_doc=status)[0], 0)
+
     def test_preview_stays_local_and_is_only_date_checked(self):
         status_doc = edition_status('2026-11-25', status='PREVIEW_LOCAL_ONLY')
         code, result = self.run_day('2026-11-25', feed('2026-11-25', plan_status='BEFORE_CUTOFF'), status_doc, preview=True)

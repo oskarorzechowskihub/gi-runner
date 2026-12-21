@@ -16,8 +16,10 @@ import io
 import re
 from datetime import date, timedelta
 from typing import Any
+from urllib.parse import parse_qsl
 
-from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text
+from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text,
+                       identity_conflict)
 from ..store import Observation, Series
 from ..transport import TransportError
 
@@ -27,6 +29,8 @@ CATALOG = "reference/identity/source_policy/SOURCE_INGESTION_CATALOG_V4.json#"
 
 
 _CELL_INDEX = re.compile(r"[0-9]{1,15}")        # a JSON-stat value key: the flat cell number
+# GI-I34: dimensions of the ECB FM dataflow in key order (the CSV states each one in its own column as well)
+ECB_DIMENSIONS = ("FREQ", "REF_AREA", "CURRENCY", "PROVIDER_FM", "INSTRUMENT_FM", "PROVIDER_FM_ID", "DATA_TYPE_FM")
 
 
 def decimal_text(raw: str, where: str) -> str:
@@ -61,6 +65,11 @@ class EcbKeyInterestRates(SourceAdapter):
     }
     HISTORY_DAYS = 730
 
+    @staticmethod
+    def key(code: str) -> str:
+        """The SDMX series key as the CSV states it (KEY column): dataflow FM, then the seven dimensions."""
+        return "FM.D.U2.EUR.4F.KR.%s.LEV" % code
+
     def run(self, ctx: RunContext) -> None:
         for code, (series_id, name) in self.SERIES.items():
             ctx.put_series(Series(series_id=series_id, source_id=self.source_id, source_series_key=f"FM/D.U2.EUR.4F.KR.{code}.LEV",
@@ -84,12 +93,19 @@ class EcbKeyInterestRates(SourceAdapter):
             # a header only, '{}') used to end as OK_NO_CHANGE — the source looked fresh while nothing was read.
             raise SchemaError("EMPTY_RESULT", "ecb")
         newest = last
+        keys = {self.key(code): code for code in self.SERIES}
         with ctx.unit():
             for index, row in enumerate(rows):
                 where = "ecb[%d]" % index
-                code = (row.get("KEY") or "").split(".")[-2] if row.get("KEY", "").count(".") >= 5 else ""
-                if code not in self.SERIES:
-                    ctx.reject(where, "UNEXPECTED_SERIES")
+                # GI-I34: the full SDMX key of the series definition (FM.D.U2.EUR.4F.KR.<code>.LEV), not its next-to-last part:
+                # another currency, frequency or area is another series. Dimension columns the CSV states must agree with it.
+                key = row.get("KEY") or ""
+                code = keys.get(key)
+                conflict = "KEY" if code is None else identity_conflict(
+                    {name: part for name, part in zip(ECB_DIMENSIONS, key.split(".")[1:]) if row.get(name) not in (None, "")},
+                    row)
+                if conflict:
+                    ctx.reject(where, "SERIES_IDENTITY:" + conflict)
                     continue
                 try:
                     day = date_text(row.get("TIME_PERIOD"), where + ".TIME_PERIOD")
@@ -286,6 +302,11 @@ class EurostatEuCore(SourceAdapter):
     }
 
     @staticmethod
+    def asked(query: str) -> dict[str, str]:
+        """The dimensions the query fixes, e.g. {"s_adj": "SA", "age": "TOTAL", "sex": "T", "unit": "PC_ACT"}."""
+        return dict(parse_qsl(query))
+
+    @staticmethod
     def since(frequency: str, months: int, today: date) -> str:
         if frequency == "A":
             return str(today.year - months // 12)
@@ -305,12 +326,23 @@ class EurostatEuCore(SourceAdapter):
             if not set(EU27) <= geos:
                 raise SchemaError("MEMBER_SET", "eurostat." + dataset)       # a cut-off answer must not shrink coverage
             rows = jsonstat_values(data)
+            # GI-I34: every dimension the query fixes is part of the series' identity. Eurostat declares every dimension of
+            # the dataset (one fixed by the query with its single category), so an answer without one cannot be checked.
+            asked = self.asked(query)
+            undeclared = sorted(set(asked) - set(data["id"]))
+            if undeclared:
+                raise SchemaError("SERIES_IDENTITY", "eurostat.%s.%s" % (dataset, undeclared[0]))
             # GI-I18: the declared member list is not data. An answer with no usable number at all is a format error (nothing
             # stored, the previous values stay); members without any usable number make the run PARTIAL and are named.
-            with_values = {coords.get("geo") for coords, value, _flag in rows
-                           if value is not None and not isinstance(value, bool) and isinstance(value, (int, float))
-                           and coords.get("freq") in (None, frequency) and period_ok(coords.get("time"), frequency, today)}
-            if not with_values & (set(EU27) | {EU_AGGREGATE}):
+            usable = [(coords, value) for coords, value, _flag in rows
+                      if value is not None and not isinstance(value, bool) and isinstance(value, (int, float))
+                      and coords.get("freq") in (None, frequency) and period_ok(coords.get("time"), frequency, today)
+                      and coords.get("geo") in set(EU27) | {EU_AGGREGATE}]
+            with_values = {coords.get("geo") for coords, _value in usable if identity_conflict(asked, coords) is None}
+            if not with_values:
+                if usable:
+                    # numbers only of other series (another unit, sex, age group, adjustment): nothing of this one
+                    raise SchemaError("SERIES_IDENTITY", "eurostat.%s.%s" % (dataset, identity_conflict(asked, usable[0][0])))
                 raise SchemaError("NO_VALUES", "eurostat." + dataset)
             missing = sorted(EU27[code] for code in EU27 if code not in with_values)
             if missing:
@@ -318,6 +350,7 @@ class EurostatEuCore(SourceAdapter):
             checked.append((key, data, response, rows))
         for key, data, response, rows in checked:
             dataset, _query, frequency, _months, measure, unit, name, adjustment, basis = self.DATASETS[key]
+            asked = self.asked(_query)
             updated = clean_text(data.get("updated"), 40)
             seen: set[str] = set()
             with ctx.unit():
@@ -326,6 +359,11 @@ class EurostatEuCore(SourceAdapter):
                     geo_code, period = coords.get("geo"), coords.get("time", "")
                     if geo_code not in EU27 and geo_code != EU_AGGREGATE:
                         continue                                            # EFTA, candidates, euro-area variants: not in this scope
+                    conflict = identity_conflict(asked, coords)
+                    if conflict:
+                        if value is not None:
+                            ctx.reject(where, "SERIES_IDENTITY:" + conflict)    # GI-I34: a category the query did not ask for
+                        continue
                     if coords.get("freq") not in (None, frequency) or not period_ok(period, frequency, today):
                         ctx.reject(where, "PERIOD")
                         continue

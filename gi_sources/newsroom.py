@@ -195,6 +195,12 @@ def verify(item: dict[str, Any], adapter: SourceAdapter | None, state: Mapping[s
             "missing": [name for name, ok in checks.items() if not ok]}
 
 
+def shown(adapters: Mapping[str, SourceAdapter], source_id: str | None) -> bool:
+    """GI-I07: whether data of this source may be shown outside GI (public projection ALLOW) — one rule for every part of a case."""
+    adapter = adapters.get(source_id or "")
+    return bool(adapter and adapter.rights.public_projection == "ALLOW")
+
+
 def _hosts(adapter: SourceAdapter | None) -> set[str]:
     return {host.lower() for host in (adapter.allowed_hosts if adapter else ())}
 
@@ -251,6 +257,14 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
     ahead_ids: set[str] = set()
     recent = days_before(since, 7)   # the same 7 days as for an update of an event (EVENT_UPDATE)
     imported: dict[str, str | None] = {}
+    # GI-I06: every run writes one OBSERVATION_NEW per series (the newest period it brought), so a window can hold several.
+    # A series is decided on all of them, not on the first: a new period anywhere is the release (from the run that brought
+    # the newest period) and an older period anywhere is one backfill — whatever their order and number.
+    series_runs: dict[str, list[tuple[str, Any]]] = {}
+    for change in rows:
+        if change["kind"] == "OBSERVATION_NEW" and change["entity_kind"] == "series" and change["detected_at"] <= until:
+            period = json.loads(change["detail_json"] or "{}").get("period_start") or ""
+            series_runs.setdefault(change["entity_id"], []).append((period, change))
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
         if kind == "OBSERVATION_METADATA":
@@ -359,14 +373,19 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                          "previous_period": latest[1]["period"] if len(latest) > 1 else None,
                          "previous_value": latest[1]["value_text"] if len(latest) > 1 else None,
                          "evidence": {"response_sha256": latest[0]["response_sha256"]}})
+            runs = series_runs.get(entity) or [(detail.get("period_start") or "", change)]
             if before is None or series["first_fetched_at"] > since:
                 out["BACKFILL"].append({**item, "reason": "pierwszy import serii — to nie jest nowy odczyt"})
-            elif (detail.get("period_start") or "") > before:
+                continue
+            if any(period <= before for period, _ in runs):
+                out["STAT_BACKFILL"].append(dict(item))
+            newest_period, newest = max(runs, key=lambda run: (run[0], run[1]["change_id"]))
+            if newest_period > before:
                 changed = _num(item["value"]) != _num(item["previous_value"])
-                item["headline"] = entity in HEADLINE_SERIES and (entity not in POLICY_RATES or changed)
+                item.update({"change_id": newest["change_id"], "detected_at": newest["detected_at"],
+                             "source_id": newest["source_id"],
+                             "headline": entity in HEADLINE_SERIES and (entity not in POLICY_RATES or changed)})
                 out["STAT_RELEASE"].append(item)
-            else:
-                out["STAT_BACKFILL"].append(item)
     out["AHEAD"] = [item for _, _, item in sorted(ahead, key=lambda entry: entry[:2])]   # chronologicznie, najbliższe pierwsze
     return out
 
@@ -579,14 +598,25 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
         statuses = {m["verification"]["status"] for m in members}
         status = ("BLOCKED_RIGHTS" if statuses == {"BLOCKED_RIGHTS"} else "NEEDS_CHECK" if "NEEDS_CHECK" in statuses or "BLOCKED_RIGHTS" in statuses
                   else "VERIFIED")
-        linked = [row[0] for row in store.db.execute(
+        # GI-I07: the anchor, the history and the links of a case reach the projection and the editorial package like its
+        # items, so the same rights rule applies to them: a record of a source without public projection rights gives
+        # neither text nor identifier (only a count), and a case anchored in such a record is not projected.
+        anchor = store.record_at(key, effective_until)
+        anchor_public = anchor is None or shown(adapters, anchor["source_id"])
+        linked, linked_withheld = [], 0
+        for (to_id,) in store.db.execute(
             "SELECT to_id FROM links WHERE from_id=? AND first_seen_at<=? AND relation IN ('PUBLISHED_AS','INITIATED_BY_PRINT')",
             (key, effective_until),
-        )]
+        ):
+            target = store.record_at(to_id, effective_until)
+            if target is not None and not shown(adapters, target["source_id"]):
+                linked_withheld += 1
+            else:
+                linked.append(to_id)
         # Earlier information of this case = records linked to the case anchor in the store that are not part of today's window
         # (e.g. the print that started a law, an earlier stage). Only stored links are used — nothing is inferred.
         in_window = {m["canonical_id"] for m in members}
-        earlier = []
+        earlier, related_withheld = [], 0
         # Ten sam rekord bywa połączony ze sprawą w obu kierunkach (proces → druk INITIATED_BY_PRINT i druk → proces
         # PART_OF_PROCESS): jeden wpis na rekord, relacja w stałej kolejności CASE_RELATIONS — niezależnie od kolejności wierszy.
         rows = store.db.execute("SELECT DISTINCT CASE WHEN from_id=? THEN to_id ELSE from_id END AS other, relation FROM links "
@@ -599,18 +629,22 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
                 continue
             listed.add(other)
             rec = store.record_at(other, effective_until)
-            if rec:
-                earlier.append({"id": other, "relation": relation, "title": rec.get("title"), "date": rec.get("published_at") or rec.get("occurred_at")})
+            if rec and not shown(adapters, rec["source_id"]):
+                related_withheld += 1
+            elif rec:
+                earlier.append({"id": other, "relation": relation, "title": rec.get("title"), "source_id": rec["source_id"],
+                                "date": rec.get("published_at") or rec.get("occurred_at")})
         earlier.sort(key=lambda r: r.get("date") or "")
         case_list.append({
             "case_id": "gi-case:" + key, "anchor": key,
-            "title": (store.record_at(key, effective_until) or {}).get("title") or lead["title"],
+            "title": (anchor or {}).get("title") if anchor_public and (anchor or {}).get("title") else lead["title"],
             "topic": lead["topic"], "geo": sorted({m["geo"] for m in members if m.get("geo")}), "importance": score,
             "why": {"lead": lead["title"], "reasons": lead["importance_reasons"], "concerns": {"topic": lead["topic"], "kind": lead["event_kind"],
                     "geo": sorted({m["geo"] for m in members if m.get("geo")}), "sources": sorted({m["source"] for m in members})},
                     "items_in_window": len(records)},
-            "related_earlier": earlier[:12],
+            "related_earlier": earlier[:12], "related_withheld": related_withheld,
             "verification": status, "items": [m["canonical_id"] for m in records], "linked_records": linked,
+            "linked_withheld": linked_withheld, "anchor_public": anchor_public,
             "draft": {"status": "DRAFT_FOR_EDITOR", "headline_suggestion": lead["title"],
                       "facts": list(dict.fromkeys(m["draft_sentence"] for m in records))[:6],
                       "sources": sorted({m["source"] for m in members}),
@@ -632,7 +666,7 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
             "BLOCKED_RIGHTS" if any(m["verification"]["status"] == "BLOCKED_RIGHTS" for m in members) else "NEEDS_CHECK"
         case_list.append({"case_id": "gi-case:stat:" + family, "anchor": family, "title": "Nowy odczyt: " + _display_name(members[0]),
                           "topic": "dane-gospodarcze", "geo": sorted({m["geo"] for m in members}), "importance": 2, "verification": status,
-                          "items": [m["series_id"] for m in members], "linked_records": [],
+                          "items": [m["series_id"] for m in members], "linked_records": [], "anchor_public": True,
                           "draft": {"status": "DRAFT_FOR_EDITOR", "headline_suggestion": "Nowy odczyt: " + _display_name(members[0]),
                                     "facts": [m["draft_sentence"] for m in members][:6], "sources": sorted({m["source"] for m in members}),
                                     "links": list(dict.fromkeys(m.get("human_url") or m["official_url"] for m in members))[:3],
@@ -687,11 +721,11 @@ def portal_projection(cases: list[dict[str, Any]], events: list[dict[str, Any]],
         if s["verification"]["status"].startswith("VERIFIED"):
             by_country.setdefault(s["geo"], []).append(s["series_id"])
     by_topic: dict[str, list[str]] = {}
-    for c in cases:
-        if c["verification"] == "VERIFIED":
-            by_topic.setdefault(c["topic"], []).append(c["case_id"])
+    public = [c for c in cases if c["verification"] == "VERIFIED" and c.get("anchor_public", True)]   # GI-I07
+    for c in public:
+        by_topic.setdefault(c["topic"], []).append(c["case_id"])
     return {"overview": [{"case_id": c["case_id"], "title": c["title"], "topic": c["topic"], "geo": c["geo"], "facts": c["draft"]["facts"][:3],
-                          "links": c["draft"]["links"][:3], "sources": c["draft"]["sources"]} for c in cases if c["verification"] == "VERIFIED"][:40],
+                          "links": c["draft"]["links"][:3], "sources": c["draft"]["sources"]} for c in public][:40],
             "countries": {k: sorted(set(v))[:50] for k, v in sorted(by_country.items())},
             "topics": {k: v for k, v in sorted(by_topic.items())},
             "companies": [], "companies_note": "Brak źródła komunikatów spółek z prawami do automatycznego pobierania (ESPI/EBI bez API; SEC EDGAR wymaga deklarowanego kontaktu)."}
