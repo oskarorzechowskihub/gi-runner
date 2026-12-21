@@ -200,14 +200,22 @@ class EurostatHicpEuroArea(SourceAdapter):
         "RCH_A": ("YOY_CHANGE_PCT", "% r/r", "HICP strefy euro, zmiana r/r"),
         "RCH_M": ("MOM_CHANGE_PCT", "% m/m", "HICP strefy euro, zmiana m/m"),
     }
+    observation_dates = "DATASET"          # GI-I36: `updated` dates the whole dataset, not each month's value
+
+    def series(self, unit: str, updated: str | None = None) -> Series:
+        measure, label, name = self.UNITS[unit]
+        metadata: dict[str, Any] = {"human_url": self.homepage}
+        if updated:
+            metadata["dataset_updated_at"] = updated[:10]
+        return Series(series_id=f"eurostat:prc_hicp_minr:EA20:TOTAL:{unit}", source_id=self.source_id,
+                      source_series_key=f"prc_hicp_minr/M.{unit}.TOTAL.EA20", name=name, unit=label, frequency="M", geo="EA20",
+                      measure=measure, seasonal_adjustment="NSA", price_basis="NOT_APPLICABLE", source_url=EUROSTAT_API,
+                      definition="Zharmonizowany wskaźnik cen konsumpcyjnych, klasyfikacja ECOICOP ver. 2 (od 2026), wszystkie pozycje.",
+                      metadata=metadata)
 
     def run(self, ctx: RunContext) -> None:
-        for unit, (measure, label, name) in self.UNITS.items():
-            ctx.put_series(Series(series_id=f"eurostat:prc_hicp_minr:EA20:TOTAL:{unit}", source_id=self.source_id,
-                                  source_series_key=f"prc_hicp_minr/M.{unit}.TOTAL.EA20", name=name, unit=label, frequency="M", geo="EA20",
-                                  measure=measure, seasonal_adjustment="NSA", price_basis="NOT_APPLICABLE", source_url=EUROSTAT_API,
-                                  definition="Zharmonizowany wskaźnik cen konsumpcyjnych, klasyfikacja ECOICOP ver. 2 (od 2026), wszystkie pozycje.",
-                                  metadata={"human_url": self.homepage}))
+        for unit in self.UNITS:
+            ctx.put_series(self.series(unit))
         today = ctx.today_warsaw()
         since = "%d-%02d" % (today.year - 2, today.month)
         data, response = ctx.get_json(EUROSTAT_API + "?geo=EA20&coicop18=TOTAL&sinceTimePeriod=%s&lang=EN" % since)
@@ -215,6 +223,8 @@ class EurostatHicpEuroArea(SourceAdapter):
             raise SchemaError("ROOT_TYPE", "eurostat")
         updated = clean_text(data.get("updated"), 40)
         with ctx.unit():
+            for unit in self.UNITS:
+                ctx.put_series(self.series(unit, updated))         # the dataset's date, kept apart from the values (GI-I36)
             for index, (coords, value, flag) in enumerate(jsonstat_values(data)):
                 where = "eurostat[%d]" % index
                 unit, period = coords.get("unit"), coords.get("time", "")
@@ -231,7 +241,7 @@ class EurostatHicpEuroArea(SourceAdapter):
                 start, end = period_bounds(period, "M")
                 ctx.put_observation(Observation(series_id=f"eurostat:prc_hicp_minr:EA20:TOTAL:{unit}", period=period, period_start=start,
                                                 period_end=end, value_text=repr(value) if isinstance(value, float) else str(value),
-                                                response_sha256=response.sha256, published_at=updated[:10] if updated else None, status_flag=flag))
+                                                response_sha256=response.sha256, status_flag=flag))
 
 
 EUROSTAT_DATA = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/"
@@ -293,6 +303,7 @@ class EurostatEuCore(SourceAdapter):
                     note="Eurostat copyright notice: statistical data reusable, also commercially, with source acknowledgement.")
     schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=120 * 86400)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=60.0, max_requests_per_run=4, max_response_bytes=4_000_000)
+    observation_dates = "DATASET"          # GI-I36: `updated` dates the whole dataset, not each period's value
     # key → (dataset, filter, frequency, months/years of history, measure, unit, name, seasonal adjustment, price basis)
     DATASETS = {
         "hicp": ("prc_hicp_minr", "coicop18=TOTAL&unit=RCH_A", "M", 24, "YOY_CHANGE_PCT", "% r/r", "Inflacja HICP r/r", "NSA", "NOT_APPLICABLE"),
@@ -381,11 +392,12 @@ class EurostatEuCore(SourceAdapter):
                                               measure=measure, seasonal_adjustment=adjustment, price_basis=basis,
                                               source_url=EUROSTAT_DATA + dataset, definition="Eurostat, zbiór %s (%s)." % (dataset, _query.replace("&", ", ")),
                                               metadata={"eurostat_geo": geo_code, "dataset": dataset,
-                                                        "human_url": "https://ec.europa.eu/eurostat/databrowser/view/%s/default/table" % dataset}))
+                                                        "human_url": "https://ec.europa.eu/eurostat/databrowser/view/%s/default/table" % dataset,
+                                                        "dataset_updated_at": updated[:10] if updated else None}))
                     start, end = period_bounds(period, frequency)
                     ctx.put_observation(Observation(series_id=series_id, period=period, period_start=start, period_end=end,
                                                     value_text=repr(value) if isinstance(value, float) else str(value),
-                                                    response_sha256=response.sha256, published_at=updated[:10] if updated else None, status_flag=flag))
+                                                    response_sha256=response.sha256, status_flag=flag))
         if members_without_values:
             ctx.notes["members_without_values"] = members_without_values
             ctx.mark_partial("MEMBERS_WITHOUT_VALUES")

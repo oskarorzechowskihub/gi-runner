@@ -256,7 +256,8 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         interval = int(current.get("interval_seconds") or adapter.schedule.interval_seconds)
         next_backoff: str | None = None
         if success:
-            delay = adapter.schedule.partial_retry_seconds if status == "PARTIAL" else interval
+            # GI-I39: an inconsistent total in a fully fetched response is a gap, not an unfinished page.
+            delay = adapter.schedule.partial_retry_seconds if status == "PARTIAL" and ctx.partial_retry_early else interval
         else:
             failures = int(current.get("consecutive_failures") or 0) + 1
             delay = min(interval * (2 ** min(failures - 1, 6)), MAX_FAILURE_BACKOFF_SECONDS)

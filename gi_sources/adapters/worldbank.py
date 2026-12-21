@@ -12,7 +12,8 @@ One request for the economy list + one per indicator (all economies, last ~6 yea
 from __future__ import annotations
 
 import re
-from typing import Any
+from decimal import Decimal
+from typing import Any, Mapping, Optional, Tuple
 
 from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, identity_conflict
 from ..store import Observation, Series
@@ -70,6 +71,23 @@ def page_gap(header: Any, rows: Any) -> dict[str, int] | None:
     return None
 
 
+Bounds = Tuple[Optional[Decimal], Optional[Decimal]]   # (lowest, highest) a value may have, inclusive; None: no such bound
+NO_BOUNDS: Bounds = (None, None)
+SHARE: Bounds = (Decimal(0), Decimal(100))         # a part of a whole, in %
+NON_NEGATIVE: Bounds = (Decimal(0), None)
+
+
+def invariant_conflict(code: str, bounds: Bounds, value_text: str) -> str | None:
+    """GI-I39: the reason (INVARIANT:<code>:<range>) when the value lies outside what the indicator's definition allows.
+    Compared as the exact decimal text that is stored. A value that is not a finite number is the store's to refuse."""
+    low, high = bounds
+    value = Decimal(value_text)
+    if not value.is_finite() or ((low is None or value >= low) and (high is None or value <= high)):
+        return None
+    span = ("%s..%s" % (low, high)) if low is not None and high is not None else (">=%s" % low if low is not None else "<=%s" % high)
+    return "INVARIANT:%s:%s" % (code, span)
+
+
 class WorldBankCoreIndicators(SourceAdapter):
     source_id = "worldbank-wdi-core"
     title = "Bank Światowy — ludność i PKB wszystkich gospodarek"
@@ -93,7 +111,21 @@ class WorldBankCoreIndicators(SourceAdapter):
         "EG.ELC.ACCS.ZS": ("SHARE_OF_POPULATION_PCT", "% ludności", "Dostęp do elektryczności", "NOT_APPLICABLE"),
         "SI.POV.DDAY": ("SHARE_OF_POPULATION_PCT", "% ludności", "Ubóstwo skrajne (3,00 USD dziennie, PPP 2021)", "NOT_APPLICABLE"),
     }
+    # GI-I39: what each indicator's definition allows, listed for every indicator (also when nothing is bounded). Not one
+    # global rule: growth can be negative or above 100%, trade (exports + imports) can exceed 100% of GDP. A value outside
+    # is rejected with its reason and never stored; the earlier value stays current.
+    BOUNDS: Mapping[str, Bounds] = {
+        "SP.POP.TOTL": NON_NEGATIVE,          # a number of people
+        "NY.GDP.MKTP.CD": NON_NEGATIVE,       # a value of output, USD
+        "NY.GDP.MKTP.KD.ZG": NO_BOUNDS,       # growth rate: negative in a recession, above 100% possible
+        "NY.GDP.PCAP.CD": NON_NEGATIVE,
+        "NY.GNP.PCAP.CD": NON_NEGATIVE,
+        "NE.TRD.GNFS.ZS": NON_NEGATIVE,       # exports + imports in % of GDP: often above 100
+        "EG.ELC.ACCS.ZS": SHARE,              # share of the population
+        "SI.POV.DDAY": SHARE,                 # share of the population
+    }
     YEARS = 6
+    observation_dates = "DATASET"          # GI-I36: lastupdated dates the whole indicator, not each year's value
     FIRST_YEAR: int | None = None
     LAST_YEAR: int | None = None
 
@@ -145,6 +177,11 @@ class WorldBankCoreIndicators(SourceAdapter):
                     if isinstance(value, bool) or not isinstance(value, (int, float)):
                         ctx.reject(where, "FIELD_TYPE")
                         continue
+                    value_text = repr(value) if isinstance(value, float) else str(value)
+                    conflict = invariant_conflict(code, self.BOUNDS.get(code, NO_BOUNDS), value_text)
+                    if conflict:
+                        ctx.reject(where, conflict)
+                        continue
                     series_id = "worldbank:%s:%s" % (code, iso3)
                     if series_id not in seen:
                         seen.add(series_id)
@@ -154,11 +191,11 @@ class WorldBankCoreIndicators(SourceAdapter):
                                               measure=measure, price_basis=basis, source_url=API + "country/%s/indicator/%s" % (iso3, code),
                                               definition="World Development Indicators, %s." % code,
                                               metadata={"iso3": iso3, "region": economy["region"], "income": economy["income"],
-                                                        "human_url": "https://data.worldbank.org/indicator/%s?locations=%s" % (code, economy["iso2"])}))
+                                                        "human_url": "https://data.worldbank.org/indicator/%s?locations=%s" % (code, economy["iso2"]),
+                                                        "dataset_updated_at": updated or None}))
                     ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
-                                                    value_text=repr(value) if isinstance(value, float) else str(value),
-                                                    response_sha256=response.sha256, published_at=updated or None,
-                                                    status_flag=(row.get("obs_status") or None)))
+                                                    value_text=value_text,
+                                                    response_sha256=response.sha256, status_flag=(row.get("obs_status") or None)))
         if not_read:
             ctx.notes["pages_not_read"] = not_read
             ctx.mark_partial("MORE_PAGES")

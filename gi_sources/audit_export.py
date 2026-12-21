@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 import re
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from . import AUDIT_CONTRACT, AUDIT_CONTRACT_V2, MODULE_STATUS_CONTRACT
 from .adapter import SourceAdapter
@@ -232,11 +234,36 @@ def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: s
     return result
 
 
-def write_jsonl(events: list[Mapping[str, Any]], path: Path) -> int:
+def export_rows(store: SourceStore, *, since: str | None, schema: str) -> Iterable[dict[str, Any]]:
+    """One read snapshot, including receipts. Fetch bounded batches without the API's page limit."""
+    if schema not in (AUDIT_CONTRACT, AUDIT_CONTRACT_V2):
+        raise ValueError("INVALID_AUDIT_SCHEMA")
+    where = " WHERE status!='RUNNING'" + (" AND started_at>=?" if since else "")
+    params = (since,) if since else ()
+    cursor = store.db.execute("SELECT * FROM runs" + where + " ORDER BY started_at, rowid", params)
+    while batch := cursor.fetchmany(500):
+        yield from _events(store, [dict(row) for row in batch], "LOCAL", schema=schema)
+
+
+def write_jsonl(events: Iterable[Mapping[str, Any]], path: Path) -> int:
     path = path.resolve()
     package_root = Path(__file__).resolve().parent.parent
     if package_root in path.parents:
         raise ValueError("EXPORT_INSIDE_CHECKOUT")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(canonical_json(event) + "\n" for event in events), encoding="utf-8")
-    return len(events)
+    count = 0
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     suffix=".tmp", delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            for event in events:
+                stream.write(canonical_json(event) + "\n")
+                count += 1
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(pending, path)
+        finally:
+            stream.close()
+            pending.unlink(missing_ok=True)
+    return count

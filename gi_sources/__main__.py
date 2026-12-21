@@ -75,10 +75,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "audit-export":
         from pathlib import Path
 
-        from .audit_export import audit_events, write_jsonl
+        from .audit_export import export_rows, write_jsonl
         with SourceStore(path, readonly=True) as store:
-            events = audit_events(store, since=args.since, schema=args.schema)
-        _print({"contract": args.schema, "events": write_jsonl(events, Path(args.out)), "file": str(Path(args.out).resolve())})
+            store.db.execute("BEGIN")
+            count = write_jsonl(export_rows(store, since=args.since, schema=args.schema), Path(args.out))
+        _print({"contract": args.schema, "events": count, "file": str(Path(args.out).resolve())})
         return 0
 
     scheduler = Scheduler(path, adapters)

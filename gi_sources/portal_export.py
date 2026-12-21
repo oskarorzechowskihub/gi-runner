@@ -1,11 +1,14 @@
 """GI → portal: compact current-information file (contract gi-portal-current/1) for countries, topics, cases and the overview.
 
-Only sources whose rights allow public projection (ALLOW) are exported — NBP and anything REVIEW_REQUIRED stay out. For every
+Only sources whose rights allow public projection (ALLOW) AND that an owner decision permits for public display (`permitted`,
+GI-I10: tools/Build-CloudGiPackage.py takes it from the rights ledger, use public_display) are exported — NBP, anything
+REVIEW_REQUIRED and every source without such a decision stay out, and without any permitted source there is no export. For every
 series only the latest value and the one before it are exported (not the history), so the file stays small; the portal links to
 the official source for more. Events and cases come from the newsroom feed (VERIFIED only). Nothing is published by this
 module: it writes one JSON file where the caller says (e.g. the private preview's public/gi/current.json).
 
-    python -m gi_sources.portal_export --data-dir DIR --out public/gi/current [--date YYYY-MM-DD]
+    python -m gi_sources.portal_export --data-dir DIR --out public/gi/current --rights-ledger FILE --rights-ledger-sha256 SHA
+        [--public-sources ID[,ID...]] [--date YYYY-MM-DD]
 """
 from __future__ import annotations
 
@@ -15,7 +18,7 @@ import os
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 from . import comparison
 from .adapter import WARSAW, SourceAdapter
@@ -31,9 +34,15 @@ LEGISLATION_LIMIT = 40          # most recently changed Sejm processes in the po
 _COUNTRY_FILE = re.compile(r"[A-Z0-9-]{2,10}")
 
 
-def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, now: datetime, edition: date | None = None,
-                 since_at: datetime | None = None) -> dict[str, Any]:
-    public = {sid: a for sid, a in adapters.items() if a.rights.public_projection == "ALLOW"}
+def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, now: datetime, permitted: Collection[str],
+                 edition: date | None = None, since_at: datetime | None = None) -> dict[str, Any]:
+    # GI-I10: the rights decide before anything is generated. Only a source with the code's public right (ALLOW) and an
+    # owner decision for public display (`permitted`) feeds the export at all — the newsroom feed below is built from these
+    # sources alone, so no record, case, link or series of another source reaches any part. No such source: no artifact.
+    permitted = set(permitted)
+    public = {sid: a for sid, a in adapters.items() if a.rights.public_projection == "ALLOW" and sid in permitted}
+    if not public:
+        raise ValueError("PUBLIC_RIGHTS_MISSING")
     sources = {}
     for sid, adapter in public.items():
         state = store.source_state(sid) or {}
@@ -63,12 +72,13 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
                                              latest[0]["period"], latest[1]["period"] if len(latest) > 1 else None),
                  **({"change_unavailable_reason": reason} if len(latest) > 1 and (reason := comparison.not_comparable(
                      comparison.rule(series["measure"], series["unit"]), latest[0]["period"], latest[1]["period"])) else {}),
-                 **comparison.publication(latest[0])}
+                 **comparison.publication(latest[0], **comparison.series_dates(
+                     public.get(series["source_id"]), json.loads(series["metadata_json"] or "{}")))}
         if country(geo) != geo:
             target["regions"].setdefault(geo, []).append(entry)
         else:
             target["indicators"].append(entry)
-    feed = build_feed(store, adapters, edition=edition or now.astimezone(WARSAW).date(), now=now, since_at=since_at)
+    feed = build_feed(store, public, edition=edition or now.astimezone(WARSAW).date(), now=now, since_at=since_at)
     projection = feed["portal_projection"]
     # Only NEW events dated inside the edition window reach the portal; updates of older records stay in the editors' plan.
     events = {e["canonical_id"]: e for e in feed["events"] if e["verification"]["status"].startswith("VERIFIED") and e["source_id"] in public
@@ -97,7 +107,12 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
     legislation = []
     if "sejm-legislative-processes" in public:
         for row in store.records("sejm_process", order="COALESCE(source_updated_at, last_changed_at) DESC", limit=LEGISLATION_LIMIT):
-            cycle = process_lifecycle(store, row)
+            if row["source_id"] not in public:
+                continue
+            cycle = process_lifecycle(store, row, permitted=public.keys())
+            for phase in cycle["phases"]:
+                if phase["source_id"] not in public:
+                    phase["source_id"] = None
             legislation.append({"id": row["canonical_id"], "number": row["payload"].get("number"), "title": row["title"],
                                 "url": row["document_url"], "updated_at": row["source_updated_at"] or row["last_changed_at"],
                                 **{k: cycle[k] for k in ("current_phase", "current_label", "current_state", "current_date")},
@@ -155,10 +170,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--v2-out", type=Path, help="also write gi-portal-current/2 (superset of v1) as <dir>/current.json; v1 stays unchanged")
     parser.add_argument("--relations", type=Path, help="gi-relations/1 JSON list (record ↔ newspaper article with evidence)")
     parser.add_argument("--public-revision", action="append", default=[], help="edition revision YYYY-MM-DD/rN that is public (repeatable)")
+    parser.add_argument("--rights-ledger", type=Path, required=True)
+    parser.add_argument("--rights-ledger-sha256", required=True)
+    parser.add_argument("--public-sources", help="Optional subset of sources with a public_display decision")
     args = parser.parse_args(argv)
+    from tools.gi_source_rights import load_ledger, public_permitted
+    ledger = load_ledger(args.rights_ledger.read_bytes(), args.rights_ledger_sha256)
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(WARSAW).date()
+    adapters = build_adapters()
+    permitted = public_permitted(adapters, None, ledger, args.date or today, build_day=today)
+    if args.public_sources is not None:
+        permitted &= {part.strip() for part in args.public_sources.split(",") if part.strip()}
+    if not permitted:
+        parser.error("PUBLIC_RIGHTS_MISSING")
     store = SourceStore(store_path(args.data_dir), readonly=True)
     try:
-        result = build_export(store, build_adapters(), now=datetime.now(timezone.utc), edition=args.date, since_at=args.since)
+        result = build_export(store, adapters, now=now, permitted=permitted, edition=args.date, since_at=args.since)
+        relations, relation_error = [], None
+        if args.v2_out and args.relations:
+            from .portal_contract_v2 import validate_relations
+            try:
+                raw_links = json.loads(args.relations.read_text(encoding="utf-8"))
+                if not isinstance(raw_links, list):
+                    raise ValueError("Oczekiwano listy gi-relations/1")
+                # A public article can still cite a GI record from a source without a display decision.
+                for link in validate_relations(raw_links, set(args.public_revision)):
+                    record = store.record(link["gi_id"])
+                    if record and record["source_id"] in permitted:
+                        relations.append(link)
+            except (OSError, ValueError) as error:
+                relation_error = str(error) if isinstance(error, ValueError) else "RELATIONS_UNAVAILABLE"
     finally:
         store.close()
     if args.v2_out:
@@ -171,7 +213,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.v2_out:
         from .portal_contract_v2 import upgrade
         try:
-            relations = json.loads(args.relations.read_text(encoding="utf-8")) if args.relations else []
+            if relation_error is not None:
+                raise ValueError(relation_error)
             v2 = upgrade(json.loads((args.out / "index.json").read_bytes()), relations=relations, public_revisions=set(args.public_revision))
         except ValueError as error:
             # v1 tej generacji jest już zapisane. Starsze v2 nie może przy nim zostać (odbiorca wybrałby je zamiast nowszego v1),

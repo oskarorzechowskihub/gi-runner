@@ -59,7 +59,9 @@ class NewsroomCutoffTests(unittest.TestCase):
             entry = feed['STAT_RELEASE'][0]
             self.assertEqual((entry['period'], entry['value']), ('2026-10', '14'))
             self.assertEqual((entry['previous_period'], entry['previous_value']), ('2026-09', '12'))
-            self.assertEqual(entry['evidence'], {'response_sha256': october.response_sha256})
+            # GI-I05: odczyt niesie wersję z chwili cutoffu i to, czy pokwitowanie źródła zarejestrowało skrót (tu brak pokwitowań)
+            self.assertEqual(entry['evidence'], {'response_sha256': october.response_sha256, 'revision': 1, 'receipt': False})
+            self.assertEqual(entry['validation_status'], 'VALID')
 
 
     def test_closed_case_ignores_later_titles_and_links_during_48_and_72_hour_replay(self):

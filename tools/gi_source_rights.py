@@ -249,7 +249,10 @@ def load_ledger(raw, expected_sha=None):
 def edition_close(day):
     """Chwila zamknięcia wydania `day` w UTC: koniec okna planowanego (D 20:45 Europe/Warsaw, włącznie) —
     ta sama granica co okno treści (CloudGiWindow.planned_window), więc także w dni zmiany czasu."""
-    from CloudGiWindow import planned_window
+    if __package__:
+        from .CloudGiWindow import planned_window
+    else:
+        from CloudGiWindow import planned_window
 
     return planned_window(day)[1].astimezone(timezone.utc)
 
@@ -495,6 +498,26 @@ def delivery_permitted(state, day):
     at_close = private_permitted(state, day)
     latest = private_permitted(state, day, as_of=state["times"][-1]) if state["times"][-1] > edition_close(day) else at_close
     return at_close & latest, sorted(at_close - latest)
+
+
+def public_permitted(adapters, rights_view, ledger, day, *, build_day=None):
+    """GI-I10. Wspólna ocena dla eksportu lokalnego i chmurowego.
+    Po zamknięciu wydania rejestr może jedynie zawęzić jego zakres (GI-I04).
+    Przy generowaniu w innym dniu uwzględniamy także wygaśnięcie zgody."""
+    if ledger is None:
+        return set()
+    known = knowledge_at(ledger, edition_close(day))
+    private, _ = delivery_permitted(ledger, day)
+    if build_day is not None and build_day != day:
+        private &= private_permitted(ledger, build_day, as_of=ledger["times"][-1])
+    allowed = {sid for sid, adapter in adapters.items()
+               if sid in private and adapter.rights.public_projection == "ALLOW"
+               and evaluate(known, sid, "public_display", day)["allowed"]
+               and evaluate(ledger, sid, "public_display", day)["allowed"]
+               and evaluate(ledger, sid, "public_display", build_day or day)["allowed"]}
+    if rights_view is not None:
+        allowed &= {p["source_id"] for p in rights_view["sources"] if p["stage"] == "PRODUCTION"}
+    return allowed
 
 
 def append_event(raw, event, at, actor):

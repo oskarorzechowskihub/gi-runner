@@ -369,10 +369,15 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
             latest = store.latest_observations(entity, 2, until=until)
             if not latest:
                 continue
+            # GI-I05: a release carries the same evidence as a record, from the version known at the cutoff: VALID only when
+            # the source gave a number (':' or '..' is stored with value NULL), and whether this series' own source recorded
+            # the response digest by the cutoff. Without both verify() could never confirm a correct release.
             item.update({"period": latest[0]["period"], "value": latest[0]["value_text"], "status_flag": latest[0]["status_flag"],
                          "previous_period": latest[1]["period"] if len(latest) > 1 else None,
                          "previous_value": latest[1]["value_text"] if len(latest) > 1 else None,
-                         "evidence": {"response_sha256": latest[0]["response_sha256"]}})
+                         "validation_status": "VALID" if latest[0]["value"] is not None else "PARTIAL",
+                         "evidence": {"response_sha256": latest[0]["response_sha256"], "revision": latest[0]["revision"],
+                                      "receipt": store.receipt_bound(series["source_id"], latest[0]["response_sha256"], until)}})
             runs = series_runs.get(entity) or [(detail.get("period_start") or "", change)]
             if before is None or series["first_fetched_at"] > since:
                 out["BACKFILL"].append({**item, "reason": "pierwszy import serii — to nie jest nowy odczyt"})
@@ -717,16 +722,21 @@ def portal_projection(cases: list[dict[str, Any]], events: list[dict[str, Any]],
     for e in ok_events:
         if e.get("geo"):
             by_country.setdefault(e["geo"], []).append(e["canonical_id"])
+    # GI-I05: a verified release must not push an event out of the per-country limit (series ids sort before event ids and
+    # portal_export picks the country's events from this list), so events and releases each keep their own 50.
+    series_by_country: dict[str, list[str]] = {}
     for s in releases:
         if s["verification"]["status"].startswith("VERIFIED"):
-            by_country.setdefault(s["geo"], []).append(s["series_id"])
+            series_by_country.setdefault(s["geo"], []).append(s["series_id"])
+    countries = {k: sorted(set(by_country.get(k, ())))[:50] + sorted(set(series_by_country.get(k, ())))[:50]
+                 for k in sorted(set(by_country) | set(series_by_country))}
     by_topic: dict[str, list[str]] = {}
     public = [c for c in cases if c["verification"] == "VERIFIED" and c.get("anchor_public", True)]   # GI-I07
     for c in public:
         by_topic.setdefault(c["topic"], []).append(c["case_id"])
     return {"overview": [{"case_id": c["case_id"], "title": c["title"], "topic": c["topic"], "geo": c["geo"], "facts": c["draft"]["facts"][:3],
                           "links": c["draft"]["links"][:3], "sources": c["draft"]["sources"]} for c in public][:40],
-            "countries": {k: sorted(set(v))[:50] for k, v in sorted(by_country.items())},
+            "countries": countries,
             "topics": {k: v for k, v in sorted(by_topic.items())},
             "companies": [], "companies_note": "Brak źródła komunikatów spółek z prawami do automatycznego pobierania (ESPI/EBI bez API; SEC EDGAR wymaga deklarowanego kontaktu)."}
 

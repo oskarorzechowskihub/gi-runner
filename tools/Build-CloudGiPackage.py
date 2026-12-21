@@ -13,7 +13,8 @@ from time import sleep
 from zoneinfo import ZoneInfo
 
 from CloudGiWindow import edition_is_open, planned_window
-from gi_source_rights import CATALOG_PIN, SIDECAR, delivery_permitted, from_catalog, ledger_report, load_ledger, rights_status, seal
+from gi_source_rights import (CATALOG_PIN, SIDECAR, delivery_permitted, from_catalog, ledger_report,
+                              load_ledger, public_permitted, rights_status, seal)
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
@@ -139,6 +140,15 @@ def main():
     from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render
 
     adapters = build_adapters()
+    public_sources = None
+    if args.public_out is not None:
+        # GI-I10: prawa przed generacją projekcji publicznej, jak przed pakietem prywatnym; bez podstawy nic nie powstaje
+        # i baza nie jest nawet odczytywana.
+        public_sources = public_permitted(adapters, rights_view, ledger, args.date, build_day=local_day)
+        if not public_sources:
+            raise SystemExit('Projekcja publiczna wstrzymana: brak decyzji właściciela o użyciu publicznym (rejestr praw, '
+                             'public_display) ważnej %s dla źródła z prawem projekcji — artefakt publiczny nie powstaje.'
+                             % args.date.isoformat())
     # Reguła rekordów pakietu (prawo kodu zawężone rejestrem praw; katalog: tylko PRODUCTION) — ustalona przed odczytem
     # bazy, bo stosują ją także metadane szczegółów niepobranych (GI-I11).
     policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
@@ -182,7 +192,7 @@ def main():
                 from gi_sources.portal_export import build_export
 
                 public_result = build_export(store, adapters, now=datetime.fromisoformat(meta['at']),
-                                             edition=args.date, since_at=since)
+                                             permitted=public_sources, edition=args.date, since_at=since)
     if feed['plan_status'] != 'CUTOFF_REACHED':
         raise ValueError('Generator nie potwierdził zamknięcia okna.')
     if args.planned_window and feed['window']['since_source'] != 'PLANNED_WINDOW':
