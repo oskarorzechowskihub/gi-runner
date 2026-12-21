@@ -204,7 +204,7 @@ class EurostatHicpEuroArea(SourceAdapter):
                 unit, period = coords.get("unit"), coords.get("time", "")
                 if unit not in self.UNITS:
                     continue                                   # other measures exist; this source keeps three
-                if coords.get("geo") != "EA20" or coords.get("coicop18") != "TOTAL" or len(period) != 7 or period > today.isoformat()[:7]:
+                if coords.get("geo") != "EA20" or coords.get("coicop18") != "TOTAL" or not period_ok(period, "M", today):
                     ctx.reject(where, "OUT_OF_SCOPE")
                     continue
                 if value is None:
@@ -212,9 +212,8 @@ class EurostatHicpEuroArea(SourceAdapter):
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     ctx.reject(where, "FIELD_TYPE")
                     continue
-                year, month = int(period[:4]), int(period[5:7])
-                end = (date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)).isoformat()
-                ctx.put_observation(Observation(series_id=f"eurostat:prc_hicp_minr:EA20:TOTAL:{unit}", period=period, period_start=period + "-01",
+                start, end = period_bounds(period, "M")
+                ctx.put_observation(Observation(series_id=f"eurostat:prc_hicp_minr:EA20:TOTAL:{unit}", period=period, period_start=start,
                                                 period_end=end, value_text=repr(value) if isinstance(value, float) else str(value),
                                                 response_sha256=response.sha256, published_at=updated[:10] if updated else None, status_flag=flag))
 
@@ -228,8 +227,14 @@ EU27 = {code: ("GR" if code == "EL" else code) for code in (
 EU_AGGREGATE = "EU27_2020"
 
 
+# GI-I17: a period is read as a calendar period (ASCII digits, month 01-12, quarter 1-4, year 1-9999), never by its length
+# alone — "2026-00" or "0000" was stored as a real period and "2026-Q5" raised ValueError past the per-cell check.
+_PERIOD_SHAPES = {"M": re.compile(r"(\d{4})-(0[1-9]|1[0-2])", re.ASCII), "Q": re.compile(r"(\d{4})-Q([1-4])", re.ASCII),
+                  "A": re.compile(r"(\d{4})", re.ASCII)}
+
+
 def period_bounds(period: str, frequency: str) -> tuple[str, str]:
-    """Calendar bounds of a Eurostat period; an annual population stock (1 January) is a single day."""
+    """Calendar bounds of a Eurostat period; an annual population stock (1 January) is a single day. Call after period_ok."""
     if frequency == "M":
         year, month = int(period[:4]), int(period[5:7])
         return period + "-01", (date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)).isoformat()
@@ -241,10 +246,10 @@ def period_bounds(period: str, frequency: str) -> tuple[str, str]:
     return period + "-01-01", period + "-01-01"
 
 
-def period_ok(period: str, frequency: str, today: date) -> bool:
-    shapes = {"M": (7, "-"), "Q": (7, "-Q"), "A": (4, "")}
-    length, marker = shapes[frequency]
-    if len(period) != length or not period[:4].isdigit() or (marker and period[4:4 + len(marker)] != marker):
+def period_ok(period: object, frequency: str, today: date) -> bool:
+    shape = _PERIOD_SHAPES.get(frequency)
+    match = shape.fullmatch(period) if shape is not None and isinstance(period, str) else None
+    if match is None or int(match.group(1)) < 1:
         return False
     start, _ = period_bounds(period, frequency)
     return start <= today.isoformat()
