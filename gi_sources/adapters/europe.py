@@ -71,11 +71,6 @@ class EcbKeyInterestRates(SourceAdapter):
         return "FM.D.U2.EUR.4F.KR.%s.LEV" % code
 
     def run(self, ctx: RunContext) -> None:
-        for code, (series_id, name) in self.SERIES.items():
-            ctx.put_series(Series(series_id=series_id, source_id=self.source_id, source_series_key=f"FM/D.U2.EUR.4F.KR.{code}.LEV",
-                                  name=name, unit="% rocznie", frequency="D", geo="EA", measure="LEVEL", source_url=ECB_API + f"D.U2.EUR.4F.KR.{code}.LEV",
-                                  definition="Poziom stopy obowiązujący w danym dniu roboczym TARGET (nie data decyzji Rady Prezesów).",
-                                  metadata={"human_url": "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/key_ecb_interest_rates/html/index.en.html"}))
         today = ctx.today_warsaw()
         last = ctx.checkpoint("last_period")
         start = (date.fromisoformat(last) - timedelta(days=14)) if last else today - timedelta(days=self.HISTORY_DAYS)
@@ -95,6 +90,12 @@ class EcbKeyInterestRates(SourceAdapter):
         newest = last
         keys = {self.key(code): code for code in self.SERIES}
         with ctx.unit():
+            # Only after a valid answer: a failed download must not move the series' last_fetched_at.
+            for code, (series_id, name) in self.SERIES.items():
+                ctx.put_series(Series(series_id=series_id, source_id=self.source_id, source_series_key=f"FM/D.U2.EUR.4F.KR.{code}.LEV",
+                                      name=name, unit="% rocznie", frequency="D", geo="EA", measure="LEVEL", source_url=ECB_API + f"D.U2.EUR.4F.KR.{code}.LEV",
+                                      definition="Poziom stopy obowiązujący w danym dniu roboczym TARGET (nie data decyzji Rady Prezesów).",
+                                      metadata={"human_url": "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/key_ecb_interest_rates/html/index.en.html"}))
             for index, row in enumerate(rows):
                 where = "ecb[%d]" % index
                 # GI-I34: the full SDMX key of the series definition (FM.D.U2.EUR.4F.KR.<code>.LEV), not its next-to-last part:
@@ -214,8 +215,6 @@ class EurostatHicpEuroArea(SourceAdapter):
                       metadata=metadata)
 
     def run(self, ctx: RunContext) -> None:
-        for unit in self.UNITS:
-            ctx.put_series(self.series(unit))
         today = ctx.today_warsaw()
         since = "%d-%02d" % (today.year - 2, today.month)
         data, response = ctx.get_json(EUROSTAT_API + "?geo=EA20&coicop18=TOTAL&sinceTimePeriod=%s&lang=EN" % since)
@@ -224,7 +223,9 @@ class EurostatHicpEuroArea(SourceAdapter):
         updated = clean_text(data.get("updated"), 40)
         with ctx.unit():
             for unit in self.UNITS:
-                ctx.put_series(self.series(unit, updated))         # the dataset's date, kept apart from the values (GI-I36)
+                # The dataset's date, kept apart from the values (GI-I36). Only after a valid answer: a failed download
+                # must not erase the known date nor move the series' last_fetched_at.
+                ctx.put_series(self.series(unit, updated))
             for index, (coords, value, flag) in enumerate(jsonstat_values(data)):
                 where = "eurostat[%d]" % index
                 unit, period = coords.get("unit"), coords.get("time", "")
