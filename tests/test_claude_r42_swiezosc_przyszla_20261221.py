@@ -57,6 +57,12 @@ class FutureSuccess(unittest.TestCase):
         self.assertEqual(runner.freshness({"last_status": "FAILED_SOURCE_FORMAT"}, self.adapter, self.now), "UNAVAILABLE")
         self.assertEqual(runner.freshness(None, self.adapter, self.now), "NEVER_FETCHED")
 
+    def test_future_outranks_a_failed_status(self) -> None:
+        # r43, jeden kontrakt zegara (gi-runner #103, aplikacja GI #36, integracja 0b2c95d): znacznik sukcesu z przyszłości
+        # rozstrzyga przed porażką — przy niespójnym zegarze nie wiadomo, czy porażka jest nowsza od sukcesu.
+        self.assertEqual(runner.freshness(self.at(300, "FAILED_SOURCE_UNAVAILABLE"), self.adapter, self.now), "FUTURE")
+        self.assertEqual(runner.freshness(self.at(60, "FAILED_SOURCE_UNAVAILABLE"), self.adapter, self.now), "UNAVAILABLE")
+
 
 class FutureSuccessDownstream(review.StoreCase):
     def setUp(self) -> None:
