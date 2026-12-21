@@ -79,6 +79,7 @@ class GusBdlRegional(SourceAdapter):
     SUBJECTS = {72305: "P2137 Ludność wg grup wieku i płci", 60270: "P2392 Stopa bezrobocia rejestrowanego",
                 64428: "P2497 Przeciętne miesięczne wynagrodzenia brutto", 458271: "P3498 Produkt krajowy brutto ogółem"}
     YEARS = 6
+    observation_dates = "DATASET"          # GI-I36: lastUpdate dates the whole answer, not each year's value
 
     def run(self, ctx: RunContext) -> None:
         attributes, _ = ctx.get_json(API + "attributes?format=json&lang=pl&page-size=100")
@@ -131,8 +132,8 @@ class GusBdlRegional(SourceAdapter):
                                                   price_basis=basis, source_url=API + "data/by-unit/%s?var-id=%d" % (row["id"], variable),
                                                   definition="BDL: temat %s, zmienna %d. Zakres i metodologia jak w metadanych BDL "
                                                              "(mogą różnić się od wskaźników z komunikatów GUS o tej samej nazwie)." % (self.SUBJECTS[variable], variable),
-                                                  metadata={"bdl_unit_id": row["id"], "unit_level": level, "human_url": self.homepage}))
+                                                  metadata={"bdl_unit_id": row["id"], "unit_level": level, "human_url": self.homepage,
+                                                            "dataset_updated_at": published or None}))
                         ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                         value_text=repr(value) if isinstance(value, float) else str(value),
-                                                        response_sha256=response.sha256, published_at=published or None,
-                                                        status_flag=values[attr]))
+                                                        response_sha256=response.sha256, status_flag=values[attr]))

@@ -93,6 +93,11 @@ class SourceAdapter:
     limits = Limits()
     schedule: SchedulePolicy
     domain = ""                    # grouping in the UI: poland-parliament, poland-law, economy...
+    # GI-I36: what the source dates. OBSERVATION: a published_at it gives belongs to that value. DATASET: it dates only the
+    # whole dataset or answer (WDI lastupdated, BDL lastUpdate, Eurostat updated) — kept with the series as
+    # metadata.dataset_updated_at, never as a value's publication date; published_at of such series (also one stored
+    # before) is not shown as one (comparison.publication).
+    observation_dates = "OBSERVATION"
 
     def run(self, ctx: "RunContext") -> None:
         raise NotImplementedError

@@ -94,6 +94,7 @@ class WorldBankCoreIndicators(SourceAdapter):
         "SI.POV.DDAY": ("SHARE_OF_POPULATION_PCT", "% ludności", "Ubóstwo skrajne (3,00 USD dziennie, PPP 2021)", "NOT_APPLICABLE"),
     }
     YEARS = 6
+    observation_dates = "DATASET"          # GI-I36: lastupdated dates the whole indicator, not each year's value
     FIRST_YEAR: int | None = None
     LAST_YEAR: int | None = None
 
@@ -154,11 +155,11 @@ class WorldBankCoreIndicators(SourceAdapter):
                                               measure=measure, price_basis=basis, source_url=API + "country/%s/indicator/%s" % (iso3, code),
                                               definition="World Development Indicators, %s." % code,
                                               metadata={"iso3": iso3, "region": economy["region"], "income": economy["income"],
-                                                        "human_url": "https://data.worldbank.org/indicator/%s?locations=%s" % (code, economy["iso2"])}))
+                                                        "human_url": "https://data.worldbank.org/indicator/%s?locations=%s" % (code, economy["iso2"]),
+                                                        "dataset_updated_at": updated or None}))
                     ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                     value_text=repr(value) if isinstance(value, float) else str(value),
-                                                    response_sha256=response.sha256, published_at=updated or None,
-                                                    status_flag=(row.get("obs_status") or None)))
+                                                    response_sha256=response.sha256, status_flag=(row.get("obs_status") or None)))
         if not_read:
             ctx.notes["pages_not_read"] = not_read
             ctx.mark_partial("MORE_PAGES")

@@ -63,7 +63,8 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
                                              latest[0]["period"], latest[1]["period"] if len(latest) > 1 else None),
                  **({"change_unavailable_reason": reason} if len(latest) > 1 and (reason := comparison.not_comparable(
                      comparison.rule(series["measure"], series["unit"]), latest[0]["period"], latest[1]["period"])) else {}),
-                 **comparison.publication(latest[0])}
+                 **comparison.publication(latest[0], **comparison.series_dates(
+                     public.get(series["source_id"]), json.loads(series["metadata_json"] or "{}")))}
         if country(geo) != geo:
             target["regions"].setdefault(geo, []).append(entry)
         else:

@@ -917,6 +917,10 @@ class Api:
 
     # ------------------------------------------------------------------- economy
 
+    def dates(self, series: Mapping[str, Any]) -> dict[str, Any]:
+        """GI-I36: how the series' source dates its values (comparison.publication keywords)."""
+        return comparison.series_dates(self.adapters.get(series["source_id"]), series.get("metadata"))
+
     def economy_series(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         source = query.get("source")
         if source and source not in self.adapters:
@@ -927,7 +931,7 @@ class Api:
             if needle and not (matches(series["name"], needle) or matches(series["series_id"], needle)):
                 continue
             latest = store.latest_observations(series["series_id"], 1)
-            result.append({**_series(series), "latest": _observation(latest[0]) if latest else None})
+            result.append({**_series(series), "latest": _observation(latest[0], self.dates(series)) if latest else None})
         return {"series": result}, tuple(sorted({item["source_id"] for item in result}))
 
     def economy_observations(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
@@ -946,7 +950,8 @@ class Api:
         since = self.day(query.get("since"), "since")
         revisions = query.get("revisions") == "1"
         rows = store.observations(series_id, since=since, limit=limit, include_superseded=revisions)
-        return ({"series": _series(series), "observations": [_observation(row) for row in rows],
+        dates = self.dates(series)
+        return ({"series": _series(series), "observations": [_observation(row, dates) for row in rows],
                  "gaps_interpolated": False}, (series["source_id"],))
 
     def economy_poland(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
@@ -973,7 +978,7 @@ class Api:
                 change = comparison.change(series_rule, latest["value_text"], previous["value_text"], latest["period"], previous["period"])
                 if change is not None:
                     change.update({"previous_period": previous["period"], "previous_value": previous["value_text"]})
-            cards.append({"series": _series(series), "latest": _observation(latest) if latest else None,
+            cards.append({"series": _series(series), "latest": _observation(latest, self.dates(series)) if latest else None,
                           "change_from_previous": change, **({"change_unavailable_reason": unavailable} if unavailable else {}),
                           "points": [{"period": row["period"], "value": row["value"]} for row in numeric]})
         return {"cards": cards, "gaps_interpolated": False}, tuple(sorted(sources))
@@ -998,11 +1003,11 @@ def _series(series: Mapping[str, Any]) -> dict[str, Any]:
     return item
 
 
-def _observation(row: Mapping[str, Any]) -> dict[str, Any]:
+def _observation(row: Mapping[str, Any], dates: Mapping[str, Any] | None = None) -> dict[str, Any]:
     item = {key: row[key] for key in (
         "period", "period_start", "period_end", "value", "value_text", "status_flag", "published_at", "source_ref",
         "revision", "recorded_at", "is_current", "response_sha256")}
-    item.update(comparison.publication(row))
+    item.update(comparison.publication(row, **(dates or {})))
     if row.get("run_id"):
         item["run_id"] = row["run_id"]
     return item
