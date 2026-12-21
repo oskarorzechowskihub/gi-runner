@@ -458,6 +458,9 @@ class HttpClient:
         self.observer = observer
         self.budget = budget
         self.slow_retry_ceiling_seconds = max(timeout_seconds, slow_retry_ceiling_seconds)
+        # GI-I33: hosts that gave a response this source accepted (its ok_statuses; JSON that decoded) — the evidence
+        # that a host answers again. A run without requests, or with only failed answers from a host, proves nothing.
+        self.answered_hosts: set[str] = set()
         self._last_request: float | None = None
 
     def _pace(self) -> None:
@@ -580,6 +583,17 @@ class HttpClient:
     def get(self, url: str, *, accept: str = "application/json", max_response_bytes: int | None = None,
             ok_statuses: Iterable[int] = (200,), conditional: Mapping[str, str | None] | None = None,
             encoding: str = "gzip") -> Response:
+        response = self._get(url, accept=accept, max_response_bytes=max_response_bytes, ok_statuses=ok_statuses,
+                             conditional=conditional, encoding=encoding)
+        self._answered(response)
+        return response
+
+    def _answered(self, response: Response) -> None:
+        self.answered_hosts.add((urlsplit(response.final_url).hostname or "").lower())
+
+    def _get(self, url: str, *, accept: str = "application/json", max_response_bytes: int | None = None,
+             ok_statuses: Iterable[int] = (200,), conditional: Mapping[str, str | None] | None = None,
+             encoding: str = "gzip") -> Response:
         validate_url(url, self.allowed_hosts)
         limit = max_response_bytes or self.max_response_bytes
         accepted = set(ok_statuses)
@@ -632,9 +646,12 @@ class HttpClient:
             self.sleeper(wait)
 
     def get_json(self, url: str, **kwargs: Any) -> tuple[Any, Response]:
-        response = self.get(url, **kwargs)
+        response = self._get(url, **kwargs)
         if response.status in (204, 304, 404) or not response.body:
+            self._answered(response)
             return None, response
         if is_markup(response.body):
             raise TransportError("MARKUP_INSTEAD_OF_JSON", status=response.status, attempts=response.attempts)
-        return decode_json(response.body), response
+        data = decode_json(response.body)
+        self._answered(response)
+        return data, response
