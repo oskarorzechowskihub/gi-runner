@@ -240,7 +240,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
     imported: dict[str, str | None] = {}
     for change in changes:
         if change["record_type"] == "government_project" and change["entity_kind"] == "record":
-            record = store.record(change["entity_id"])
+            record = store.record_at(change["entity_id"], until)          # GI-I25: as it stood at the cutoff
             # "New to this store" is not "new at the source": a first import brings in the whole register.
             # A new entry counts when the register itself dates it inside the window, or up to 7 days earlier when a
             # later run of the source read it only now (no earlier package could carry it).
@@ -265,7 +265,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
             continue
         seen_series.add(change["entity_id"])
         series = store.series(change["entity_id"])
-        latest = store.latest_observations(change["entity_id"], 2)
+        latest = store.latest_observations(change["entity_id"], 2, until=until)   # GI-I25: no value read after the cutoff
         if not series or not latest:
             continue
         # The package lists the headline series and every corrected one; the rest are counted.
@@ -292,7 +292,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
             continue
         if comparison.time_rounding_only(change["detail"].get("changed")):     # e.g. GOV.UK dropping the seconds
             continue
-        record = store.record(change["entity_id"])
+        record = store.record_at(change["entity_id"], until)
         if record:
             corrections.append(_item(record, adapters, changed=change["detail"].get("changed", [])[:8],
                                      detected_at=change["detected_at"]))
