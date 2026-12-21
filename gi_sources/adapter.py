@@ -161,6 +161,7 @@ class RunContext:
         self.partial_reason: str | None = None
         self._series_updates: dict[str, tuple[str, str]] = {}
         self.observations_metadata = 0     # GI-I27: versions that only filled in or corrected metadata
+        self.links_retracted = 0           # GI-I38: links a complete source record no longer states
         # GI-I35: observations of the open outermost unit, by (series, period, response), written when the unit ends
         self._pending: dict[tuple[str, str, str], list[Observation]] | None = None
         # (name, holder, ttl_seconds) of the source lease the runner took for this run; renewed while the run works
@@ -238,10 +239,10 @@ class RunContext:
 
     def _tallies(self) -> Any:
         return ({name: getattr(self.counters, name) for name in self._UNIT_COUNTERS}, dict(self._series_updates),
-                self.observations_metadata)
+                self.observations_metadata, self.links_retracted)
 
     def _restore_tallies(self, saved: Any) -> None:
-        counters, series_updates, self.observations_metadata = saved
+        counters, series_updates, self.observations_metadata, self.links_retracted = saved
         for name, value in counters.items():
             setattr(self.counters, name, value)
         self._series_updates = series_updates
@@ -259,7 +260,16 @@ class RunContext:
         return outcome
 
     def put_link(self, link: Link) -> None:
-        self.store.put_link(link, source_id=self.adapter.source_id, now=self.now_text())
+        self.store.put_link(link, source_id=self.adapter.source_id, now=self.now_text(), run_id=self.run_id)
+
+    def settle_links(self, anchor: str, side: str, relation: str, keep: Iterable[str], basis: Mapping[str, Any]) -> int:
+        """GI-I38: the record `anchor` read just now states its `relation` links in full (side "from": links from it,
+        "to": links to it) and their other ends are `keep`; a link this source stated before and not any more stops
+        being current (history kept). Only for a complete list: a field the answer lacks or cut is no retraction."""
+        retracted = self.store.retract_links(self.adapter.source_id, anchor=anchor, side=side, relation=relation,
+                                             keep=frozenset(keep), now=self.now_text(), run_id=self.run_id, basis=basis)
+        self.links_retracted += retracted
+        return retracted
 
     def put_series(self, series: Series) -> None:
         self.store.put_series(series, now=self.now_text(), parser_version=self.adapter.parser_version,

@@ -146,6 +146,25 @@ CREATE INDEX event_log_time ON event_log(occurred_at);
 CREATE TRIGGER event_log_no_update BEFORE UPDATE ON event_log BEGIN SELECT RAISE(ABORT,'APPEND_ONLY'); END;
 """
 
+# GI-I38: when a source stopped stating a link. Not part of SCHEMA (user_version stays 1, a copy written before restores as
+# before: an extra table); a writer adds it to every store it opens. A link without any period here is current from its
+# first_seen_at (every link written before, or by a writer without this table). Once a source's complete record no longer
+# states a link, that source's period is closed (valid_to); a link is current while any source's period is open, so a
+# link still stated by an independent source stays. Periods are only added or closed, never deleted or moved.
+LINK_PERIODS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS link_periods(
+ from_id TEXT NOT NULL, relation TEXT NOT NULL, to_id TEXT NOT NULL, source_id TEXT NOT NULL,
+ valid_from TEXT NOT NULL, valid_to TEXT, opened_run_id TEXT, closed_run_id TEXT, closed_basis_json TEXT,
+ PRIMARY KEY(from_id, relation, to_id, source_id, valid_from)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS link_periods_to ON link_periods(to_id, relation);
+CREATE TRIGGER IF NOT EXISTS link_periods_no_delete BEFORE DELETE ON link_periods BEGIN SELECT RAISE(ABORT,'APPEND_ONLY'); END;
+CREATE TRIGGER IF NOT EXISTS link_periods_fixed BEFORE UPDATE ON link_periods
+ WHEN NEW.from_id IS NOT OLD.from_id OR NEW.relation IS NOT OLD.relation OR NEW.to_id IS NOT OLD.to_id
+  OR NEW.source_id IS NOT OLD.source_id OR NEW.valid_from IS NOT OLD.valid_from OR NEW.opened_run_id IS NOT OLD.opened_run_id
+ BEGIN SELECT RAISE(ABORT,'APPEND_ONLY'); END;
+"""
+
 # 1 for a REVISED change (table changes AS c) recorded when GI read the source with another parser than before:
 # the difference is then no evidence that the source changed the document.
 # A revision is a reread when the record's previous reading came from another parser version. Since GI-ODCZYT-BEZ-ZMIAN the
@@ -301,11 +320,19 @@ class SourceStore:
                         "PRAGMA user_version=%d;COMMIT;" % SCHEMA_VERSION)
                 elif version != SCHEMA_VERSION:
                     raise StoreError("STORE_SCHEMA_UNSUPPORTED")
+                if not self._has_link_periods():
+                    # GI-I38, additive: one new table (with its index and triggers) in one transaction, nothing else
+                    self.db.executescript("BEGIN IMMEDIATE;" + LINK_PERIODS_SCHEMA + "COMMIT;")
             elif self.db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
                 raise StoreError("STORE_SCHEMA_UNSUPPORTED")
+            # A read-only store written before GI-I38 has no periods: every link is current from its first_seen_at.
+            self._link_periods = self._has_link_periods()
         except BaseException:
             self.db.close()
             raise
+
+    def _has_link_periods(self) -> bool:
+        return self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='link_periods'").fetchone() is not None
 
     def close(self) -> None:
         self.db.close()
@@ -590,12 +617,92 @@ class SourceStore:
             self.db.executemany("INSERT INTO voting_votes VALUES(?,?,?,?,?)",
                                 [(canonical_id, mp_id, name, club, vote) for mp_id, name, club, vote in votes])
 
-    def put_link(self, link: Link, *, source_id: str, now: str) -> None:
+    def put_link(self, link: Link, *, source_id: str, now: str, run_id: str | None = None) -> None:
+        key = (link.from_id, link.relation, link.to_id)
         with self.unit():
+            known = self.db.execute("SELECT source_id, first_seen_at FROM links WHERE from_id=? AND relation=? AND to_id=?",
+                                    key).fetchone()
             self.db.execute(
                 "INSERT INTO links VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(from_id,relation,to_id) DO UPDATE SET "
                 "status=excluded.status,evidence_json=excluded.evidence_json,last_seen_at=excluded.last_seen_at",
                 (link.from_id, link.relation, link.to_id, link.status, canonical_json(link.evidence), source_id, now, now))
+            if known is not None and self._link_periods:
+                self._state_link(key, known, source_id, now, run_id)
+
+    def _state_link(self, key: tuple[str, str, str], known: sqlite3.Row, source_id: str, now: str, run_id: str | None) -> None:
+        """GI-I38: `source_id` states the known link `key` (again). Without periods the link's first source states it
+        from first_seen_at; another source gets its own period (the first one's is written out first), so a later
+        retraction by either leaves the other's. A source whose period was closed opens a new one: the gap stays in the
+        history, except a retraction of this very second, which is undone."""
+        periods = self.db.execute("SELECT source_id, valid_from, valid_to FROM link_periods WHERE from_id=? AND relation=? "
+                                  "AND to_id=?", key).fetchall()
+        insert = ("INSERT INTO link_periods(from_id,relation,to_id,source_id,valid_from,valid_to,opened_run_id) "
+                  "VALUES(?,?,?,?,?,NULL,?)")
+        if not periods:
+            if known["source_id"] == source_id:
+                return
+            self.db.execute(insert, (*key, known["source_id"], known["first_seen_at"], None))
+            self.db.execute(insert, (*key, source_id, now, run_id))
+            return
+        own = [period for period in periods if period["source_id"] == source_id]
+        if any(period["valid_to"] is None for period in own):
+            return
+        if any(period["valid_to"] == now for period in own):
+            self.db.execute("UPDATE link_periods SET valid_to=NULL, closed_run_id=NULL, closed_basis_json=NULL WHERE from_id=? "
+                            "AND relation=? AND to_id=? AND source_id=? AND valid_to=?", (*key, source_id, now))
+            return
+        self.db.execute(insert + " ON CONFLICT(from_id,relation,to_id,source_id,valid_from) DO UPDATE SET valid_to=NULL, "
+                        "closed_run_id=NULL, closed_basis_json=NULL",
+                        (*key, source_id, now, run_id))
+
+    def retract_links(self, source_id: str, *, anchor: str, side: str, relation: str, keep: set[str] | frozenset[str],
+                      now: str, run_id: str, basis: Mapping[str, Any] | None = None) -> int:
+        """GI-I38: a complete record of `source_id` states every `relation` link at `anchor` (side "from": links from
+        it, "to": links to it); the other ends are `keep`. A link the source stated before and not any more is retracted
+        for this source (its period closes at `now`). Links of other sources are untouched; the row in `links` stays
+        (history). Call it only with a record that states the relation in full: an absent or cut list is no retraction.
+        Returns the number of retracted links."""
+        if side not in ("from", "to"):
+            raise ValueError("side must be 'from' or 'to'")
+        if not self._link_periods:
+            raise StoreError("READ_ONLY")
+        column, other = ("from_id", "to_id") if side == "from" else ("to_id", "from_id")
+        basis_json = canonical_json(dict(basis or {}))
+        retracted = 0
+        with self.unit():
+            for row in self.db.execute("SELECT from_id, to_id, source_id, first_seen_at FROM links WHERE %s=? AND relation=?"
+                                       % column, (anchor, relation)).fetchall():
+                if row[other] in keep:
+                    continue
+                key = (row["from_id"], relation, row["to_id"])
+                periods = self.db.execute("SELECT source_id, valid_to FROM link_periods WHERE from_id=? AND relation=? "
+                                          "AND to_id=?", key).fetchall()
+                if not periods:
+                    if row["source_id"] != source_id:
+                        continue
+                    self.db.execute("INSERT INTO link_periods VALUES(?,?,?,?,?,?,?,?,?)",
+                                    (*key, source_id, row["first_seen_at"], now, None, run_id, basis_json))
+                elif any(period["source_id"] == source_id and period["valid_to"] is None for period in periods):
+                    self.db.execute("UPDATE link_periods SET valid_to=?, closed_run_id=?, closed_basis_json=? WHERE from_id=? "
+                                    "AND relation=? AND to_id=? AND source_id=? AND valid_to IS NULL",
+                                    (now, run_id, basis_json, *key, source_id))
+                else:
+                    continue
+                retracted += 1
+        return retracted
+
+    def link_valid_clause(self, alias: str = "links", at: str | None = None) -> tuple[str, tuple[str, ...]]:
+        """GI-I38: SQL condition (and its parameters) for a row `alias` of links: current (at=None), or known to GI and
+        stated by a source at the moment `at` (a past edition sees the links as they were then)."""
+        if not self._link_periods:
+            return ("%s.first_seen_at<=?" % alias, (at,)) if at else ("1", ())
+        same = "p.from_id={0}.from_id AND p.relation={0}.relation AND p.to_id={0}.to_id".format(alias)
+        if at is None:
+            return ("(NOT EXISTS(SELECT 1 FROM link_periods p WHERE {0}) OR "
+                    "EXISTS(SELECT 1 FROM link_periods p WHERE {0} AND p.valid_to IS NULL))".format(same), ())
+        return ("{1}.first_seen_at<=? AND (NOT EXISTS(SELECT 1 FROM link_periods p WHERE {0}) OR "
+                "EXISTS(SELECT 1 FROM link_periods p WHERE {0} AND p.valid_from<=? AND (p.valid_to IS NULL OR p.valid_to>?)))"
+                .format(same, alias), (at, at, at))
 
     def put_series(self, series: Series, *, now: str, parser_version: str, rights_ref: str) -> None:
         with self.unit():
@@ -750,15 +857,18 @@ class SourceStore:
         return [dict(row) for row in self.db.execute(
             "SELECT mp_id,mp_name,club,vote FROM voting_votes WHERE canonical_id=? ORDER BY club,mp_name", (canonical_id,))]
 
-    def links_from(self, canonical_id: str) -> list[dict[str, Any]]:
-        return self._links("SELECT * FROM links WHERE from_id=? ORDER BY relation,to_id", canonical_id)
+    def links_from(self, canonical_id: str, *, at: str | None = None) -> list[dict[str, Any]]:
+        """Current links from the record (GI-I38: not those its sources retracted); `at`: the links valid then."""
+        valid, params = self.link_valid_clause("links", at)
+        return self._links("SELECT * FROM links WHERE from_id=? AND %s ORDER BY relation,to_id" % valid, (canonical_id, *params))
 
-    def links_to(self, canonical_id: str) -> list[dict[str, Any]]:
-        return self._links("SELECT * FROM links WHERE to_id=? ORDER BY relation,from_id", canonical_id)
+    def links_to(self, canonical_id: str, *, at: str | None = None) -> list[dict[str, Any]]:
+        valid, params = self.link_valid_clause("links", at)
+        return self._links("SELECT * FROM links WHERE to_id=? AND %s ORDER BY relation,from_id" % valid, (canonical_id, *params))
 
-    def _links(self, sql: str, canonical_id: str) -> list[dict[str, Any]]:
+    def _links(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
         result = []
-        for row in self.db.execute(sql, (canonical_id,)):
+        for row in self.db.execute(sql, params):
             item = dict(row)
             item["evidence"] = json.loads(item.pop("evidence_json"))
             result.append(item)

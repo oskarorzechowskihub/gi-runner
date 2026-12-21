@@ -495,11 +495,14 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     # Potwierdzenia = liczba INNYCH źródeł z rekordem tego samego zdarzenia. Lista zdarzeń może mieć ten sam rekord dwa razy
     # (NOWY i POPRAWIONY w jednym oknie), a jedno źródło może dać kilka kandydatów — liczymy każde źródło raz.
     confirming: dict[str, set[str]] = {}
+    # GI-I38: the links valid at the edition's end (known by then and not yet retracted by their source), not every link
+    # ever seen: a corrected relation no longer joins cases, and an earlier edition still groups as it did then.
+    valid, valid_params = store.link_valid_clause("links", effective_until)
     for canonical_id in dict.fromkeys(event["canonical_id"] for event in events):
         cases.find(canonical_id)
         for row in store.db.execute(
-            "SELECT from_id, relation, to_id FROM links WHERE (from_id=? OR to_id=?) AND first_seen_at<=? AND relation IN (%s)"
-            % ",".join("?" * len(CASE_RELATIONS)), (canonical_id, canonical_id, effective_until, *CASE_RELATIONS)
+            "SELECT from_id, relation, to_id FROM links WHERE (from_id=? OR to_id=?) AND %s AND relation IN (%s)"
+            % (valid, ",".join("?" * len(CASE_RELATIONS))), (canonical_id, canonical_id, *valid_params, *CASE_RELATIONS)
         ):
             cases.join(row["from_id"], row["to_id"])
             if row["relation"] == "SAME_EVENT_AS":
@@ -567,8 +570,8 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
         status = ("BLOCKED_RIGHTS" if statuses == {"BLOCKED_RIGHTS"} else "NEEDS_CHECK" if "NEEDS_CHECK" in statuses or "BLOCKED_RIGHTS" in statuses
                   else "VERIFIED")
         linked = [row[0] for row in store.db.execute(
-            "SELECT to_id FROM links WHERE from_id=? AND first_seen_at<=? AND relation IN ('PUBLISHED_AS','INITIATED_BY_PRINT')",
-            (key, effective_until),
+            "SELECT to_id FROM links WHERE from_id=? AND %s AND relation IN ('PUBLISHED_AS','INITIATED_BY_PRINT')" % valid,
+            (key, *valid_params),
         )]
         # Earlier information of this case = records linked to the case anchor in the store that are not part of today's window
         # (e.g. the print that started a law, an earlier stage). Only stored links are used — nothing is inferred.
@@ -577,9 +580,9 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
         # Ten sam rekord bywa połączony ze sprawą w obu kierunkach (proces → druk INITIATED_BY_PRINT i druk → proces
         # PART_OF_PROCESS): jeden wpis na rekord, relacja w stałej kolejności CASE_RELATIONS — niezależnie od kolejności wierszy.
         rows = store.db.execute("SELECT DISTINCT CASE WHEN from_id=? THEN to_id ELSE from_id END AS other, relation FROM links "
-                                "WHERE (from_id=? OR to_id=?) AND first_seen_at<=? AND relation IN (%s)"
-                                % ",".join("?" * len(CASE_RELATIONS)),
-                                (key, key, key, effective_until, *CASE_RELATIONS)).fetchall()
+                                "WHERE (from_id=? OR to_id=?) AND %s AND relation IN (%s)"
+                                % (valid, ",".join("?" * len(CASE_RELATIONS))),
+                                (key, key, key, *valid_params, *CASE_RELATIONS)).fetchall()
         listed: set[str] = set()
         for other, relation in sorted(((row[0], row[1]) for row in rows), key=lambda r: (r[0], CASE_RELATIONS.index(r[1]))):
             if other in listed or other in in_window:

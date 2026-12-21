@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import quote
 
 from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, capped, clean_text, date_text,
@@ -30,6 +30,8 @@ _ELI = re.compile(r"^(DU|MP)/\d{4}/\d{1,5}$")
 _STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")         # sejm.local_stamp: Warsaw wall time
 _ADDRESS = re.compile(r"^W(DU|MP)\d{11}$")
 _FILE = re.compile(r"^[0-9A-Za-z._-]{1,60}$")
+_PRINT_NUMBER = re.compile(r"^[0-9A-Za-z-]{1,16}$")
+REFERENCE_LINKS = 40        # links per reference group (act_record); a longer group is no complete list of them
 IN_FORCE = frozenset({"IN_FORCE", "NOT_IN_FORCE", "UNKNOWN"})
 RELATIONS = {"Akty zmienione": "AMENDS", "Akty uchylone": "REPEALS", "Akty zmieniające": "AMENDED_BY",
              "Akty uchylające": "REPEALED_BY", "Podstawa prawna": "HAS_LEGAL_BASIS",
@@ -81,7 +83,7 @@ def act_record(item: Any, response_sha256: str, where: str) -> tuple[Record, lis
         references[clean_text(group, 80) or "?"] = {"count": len(entries), "items": ids[:40]}
         relation = RELATIONS.get(group)
         if relation:
-            for entry in ids[:40]:
+            for entry in ids[:REFERENCE_LINKS]:
                 links.append(Link(canonical, relation, "eli:" + entry["eli"],
                                   {"basis": "reference group in the ELI act record", "group": group,
                                    "date": entry["date"], "article": entry["article"]}))
@@ -90,7 +92,7 @@ def act_record(item: Any, response_sha256: str, where: str) -> tuple[Record, lis
         if not isinstance(entry, dict):
             continue
         term, number = entry.get("term"), entry.get("number")
-        if isinstance(term, int) and not isinstance(term, bool) and isinstance(number, str) and re.match(r"^[0-9A-Za-z-]{1,16}$", number):
+        if _print_reference(entry):
             prints.append({"term": term, "number": number, "process_id": tid(term, "process", number)})
             links.append(Link(tid(term, "process", number), "PUBLISHED_AS", canonical,
                               {"basis": "print reference in the ELI act record", "term": term, "print": number}))
@@ -130,6 +132,33 @@ def act_record(item: Any, response_sha256: str, where: str) -> tuple[Record, lis
         effective_from=payload["entry_into_force"], effective_to=payload["repeal_date"] or payload["expiration_date"],
         status=in_force)
     return record, links
+
+
+def _print_reference(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    term, number = entry.get("term"), entry.get("number")
+    return isinstance(term, int) and not isinstance(term, bool) and isinstance(number, str) and _PRINT_NUMBER.match(number) is not None
+
+
+def stated_links(item: Mapping[str, Any]) -> dict[tuple[str, str], frozenset[str]]:
+    """GI-I38: the relations this act record states in full, {(side, relation): ids at the other end}, for
+    RunContext.settle_links. `prints` (PUBLISHED_AS from the Sejm processes to the act) counts when the field is a list
+    of well-formed entries; the reference relations (links from the act) when `references` is an object and the group
+    is absent (none) or a list of well-formed entries no longer than the links act_record writes. A field the answer
+    lacks, of another type, with an entry not understood, or cut, says nothing about the links: none is retracted."""
+    stated: dict[tuple[str, str], frozenset[str]] = {}
+    prints = item.get("prints")
+    if isinstance(prints, list) and all(_print_reference(entry) for entry in prints):
+        stated[("to", "PUBLISHED_AS")] = frozenset(tid(entry["term"], "process", entry["number"]) for entry in prints)
+    references = item.get("references")
+    if isinstance(references, dict):
+        for group, relation in RELATIONS.items():
+            entries = references.get(group, [])
+            if (isinstance(entries, list) and len(entries) <= REFERENCE_LINKS and
+                    all(isinstance(entry, dict) and isinstance(entry.get("id"), str) and _ELI.match(entry["id"]) for entry in entries)):
+                stated[("from", relation)] = frozenset("eli:" + entry["id"] for entry in entries)
+    return stated
 
 
 class EliLegalActs(SourceAdapter):
@@ -273,6 +302,10 @@ class EliLegalActs(SourceAdapter):
             ctx.put_record(record)
             for link in links:
                 ctx.put_link(link)
+            for (side, relation), keep in stated_links(item).items():
+                ctx.settle_links(record.canonical_id, side, relation, keep,
+                                 {"basis": "complete list in the ELI act record", "relation": relation,
+                                  "response_sha256": response_sha256})
         return skipped
 
 

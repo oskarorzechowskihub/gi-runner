@@ -994,6 +994,11 @@ class SejmMembers(_SejmBase):
                 if payload["club"]:
                     ctx.put_link(Link(tid(term, "mp", mp_id), "MEMBER_OF_CLUB", tid(term, "club", payload["club"]),
                                       {"basis": "club field of the MP record", "value": payload["club"]}))
+                    # GI-I38: the record names the MP's one club now; an earlier club is no current membership. A record
+                    # without a club says nothing about it: nothing retracted.
+                    ctx.settle_links(tid(term, "mp", mp_id), "from", "MEMBER_OF_CLUB", {tid(term, "club", payload["club"])},
+                                     {"basis": "club field of the MP record", "value": payload["club"],
+                                      "response_sha256": response.sha256})
         data, response = ctx.get_json("%s/term%d/clubs" % (API, term))
         if not isinstance(data, list):
             raise SchemaError("ROOT_TYPE", "clubs")
