@@ -730,7 +730,11 @@ class SourceStore:
         snapshot = next((revision for revision in reversed(history) if revision["recorded_at"] <= until), None)
         if snapshot is None:
             return None
-        url = record["document_url"]
+        # Fields the revision table does not keep are rolled back through the later revisions' changed_fields, newest
+        # first: what was "before" the first change after the snapshot is the value at the snapshot. GI-I12: validation
+        # status is part of the content (content_sha256), so each of its changes made a revision that names it; without
+        # this the current status leaked into the version of the cutoff.
+        url, validation = record["document_url"], record["validation_status"]
         for revision in reversed(history):
             if revision["revision"] <= snapshot["revision"]:
                 break
@@ -739,7 +743,10 @@ class SourceStore:
                     before = change["before"]
                     # Long URLs are clipped in the audit history and cannot be recovered exactly.
                     url = before if isinstance(before, str) and not before.endswith("...") else None
-        return {**record, **snapshot, "document_url": url}
+                elif change["field"] == "validation_status":
+                    validation = change["before"]
+        return {**record, **snapshot, "document_url": url, "validation_status": validation,
+                "last_changed_at": snapshot["recorded_at"]}
 
     def records(self, record_type: str, *, where: str = "", params: Sequence[Any] = (), order: str = "occurred_at DESC",
                 limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
