@@ -970,7 +970,7 @@ class Api:
                 # Percent-type series change in p.p., base-100 indices in index points (gi-series-comparison/1).
                 series_rule = comparison.rule(series["measure"], series["unit"])
                 unavailable = comparison.not_comparable(series_rule, latest["period"], previous["period"])   # GI-I41
-                change = comparison.change(series_rule, latest["value"], previous["value"], latest["period"], previous["period"])
+                change = comparison.change(series_rule, latest["value_text"], previous["value_text"], latest["period"], previous["period"])
                 if change is not None:
                     change.update({"previous_period": previous["period"], "previous_value": previous["value_text"]})
             cards.append({"series": _series(series), "latest": _observation(latest) if latest else None,

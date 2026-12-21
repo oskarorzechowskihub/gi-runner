@@ -28,6 +28,7 @@ CONTRACT = "gi-editorial-brief/1"
 HEADLINE_SERIES = frozenset({"nbp:A:EUR", "nbp:A:USD", "nbp:A:CHF", "nbp:A:GBP", "nbp:gold"})
 _STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 CHANGES_LIMIT = 3000            # change rows read per window, newest first; a cut is stated in the package, never silent
+METADATA_ONLY = "OBSERVATION_METADATA"   # GI-I27: a date/document of an unchanged number, not a reading
 STEPS_LIMIT = 300               # legislative steps; whole lists are paged with brief_list (GI-050)
 VALIDATION_LIMIT = 50           # records with incomplete validation listed in "Do dalszej weryfikacji" (GI-053)
 REUSE = {"ALLOW": "można wykorzystać z podaniem źródła",
@@ -57,8 +58,14 @@ def _lists(w: Mapping[str, str]) -> dict[str, tuple[str, str | None, str, tuple,
     return {
         "sejm_sittings": ("posiedzenia Sejmu w oknie", "sejm_sitting", "effective_to>=? AND effective_from<=? AND status!='PLANNED'",
                           (w["since_day"], w["today"]), "effective_from, canonical_id", 200),
-        "acts_published": ("akty ogłoszone", "legal_act", "((published_at>=? AND published_at<=?) OR " + late_read + ")",
-                           (w["since_day"], w["today"], w["since"], w["until"], w["recent_day"], w["since_day"]),
+        # GI-I24: a date-only act belongs to one edition. Dated after the previous edition's day: here, once it was read
+        # by the cutoff. Dated on that day (the boundary): here only if read after the previous cutoff, else the
+        # previous edition carried it. Dated earlier and read only now: late_read.
+        "acts_published": ("akty ogłoszone", "legal_act",
+                           "((published_at>? AND published_at<=? AND first_fetched_at<=?) OR "
+                           "(published_at=? AND first_fetched_at>? AND first_fetched_at<=?) OR " + late_read + ")",
+                           (w["since_day"], w["today"], w["until"], w["since_day"], w["since"], w["until"],
+                            w["since"], w["until"], w["recent_day"], w["since_day"]),
                            "published_at, json_extract(payload_json,'$.position'), canonical_id", 200),
         "acts_ahead": ("akty wchodzące w życie (terminy)", "legal_act", ahead, (w["today"], w["horizon"]), "effective_from, canonical_id", 200),
         "sittings_ahead": ("posiedzenia Sejmu (terminy)", "sejm_sitting", ahead, (w["today"], w["horizon"]), "effective_from, canonical_id", 200),
@@ -194,7 +201,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
             cut.append({"list": label, "shown": len(rows), "total": total, "name": name})
         return rows
 
-    in_votings = "record_type='sejm_voting' AND occurred_at>=? AND occurred_at<?"
+    in_votings = "record_type='sejm_voting' AND occurred_at>? AND occurred_at<=?"      # GI-I24: the editions' (since, until]
     votings_total = store.db.execute("SELECT COUNT(*) FROM records WHERE " + in_votings, (since, until)).fetchone()[0]
     whole = [store.record(row[0]) for row in store.db.execute(
         "SELECT canonical_id, json_extract(payload_json,'$.topic') FROM records WHERE " + in_votings
@@ -211,13 +218,16 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
     # GI-051: what was detected in the window, with an upper bound too. The window is the editions' own (since, until]
     # (newsroom.edition_window): a change stamped exactly at a cutoff belongs to the edition that closes then, in the
     # package and in the edition plan alike; the next package starts after it.
+    # GI-I27: a version that only filled in or corrected an observation's date/document is not a reading and not a correction;
+    # left out in SQL, so a bulk of them (an adapter starting to give dates) cannot use up the series' cap either.
     kinds = [row[0] for row in store.db.execute("SELECT DISTINCT entity_kind FROM changes WHERE detected_at>? AND detected_at<=? "
-                                                "ORDER BY 1", (since, until))]
+                                                "AND kind<>? ORDER BY 1", (since, until, METADATA_ONLY))]
     for entity_kind in kinds:
-        part = store.changes(after=since, through=until, limit=CHANGES_LIMIT, entity_kind=entity_kind)
+        part = store.changes(after=since, through=until, limit=CHANGES_LIMIT, entity_kind=entity_kind, exclude_kinds=(METADATA_ONLY,))
         # rows of the window up to the newest one read: more than read = the oldest were cut
-        total = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>? AND detected_at<=? AND entity_kind=? AND change_id<=?",
-                                 (since, until, entity_kind, part[0]["change_id"])).fetchone()[0] if part else 0
+        total = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>? AND detected_at<=? AND entity_kind=? AND kind<>? "
+                                 "AND change_id<=?", (since, until, entity_kind, METADATA_ONLY, part[0]["change_id"])).fetchone()[0] \
+            if part else 0
         if total > len(part):
             truncated = True
             oldest_read = max(oldest_read or "", part[-1]["detected_at"])
@@ -234,7 +244,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
     imported: dict[str, str | None] = {}
     for change in changes:
         if change["record_type"] == "government_project" and change["entity_kind"] == "record":
-            record = store.record(change["entity_id"])
+            record = store.record_at(change["entity_id"], until)          # GI-I25: as it stood at the cutoff
             # "New to this store" is not "new at the source": a first import brings in the whole register.
             # A new entry counts when the register itself dates it inside the window, or up to 7 days earlier when a
             # later run of the source read it only now (no earlier package could carry it).
@@ -259,7 +269,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
             continue
         seen_series.add(change["entity_id"])
         series = store.series(change["entity_id"])
-        latest = store.latest_observations(change["entity_id"], 2)
+        latest = store.latest_observations(change["entity_id"], 2, until=until)   # GI-I25: no value read after the cutoff
         if not series or not latest:
             continue
         # The package lists the headline series and every corrected one; the rest are counted.
@@ -286,7 +296,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
             continue
         if comparison.time_rounding_only(change["detail"].get("changed")):     # e.g. GOV.UK dropping the seconds
             continue
-        record = store.record(change["entity_id"])
+        record = store.record_at(change["entity_id"], until)
         if record:
             corrections.append(_item(record, adapters, changed=change["detail"].get("changed", [])[:8],
                                      detected_at=change["detected_at"]))

@@ -155,6 +155,7 @@ class RunContext:
         self.rejections: list[dict[str, str]] = []
         self.partial_reason: str | None = None
         self._series_updates: dict[str, tuple[str, str]] = {}
+        self.observations_metadata = 0     # GI-I27: versions that only filled in or corrected metadata
         # (name, holder, ttl_seconds) of the source lease the runner took for this run; renewed while the run works
         self._lease = lease
         self._lease_renewed = now() if lease else None
@@ -225,10 +226,11 @@ class RunContext:
             raise
 
     def _tallies(self) -> Any:
-        return {name: getattr(self.counters, name) for name in self._UNIT_COUNTERS}, dict(self._series_updates)
+        return ({name: getattr(self.counters, name) for name in self._UNIT_COUNTERS}, dict(self._series_updates),
+                self.observations_metadata)
 
     def _restore_tallies(self, saved: Any) -> None:
-        counters, series_updates = saved
+        counters, series_updates, self.observations_metadata = saved
         for name, value in counters.items():
             setattr(self.counters, name, value)
         self._series_updates = series_updates
@@ -271,6 +273,8 @@ class RunContext:
                 self._series_updates[observation.series_id] = (observation.period_start, observation.value_text)
         elif outcome == "REVISED":
             self.counters.observations_revised += 1
+        elif outcome == "METADATA":
+            self.observations_metadata += 1
         return outcome
 
     def reject(self, where: str, code: str) -> None:

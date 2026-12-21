@@ -273,9 +273,12 @@ class GusDbwIndicators(SourceAdapter):
         skip = set() if weekly else {label for label in state["missing"] if label < frontier}
         if weekly:
             state["gaps_checked"] = today.isoformat()
-        queue = [label for label in labels if label not in published and label not in skip] + \
-                [label for label in newest_published if label in labels]
-        queue.sort(reverse=True)                                    # newest first: the reader sees current data early
+        # A published period with measures the source left empty is read again with the weekly gap check, so a
+        # value that arrives later is stored even after newer periods pushed it out of the re-read window.
+        incomplete: dict[str, list[int]] = {label: ids for label, ids in (state.get("incomplete") or {}).items() if label in labels}
+        queue = {label for label in labels if label not in published and label not in skip} | \
+                {label for label in newest_published if label in labels} | (set(incomplete) if weekly else set())
+        queue = sorted(queue, reverse=True)                         # newest first: the reader sees current data early
         for label in queue:
             if not ctx.can_fetch():
                 ctx.mark_partial("REQUEST_BUDGET")
@@ -290,24 +293,35 @@ class GusDbwIndicators(SourceAdapter):
             if response.status == 200:
                 # Network and the presentations cache stay outside the write transaction below: no HTTP request
                 # holds the store's write lock, and a unit that rolls back cannot erase the receipt of a request.
-                for presentation_id in _presentation_ids(indicator, positions, data):
+                for presentation_id in _presentation_ids(indicator, positions, data, year, dictionary[symbol]):
                     self._presentation(ctx, presentation_id)
             with ctx.unit():
                 if response.status == 404:
                     if label not in state["missing"]:
                         state["missing"].append(label)
                 else:
-                    stored = self._store_period(ctx, indicator, meta, positions, data, response.sha256, year, index)
+                    stored, empty = self._store_period(ctx, indicator, meta, positions, data, response.sha256, year, index,
+                                                       dictionary[symbol])
                     if stored:
                         published.add(label)
                         if label in state["missing"]:
                             state["missing"].remove(label)
+                    elif label not in published and label not in state["missing"]:
+                        state["missing"].append(label)             # an answer without a value is not a published period
+                    if empty:
+                        incomplete[label] = empty
+                    else:
+                        incomplete.pop(label, None)
                 state["published"] = sorted(published)
                 state["missing"] = sorted(set(state["missing"]) - published)[-48:]
+                state["incomplete"] = {key: incomplete[key] for key in sorted(incomplete) if key in published}
                 ctx.set_checkpoint(state_key, state)
+        if state.get("incomplete"):
+            ctx.notes.setdefault("periods_with_empty_values", {})[indicator.key] = sorted(state["incomplete"])
 
     def _store_period(self, ctx: RunContext, indicator: Indicator, meta: Mapping[str, Any], positions: Mapping[int, int],
-                      data: Any, response_sha256: str, year: int, index: int) -> int:
+                      data: Any, response_sha256: str, year: int, index: int, period_id: int) -> tuple[int, list[int]]:
+        """Stores the period's values; returns how many measures got a value and which ones the source left empty."""
         rows = data.get("data") if isinstance(data, dict) else None
         if not isinstance(rows, list):
             raise SchemaError("ROOT_TYPE", "variable-data-section")
@@ -316,6 +330,7 @@ class GusDbwIndicators(SourceAdapter):
         period, start, end = period_bounds(indicator.frequency, year, index)
         presentations = ctx.checkpoint("presentations") or {}       # resolved by _indicator before the unit opened
         seen: set[int] = set()
+        empty: list[int] = []
         for position, row in enumerate(rows):
             where = "data[%d]" % position
             if not isinstance(row, dict) or row.get("id-zmienna") != indicator.variable or row.get("id-przekroj") != indicator.section:
@@ -330,6 +345,9 @@ class GusDbwIndicators(SourceAdapter):
                     break
             if not matches:
                 continue
+            if not _same_period(row, year, period_id):
+                ctx.reject(where, "PERIOD_MISMATCH")               # a number for another year or period is not this one
+                continue
             presentation_id = row.get("id-sposob-prezentacji-miara")
             if not isinstance(presentation_id, int) or isinstance(presentation_id, bool):
                 raise SchemaError("FIELD_TYPE", where + ".id-sposob-prezentacji-miara")
@@ -337,7 +355,8 @@ class GusDbwIndicators(SourceAdapter):
                 raise SchemaError("AMBIGUOUS_ROW", where)          # two rows for one measure: refuse rather than pick
             seen.add(presentation_id)
             if row.get("wartosc") is None:
-                continue                                           # the source marks "no value"; nothing is invented
+                empty.append(presentation_id)                      # the source marks "no value"; nothing is invented
+                continue
             facts = presentations.get(str(presentation_id))
             if facts is None:
                 raise SchemaError("PRESENTATION_UNKNOWN", str(presentation_id))
@@ -363,10 +382,16 @@ class GusDbwIndicators(SourceAdapter):
                 value_text=value_text(row, where), response_sha256=response_sha256,
                 published_at=None, source_ref="DBW %d/%d" % (indicator.variable, indicator.section),
                 status_flag=";".join(flags) or None))
-        return len(seen)
+        return len(seen) - len(empty), sorted(empty)
 
 
-def _presentation_ids(indicator: Indicator, positions: Mapping[int, int], data: Any) -> list[int]:
+def _same_period(row: Mapping[str, Any], year: int, period_id: int) -> bool:
+    """The row is for the year and the period id that were asked for (both fields present and equal)."""
+    return all(isinstance(row.get(key), int) and not isinstance(row.get(key), bool) and row[key] == wanted
+               for key, wanted in (("id-daty", year), ("id-okres", period_id)))
+
+
+def _presentation_ids(indicator: Indicator, positions: Mapping[int, int], data: Any, year: int, period_id: int) -> list[int]:
     """The presentation ids _store_period will look up, in its order: the same row walk, stopping where it refuses
     the period, so exactly the dictionary requests it used to make are made, only before the write transaction."""
     rows = data.get("data") if isinstance(data, dict) else None
@@ -385,7 +410,7 @@ def _presentation_ids(indicator: Indicator, positions: Mapping[int, int], data: 
             if positions.get(dimension) != row.get("id-pozycja-%d" % number):
                 matches = False
                 break
-        if not matches:
+        if not matches or not _same_period(row, year, period_id):
             continue
         presentation_id = row.get("id-sposob-prezentacji-miara")
         if not isinstance(presentation_id, int) or isinstance(presentation_id, bool) or presentation_id in seen:

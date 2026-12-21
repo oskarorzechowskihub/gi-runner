@@ -219,7 +219,7 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         counters["requests"] = budget.requests
         counters["bytes_fetched"] = budget.bytes
         changed = bool(counters["records_new"] or counters["records_revised"] or
-                       counters["observations_new"] or counters["observations_revised"])
+                       counters["observations_new"] or counters["observations_revised"] or ctx.observations_metadata)
         if status == "OK":
             if ctx.partial_reason:
                 status = "PARTIAL"
@@ -229,6 +229,8 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         finished_text = utc_text(finished)
         duration_ms = int((monotonic() - clock_started) * 1000)
         notes = dict(ctx.notes)
+        if ctx.observations_metadata:
+            notes["observations_metadata_updated"] = ctx.observations_metadata   # GI-I27: not a correction, but stored
         if budget.expired:
             notes["time_budget_seconds"] = limits.max_fetch_seconds
         if ctx.partial_reason:

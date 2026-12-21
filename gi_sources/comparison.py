@@ -7,8 +7,10 @@ A publication date the source does not give is reported as missing, never filled
 """
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from typing import Any, Mapping
 
 CONTRACT = "gi-series-comparison/1"
@@ -58,26 +60,53 @@ def not_comparable(series_rule: Mapping[str, Any], latest_period: Any = None, pr
     return None
 
 
-def change(series_rule: Mapping[str, Any], latest: float | None, previous: float | None,
+def exact(value: Any) -> Decimal | None:
+    """The value as an exact finite decimal: the source's text as written, a float by its shortest repr."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = Decimal(value.strip()) if isinstance(value, str) else Decimal(repr(value)) if isinstance(value, float) \
+            else Decimal(value) if isinstance(value, (int, Decimal)) else None
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number is not None and number.is_finite() else None
+
+
+def _number(value: Decimal, places: int) -> float | None:
+    """A JSON number rounded to `places` decimals; None when no finite float holds it (never Infinity)."""
+    if value.adjusted() < 15:                       # rounding to `places` fits the default 28-digit context
+        value = value.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_EVEN)
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def change(series_rule: Mapping[str, Any], latest: Any, previous: Any,
            latest_period: Any = None, previous_period: Any = None) -> dict[str, Any] | None:
+    """GI-I26: computed on exact decimals (pass the value_text where there is one); a step that no finite number holds
+    is no change (null), a percent that none holds is null - JSON never gets Infinity."""
+    latest, previous = exact(latest), exact(previous)
     if latest is None or previous is None:
         return None
     if not_comparable(series_rule, latest_period, previous_period):
         return None
-    diff = round(latest - previous, 6)
+    diff = _number(latest - previous, 6)
+    if diff is None:
+        return None
     kind = series_rule["rule"]
     if kind == "PERCENTAGE_POINTS":
         return {"absolute": diff, "absolute_unit": "p.p.", "percent": None}
     if kind == "INDEX_BASE100_POINTS":
         return {"absolute": diff, "absolute_unit": "pkt", "percent": None}
-    percent = round((latest / previous - 1) * 100, 3) if previous else None
+    percent = _number((latest / previous - 1) * 100, 3) if previous else None
     return {"absolute": diff, "absolute_unit": series_rule["change_unit"], "percent": percent}
 
 
 def publication(row: Mapping[str, Any]) -> dict[str, Any]:
     if row.get("published_at"):
         return {"published_at": row["published_at"], "published_at_status": "FROM_SOURCE"}
-    return {"published_at": None, "published_at_status": "NOT_PROVIDED_BY_SOURCE", "first_seen_by_gi_at": row.get("recorded_at")}
+    # GI-I27: the moment GI first read this number, not the time of a later version that only added a document
+    return {"published_at": None, "published_at_status": "NOT_PROVIDED_BY_SOURCE",
+            "first_seen_by_gi_at": row.get("first_seen_at") or row.get("recorded_at")}
 
 
 def unit_after(value: Any, unit: str | None) -> str:
@@ -150,8 +179,9 @@ def time_rounding_only(changed: Any) -> bool:
 
 
 def value_changed(before: Any, after: Any) -> bool:
-    """A revision changed the value (not only its status flag). Numbers compare as numbers ('3.10' = '3.1')."""
-    try:
-        return float(before) != float(after)
-    except (TypeError, ValueError):
+    """A revision changed the value (not only its status flag). Numbers compare as exact decimals ('3.10' = '3.1',
+    9007199254740992 != 9007199254740993); anything else compares as written."""
+    old, new = exact(before), exact(after)
+    if old is None or new is None:
         return before != after
+    return old != new

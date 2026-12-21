@@ -49,6 +49,27 @@ def economies(data: Any) -> dict[str, dict[str, str]]:
     return out
 
 
+def _count(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
+    return None
+
+
+def page_gap(header: Any, rows: Any) -> dict[str, int] | None:
+    """GI-I19: the answer is complete only when it is page 1 of 1 and lists as many rows as its declared total.
+
+    per_page is a request, not a guarantee; a second page or a short list is reported (PARTIAL), never a full success."""
+    header = header if isinstance(header, dict) else {}
+    pages, total, have = _count(header.get("pages")), _count(header.get("total")), len(rows) if isinstance(rows, list) else 0
+    if (pages is not None and pages > 1) or (total is not None and total > have):
+        return {"pages": pages if pages is not None else 1, "total": total if total is not None else have, "rows": have}
+    return None
+
+
 class WorldBankCoreIndicators(SourceAdapter):
     source_id = "worldbank-wdi-core"
     title = "Bank Światowy — ludność i PKB wszystkich gospodarek"
@@ -81,6 +102,10 @@ class WorldBankCoreIndicators(SourceAdapter):
         known = economies(data)
         if len(known) < 150:
             raise SchemaError("TOO_FEW_ECONOMIES", "worldbank.country")
+        not_read: dict[str, dict[str, int]] = {}
+        gap = page_gap(data[0], data[1])
+        if gap:
+            not_read["country"] = gap
         today = ctx.today_warsaw()
         last = min(today.year, self.LAST_YEAR) if self.LAST_YEAR is not None else today.year
         first = self.FIRST_YEAR if self.FIRST_YEAR is not None else last - self.YEARS
@@ -89,6 +114,9 @@ class WorldBankCoreIndicators(SourceAdapter):
             if not isinstance(rows, list) or len(rows) != 2 or not isinstance(rows[0], dict):
                 raise SchemaError("ROOT_TYPE", "worldbank." + code)
             updated = clean_text(rows[0].get("lastupdated"), 20)
+            gap = page_gap(rows[0], rows[1])
+            if gap:
+                not_read[code] = gap
             seen: set[str] = set()
             with ctx.unit():
                 for index, row in enumerate(rows[1] or []):
@@ -96,6 +124,10 @@ class WorldBankCoreIndicators(SourceAdapter):
                     iso3 = row.get("countryiso3code") if isinstance(row, dict) else None
                     if iso3 not in known:
                         continue                                    # aggregates and unknown codes are not countries
+                    indicator = row.get("indicator")
+                    if isinstance(indicator, dict) and indicator.get("id") != code:
+                        ctx.reject(where, "INDICATOR")              # GI-I19: never stored under the code that was asked for
+                        continue
                     year, value = row.get("date"), row.get("value")
                     if not (isinstance(year, str) and len(year) == 4 and year.isascii() and year.isdigit()) or not first <= int(year) <= last:
                         ctx.reject(where, "PERIOD")
@@ -119,3 +151,6 @@ class WorldBankCoreIndicators(SourceAdapter):
                                                     value_text=repr(value) if isinstance(value, float) else str(value),
                                                     response_sha256=response.sha256, published_at=updated or None,
                                                     status_flag=(row.get("obs_status") or None)))
+        if not_read:
+            ctx.notes["pages_not_read"] = not_read
+            ctx.mark_partial("MORE_PAGES")

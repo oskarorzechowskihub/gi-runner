@@ -204,7 +204,7 @@ class EurostatHicpEuroArea(SourceAdapter):
                 unit, period = coords.get("unit"), coords.get("time", "")
                 if unit not in self.UNITS:
                     continue                                   # other measures exist; this source keeps three
-                if coords.get("geo") != "EA20" or coords.get("coicop18") != "TOTAL" or len(period) != 7 or period > today.isoformat()[:7]:
+                if coords.get("geo") != "EA20" or coords.get("coicop18") != "TOTAL" or not period_ok(period, "M", today):
                     ctx.reject(where, "OUT_OF_SCOPE")
                     continue
                 if value is None:
@@ -212,9 +212,8 @@ class EurostatHicpEuroArea(SourceAdapter):
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     ctx.reject(where, "FIELD_TYPE")
                     continue
-                year, month = int(period[:4]), int(period[5:7])
-                end = (date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)).isoformat()
-                ctx.put_observation(Observation(series_id=f"eurostat:prc_hicp_minr:EA20:TOTAL:{unit}", period=period, period_start=period + "-01",
+                start, end = period_bounds(period, "M")
+                ctx.put_observation(Observation(series_id=f"eurostat:prc_hicp_minr:EA20:TOTAL:{unit}", period=period, period_start=start,
                                                 period_end=end, value_text=repr(value) if isinstance(value, float) else str(value),
                                                 response_sha256=response.sha256, published_at=updated[:10] if updated else None, status_flag=flag))
 
@@ -228,8 +227,14 @@ EU27 = {code: ("GR" if code == "EL" else code) for code in (
 EU_AGGREGATE = "EU27_2020"
 
 
+# GI-I17: a period is read as a calendar period (ASCII digits, month 01-12, quarter 1-4, year 1-9999), never by its length
+# alone — "2026-00" or "0000" was stored as a real period and "2026-Q5" raised ValueError past the per-cell check.
+_PERIOD_SHAPES = {"M": re.compile(r"(\d{4})-(0[1-9]|1[0-2])", re.ASCII), "Q": re.compile(r"(\d{4})-Q([1-4])", re.ASCII),
+                  "A": re.compile(r"(\d{4})", re.ASCII)}
+
+
 def period_bounds(period: str, frequency: str) -> tuple[str, str]:
-    """Calendar bounds of a Eurostat period; an annual population stock (1 January) is a single day."""
+    """Calendar bounds of a Eurostat period; an annual population stock (1 January) is a single day. Call after period_ok."""
     if frequency == "M":
         year, month = int(period[:4]), int(period[5:7])
         return period + "-01", (date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)).isoformat()
@@ -241,10 +246,10 @@ def period_bounds(period: str, frequency: str) -> tuple[str, str]:
     return period + "-01-01", period + "-01-01"
 
 
-def period_ok(period: str, frequency: str, today: date) -> bool:
-    shapes = {"M": (7, "-"), "Q": (7, "-Q"), "A": (4, "")}
-    length, marker = shapes[frequency]
-    if len(period) != length or not period[:4].isdigit() or (marker and period[4:4 + len(marker)] != marker):
+def period_ok(period: object, frequency: str, today: date) -> bool:
+    shape = _PERIOD_SHAPES.get(frequency)
+    match = shape.fullmatch(period) if shape is not None and isinstance(period, str) else None
+    if match is None or int(match.group(1)) < 1:
         return False
     start, _ = period_bounds(period, frequency)
     return start <= today.isoformat()
@@ -290,7 +295,7 @@ class EurostatEuCore(SourceAdapter):
 
     def run(self, ctx: RunContext) -> None:
         today = ctx.today_warsaw()
-        checked = []
+        checked, members_without_values = [], {}
         for key, (dataset, query, frequency, months, *_rest) in self.DATASETS.items():
             url = EUROSTAT_DATA + "%s?%s&sinceTimePeriod=%s&lang=EN" % (dataset, query, self.since(frequency, months, today))
             data, response = ctx.get_json(url)
@@ -299,7 +304,18 @@ class EurostatEuCore(SourceAdapter):
             geos = set(_category_index(data, "geo") or {})
             if not set(EU27) <= geos:
                 raise SchemaError("MEMBER_SET", "eurostat." + dataset)       # a cut-off answer must not shrink coverage
-            checked.append((key, data, response, jsonstat_values(data)))
+            rows = jsonstat_values(data)
+            # GI-I18: the declared member list is not data. An answer with no usable number at all is a format error (nothing
+            # stored, the previous values stay); members without any usable number make the run PARTIAL and are named.
+            with_values = {coords.get("geo") for coords, value, _flag in rows
+                           if value is not None and not isinstance(value, bool) and isinstance(value, (int, float))
+                           and coords.get("freq") in (None, frequency) and period_ok(coords.get("time"), frequency, today)}
+            if not with_values & (set(EU27) | {EU_AGGREGATE}):
+                raise SchemaError("NO_VALUES", "eurostat." + dataset)
+            missing = sorted(EU27[code] for code in EU27 if code not in with_values)
+            if missing:
+                members_without_values[key] = missing
+            checked.append((key, data, response, rows))
         for key, data, response, rows in checked:
             dataset, _query, frequency, _months, measure, unit, name, adjustment, basis = self.DATASETS[key]
             updated = clean_text(data.get("updated"), 40)
@@ -332,3 +348,6 @@ class EurostatEuCore(SourceAdapter):
                     ctx.put_observation(Observation(series_id=series_id, period=period, period_start=start, period_end=end,
                                                     value_text=repr(value) if isinstance(value, float) else str(value),
                                                     response_sha256=response.sha256, published_at=updated[:10] if updated else None, status_flag=flag))
+        if members_without_values:
+            ctx.notes["members_without_values"] = members_without_values
+            ctx.mark_partial("MEMBERS_WITHOUT_VALUES")

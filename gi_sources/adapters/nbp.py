@@ -46,6 +46,16 @@ def decimal_text(value: Any, where: str) -> str:
     return format(number.normalize(), "f")
 
 
+def usable_day(text: Any, today: date) -> bool:
+    """A checkpoint day that can be continued from: an ISO date that is not after today."""
+    if not isinstance(text, str):
+        return False
+    try:
+        return date.fromisoformat(text) <= today and len(text) == 10
+    except ValueError:
+        return False
+
+
 def windows(start: date, end: date) -> list[tuple[date, date]]:
     """Split an inclusive date range into query windows within the documented limit."""
     result = []
@@ -69,12 +79,23 @@ class _NbpBase(SourceAdapter):
     initial_days = 90
     history_days = 730
     max_backfill_windows_per_run = 3
+    incomplete_retry_days = 7               # a day with a rejected record is read again for a week, then given up
+    max_retry_days_per_run = 3
 
     def _ranges(self, ctx: RunContext, key: str) -> list[tuple[str, date, date]]:
         """Forward (new data) range first, then bounded backward history windows."""
         today = ctx.today_warsaw()
         last = ctx.checkpoint(key + ".last_date")
         earliest = ctx.checkpoint(key + ".earliest_date")
+        if last is not None and not usable_day(last, today):
+            # A position after today would stop the forward reads until that day comes: the recent window is read
+            # again instead (values already stored come back unchanged) and the position is set back.
+            last = (today - timedelta(days=self.initial_days)).isoformat()
+            ctx.notes.setdefault("checkpoint_repaired", []).append(key + ".last_date")
+            with ctx.unit():
+                ctx.set_checkpoint(key + ".last_date", last)
+        if earliest is not None and not usable_day(earliest, today):
+            earliest = None
         plan: list[tuple[str, date, date]] = []
         if last is None:
             start = today - timedelta(days=self.initial_days - 1)
@@ -86,6 +107,7 @@ class _NbpBase(SourceAdapter):
                 for begin, stop in windows(first, today):
                     plan.append(("forward", begin, stop))
             earliest_day = date.fromisoformat(earliest) if earliest else date.fromisoformat(last)
+        plan.extend(("retry", day, day) for day in self._retry_days(ctx, key, today, plan))
         target = today - timedelta(days=self.history_days)
         added = 0
         cursor = earliest_day - timedelta(days=1)
@@ -95,6 +117,38 @@ class _NbpBase(SourceAdapter):
             cursor = begin - timedelta(days=1)
             added += 1
         return plan
+
+    def _retry_days(self, ctx: RunContext, key: str, today: date, plan: list[tuple[str, date, date]]) -> list[date]:
+        """Days stored with a rejected record, newest first, that are not already inside a planned range."""
+        pending = ctx.checkpoint(key + ".incomplete") or {}
+        oldest = (today - timedelta(days=self.incomplete_retry_days)).isoformat()
+        kept = {day: seen for day, seen in pending.items() if usable_day(day, today) and day >= oldest}
+        if len(kept) != len(pending):
+            ctx.notes.setdefault("incomplete_given_up", []).extend("%s:%s" % (key, day) for day in sorted(set(pending) - set(kept)))
+            with ctx.unit():
+                ctx.set_checkpoint(key + ".incomplete", kept)
+        days = [date.fromisoformat(day) for day in sorted(kept, reverse=True)]
+        days = [day for day in days if not any(begin <= day <= stop for _kind, begin, stop in plan)]
+        return days[:self.max_retry_days_per_run]
+
+    def _settle(self, ctx: RunContext, key: str, days: dict[str, bool]) -> None:
+        """Remembers days read with a rejected record (False) and forgets them once read whole (True)."""
+        pending = dict(ctx.checkpoint(key + ".incomplete") or {})
+        before = dict(pending)
+        for day, whole in days.items():
+            if whole:
+                pending.pop(day, None)
+            else:
+                pending.setdefault(day, ctx.today_warsaw().isoformat())
+        if pending != before:
+            ctx.set_checkpoint(key + ".incomplete", dict(sorted(pending.items())))
+
+    def _report_incomplete(self, ctx: RunContext, keys: tuple[str, ...]) -> None:
+        open_days = {key: sorted(ctx.checkpoint(key + ".incomplete") or {}) for key in keys}
+        open_days = {key: days for key, days in open_days.items() if days}
+        if open_days:
+            ctx.notes["incomplete_days"] = open_days
+            ctx.mark_partial("INCOMPLETE_DAYS")
 
     def _advance(self, ctx: RunContext, key: str, kind: str, begin: date, stop: date, newest: str | None) -> None:
         if kind in ("initial", "forward") and newest:
@@ -115,6 +169,10 @@ class NbpExchangeRates(_NbpBase):
     tables = ("A", "C", "B")
 
     def run(self, ctx: RunContext) -> None:
+        self._read(ctx)
+        self._report_incomplete(ctx, tuple("table_" + table for table in self.tables))       # also after a REQUEST_BUDGET stop
+
+    def _read(self, ctx: RunContext) -> None:
         known: set[str] = set()
         for table in self.tables:
             key = "table_" + table
@@ -127,17 +185,21 @@ class NbpExchangeRates(_NbpBase):
                 newest: str | None = None
                 if response.status == 200:
                     with ctx.unit():
-                        newest = self._store_tables(ctx, table, data, response.sha256, known)
+                        newest, days = self._store_tables(ctx, table, data, response.sha256, known, begin, stop)
+                        self._settle(ctx, key, days)
                         self._advance(ctx, key, kind, begin, stop, newest)
                 else:
                     ctx.notes.setdefault("no_table_ranges", []).append("%s:%s..%s" % (table, begin, stop))
                     with ctx.unit():
                         self._advance(ctx, key, kind, begin, stop, None)
 
-    def _store_tables(self, ctx: RunContext, table: str, data: Any, response_sha256: str, known: set[str]) -> str | None:
+    def _store_tables(self, ctx: RunContext, table: str, data: Any, response_sha256: str, known: set[str],
+                      begin: date, stop: date) -> tuple[str | None, dict[str, bool]]:
+        """Stores the tables; returns the newest day and, per day, whether every rate of it was stored."""
         if not isinstance(data, list):
             raise SchemaError("ROOT_TYPE", "tables")
         newest: str | None = None
+        days: dict[str, bool] = {}
         for index, item in enumerate(data):
             where = "tables[%d]" % index
             if require(item, "table", str, where) != table:
@@ -146,8 +208,12 @@ class NbpExchangeRates(_NbpBase):
             if not _TABLE_NO.match(number):
                 raise SchemaError("TABLE_NUMBER", where)
             effective = date_text(require(item, "effectiveDate", str, where), where + ".effectiveDate")
+            if effective is None or not begin.isoformat() <= effective <= stop.isoformat():
+                ctx.reject(where, "DATE_OUTSIDE_QUERY")            # a table for a day not asked for (or not yet come)
+                continue
             trading = date_text(item.get("tradingDate"), where + ".tradingDate") if table == "C" else None
             rates = require(item, "rates", list, where)
+            whole = bool(rates)
             for position, rate in enumerate(rates):
                 spot = "%s.rates[%d]" % (where, position)
                 try:
@@ -162,6 +228,7 @@ class NbpExchangeRates(_NbpBase):
                         values = {"mid": decimal_text(require(rate, "mid", (int, float), spot), spot + ".mid")}
                 except SchemaError as error:
                     ctx.reject(spot, error.code)
+                    whole = False
                     continue
                 for kind, value_text in values.items():
                     # nbp:A:USD (mid), nbp:C:USD:bid / :ask. A single observation is then nbp:A:{date}:USD,
@@ -174,9 +241,10 @@ class NbpExchangeRates(_NbpBase):
                         series_id=series_id, period=effective, period_start=effective, period_end=effective,
                         value_text=value_text, response_sha256=response_sha256, published_at=effective,
                         source_ref=number, status_flag=("trading_date=" + trading) if trading else None))
+            days[effective] = days.get(effective, True) and whole
             if newest is None or effective > newest:
                 newest = effective
-        return newest
+        return newest, days
 
     @staticmethod
     def _series(series_id: str, table: str, code: str, name: str, kind: str) -> Series:
@@ -208,6 +276,10 @@ class NbpGoldPrice(_NbpBase):
             definition="Cena 1 g złota (w próbie 1000) wyliczona w Narodowym Banku Polskim. Dane od 2 stycznia 2013 r.",
             source_url=API + "/cenyzlota/?format=json",
             metadata={"human_url": "https://nbp.pl/statystyka-i-sprawozdawczosc/kursy/cena-zlota/"}))
+        self._read(ctx)
+        self._report_incomplete(ctx, ("gold",))       # also after a REQUEST_BUDGET stop
+
+    def _read(self, ctx: RunContext) -> None:
         for kind, begin, stop in self._ranges(ctx, "gold"):
             if not ctx.can_fetch():
                 ctx.mark_partial("REQUEST_BUDGET")
@@ -215,6 +287,7 @@ class NbpGoldPrice(_NbpBase):
             url = "%s/cenyzlota/%s/%s/?format=json" % (API, begin.isoformat(), stop.isoformat())
             data, response = ctx.get_json(url, ok_statuses=(200, 404))
             newest: str | None = None
+            days: dict[str, bool] = {}
             with ctx.unit():
                 if response.status == 200:
                     if not isinstance(data, list):
@@ -223,13 +296,22 @@ class NbpGoldPrice(_NbpBase):
                         where = "cenyzlota[%d]" % index
                         try:
                             day = date_text(require(item, "data", str, where), where + ".data")
-                            value_text = decimal_text(require(item, "cena", (int, float), where), where + ".cena")
+                            if day is None or not begin.isoformat() <= day <= stop.isoformat():
+                                raise SchemaError("DATE_OUTSIDE_QUERY", where)
                         except SchemaError as error:
                             ctx.reject(where, error.code)
                             continue
+                        try:
+                            value_text = decimal_text(require(item, "cena", (int, float), where), where + ".cena")
+                        except SchemaError as error:
+                            ctx.reject(where, error.code)
+                            days[day] = False                      # the day is read again (see _retry_days)
+                            continue
+                        days.setdefault(day, True)
                         ctx.put_observation(Observation(
                             series_id=self.SERIES_ID, period=day, period_start=day, period_end=day,
                             value_text=value_text, response_sha256=response.sha256, published_at=day))
                         if newest is None or day > newest:
                             newest = day
+                    self._settle(ctx, "gold", days)
                 self._advance(ctx, "gold", kind, begin, stop, newest)
