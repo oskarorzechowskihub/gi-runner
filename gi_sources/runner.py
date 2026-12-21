@@ -317,11 +317,11 @@ def freshness(state: Mapping[str, Any] | None, adapter: SourceAdapter, now: date
             return "UNAVAILABLE"
         return "NEVER_FETCHED"
     age = (now - parse_utc(state["last_success_at"])).total_seconds()
+    if age < -FUTURE_TOLERANCE_SECONDS:
+        return "FUTURE"
     failing = str(state.get("last_status") or "").startswith("FAILED")
     if failing:
         return "UNAVAILABLE"
-    if age < -FUTURE_TOLERANCE_SECONDS:
-        return "FUTURE"
     if age > adapter.schedule.freshness_seconds:
         return "STALE"
     return "FRESH"
