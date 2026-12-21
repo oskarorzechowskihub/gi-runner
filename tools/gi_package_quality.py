@@ -289,11 +289,14 @@ def check(pkg: dict, md: str, module_https=None, pl=None, previous=None) -> dict
     # --- R39: rejestr praw źródeł — każdy alarm (poza informacyjnymi) podany redakcji w Markdownie
     ledger = pkg.get("source_rights_ledger")
     if ledger is not None:
-        from gi_editorial_handoff import ledger_alert_line
+        from gi_editorial_handoff import ledger_alert_line, ledger_knowledge_line
 
         for alert in ledger.get("alerts", []):
             if alert.get("level") != "info" and ledger_alert_line(alert) not in md:
                 findings["rights_ledger_alert_missing_in_md"].append(alert.get("code"))
+        knowledge = ledger_knowledge_line(ledger)       # GI-I04: chwila wiedzy (i rekonstrukcja) jawnie w Markdownie
+        if knowledge is not None and knowledge not in md:
+            findings["rights_ledger_knowledge_missing_in_md"].append(ledger.get("knowledge"))
 
     # --- v7: porównanie z poprzednim pakietem (gi-runner #32)
     comparison = None

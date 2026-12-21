@@ -101,12 +101,28 @@ def change(series_rule: Mapping[str, Any], latest: Any, previous: Any,
     return {"absolute": diff, "absolute_unit": series_rule["change_unit"], "percent": percent}
 
 
-def publication(row: Mapping[str, Any]) -> dict[str, Any]:
-    if row.get("published_at"):
-        return {"published_at": row["published_at"], "published_at_status": "FROM_SOURCE"}
+def publication(row: Mapping[str, Any], *, dataset_dated: bool = False, dataset_updated_at: str | None = None) -> dict[str, Any]:
+    """The publication date of one value as the source documents it. GI-I36: a source that dates only its whole dataset
+    (`dataset_dated`: WDI lastupdated, BDL lastUpdate, Eurostat updated) gives no publication date of a value — two years
+    refreshed on one day were not both published that day. Its date is reported apart (DATASET_UPDATE_ONLY,
+    dataset_updated_at: the series' latest, else the one a value was stored with before GI-I36), with the moment GI first
+    read the number. Stored rows are not rewritten; only their reading changes. Without any dataset date: not provided."""
     # GI-I27: the moment GI first read this number, not the time of a later version that only added a document
-    return {"published_at": None, "published_at_status": "NOT_PROVIDED_BY_SOURCE",
-            "first_seen_by_gi_at": row.get("first_seen_at") or row.get("recorded_at")}
+    first_seen = row.get("first_seen_at") or row.get("recorded_at")
+    if dataset_dated and (dataset_updated_at or row.get("published_at")):
+        return {"published_at": None, "published_at_status": "DATASET_UPDATE_ONLY",
+                "dataset_updated_at": dataset_updated_at or row.get("published_at"), "first_seen_by_gi_at": first_seen}
+    if row.get("published_at") and not dataset_dated:
+        return {"published_at": row["published_at"], "published_at_status": "FROM_SOURCE"}
+    return {"published_at": None, "published_at_status": "NOT_PROVIDED_BY_SOURCE", "first_seen_by_gi_at": first_seen}
+
+
+def series_dates(adapter: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
+    """publication() keywords for the series of `adapter` (SourceAdapter.observation_dates, GI-I36)."""
+    if getattr(adapter, "observation_dates", "OBSERVATION") != "DATASET":
+        return {}
+    value = (metadata or {}).get("dataset_updated_at")
+    return {"dataset_dated": True, "dataset_updated_at": value if isinstance(value, str) else None}
 
 
 def unit_after(value: Any, unit: str | None) -> str:

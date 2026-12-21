@@ -13,11 +13,34 @@ from time import sleep
 from zoneinfo import ZoneInfo
 
 from CloudGiWindow import edition_is_open, planned_window
-from gi_source_rights import CATALOG_PIN, SIDECAR, from_catalog, ledger_report, load_ledger, private_permitted, rights_status, seal
+from gi_source_rights import (CATALOG_PIN, SIDECAR, delivery_permitted, edition_close, evaluate, from_catalog,
+                              knowledge_at, ledger_report, load_ledger, rights_status, seal)
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
 READ_DELAYS = (0, 5, 15, 20, 30)
+
+
+def public_permitted(adapters, rights_view, ledger, day):
+    """GI-I10: źródła, z których wolno wygenerować projekcję publiczną dnia `day`. Zgodę na użycie publiczne tworzy wyłącznie
+    jawna decyzja właściciela w rejestrze praw (public_display ważne tego dnia, na ocenionych warunkach — evaluate); katalog
+    bez decyzji daje public_use HOLD także w zatwierdzonym zakresie prywatnego wydania, więc bez rejestru zbiór jest pusty.
+    Użycie publiczne jest nadbudową nad prywatnym: źródło bez ważnego tego dnia zbierania i użycia prywatnego
+    (private_permitted — np. LAB albo odwołane automatic_fetch) wypada także z projekcji, mimo zgody public_display.
+    Przypięty katalog dodatkowo zostawia tylko źródła PRODUCTION, a prawo kodu (public_projection == ALLOW) obowiązuje
+    zawsze. Pusty zbiór = brak artefaktu publicznego."""
+    if ledger is None:
+        return set()
+    # GI-I04 + GI-I10: zachowaj wiedzę na zamknięcie i późniejsze ograniczenia dla obu rodzajów użycia.
+    private, _ = delivery_permitted(ledger, day)
+    at_close = knowledge_at(ledger, edition_close(day))
+    allowed = {sid for sid, adapter in adapters.items()
+               if adapter.rights.public_projection == 'ALLOW' and sid in private
+               and evaluate(at_close, sid, 'public_display', day)['allowed']
+               and evaluate(ledger, sid, 'public_display', day)['allowed']}
+    if rights_view is not None:
+        allowed &= {profile['source_id'] for profile in rights_view['sources'] if profile['stage'] == 'PRODUCTION'}
+    return allowed
 
 
 def load_consistent(kv, cutoff):
@@ -138,6 +161,28 @@ def main():
     from gi_sources.store import SourceStore
     from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render
 
+    adapters = build_adapters()
+    # Reguła rekordów pakietu (prawo kodu zawężone rejestrem praw; katalog: tylko PRODUCTION) — ustalona przed odczytem
+    # bazy, bo stosują ją także metadane szczegółów niepobranych (GI-I11).
+    policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
+              for sid, adapter in adapters.items()}
+    production = ({p['source_id'] for p in rights_view['sources'] if p['stage'] == 'PRODUCTION'}
+                  if rights_view is not None else None)
+    withheld, withheld_after_close = [], []
+    if ledger is not None:   # blokada tylko użycia bez zgody: źródło bez zgody prywatnej wypada z dostawy, reszta zostaje
+        permitted, narrowed = delivery_permitted(ledger, args.date)
+        withheld = sorted(sid for sid, rule in policy.items() if rule['public'] and sid not in permitted)
+        withheld_after_close = [sid for sid in narrowed if sid in withheld]
+        policy = {sid: {**rule, 'public': rule['public'] and sid in permitted} for sid, rule in policy.items()}
+    public_sources = None
+    if args.public_out is not None:
+        # GI-I10: prawa przed generacją projekcji publicznej, jak przed pakietem prywatnym; bez podstawy nic nie powstaje
+        # i baza nie jest nawet odczytywana.
+        public_sources = public_permitted(adapters, rights_view, ledger, args.date)
+        if not public_sources:
+            raise SystemExit('Projekcja publiczna wstrzymana: brak decyzji właściciela o użyciu publicznym (rejestr praw, '
+                             'public_display) ważnej %s dla źródła z prawem projekcji — artefakt publiczny nie powstaje.'
+                             % args.date.isoformat())
     try:
         meta, raw = load_consistent(KV.from_env(), cutoff)
     except KVError as error:   # GI-026: typowany błąd magazynu — komunikat i kod 1 jak dawny SystemExit z runner.kv
@@ -150,34 +195,17 @@ def main():
             if sql.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                 raise ValueError('Niespójna baza GI.')
             cutoff_utc = cutoff.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
-            clock = sql.execute(
-                """
-                SELECT state.source_id,
-                    (SELECT MAX(r.finished_at)
-                     FROM runs AS r
-                     WHERE r.source_id = state.source_id AND r.finished_at <= ?
-                       AND r.status IN ('OK', 'OK_NO_CHANGE')),
-                    latest.status,
-                    CASE WHEN state.last_run_id = latest.run_id THEN state.backoff_until END
-                FROM source_state AS state
-                LEFT JOIN runs AS latest ON latest.run_id = (
-                    SELECT r.run_id FROM runs AS r
-                    WHERE r.source_id = state.source_id AND r.finished_at <= ?
-                    ORDER BY r.finished_at DESC, r.run_id LIMIT 1
-                )
-                WHERE state.enabled = 1
-                """,
-                (cutoff_utc, cutoff_utc),
-            ).fetchall()
-        adapters = build_adapters()
         with closing(SourceStore(db_path, readonly=True)) as store:
+            # GI-I14: luki źródeł i ocena wydania z jednego stanu — na chwilę cutoffu (SourceStore.source_states_at).
+            at_cutoff = {state['source_id']: state for state in store.source_states_at(cutoff_utc)}
             feed = build_feed(store, adapters, edition=args.date, now=now, cutoff=cutoff.time(), since_at=since)
             # Szczegóły porzucone po ponowieniach w oknie i nadal odłożone: raport dla redakcji, nigdy bramka dostawy.
             try:
                 from gi_sources.incomplete import for_package, unrecovered_details
 
                 since_utc = since.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
-                unrecovered = for_package(unrecovered_details(store, since_utc, cutoff_utc), adapters)
+                unrecovered = for_package(unrecovered_details(store, since_utc, cutoff_utc), adapters, policy=policy,
+                                          production=production)
                 unrecovered_error = None
             except Exception as error:  # noqa: BLE001 — błąd raportu nie zatrzymuje pakietu; jest w nim podany
                 unrecovered, unrecovered_error = None, type(error).__name__
@@ -185,29 +213,25 @@ def main():
                 from gi_sources.portal_export import build_export
 
                 public_result = build_export(store, adapters, now=datetime.fromisoformat(meta['at']),
-                                             edition=args.date, since_at=since)
+                                             permitted=public_sources, edition=args.date, since_at=since)
     if feed['plan_status'] != 'CUTOFF_REACHED':
         raise ValueError('Generator nie potwierdził zamknięcia okna.')
     if args.planned_window and feed['window']['since_source'] != 'PLANNED_WINDOW':
         raise ValueError('Generator nie potwierdził okna planowanego.')
-    policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
-              for sid, adapter in adapters.items()}
-    production = ({p['source_id'] for p in rights_view['sources'] if p['stage'] == 'PRODUCTION'}
-                  if rights_view is not None else None)
-    withheld = []
-    if ledger is not None:   # blokada tylko użycia bez zgody: źródło bez zgody prywatnej wypada z dostawy, reszta zostaje
-        permitted = private_permitted(ledger, args.date)
-        withheld = sorted(sid for sid, rule in policy.items() if rule['public'] and sid not in permitted)
-        policy = {sid: {**rule, 'public': rule['public'] and sid in permitted} for sid, rule in policy.items()}
     package = build(feed, policy, production)
     gaps = []
-    for source, last, status, backoff in clock:
-        if source not in adapters:
+    # GI-I14: cała skonfigurowana populacja źródeł — źródło bez wiersza stanu nigdy nie było czytane, więc jest luką;
+    # źródło wyłączone nie jest w harmonogramie. Stan każdego na chwilę cutoffu, jak w ocenie wydania.
+    for source in sorted(adapters):
+        state = at_cutoff.get(source) or {}
+        if state and not state['enabled']:
             continue
+        last, status, backoff = state.get('last_full_success_at'), state.get('last_status'), state.get('backoff_until')
         gap, held = is_source_gap(last, status, backoff, cutoff, adapters[source].schedule.freshness_seconds)
         if gap:
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,
-                         'last_status': status, 'in_backoff': held})
+                         'last_status': status, 'in_backoff': held,
+                         **({'state_missing': True} if source not in at_cutoff else {})})
     package['source_gaps'] = gaps
     package['unrecovered_details'] = unrecovered
     if unrecovered_error:
@@ -226,7 +250,7 @@ def main():
     package['rights_catalog_status'] = rights_status(rights_view, args.date)
     if ledger is not None:
         package['source_rights_ledger'] = {**ledger_report(ledger, args.date, [s['source_id'] for s in package['sources']]),
-                                           'withheld_sources': withheld}
+                                           'withheld_sources': withheld, 'withheld_after_close': withheld_after_close}
     files = {'GI_PAKIET.json': (json.dumps(package, ensure_ascii=False, indent=1) + '\n').encode(),
              'GI_PAKIET.md': render(package).encode()}
     if rights_view is not None:

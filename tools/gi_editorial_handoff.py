@@ -131,35 +131,38 @@ def public_rights() -> dict[str, dict]:
 
 def source_gaps(at_text: str | None) -> list[dict] | None:
     """Scheduled GI sources that were not fresh (or were in backoff) at the cutoff — places where GI may have missed news.
-    Read-only from the continuous-run store; None when the store cannot be read (never guessed)."""
-    import sqlite3
+    GI-I14: the whole configured population (an adapter without a state row was never read, so it is a gap too; a source
+    switched off is not scheduled) and the state AT the cutoff (SourceStore.source_states_at: a failure or a recovery after
+    the cutoff does not change it), as in Build-CloudGiPackage. Read-only from the continuous-run store; None when the store
+    cannot be read (never guessed)."""
+    from contextlib import closing
     store = GI_CODE.parent / "data" / "gi_sources.sqlite3"
     if not store.exists() or not at_text:
         return None
     sys.path.insert(0, str(GI_CODE))
     try:
         from gi_sources.registry import build_adapters
+        from gi_sources.store import SourceStore
         adapters = build_adapters()
     finally:
         sys.path.remove(str(GI_CODE))
     at = datetime.fromisoformat(at_text.replace("Z", "+00:00"))
-    db = sqlite3.connect("file:%s?mode=ro" % store.as_posix(), uri=True)
+    with closing(SourceStore(store, readonly=True)) as source_store:
+        states = {state["source_id"]: state for state in source_store.source_states_at(at_text)}
     gaps = []
-    # V51 GI-068: jak Build-CloudGiPackage.is_source_gap — dowodem świeżości jest ostatni PEŁNY sukces (OK/OK_NO_CHANGE)
-    # do chwili cutoffu; PARTIAL i porażka w chwili cutoffu są luką, nawet gdy częściowe dane są świeże.
-    rows = db.execute("SELECT s.source_id, (SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=? "
-                      "AND r.status IN ('OK','OK_NO_CHANGE')), s.last_status, s.backoff_until FROM source_state s",
-                      (at_text,)).fetchall()
-    for sid, last_ok, status, backoff in rows:
-        adapter = adapters.get(sid)
-        if adapter is None:
+    for sid, adapter in sorted(adapters.items()):
+        state = states.get(sid) or {}
+        if state and not state["enabled"]:
             continue
+        # V51 GI-068: jak Build-CloudGiPackage.is_source_gap — dowodem świeżości jest ostatni PEŁNY sukces (OK/OK_NO_CHANGE)
+        # do chwili cutoffu; PARTIAL i porażka w chwili cutoffu są luką, nawet gdy częściowe dane są świeże.
+        last_ok, status, backoff = state.get("last_full_success_at"), state.get("last_status"), state.get("backoff_until")
         age = (at - datetime.fromisoformat(last_ok.replace("Z", "+00:00"))).total_seconds() if last_ok else None
         in_backoff = bool(backoff) and datetime.fromisoformat(backoff.replace("Z", "+00:00")) > at
         if age is None or age > adapter.schedule.freshness_seconds or in_backoff or status == "PARTIAL" \
                 or str(status or "").startswith("FAILED"):
-            gaps.append({"source_id": sid, "title": adapter.title, "last_success_at": last_ok, "last_status": status, "in_backoff": in_backoff})
-    db.close()
+            gaps.append({"source_id": sid, "title": adapter.title, "last_success_at": last_ok, "last_status": status, "in_backoff": in_backoff,
+                         **({"state_missing": True} if sid not in states else {})})
     return gaps
 
 
@@ -170,6 +173,13 @@ MD_RELEASES, MD_DATES_AHEAD, MD_KONESER = 40, 30, 80
 def omitted_line(total: int, shown: int, where: str) -> list[str]:
     """'- … pominięto tu: 25 z 65 (pełna lista w GI_PAKIET.json: statistics.releases)' albo nic, gdy lista jest cała."""
     return [f"- … pominięto tu: {total - shown} z {total} (pełna lista w GI_PAKIET.json: {where})"] if total > shown else []
+
+
+WITHHELD_DETAILS = {   # GI-I11: powód, dla którego szczegóły źródła są w pakiecie tylko liczbami (gi_sources.incomplete.for_package)
+    "CODE_RIGHTS": "źródło bez prawa publicznej projekcji",
+    "RIGHTS_LEDGER": "źródło wstrzymane w tej dostawie przez rejestr praw",
+    "CATALOG_STAGE": "źródło bez profilu PRODUCTION w przypiętym katalogu praw",
+}
 
 
 def unrecovered_lines(pkg: dict) -> list[str]:
@@ -187,8 +197,9 @@ def unrecovered_lines(pkg: dict) -> list[str]:
     for entry in details:
         parts = []
         if entry.get("withheld"):
-            parts.append("porzucone w oknie: %d; odłożone, czekają na ponowienie: %d (bez identyfikatorów: źródło bez prawa publicznej "
-                         "projekcji)" % (entry["given_up_total"], entry["deferred_total"]))
+            parts.append("porzucone w oknie: %d; odłożone, czekają na ponowienie: %d (bez identyfikatorów: %s)"
+                         % (entry["given_up_total"], entry["deferred_total"],
+                            WITHHELD_DETAILS.get(entry.get("withheld_reason"), WITHHELD_DETAILS["CODE_RIGHTS"])))
             lines.append("- %s (`%s`): %s" % (entry.get("title") or entry["source_id"], entry["source_id"], "; ".join(parts)))
             continue
         if entry["given_up_total"]:
@@ -214,8 +225,26 @@ def ledger_alert_line(alert: dict) -> str:
               "EXPIRED": lambda a: "zgoda wygasła %s — to użycie zablokowane" % a["valid_until"],
               "TERMS_CHANGED": lambda a: "zmienione warunki źródła — użycie zablokowane do ponownej decyzji",
               "TERMS_CHANGED_REVIEW": lambda a: "zmienione warunki źródła — do przeglądu",
-              "TERMS_EVIDENCE_MISSING": lambda a: "warunki bez dowodu (brak sumy) — publikacja niemożliwa do czasu uzupełnienia"}[alert["code"]](alert)
+              "TERMS_EVIDENCE_MISSING": lambda a: "warunki bez dowodu (brak sumy) — publikacja niemożliwa do czasu uzupełnienia",
+              "LICENSE_EXPIRING": lambda a: "zweryfikowana licencja terminowa wygasa %s (za %d dni)" % (a["valid_until"], a["days_left"]),
+              "LICENSE_EXPIRED": lambda a: "zweryfikowana licencja terminowa wygasła %s — zgody oparte na niej nie obowiązują" % a["valid_until"],
+              }.get(alert["code"], lambda a: "alarm rejestru praw %s" % a["code"])(alert)   # nowy kod nie wywraca dostawy
     return "- %s `%s`: %s." % (alert["level"].upper(), where, detail)
+
+
+def ledger_knowledge_line(ledger: dict) -> str | None:
+    """GI-I04: chwila wiedzy rejestru praw (ten sam tekst sprawdza samokontrola). Pakiety sprzed R42 nie mają tych pól."""
+    if "knowledge" not in ledger:
+        return None
+    counts = "zdarzeń znanych %d z %d" % (ledger["events_known"], ledger["events"])
+    if ledger["knowledge"] == "AT_EDITION_CLOSE":
+        return ("- Wiedza rejestru: stan na zamknięcie wydania %s UTC (%s; zapisane później: %d — nie zmieniają tego stanu)."
+                % (ledger["known_as_of"], counts, ledger["events"] - ledger["events_known"]))
+    if ledger["knowledge"] == "LATER_RECONSTRUCTION":
+        return ("- UWAGA — rekonstrukcja z wiedzą późniejszą niż zamknięcie wydania (%s UTC): stan rejestru na %s UTC (%s)."
+                % (ledger["edition_close"], ledger["known_as_of"], counts))
+    return ("- Wiedza rejestru: stan sprzed zamknięcia wydania (%s UTC): na %s UTC (%s)."
+            % (ledger["edition_close"], ledger["known_as_of"], counts))
 
 
 def ledger_lines(ledger: dict | None) -> list[str]:
@@ -228,8 +257,14 @@ def ledger_lines(ledger: dict | None) -> list[str]:
                                                                    ledger["edition_date"]),
              "- Źródła pakietu z pełną zgodą: " + ", ".join("%s %d/%d" % (label, ledger["allowed_sources"][name], total)
                                                           for name, label in LEDGER_CLASSES) + "."]
+    knowledge = ledger_knowledge_line(ledger)
+    if knowledge:
+        lines.append(knowledge)
     if ledger.get("withheld_sources"):
         lines.append("- Wstrzymane w tej dostawie (brak zgody na zbieranie lub prywatne użycie): %s." % ", ".join(ledger["withheld_sources"]))
+    if ledger.get("withheld_after_close"):
+        lines.append("- W tym wstrzymane wyłącznie na podstawie wiedzy późniejszej niż zamknięcie wydania (rekonstrukcja, "
+                     "np. odwołanie): %s." % ", ".join(ledger["withheld_after_close"]))
     shown = [a for a in ledger["alerts"] if a["level"] != "info"]
     lines += [ledger_alert_line(a) for a in shown]
     unverified = sum(1 for a in ledger["alerts"] if a["code"] == "UNVERIFIED_TERMS")
@@ -261,10 +296,18 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
     kept_cases = []
     for c in feed["cases"]:
         members = [events.get(i) or stats_by_id.get(i) for i in c["items"]]
-        if c["verification"] == "BLOCKED_RIGHTS" or any(m is None or not ok(m["source_id"]) for m in members):
+        # GI-I07: the anchor of a case (its identifier and title) follows the same rule as its items
+        if c["verification"] == "BLOCKED_RIGHTS" or any(m is None or not ok(m["source_id"]) for m in members) \
+                or c.get("anchor_public") is False:
             excluded["cases_with_restricted_items"] += 1
             continue
-        kept_cases.append(pick(c, ("case_id", "title", "topic", "geo", "importance", "why", "related_earlier", "verification", "items", "linked_records", "draft")))
+        kept = pick(c, ("case_id", "title", "topic", "geo", "importance", "why", "related_earlier", "related_withheld", "verification",
+                        "items", "linked_records", "linked_withheld", "draft"))
+        if "related_earlier" in kept:   # history: only records of sources this package may carry (rights of the package, not of the feed)
+            shown = [r for r in kept["related_earlier"] if ok(r.get("source_id"))]
+            kept["related_withheld"] = kept.get("related_withheld", 0) + len(kept["related_earlier"]) - len(shown)
+            kept["related_earlier"] = shown
+        kept_cases.append(kept)
     kept_ids = {c["case_id"] for c in kept_cases}
     plan = feed["edition_plan"]
 
@@ -306,6 +349,8 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
                        "older_periods_backfilled": feed["statistics"]["older_periods_backfilled"]},
         "dates_ahead": ahead,
         "excluded": {**excluded, **feed["excluded"]},
+        # GI-I14: stan bieżący źródeł inny niż w chwili cutoffu — ostrzeżenie dla redakcji, bez wpływu na ocenę wydania
+        "source_state_after_cutoff": feed.get("source_state_after_cutoff", []),
         "sources": [{"source_id": sid, "attribution": rights[sid]["attribution"]} for sid in used_sources],
     }
 
@@ -342,8 +387,15 @@ def render(pkg: dict) -> str:
         lines += ["## Luki w źródłach GI", "", "- Stan źródeł nieznany (magazyn GI nieczytelny) — traktować pakiet jako niepełny.", ""]
     elif gaps:
         lines += ["## Luki w źródłach GI w chwili cutoffu (uzupełnić researchem)", ""]
-        lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy", g["last_status"],
+        lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy",
+                                                                 g["last_status"] or ("brak wpisu w magazynie" if g.get("state_missing") else "nieznany"),
                                                                  ", odroczone" if g["in_backoff"] else "") for g in gaps] + [""]
+    later = pkg.get("source_state_after_cutoff") or []
+    if later:
+        lines += ["## Stan źródeł GI po cutoffie (bieżący; ocena wydania pozostaje według stanu w chwili cutoffu)", ""]
+        lines += ["- `%s`: w chwili cutoffu %s, teraz %s (stan %s, ostatni sukces %s)" % (
+            s["source_id"], s["at_cutoff"], s["current"], s["current_status"] or "brak", s["current_last_success_at"] or "nigdy")
+            for s in later] + [""]
     lines += unrecovered_lines(pkg)
     lines += ["## Kandydaci do Ekspresu", ""]
     if not pkg["edition_plan"]["ekspres_candidates"]:

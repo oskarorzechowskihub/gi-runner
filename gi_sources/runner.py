@@ -83,10 +83,10 @@ class _RunContext(RunContext):
 
     observations_seen = 0
 
-    def put_observation(self, observation: Observation) -> str:
-        outcome = super().put_observation(observation)
-        if outcome != "REJECTED":              # odrzucona obserwacja nie dotarła do magazynu
-            self.observations_seen += 1
+    def _write_observation(self, observation: Observation) -> str:
+        # liczona dopiero przy zapisie: odrzucona (także sprzeczny duplikat, GI-I35) nie dotarła do magazynu
+        outcome = super()._write_observation(observation)
+        self.observations_seen += 1
         return outcome
 
     def _tallies(self) -> Any:
@@ -136,39 +136,45 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
     lease_name = "source:" + source_id
     if not store.acquire_lease(lease_name, holder, started, limits.max_run_seconds):
         return RunResult(source_id, "SKIPPED_ALREADY_RUNNING")
-    # GI-049: the rolling quota is read only while holding the source's lease, so a run that finished while this one
-    # waited for the lease is already counted (its fetch receipts); a run without room releases the lease it took.
-    # Every rolling quota of the provider is checked; the run gets what is left in the tightest one.
-    windows = ([(limits.window_seconds, limits.window_max_requests)] if limits.window_seconds and limits.window_max_requests else [])
-    windows += [w for w in limits.extra_windows if w[0] > 0 and w[1] > 0]
-    window_room: int | None = None     # requests left in the tightest rolling window (fetch receipts count every retry)
-    for seconds, ceiling in windows:
-        used = store.requests_since(source_id, utc_text(started - timedelta(seconds=seconds)))
-        if used >= ceiling:
-            store.release_lease(lease_name, holder)
-            return RunResult(source_id, "SKIPPED_REQUEST_WINDOW")
-        window_room = ceiling - used if window_room is None else min(window_room, ceiling - used)
-    window_left = limits.max_requests_per_run if window_room is None else min(limits.max_requests_per_run, window_room)
-    # retries never take a provider's rolling quota beyond its ceiling
-    retries = limits.max_retries_per_run if window_room is None else min(limits.max_retries_per_run, window_room - window_left)
-    run_id = uuid.uuid4().hex
-    correlation = correlation_id or run_id
-    budget = RequestBudget(window_left, limits.max_bytes_per_run, max_retries=retries,
-                           deadline=monotonic() + limits.max_fetch_seconds, monotonic=monotonic)
+    # GI-I08: everything between taking the lease and the run's own try/finally (quota read, client, context) gives the
+    # lease back if it raises; the error still reaches the caller, and the next run does not wait for the lease to expire.
+    try:
+        # GI-049: the rolling quota is read only while holding the source's lease, so a run that finished while this one
+        # waited for the lease is already counted (its fetch receipts); a run without room releases the lease it took.
+        # Every rolling quota of the provider is checked; the run gets what is left in the tightest one.
+        windows = ([(limits.window_seconds, limits.window_max_requests)] if limits.window_seconds and limits.window_max_requests else [])
+        windows += [w for w in limits.extra_windows if w[0] > 0 and w[1] > 0]
+        window_room: int | None = None     # requests left in the tightest rolling window (fetch receipts count every retry)
+        for seconds, ceiling in windows:
+            used = store.requests_since(source_id, utc_text(started - timedelta(seconds=seconds)))
+            if used >= ceiling:
+                store.release_lease(lease_name, holder)
+                return RunResult(source_id, "SKIPPED_REQUEST_WINDOW")
+            window_room = ceiling - used if window_room is None else min(window_room, ceiling - used)
+        window_left = limits.max_requests_per_run if window_room is None else min(limits.max_requests_per_run, window_room)
+        # retries never take a provider's rolling quota beyond its ceiling
+        retries = limits.max_retries_per_run if window_room is None else min(limits.max_retries_per_run, window_room - window_left)
+        run_id = uuid.uuid4().hex
+        correlation = correlation_id or run_id
+        budget = RequestBudget(window_left, limits.max_bytes_per_run, max_retries=retries,
+                               deadline=monotonic() + limits.max_fetch_seconds, monotonic=monotonic)
 
-    def observe(attempt: Attempt) -> None:
-        store.record_fetch(run_id=run_id, source_id=source_id, url=attempt.url,
-                           requested_at=utc_text(datetime.fromtimestamp(attempt.requested_at, timezone.utc)),
-                           attempt=attempt.attempt, status=attempt.status, outcome=attempt.outcome,
-                           byte_length=attempt.byte_length, elapsed_ms=attempt.elapsed_ms,
-                           response_sha256=attempt.sha256, etag=attempt.etag, last_modified=attempt.last_modified)
+        def observe(attempt: Attempt) -> None:
+            store.record_fetch(run_id=run_id, source_id=source_id, url=attempt.url,
+                               requested_at=utc_text(datetime.fromtimestamp(attempt.requested_at, timezone.utc)),
+                               attempt=attempt.attempt, status=attempt.status, outcome=attempt.outcome,
+                               byte_length=attempt.byte_length, elapsed_ms=attempt.elapsed_ms,
+                               response_sha256=attempt.sha256, etag=attempt.etag, last_modified=attempt.last_modified)
 
-    client = HttpClient(allowed_hosts=adapter.allowed_hosts, sender=sender, sleeper=sleeper, monotonic=monotonic,
-                        clock=lambda: now().timestamp(), timeout_seconds=limits.timeout_seconds,
-                        max_response_bytes=limits.max_response_bytes, max_attempts=limits.max_attempts,
-                        minimum_interval_seconds=limits.minimum_interval_seconds, observer=observe, budget=budget)
-    ctx = _RunContext(store=store, adapter=adapter, run_id=run_id, client=client, budget=budget, now=now,
-                      lease=(lease_name, holder, limits.max_run_seconds))
+        client = HttpClient(allowed_hosts=adapter.allowed_hosts, sender=sender, sleeper=sleeper, monotonic=monotonic,
+                            clock=lambda: now().timestamp(), timeout_seconds=limits.timeout_seconds,
+                            max_response_bytes=limits.max_response_bytes, max_attempts=limits.max_attempts,
+                            minimum_interval_seconds=limits.minimum_interval_seconds, observer=observe, budget=budget)
+        ctx = _RunContext(store=store, adapter=adapter, run_id=run_id, client=client, budget=budget, now=now,
+                          lease=(lease_name, holder, limits.max_run_seconds))
+    except BaseException:
+        store.release_lease(lease_name, holder)
+        raise
     clock_started = monotonic()
     status = "OK"
     error_code: str | None = None
@@ -182,9 +188,7 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
                         detail={"run_id": run_id, "trigger": trigger})
         try:
             adapter.run(ctx)
-            ctx.flush_series_changes()
         except TransportError as error:
-            ctx.flush_series_changes()
             error_code = error.code
             retry_after = error.retry_after
             # Our own rolling quota (not the source) left this run fewer requests than one run may use.
@@ -211,12 +215,20 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             else:
                 error_detail = "attempts=%d" % error.attempts
         except SchemaError as error:
-            ctx.flush_series_changes()
             status, error_code, error_detail = "FAILED_SOURCE_FORMAT", error.code, error.where[:160]
         except (StoreError, sqlite3.Error) as error:
             status, error_code, error_detail = "FAILED_INTERNAL", getattr(error, "code", "STORE_ERROR"), _failure_detail(error)
         except Exception as error:  # noqa: BLE001 - the journal must record every outcome
             status, error_code, error_detail = "FAILED_INTERNAL", "INTERNAL_ERROR", _failure_detail(error)
+        # GI-I13: observations are committed one by one, so whatever ended the adapter (success, a source error, a store
+        # error or a bug), the ones it stored get their OBSERVATION_NEW entries before the run ends. When that write fails,
+        # the run says so (series_changes_pending) and the next start of the source writes them (store.start_run).
+        try:
+            ctx.flush_series_changes()
+        except (StoreError, sqlite3.Error) as error:
+            ctx.notes["series_changes_pending"] = True
+            if status == "OK":
+                status, error_code, error_detail = "FAILED_INTERNAL", getattr(error, "code", "STORE_ERROR"), _failure_detail(error)
         counters = ctx.counters.as_dict()
         counters["requests"] = budget.requests
         counters["bytes_fetched"] = budget.bytes
@@ -262,14 +274,18 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             # (partial_retry_seconds), a porażka wraca dotychczasowym backoffem — źródło w stanie FAILED w chwili
             # zamknięcia wydania jest luką w pakiecie, więc powrót po porażce nie może czekać na rytm
             delay = quiet_delay(store, adapter, finished, delay, notes)
-        store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
-                         error_code=error_code, error_detail=error_detail, notes=notes)
-        store.update_state_after_run(source_id, status=status, now=finished_text, success=success, changed=changed,
-                                     next_due_at=utc_text(finished + timedelta(seconds=delay)), backoff_until=next_backoff)
-        store.log_event(now=finished_text, log_class="operational", component=COMPONENT, action="source.run.finished",
-                        status=status, correlation_id=correlation, subject=source_id, duration_ms=duration_ms,
-                        error_code=error_code, app_version=APP_VERSION,
-                        detail={"run_id": run_id, "trigger": trigger, **counters})
+        # GI-I09: the result, the source state and the journal entry of the end are one transaction. An interruption
+        # between them left a run recorded as OK next to the old state (last success, next due, failure streak) or
+        # without its end in the journal; now it leaves the run RUNNING and the next start closes it (store.start_run).
+        with store.unit():
+            store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
+                             error_code=error_code, error_detail=error_detail, notes=notes)
+            store.update_state_after_run(source_id, status=status, now=finished_text, success=success, changed=changed,
+                                         next_due_at=utc_text(finished + timedelta(seconds=delay)), backoff_until=next_backoff)
+            store.log_event(now=finished_text, log_class="operational", component=COMPONENT, action="source.run.finished",
+                            status=status, correlation_id=correlation, subject=source_id, duration_ms=duration_ms,
+                            error_code=error_code, app_version=APP_VERSION,
+                            detail={"run_id": run_id, "trigger": trigger, **counters})
         if answered is not None:
             answered.update(client.answered_hosts)
         return RunResult(source_id, status, run_id, error_code, counters, duration_ms)
@@ -298,13 +314,21 @@ def quiet_delay(store: SourceStore, adapter: SourceAdapter, moment: datetime, de
     return quiet
 
 
+# GI-I43: a last success later than now by more than this is an inconsistent clock, not fresh data (the same tolerance as
+# Sergio's GI status, SER-I07).
+FUTURE_TOLERANCE_SECONDS = 60
+
+
 def freshness(state: Mapping[str, Any] | None, adapter: SourceAdapter, now: datetime) -> str:
-    """FRESH, STALE, UNAVAILABLE or NEVER_FETCHED. Absence of new data is never implied by a failure."""
+    """FRESH, STALE, UNAVAILABLE, NEVER_FETCHED or FUTURE (last success beyond FUTURE_TOLERANCE_SECONDS ahead of now).
+    Absence of new data is never implied by a failure."""
     if not state or not state.get("last_success_at"):
         if state and state.get("last_status", "") and str(state["last_status"]).startswith("FAILED"):
             return "UNAVAILABLE"
         return "NEVER_FETCHED"
     age = (now - parse_utc(state["last_success_at"])).total_seconds()
+    if age < -FUTURE_TOLERANCE_SECONDS:
+        return "FUTURE"
     failing = str(state.get("last_status") or "").startswith("FAILED")
     if failing:
         return "UNAVAILABLE"

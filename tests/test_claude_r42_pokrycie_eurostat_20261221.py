@@ -11,6 +11,7 @@ Oczekiwanie (zapisane przed poprawką, dane fikcyjne, zegar 25 XI 2026, bez siec
 from __future__ import annotations
 
 import json
+from urllib.parse import parse_qsl
 
 import test_claude_review_sources_20261218 as review
 from gi_sources.adapters.europe import EU27, EurostatEuCore
@@ -27,9 +28,18 @@ def cube(times: list[str], values: dict[tuple[str, str], float | None]) -> dict:
             "dimension": {n: {"category": {"index": {c: i for i, c in enumerate(cs)}}} for n, cs in dims}, "value": value}
 
 
+def declared(dataset: str, data: dict) -> dict:
+    """GI-I34 (rozszerzenie fikstury): Eurostat deklaruje każdy wymiar zbioru, także zawężone zapytaniem (jedna kategoria).
+    Wymiary rozmiaru 1 dodane z przodu nie zmieniają numerów komórek."""
+    asked = dict(parse_qsl(next(query for name, query, *_ in EurostatEuCore.DATASETS.values() if name == dataset)))
+    return dict(data, id=list(asked) + data["id"], size=[1] * len(asked) + data["size"],
+                dimension={**{name: {"category": {"index": {code: 0}}} for name, code in asked.items()}, **data["dimension"]})
+
+
 class EuCoreDeclaredButEmpty(review.StoreCase):
     def script(self, make) -> None:
-        self.source.on(r"eurostat/api/dissemination/statistics/1\.0/data/(\w+)\?", lambda url, m: reply(make(m.group(1))))
+        self.source.on(r"eurostat/api/dissemination/statistics/1\.0/data/(\w+)\?",
+                       lambda url, m: reply(declared(m.group(1), make(m.group(1)))))
 
     def run_core(self):
         result = self.run_adapter(EurostatEuCore())

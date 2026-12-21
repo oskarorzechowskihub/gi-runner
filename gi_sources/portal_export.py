@@ -1,11 +1,13 @@
 """GI → portal: compact current-information file (contract gi-portal-current/1) for countries, topics, cases and the overview.
 
-Only sources whose rights allow public projection (ALLOW) are exported — NBP and anything REVIEW_REQUIRED stay out. For every
+Only sources whose rights allow public projection (ALLOW) AND that an owner decision permits for public display (`permitted`,
+GI-I10: tools/Build-CloudGiPackage.py takes it from the rights ledger, use public_display) are exported — NBP, anything
+REVIEW_REQUIRED and every source without such a decision stay out, and without any permitted source there is no export. For every
 series only the latest value and the one before it are exported (not the history), so the file stays small; the portal links to
 the official source for more. Events and cases come from the newsroom feed (VERIFIED only). Nothing is published by this
 module: it writes one JSON file where the caller says (e.g. the private preview's public/gi/current.json).
 
-    python -m gi_sources.portal_export --data-dir DIR --out public/gi/current [--date YYYY-MM-DD]
+    python -m gi_sources.portal_export --data-dir DIR --out public/gi/current --public-sources ID[,ID...] [--date YYYY-MM-DD]
 """
 from __future__ import annotations
 
@@ -15,7 +17,7 @@ import os
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 from . import comparison
 from .adapter import WARSAW, SourceAdapter
@@ -31,9 +33,14 @@ LEGISLATION_LIMIT = 40          # most recently changed Sejm processes in the po
 _COUNTRY_FILE = re.compile(r"[A-Z0-9-]{2,10}")
 
 
-def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, now: datetime, edition: date | None = None,
-                 since_at: datetime | None = None) -> dict[str, Any]:
-    public = {sid: a for sid, a in adapters.items() if a.rights.public_projection == "ALLOW"}
+def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, now: datetime, permitted: Collection[str],
+                 edition: date | None = None, since_at: datetime | None = None) -> dict[str, Any]:
+    # GI-I10: the rights decide before anything is generated. Only a source with the code's public right (ALLOW) and an
+    # owner decision for public display (`permitted`) feeds the export at all — the newsroom feed below is built from these
+    # sources alone, so no record, case, link or series of another source reaches any part. No such source: no artifact.
+    public = {sid: a for sid, a in adapters.items() if a.rights.public_projection == "ALLOW" and sid in set(permitted)}
+    if not public:
+        raise ValueError("PUBLIC_RIGHTS_MISSING")
     sources = {}
     for sid, adapter in public.items():
         state = store.source_state(sid) or {}
@@ -63,12 +70,13 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
                                              latest[0]["period"], latest[1]["period"] if len(latest) > 1 else None),
                  **({"change_unavailable_reason": reason} if len(latest) > 1 and (reason := comparison.not_comparable(
                      comparison.rule(series["measure"], series["unit"]), latest[0]["period"], latest[1]["period"])) else {}),
-                 **comparison.publication(latest[0])}
+                 **comparison.publication(latest[0], **comparison.series_dates(
+                     public.get(series["source_id"]), json.loads(series["metadata_json"] or "{}")))}
         if country(geo) != geo:
             target["regions"].setdefault(geo, []).append(entry)
         else:
             target["indicators"].append(entry)
-    feed = build_feed(store, adapters, edition=edition or now.astimezone(WARSAW).date(), now=now, since_at=since_at)
+    feed = build_feed(store, public, edition=edition or now.astimezone(WARSAW).date(), now=now, since_at=since_at)
     projection = feed["portal_projection"]
     # Only NEW events dated inside the edition window reach the portal; updates of older records stay in the editors' plan.
     events = {e["canonical_id"]: e for e in feed["events"] if e["verification"]["status"].startswith("VERIFIED") and e["source_id"] in public
@@ -155,10 +163,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--v2-out", type=Path, help="also write gi-portal-current/2 (superset of v1) as <dir>/current.json; v1 stays unchanged")
     parser.add_argument("--relations", type=Path, help="gi-relations/1 JSON list (record ↔ newspaper article with evidence)")
     parser.add_argument("--public-revision", action="append", default=[], help="edition revision YYYY-MM-DD/rN that is public (repeatable)")
+    parser.add_argument("--public-sources", required=True,
+                        help="GI-I10: comma-separated source ids with an owner decision for public display (rights ledger, "
+                             "public_display); nothing else is exported and there is no default")
     args = parser.parse_args(argv)
+    permitted = {part.strip() for part in args.public_sources.split(",") if part.strip()}
     store = SourceStore(store_path(args.data_dir), readonly=True)
     try:
-        result = build_export(store, build_adapters(), now=datetime.now(timezone.utc), edition=args.date, since_at=args.since)
+        result = build_export(store, build_adapters(), now=datetime.now(timezone.utc), permitted=permitted, edition=args.date,
+                              since_at=args.since)
     finally:
         store.close()
     if args.v2_out:

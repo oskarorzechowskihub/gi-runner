@@ -37,6 +37,9 @@ import test_claude_package_quality_20261219 as quality_case  # noqa: E402
 
 START = datetime(2026, 12, 18, 19, 45, 0, tzinfo=timezone.utc)      # 20:45 w Warszawie: początek okna
 ADAPTERS = build_adapters()
+# GI-I11: reguła rekordów pakietu bez rejestru i katalogu (prawo kodu), jak w Build-CloudGiPackage.
+CODE_RULE = {'policy': {sid: {'public': adapter.rights.public_projection == 'ALLOW'} for sid, adapter in ADAPTERS.items()},
+             'production': None}
 LEGISLATION, VOTINGS, NBP = 'sejm-legislative-processes', 'sejm-votings', 'nbp-exchange-rates'
 
 
@@ -151,7 +154,7 @@ class PackageSection(unittest.TestCase):
     def test_rights_rule_of_the_package_keeps_only_counts_for_private_sources(self) -> None:
         private = dict(self.ENTRY, source_id=NBP)
         unknown = dict(self.ENTRY, source_id='retired-source')
-        public, withheld, gone = for_package([self.ENTRY, private, unknown], ADAPTERS)
+        public, withheld, gone = for_package([self.ENTRY, private, unknown], ADAPTERS, **CODE_RULE)
         self.assertEqual(public['title'], ADAPTERS[VOTINGS].title)
         self.assertEqual(public['given_up'], self.ENTRY['given_up'])
         self.assertNotIn('withheld', public)
@@ -162,7 +165,7 @@ class PackageSection(unittest.TestCase):
         self.assertIn('porzucone w oknie: 3; odłożone, czekają na ponowienie: 0 (bez identyfikatorów', text)
 
     def test_markdown_names_source_ids_reasons_and_what_was_cut(self) -> None:
-        entry = dict(for_package([self.ENTRY], ADAPTERS)[0],
+        entry = dict(for_package([self.ENTRY], ADAPTERS, **CODE_RULE)[0],
                      deferred=[{'id': '205', 'reason': 'TIMEOUT', 'attempts': 2, 'next': '2026-12-19T03:00:00Z'}], deferred_total=1)
         text = '\n'.join(handoff.unrecovered_lines({'unrecovered_details': [entry]}))
         self.assertIn('## Szczegóły niepobrane mimo ponowień (uzupełnić researchem)', text)
@@ -180,7 +183,7 @@ class PackageSection(unittest.TestCase):
 
     def test_full_package_has_the_section_and_the_quality_self_check_stays_clean(self) -> None:
         pkg, _, previous = copy.deepcopy(quality_case.PACKAGE)
-        pkg['unrecovered_details'] = for_package([self.ENTRY], ADAPTERS)
+        pkg['unrecovered_details'] = for_package([self.ENTRY], ADAPTERS, **CODE_RULE)
         md = handoff.render(pkg)
         self.assertLess(md.index('## Szczegóły niepobrane mimo ponowień'), md.index('## Kandydaci do Ekspresu'))
         self.assertIsNone(handoff._LOCAL_PATH.search(md))

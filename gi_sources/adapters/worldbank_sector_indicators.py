@@ -1,7 +1,9 @@
 """Explicitly licensed WDI series for energy, historic transport and research."""
 
+from decimal import Decimal
+
 from ..adapter import Limits, Rights, SchedulePolicy
-from .worldbank import SUPPLEMENT, WorldBankCoreIndicators
+from .worldbank import NON_NEGATIVE, SHARE, SUPPLEMENT, WorldBankCoreIndicators
 
 WDI = "https://data.worldbank.org/indicator/"
 TERMS = "https://datacatalog.worldbank.org/public-licenses#cc-by"
@@ -28,6 +30,7 @@ class WorldBankRenewableEnergy(WorldBankCoreIndicators):
     INDICATORS = {
         ENERGY: ("LEVEL", "%", "Odnawialna energia w zużyciu końcowym", "NOT_APPLICABLE"),
     }
+    BOUNDS = {ENERGY: SHARE}                  # GI-I39: share of total final energy consumption
 
 
 class WorldBankHistoricalLogistics(WorldBankCoreIndicators):
@@ -49,6 +52,7 @@ class WorldBankHistoricalLogistics(WorldBankCoreIndicators):
     INDICATORS = {
         LOGISTICS: ("LEVEL", "pkt (1–5)", "Sprawność logistyczna (indeks historyczny)", "NOT_APPLICABLE"),
     }
+    BOUNDS = {LOGISTICS: (Decimal(1), Decimal(5))}     # GI-I39: the index is defined on a 1–5 scale
 
 
 class WorldBankResearchActivity(WorldBankCoreIndicators):
@@ -70,3 +74,5 @@ class WorldBankResearchActivity(WorldBankCoreIndicators):
         RESEARCHERS: ("LEVEL", "na mln mieszkańców", "Badacze w działalności B+R", "NOT_APPLICABLE"),
         RD_SPENDING: ("SHARE_OF_GDP_PCT", "% PKB", "Nakłady na badania i rozwój", "NOT_APPLICABLE"),
     }
+    BOUNDS = {RESEARCHERS: (Decimal(0), Decimal(1_000_000)),   # GI-I39: people per million people
+              RD_SPENDING: NON_NEGATIVE}                        # spending in % of GDP

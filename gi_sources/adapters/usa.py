@@ -8,6 +8,8 @@ One request per run (last ~400 days, one page), every 12 hours; amounts are stor
 from __future__ import annotations
 
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Mapping
 
 from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, date_text
 from ..store import Observation, Series
@@ -35,6 +37,12 @@ class UsTreasuryDebtToPenny(SourceAdapter):
         "debt_held_public_amt": ("held_by_public", "Dług publiczny USA w rękach publicznych"),
         "intragov_hold_amt": ("intragovernmental", "Dług publiczny USA wewnątrzrządowy"),
     }
+    # GI-I39: what one day's three amounts must satisfy. Each amount is an outstanding debt (never negative), and the
+    # total is the sum of the two holder groups — up to the rounding of the published texts (half a unit of the last
+    # digit of each). A day that breaks one is rejected whole (no amount of it is stored, the earlier reading stays);
+    # a day without one of the amounts is not checked (a missing amount is not zero).
+    NON_NEGATIVE = ("total", "held_by_public", "intragovernmental")
+    SUMS = {"total": ("held_by_public", "intragovernmental")}
     DAYS = 400
 
     def run(self, ctx: RunContext) -> None:
@@ -62,6 +70,7 @@ class UsTreasuryDebtToPenny(SourceAdapter):
                 if day is None or day > today:
                     ctx.reject(where, "DATE")
                     continue
+                amounts: dict[str, str] = {}
                 for field, (key, _name) in self.FIELDS.items():
                     text = row.get(field)
                     if text in (None, "", "null"):
@@ -71,5 +80,34 @@ class UsTreasuryDebtToPenny(SourceAdapter):
                     except (TypeError, ValueError):
                         ctx.reject(where + "." + field, "FIELD_TYPE")
                         continue
+                    amounts[key] = str(text)
+                conflict = self.invariant_conflict(amounts)
+                if conflict:
+                    ctx.reject(where, conflict)
+                    continue
+                for key, text in amounts.items():
                     ctx.put_observation(Observation(series_id="us-treasury:debt:" + key, period=day, period_start=day, period_end=day,
-                                                    value_text=str(text), response_sha256=response.sha256))
+                                                    value_text=text, response_sha256=response.sha256))
+
+    @classmethod
+    def invariant_conflict(cls, amounts: Mapping[str, str]) -> str | None:
+        """GI-I39: the first invariant of the day that its amounts break (INVARIANT:<rule>), or None. Exact decimals; an
+        amount that is no finite number is left to the store (VALUE_RANGE) and checks nothing."""
+        numbers: dict[str, Decimal] = {}
+        for key, text in amounts.items():
+            try:
+                number = Decimal(text.strip())
+            except InvalidOperation:
+                continue
+            if number.is_finite():
+                numbers[key] = number
+        for key in cls.NON_NEGATIVE:
+            if key in numbers and numbers[key] < 0:
+                return "INVARIANT:%s>=0" % key
+        for total, parts in cls.SUMS.items():
+            if total in numbers and all(part in numbers for part in parts):
+                terms = [numbers[total]] + [numbers[part] for part in parts]
+                tolerance = sum(Decimal(1).scaleb(term.as_tuple().exponent) / 2 for term in terms)
+                if abs(numbers[total] - sum(numbers[part] for part in parts)) > tolerance:
+                    return "INVARIANT:%s=%s" % (total, "+".join(parts))
+        return None

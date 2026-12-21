@@ -93,6 +93,11 @@ class SourceAdapter:
     limits = Limits()
     schedule: SchedulePolicy
     domain = ""                    # grouping in the UI: poland-parliament, poland-law, economy...
+    # GI-I36: what the source dates. OBSERVATION: a published_at it gives belongs to that value. DATASET: it dates only the
+    # whole dataset or answer (WDI lastupdated, BDL lastUpdate, Eurostat updated) — kept with the series as
+    # metadata.dataset_updated_at, never as a value's publication date; published_at of such series (also one stored
+    # before) is not shown as one (comparison.publication).
+    observation_dates = "OBSERVATION"
 
     def run(self, ctx: "RunContext") -> None:
         raise NotImplementedError
@@ -156,6 +161,8 @@ class RunContext:
         self.partial_reason: str | None = None
         self._series_updates: dict[str, tuple[str, str]] = {}
         self.observations_metadata = 0     # GI-I27: versions that only filled in or corrected metadata
+        # GI-I35: observations of the open outermost unit, by (series, period, response), written when the unit ends
+        self._pending: dict[tuple[str, str, str], list[Observation]] | None = None
         # (name, holder, ttl_seconds) of the source lease the runner took for this run; renewed while the run works
         self._lease = lease
         self._lease_renewed = now() if lease else None
@@ -218,12 +225,16 @@ class RunContext:
             return
         self._keep_lease()
         saved = self._tallies()
+        self._pending = {}
         try:
             with self.store.unit():
                 yield
+                self._write_pending()
         except BaseException:
             self._restore_tallies(saved)
             raise
+        finally:
+            self._pending = None
 
     def _tallies(self) -> Any:
         return ({name: getattr(self.counters, name) for name in self._UNIT_COUNTERS}, dict(self._series_updates),
@@ -255,6 +266,8 @@ class RunContext:
                               rights_ref=self.adapter.rights.ref)
 
     def put_observation(self, observation: Observation) -> str:
+        """Inside ctx.unit() the observation is kept until the unit ends (returns PENDING): only then is it known whether
+        the answer states its (series, period) once. Outside a unit it is written at once."""
         try:
             number = float(observation.value_text)
         except (TypeError, ValueError):
@@ -265,6 +278,26 @@ class RunContext:
             # którego JSON.parse nie przyjmuje. Jeden rekord: odrzucony i policzony, nie zapisany, nie wywraca źródła.
             self.reject("%s@%s" % (observation.series_id, observation.period), "VALUE_RANGE")
             return "REJECTED"
+        if self._pending is None:
+            return self._write_observation(observation)
+        self._pending.setdefault((observation.series_id, observation.period, observation.response_sha256), []).append(observation)
+        return "PENDING"
+
+    def _write_pending(self) -> None:
+        """GI-I35: one answer, one fact per (series, period). The same observation stated twice is one fact, written once.
+        Different statements of one key in one answer (another value, flag, date or document) carry no order of versions:
+        a conflict, so none of them is written — the value kept before stays, no revision and no change-feed entry is made,
+        and every statement is reported (DUPLICATE_CONFLICT). Before, each read stored them one after another as
+        corrections (100 → 200 → 100 …), and the order of the rows decided the current value."""
+        pending, self._pending = self._pending or {}, {}
+        for (series_id, period, _response), statements in pending.items():
+            if len(set(statements)) > 1:
+                for _statement in statements:
+                    self.reject("%s@%s" % (series_id, period), "DUPLICATE_CONFLICT")
+                continue
+            self._write_observation(statements[0])
+
+    def _write_observation(self, observation: Observation) -> str:
         outcome = self.store.put_observation(observation, run_id=self.run_id, now=self.now_text())
         if outcome == "NEW":
             self.counters.observations_new += 1
@@ -296,16 +329,13 @@ class RunContext:
         self.store.set_checkpoint(self.adapter.source_id, name, value, self.now_text())
 
     def flush_series_changes(self) -> None:
-        """One change-feed entry per series that received new observations in this run."""
+        """One change-feed entry per series that received new observations in this run. GI-I13: the entry is derived from
+        the observations the store holds for this run (store.add_series_changes), so a repeated call, or the recovery of an
+        interrupted run by the next start, never writes it twice; the in-memory tally only says which series to look at."""
         if not self._series_updates:
             return
-        now = self.now_text()
-        with self.store.unit():
-            for series_id, (period_start, value_text) in sorted(self._series_updates.items()):
-                self.store.add_change(now=now, run_id=self.run_id, source_id=self.adapter.source_id,
-                                      kind="OBSERVATION_NEW", entity_kind="series", entity_id=series_id,
-                                      record_type=None, title=None,
-                                      detail={"period_start": period_start, "value": value_text})
+        self.store.add_series_changes(run_id=self.run_id, source_id=self.adapter.source_id, now=self.now_text(),
+                                      series_ids=self._series_updates)
         self._series_updates.clear()
 
 
@@ -362,15 +392,41 @@ def date_text(value: Any, where: str) -> str | None:
     return value
 
 
+def warsaw_wall_to_utc(wall: datetime) -> datetime:
+    """The earliest real instant at which a Warsaw clock showed `wall` (naive) or later, in UTC (GI-I16).
+
+    Two hours a year are not one instant, and both are settled here rather than by zoneinfo's default reading:
+    * the repeated hour (last Sunday of October, 02:00-02:59 shown twice) is its first pass (CEST), the reading the
+      wall-time cursors already assume (sejm.asked_since);
+    * the missing hour (last Sunday of March, 02:00-02:59 never shown) is the moment the clocks jumped (03:00 CEST).
+      The default reading put 02:30 after a real 03:00-03:29 and on the same instant as 03:30, so stored times lost
+      the wall-time order the sources sort and filter by.
+    """
+    wall = wall.replace(tzinfo=None)
+    moment = wall.replace(tzinfo=WARSAW, fold=0).astimezone(timezone.utc)
+    if moment.astimezone(WARSAW).replace(tzinfo=None) == wall:
+        return moment                                   # an ordinary time, or the first pass of the repeated hour
+    # The missing hour: read with the winter offset the instant is already past the jump, read with the summer offset
+    # it is still before it. The jump is the first whole second in between whose wall time is not earlier than `wall`.
+    low = int(wall.replace(tzinfo=WARSAW, fold=1).timestamp())
+    high = int(moment.timestamp())
+    while high - low > 1:
+        middle = (low + high) // 2
+        if datetime.fromtimestamp(middle, WARSAW).replace(tzinfo=None) >= wall:
+            high = middle
+        else:
+            low = middle
+    return datetime.fromtimestamp(high, timezone.utc)
+
+
 def warsaw_local_to_utc(value: Any, where: str) -> str | None:
-    """Sejm/ELI publish local Warsaw wall time without an offset."""
+    """Sejm/ELI publish local Warsaw wall time without an offset (both clock changes: warsaw_wall_to_utc)."""
     if value is None or value == "":
         return None
     if not isinstance(value, str) or not _LOCAL_DATETIME.match(value):
         raise SchemaError("DATETIME_FORMAT", where)
     try:
-        local = datetime.fromisoformat(value.split(".", 1)[0]).replace(tzinfo=WARSAW)
-        return utc_text(local.astimezone(timezone.utc))
+        return utc_text(warsaw_wall_to_utc(datetime.fromisoformat(value.split(".", 1)[0])))
     except (ValueError, OverflowError) as exc:                      # OverflowError: 0001-01-01T00:xx is before UTC day one
         raise SchemaError("DATETIME_FORMAT", where) from exc
 
@@ -400,6 +456,19 @@ def https_url(value: Any, allowed_hosts: Iterable[str], where: str) -> str | Non
     if not any(host == allowed or host.endswith("." + allowed) for allowed in allowed_hosts):
         return None
     return "https://" + value.split("://", 1)[1]
+
+
+def identity_conflict(expected: Mapping[str, Any], stated: Mapping[str, Any]) -> str | None:
+    """GI-I34: the first field of a series' identity that a source row does not state as expected, else None.
+
+    The identity of a stored number comes from the answer, not from the request: a well-formed finite number of another
+    indicator, currency, frequency, sex, age group or adjustment is still another series. A field the contract requires
+    that is absent counts as a conflict. The caller rejects the row (ctx.reject, "SERIES_IDENTITY:<field>") or fails the
+    answer; it never assigns the number to the series that was asked for."""
+    for name, value in expected.items():
+        if name not in stated or stated[name] != value:
+            return name
+    return None
 
 
 def days_ago(day: date, count: int) -> date:

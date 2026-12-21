@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")       # ASCII lowercase hex, as hashlib writes it
 
@@ -366,6 +366,47 @@ class SourceStore:
     def source_states(self) -> list[dict[str, Any]]:
         return [dict(row) for row in self.db.execute(self._STATE + " ORDER BY s.source_id")]
 
+    # GI-I14: stan źródła na chwilę `at` (cutoff zamkniętego wydania) z przebiegów zakończonych do tej chwili — sukces
+    # (z PARTIAL), pełny sukces, status ostatniego przebiegu i jego odroczenie. Późniejsza awaria ani późniejszy powrót
+    # źródła nie zmieniają oceny wydania, a przebudowa tego samego wydania daje tę samą ocenę. Kolejność ostatniego
+    # przebiegu jak w wykazie luk pakietu (Build-CloudGiPackage): finished_at malejąco, potem run_id.
+    _STATE_AT = (
+        "SELECT s.*, latest.run_id AS latest_run_id, latest.status AS latest_status, "
+        "EXISTS(SELECT 1 FROM runs r WHERE r.source_id=s.source_id) AS has_runs, "
+        "(SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=:at "
+        "AND r.status IN ('OK','OK_NO_CHANGE','PARTIAL')) AS run_success_at, "
+        "(SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=:at "
+        "AND r.status IN ('OK','OK_NO_CHANGE')) AS full_success_at "
+        "FROM source_state s LEFT JOIN runs latest ON latest.run_id=(SELECT r.run_id FROM runs r WHERE r.source_id=s.source_id "
+        "AND r.finished_at<=:at ORDER BY r.finished_at DESC, r.run_id LIMIT 1)")
+
+    @staticmethod
+    def _state_at(row: sqlite3.Row, at: str) -> dict[str, Any]:
+        stored = row["last_success_at"]
+        # Zapisany ostatni sukces jest najpóźniejszym w ogóle: gdy nie jest późniejszy niż `at`, jest też ostatnim do `at`
+        # (również gdy przebiegów do niego brak). Inaczej liczy się najpóźniejszy sukces z przebiegów do `at`.
+        success = stored if stored and stored <= at else row["run_success_at"]
+        if row["latest_run_id"] is not None:
+            status = row["latest_status"]
+            backoff = row["backoff_until"] if row["last_run_id"] == row["latest_run_id"] else None
+        elif not row["has_runs"]:
+            # Stan bez historii przebiegów: zapisany status tylko wtedy, gdy nie pochodzi z chwili po `at`.
+            anchor = row["last_attempt_at"] or stored
+            known = anchor is None or anchor <= at
+            status, backoff = (row["last_status"], row["backoff_until"]) if known else (None, None)
+        else:
+            status, backoff = None, None                 # są przebiegi, ale żaden nie zakończył się do `at`
+        return {"source_id": row["source_id"], "enabled": row["enabled"], "interval_seconds": row["interval_seconds"],
+                "last_success_at": success, "last_full_success_at": row["full_success_at"], "last_status": status,
+                "backoff_until": backoff, "last_run_id": row["latest_run_id"], "as_of": at}
+
+    def source_state_at(self, source_id: str, at: str) -> dict[str, Any] | None:
+        row = self.db.execute(self._STATE_AT + " WHERE s.source_id=:source_id", {"at": at, "source_id": source_id}).fetchone()
+        return self._state_at(row, at) if row else None
+
+    def source_states_at(self, at: str) -> list[dict[str, Any]]:
+        return [self._state_at(row, at) for row in self.db.execute(self._STATE_AT + " ORDER BY s.source_id", {"at": at})]
+
     def configure_source(self, source_id: str, *, enabled: bool | None = None, interval_seconds: int | None = None) -> None:
         with self.unit():
             if enabled is not None:
@@ -397,8 +438,30 @@ class SourceStore:
     def start_run(self, *, run_id: str, source_id: str, trigger: str, correlation_id: str, now: str,
                   app_version: str, parser_version: str) -> None:
         with self.unit():
-            self.db.execute("UPDATE runs SET status='INTERRUPTED',finished_at=?,error_code='INTERRUPTED' "
-                            "WHERE source_id=? AND status='RUNNING'", (now, source_id))
+            # GI-I09: a run left RUNNING by an interrupted process is closed here, and its end reaches the journal in the
+            # same transaction — once, with the status the runs table gets (the journal had no end for such runs).
+            # GI-I13: the run that ended without its OBSERVATION_NEW entries (interrupted, or its own write of them failed:
+            # series_changes_pending) gets them here, in this transaction, from the observations it stored.
+            for old in self.db.execute("SELECT run_id, trigger, correlation_id FROM runs WHERE source_id=? AND status='RUNNING'",
+                                       (source_id,)).fetchall():
+                self.db.execute("UPDATE runs SET status='INTERRUPTED',finished_at=?,error_code='INTERRUPTED' WHERE run_id=?",
+                                (now, old["run_id"]))
+                recovered = self.add_series_changes(run_id=old["run_id"], source_id=source_id, now=now)
+                detail = {"run_id": old["run_id"], "trigger": old["trigger"], "closed_by_run_id": run_id}
+                if recovered:
+                    detail["series_changes_recovered"] = recovered
+                self.log_event(now=now, log_class="operational", component="gi.sources", action="source.run.finished",
+                               status="INTERRUPTED", correlation_id=old["correlation_id"] or old["run_id"], subject=source_id,
+                               error_code="INTERRUPTED", app_version=app_version, detail=detail)
+            previous = self.db.execute("SELECT run_id, correlation_id, notes_json FROM runs WHERE source_id=? "
+                                       "ORDER BY started_at DESC, rowid DESC LIMIT 1", (source_id,)).fetchone()
+            if previous is not None and json.loads(previous["notes_json"] or "{}").get("series_changes_pending"):
+                recovered = self.add_series_changes(run_id=previous["run_id"], source_id=source_id, now=now)
+                self.log_event(now=now, log_class="operational", component="gi.sources",
+                               action="source.run.series_changes_recovered", status="RECOVERED",
+                               correlation_id=previous["correlation_id"] or previous["run_id"], subject=source_id,
+                               app_version=app_version,
+                               detail={"run_id": previous["run_id"], "recovered_by_run_id": run_id, "series": recovered})
             self.db.execute("INSERT INTO runs(run_id,source_id,trigger,correlation_id,started_at,status,app_version,parser_version) "
                             "VALUES(?,?,?,?,?,'RUNNING',?,?)",
                             (run_id, source_id, trigger, correlation_id, now, app_version, parser_version))
@@ -490,6 +553,39 @@ class SourceStore:
             "INSERT INTO changes(detected_at,run_id,source_id,kind,entity_kind,entity_id,record_type,title,detail_json) "
             "VALUES(?,?,?,?,?,?,?,?,?)",
             (now, run_id, source_id, kind, entity_kind, entity_id, record_type, title, canonical_json(detail)))
+
+    def add_series_changes(self, *, run_id: str, source_id: str, now: str, series_ids: Iterable[str] | None = None) -> int:
+        """GI-I13: one OBSERVATION_NEW entry per series that run `run_id` gave new observations, derived from what the store
+        holds (revision 1 rows of that run), never from memory: an observation rolled back with its unit gets no entry, and
+        one committed before an interruption or a failure gets one when the run ends or, at the latest, when the next run
+        of the source starts. Idempotent: a series that already has the run's entry is skipped. `series_ids` limits the
+        look-up to the series the run reported (the run's own end); without it every series of the source is read (the
+        recovery of an interrupted run). Returns the number of entries written."""
+        if series_ids is None:
+            candidates = [row[0] for row in self.db.execute("SELECT series_id FROM series WHERE source_id=? ORDER BY series_id",
+                                                            (source_id,))]
+        else:
+            candidates = sorted(set(series_ids))
+        if not candidates:
+            return 0
+        # no bound on detected_at: an entry written under a clock that went back is still found
+        done = {row[0] for row in self.db.execute(
+            "SELECT entity_id FROM changes WHERE run_id=? AND kind='OBSERVATION_NEW'", (run_id,))}
+        written = 0
+        with self.unit():
+            for series_id in candidates:
+                if series_id in done:
+                    continue
+                newest = self.db.execute(
+                    "SELECT period_start, value_text FROM observations WHERE series_id=? AND run_id=? AND revision=1 "
+                    "ORDER BY period_start DESC, period DESC LIMIT 1", (series_id, run_id)).fetchone()
+                if newest is None:
+                    continue
+                self.add_change(now=now, run_id=run_id, source_id=source_id, kind="OBSERVATION_NEW", entity_kind="series",
+                                entity_id=series_id, record_type=None, title=None,
+                                detail={"period_start": newest[0], "value": newest[1]})
+                written += 1
+        return written
 
     # --------------------------------------------------------------- normalized
 
@@ -689,7 +785,11 @@ class SourceStore:
         snapshot = next((revision for revision in reversed(history) if revision["recorded_at"] <= until), None)
         if snapshot is None:
             return None
-        url = record["document_url"]
+        # Fields the revision table does not keep are rolled back through the later revisions' changed_fields, newest
+        # first: what was "before" the first change after the snapshot is the value at the snapshot. GI-I12: validation
+        # status is part of the content (content_sha256), so each of its changes made a revision that names it; without
+        # this the current status leaked into the version of the cutoff.
+        url, validation = record["document_url"], record["validation_status"]
         for revision in reversed(history):
             if revision["revision"] <= snapshot["revision"]:
                 break
@@ -698,7 +798,10 @@ class SourceStore:
                     before = change["before"]
                     # Long URLs are clipped in the audit history and cannot be recovered exactly.
                     url = before if isinstance(before, str) and not before.endswith("...") else None
-        return {**record, **snapshot, "document_url": url}
+                elif change["field"] == "validation_status":
+                    validation = change["before"]
+        return {**record, **snapshot, "document_url": url, "validation_status": validation,
+                "last_changed_at": snapshot["recorded_at"]}
 
     def records(self, record_type: str, *, where: str = "", params: Sequence[Any] = (), order: str = "occurred_at DESC",
                 limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
