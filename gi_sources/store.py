@@ -23,7 +23,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -230,6 +230,26 @@ class Observation:
     published_at: str | None = None
     source_ref: str | None = None
     status_flag: str | None = None
+
+
+_OBSERVATION_METADATA = ("period_start", "period_end", "published_at", "source_ref")
+
+
+def _observation_metadata(current: Mapping[str, Any], observation: Observation) -> list[dict[str, Any]]:
+    """GI-I27: what a re-read of the same number adds to (or corrects in) the kept version, field by field.
+    The period bounds are always given by the source, so a different one is a correction. A publication date or a source
+    document that was missing is filled in; a different document is a correction; a date counts only when it is earlier
+    (the value was published before the date kept: a correction), while a later one is the dataset's refresh date and the
+    value's first publication stays. A field the source no longer gives keeps the known value."""
+    changed = []
+    for name in _OBSERVATION_METADATA:
+        before, after = current[name], getattr(observation, name)
+        if after is None or after == before:
+            continue
+        if name == "published_at" and before is not None and str(after)[:10] >= str(before)[:10]:
+            continue
+        changed.append({"field": name, "before": before, "after": after})
+    return changed
 
 
 @dataclass(frozen=True)
@@ -595,10 +615,20 @@ class SourceStore:
             raise StoreError("VALUE_NOT_FINITE")   # R31: observations.value skończone albo NULL (RunContext odrzuca wcześniej)
         with self.unit():
             current = self.db.execute(
-                "SELECT revision,value_text,status_flag,source_ref FROM observations WHERE series_id=? AND period=? AND is_current=1",
-                (observation.series_id, observation.period)).fetchone()
+                "SELECT revision,value_text,status_flag,period_start,period_end,published_at,source_ref FROM observations "
+                "WHERE series_id=? AND period=? AND is_current=1", (observation.series_id, observation.period)).fetchone()
+            metadata: list[dict[str, Any]] = []
             if current and current["value_text"] == observation.value_text and current["status_flag"] == observation.status_flag:
-                return "UNCHANGED"
+                # GI-I27: the same number read again can still bring what the kept version lacks (the official date, the
+                # source document) or correct its period/document. That is kept as a version of its own and reported as
+                # OBSERVATION_METADATA, never as a correction. A source that stops giving a field, or a later date of a
+                # refreshed dataset (Eurostat/WDI 'updated'), keeps the known value: nothing to record.
+                metadata = _observation_metadata(current, observation)
+                if not metadata:
+                    return "UNCHANGED"
+                observation = replace(observation, **{entry["field"]: entry["after"] for entry in metadata}, **{
+                    field: current[field] for field in _OBSERVATION_METADATA
+                    if field not in {entry["field"] for entry in metadata}})
             revision = (current["revision"] + 1) if current else 1
             if current:
                 self.db.execute("UPDATE observations SET is_current=0 WHERE series_id=? AND period=? AND revision=?",
@@ -608,6 +638,12 @@ class SourceStore:
                 (observation.series_id, observation.period, revision, observation.period_start, observation.period_end,
                  value, observation.value_text, observation.status_flag, observation.published_at,
                  observation.source_ref, observation.response_sha256, now, run_id))
+            if metadata:
+                source_id = self.db.execute("SELECT source_id FROM series WHERE series_id=?", (observation.series_id,)).fetchone()[0]
+                self.add_change(now=now, run_id=run_id, source_id=source_id, kind="OBSERVATION_METADATA",
+                                entity_kind="series", entity_id=observation.series_id, record_type=None, title=None,
+                                detail={"period": observation.period, "revision": revision, "changed": metadata})
+                return "METADATA"
             if current:
                 source_id = self.db.execute("SELECT source_id FROM series WHERE series_id=?", (observation.series_id,)).fetchone()[0]
                 self.add_change(now=now, run_id=run_id, source_id=source_id, kind="OBSERVATION_REVISED",
@@ -750,7 +786,21 @@ class SourceStore:
             params.append(since)
         sql += " ORDER BY period_start DESC,revision DESC LIMIT ?"
         params.append(limit)
-        return [dict(row) for row in self.db.execute(sql, params)][::-1]
+        return self._first_seen([dict(row) for row in self.db.execute(sql, params)][::-1])
+
+    def _first_seen(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """GI-I27: `first_seen_at` = when GI first read the number this version holds. A later version that only filled in
+        or corrected its date/document keeps the number, so it keeps that moment too (recorded_at is the version's own)."""
+        for row in rows:
+            row["first_seen_at"] = row["recorded_at"]
+            if row["revision"] > 1:
+                for earlier in self.db.execute(
+                        "SELECT value_text, recorded_at FROM observations WHERE series_id=? AND period=? AND revision<? "
+                        "ORDER BY revision DESC", (row["series_id"], row["period"], row["revision"])):
+                    if earlier["value_text"] != row["value_text"]:
+                        break
+                    row["first_seen_at"] = earlier["recorded_at"]
+        return rows
 
     def revision_flags(self, series_id: str, period: Any, revision: Any) -> tuple[str | None, str | None]:
         """Status flags (before, after) of one observation revision, read from the kept revisions. OBSERVATION_REVISED
@@ -765,7 +815,7 @@ class SourceStore:
 
     def latest_observations(self, series_id: str, count: int = 2, *, until: str | None = None) -> list[dict[str, Any]]:
         if until is not None:
-            return [dict(row) for row in self.db.execute(
+            return self._first_seen([dict(row) for row in self.db.execute(
                 """SELECT o.* FROM observations o
                    WHERE o.series_id=? AND o.recorded_at<=?
                      AND NOT EXISTS (
@@ -774,15 +824,15 @@ class SourceStore:
                          AND newer.revision>o.revision AND newer.recorded_at<=?
                      )
                    ORDER BY o.period_start DESC, o.period DESC LIMIT ?""",
-                (series_id, until, until, count))]
-        return [dict(row) for row in self.db.execute(
+                (series_id, until, until, count))])
+        return self._first_seen([dict(row) for row in self.db.execute(
             "SELECT * FROM observations WHERE series_id=? AND is_current=1 ORDER BY period_start DESC LIMIT ?",
-            (series_id, count))]
+            (series_id, count))])
 
     def changes(self, *, since: str | None = None, source_id: str | None = None, limit: int = 100,
                 entity_kind: str | None = None, offset: int = 0,
                 exclude_types: Sequence[str] | None = None, after: str | None = None,
-                through: str | None = None) -> list[dict[str, Any]]:
+                through: str | None = None, exclude_kinds: Sequence[str] | None = None) -> list[dict[str, Any]]:
         """Newest first (change_id DESC: unique, so pages never overlap). `exclude_types` leaves record types out in SQL,
         before LIMIT/OFFSET (GI-036); series changes have no record type and always stay. `after`/`through` = the
         edition window (after, through] of newsroom.edition_window (GI-051); `since` stays inclusive for the API."""
@@ -791,6 +841,9 @@ class SourceStore:
         if exclude_types:
             sql += " AND (record_type IS NULL OR record_type NOT IN (%s))" % ",".join("?" * len(exclude_types))
             params.extend(sorted(exclude_types))
+        if exclude_kinds:
+            sql += " AND kind NOT IN (%s)" % ",".join("?" * len(exclude_kinds))
+            params.extend(sorted(exclude_kinds))
         if since:
             sql += " AND detected_at>=?"
             params.append(since)

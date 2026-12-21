@@ -104,7 +104,9 @@ def change(series_rule: Mapping[str, Any], latest: Any, previous: Any,
 def publication(row: Mapping[str, Any]) -> dict[str, Any]:
     if row.get("published_at"):
         return {"published_at": row["published_at"], "published_at_status": "FROM_SOURCE"}
-    return {"published_at": None, "published_at_status": "NOT_PROVIDED_BY_SOURCE", "first_seen_by_gi_at": row.get("recorded_at")}
+    # GI-I27: the moment GI first read this number, not the time of a later version that only added a document
+    return {"published_at": None, "published_at_status": "NOT_PROVIDED_BY_SOURCE",
+            "first_seen_by_gi_at": row.get("first_seen_at") or row.get("recorded_at")}
 
 
 def unit_after(value: Any, unit: str | None) -> str:

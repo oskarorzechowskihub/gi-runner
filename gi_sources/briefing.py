@@ -28,6 +28,7 @@ CONTRACT = "gi-editorial-brief/1"
 HEADLINE_SERIES = frozenset({"nbp:A:EUR", "nbp:A:USD", "nbp:A:CHF", "nbp:A:GBP", "nbp:gold"})
 _STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 CHANGES_LIMIT = 3000            # change rows read per window, newest first; a cut is stated in the package, never silent
+METADATA_ONLY = "OBSERVATION_METADATA"   # GI-I27: a date/document of an unchanged number, not a reading
 STEPS_LIMIT = 300               # legislative steps; whole lists are paged with brief_list (GI-050)
 VALIDATION_LIMIT = 50           # records with incomplete validation listed in "Do dalszej weryfikacji" (GI-053)
 REUSE = {"ALLOW": "można wykorzystać z podaniem źródła",
@@ -217,13 +218,16 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
     # GI-051: what was detected in the window, with an upper bound too. The window is the editions' own (since, until]
     # (newsroom.edition_window): a change stamped exactly at a cutoff belongs to the edition that closes then, in the
     # package and in the edition plan alike; the next package starts after it.
+    # GI-I27: a version that only filled in or corrected an observation's date/document is not a reading and not a correction;
+    # left out in SQL, so a bulk of them (an adapter starting to give dates) cannot use up the series' cap either.
     kinds = [row[0] for row in store.db.execute("SELECT DISTINCT entity_kind FROM changes WHERE detected_at>? AND detected_at<=? "
-                                                "ORDER BY 1", (since, until))]
+                                                "AND kind<>? ORDER BY 1", (since, until, METADATA_ONLY))]
     for entity_kind in kinds:
-        part = store.changes(after=since, through=until, limit=CHANGES_LIMIT, entity_kind=entity_kind)
+        part = store.changes(after=since, through=until, limit=CHANGES_LIMIT, entity_kind=entity_kind, exclude_kinds=(METADATA_ONLY,))
         # rows of the window up to the newest one read: more than read = the oldest were cut
-        total = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>? AND detected_at<=? AND entity_kind=? AND change_id<=?",
-                                 (since, until, entity_kind, part[0]["change_id"])).fetchone()[0] if part else 0
+        total = store.db.execute("SELECT COUNT(*) FROM changes WHERE detected_at>? AND detected_at<=? AND entity_kind=? AND kind<>? "
+                                 "AND change_id<=?", (since, until, entity_kind, METADATA_ONLY, part[0]["change_id"])).fetchone()[0] \
+            if part else 0
         if total > len(part):
             truncated = True
             oldest_read = max(oldest_read or "", part[-1]["detected_at"])

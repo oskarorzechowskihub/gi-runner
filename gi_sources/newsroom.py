@@ -252,6 +252,8 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
     imported: dict[str, str | None] = {}
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
+        if kind == "OBSERVATION_METADATA":
+            continue     # GI-I27: the source filled in or corrected a date/document of an unchanged number: no reading
         if change["reader_changed"] and change["record_type"] in EVENT_TYPES and change["detected_at"] <= until:
             # before `seen`: a later real change of the same document in this window still counts
             out["BACKFILL"].append({"canonical_id": entity, "reason": "zmiana sposobu odczytu w GI — brak dowodu zmiany u źródła"})
