@@ -159,6 +159,17 @@ def main():
     from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render
 
     adapters = build_adapters()
+    # Reguła rekordów pakietu (prawo kodu zawężone rejestrem praw; katalog: tylko PRODUCTION) — ustalona przed odczytem
+    # bazy, bo stosują ją także metadane szczegółów niepobranych (GI-I11).
+    policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
+              for sid, adapter in adapters.items()}
+    production = ({p['source_id'] for p in rights_view['sources'] if p['stage'] == 'PRODUCTION'}
+                  if rights_view is not None else None)
+    withheld = []
+    if ledger is not None:   # blokada tylko użycia bez zgody: źródło bez zgody prywatnej wypada z dostawy, reszta zostaje
+        permitted = private_permitted(ledger, args.date)
+        withheld = sorted(sid for sid, rule in policy.items() if rule['public'] and sid not in permitted)
+        policy = {sid: {**rule, 'public': rule['public'] and sid in permitted} for sid, rule in policy.items()}
     public_sources = None
     if args.public_out is not None:
         # GI-I10: prawa przed generacją projekcji publicznej, jak przed pakietem prywatnym; bez podstawy nic nie powstaje
@@ -189,7 +200,8 @@ def main():
                 from gi_sources.incomplete import for_package, unrecovered_details
 
                 since_utc = since.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
-                unrecovered = for_package(unrecovered_details(store, since_utc, cutoff_utc), adapters)
+                unrecovered = for_package(unrecovered_details(store, since_utc, cutoff_utc), adapters, policy=policy,
+                                          production=production)
                 unrecovered_error = None
             except Exception as error:  # noqa: BLE001 — błąd raportu nie zatrzymuje pakietu; jest w nim podany
                 unrecovered, unrecovered_error = None, type(error).__name__
@@ -202,15 +214,6 @@ def main():
         raise ValueError('Generator nie potwierdził zamknięcia okna.')
     if args.planned_window and feed['window']['since_source'] != 'PLANNED_WINDOW':
         raise ValueError('Generator nie potwierdził okna planowanego.')
-    policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
-              for sid, adapter in adapters.items()}
-    production = ({p['source_id'] for p in rights_view['sources'] if p['stage'] == 'PRODUCTION'}
-                  if rights_view is not None else None)
-    withheld = []
-    if ledger is not None:   # blokada tylko użycia bez zgody: źródło bez zgody prywatnej wypada z dostawy, reszta zostaje
-        permitted = private_permitted(ledger, args.date)
-        withheld = sorted(sid for sid, rule in policy.items() if rule['public'] and sid not in permitted)
-        policy = {sid: {**rule, 'public': rule['public'] and sid in permitted} for sid, rule in policy.items()}
     package = build(feed, policy, production)
     gaps = []
     # GI-I14: cała skonfigurowana populacja źródeł — źródło bez wiersza stanu nigdy nie było czytane, więc jest luką;

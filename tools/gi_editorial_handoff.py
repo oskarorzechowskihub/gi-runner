@@ -115,6 +115,13 @@ def omitted_line(total: int, shown: int, where: str) -> list[str]:
     return [f"- … pominięto tu: {total - shown} z {total} (pełna lista w GI_PAKIET.json: {where})"] if total > shown else []
 
 
+WITHHELD_DETAILS = {   # GI-I11: powód, dla którego szczegóły źródła są w pakiecie tylko liczbami (gi_sources.incomplete.for_package)
+    "CODE_RIGHTS": "źródło bez prawa publicznej projekcji",
+    "RIGHTS_LEDGER": "źródło wstrzymane w tej dostawie przez rejestr praw",
+    "CATALOG_STAGE": "źródło bez profilu PRODUCTION w przypiętym katalogu praw",
+}
+
+
 def unrecovered_lines(pkg: dict) -> list[str]:
     """Sekcja Markdown: szczegóły porzucone po ponowieniach w oknie i nadal odłożone (gi_sources.incomplete).
     Brak klucza (pakiet lokalny, starszy generator) = brak sekcji; None = stan nieznany, podany wprost."""
@@ -130,8 +137,9 @@ def unrecovered_lines(pkg: dict) -> list[str]:
     for entry in details:
         parts = []
         if entry.get("withheld"):
-            parts.append("porzucone w oknie: %d; odłożone, czekają na ponowienie: %d (bez identyfikatorów: źródło bez prawa publicznej "
-                         "projekcji)" % (entry["given_up_total"], entry["deferred_total"]))
+            parts.append("porzucone w oknie: %d; odłożone, czekają na ponowienie: %d (bez identyfikatorów: %s)"
+                         % (entry["given_up_total"], entry["deferred_total"],
+                            WITHHELD_DETAILS.get(entry.get("withheld_reason"), WITHHELD_DETAILS["CODE_RIGHTS"])))
             lines.append("- %s (`%s`): %s" % (entry.get("title") or entry["source_id"], entry["source_id"], "; ".join(parts)))
             continue
         if entry["given_up_total"]:
