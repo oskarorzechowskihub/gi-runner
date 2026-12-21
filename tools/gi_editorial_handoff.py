@@ -204,10 +204,18 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
     kept_cases = []
     for c in feed["cases"]:
         members = [events.get(i) or stats_by_id.get(i) for i in c["items"]]
-        if c["verification"] == "BLOCKED_RIGHTS" or any(m is None or not ok(m["source_id"]) for m in members):
+        # GI-I07: the anchor of a case (its identifier and title) follows the same rule as its items
+        if c["verification"] == "BLOCKED_RIGHTS" or any(m is None or not ok(m["source_id"]) for m in members) \
+                or c.get("anchor_public") is False:
             excluded["cases_with_restricted_items"] += 1
             continue
-        kept_cases.append(pick(c, ("case_id", "title", "topic", "geo", "importance", "why", "related_earlier", "verification", "items", "linked_records", "draft")))
+        kept = pick(c, ("case_id", "title", "topic", "geo", "importance", "why", "related_earlier", "related_withheld", "verification",
+                        "items", "linked_records", "linked_withheld", "draft"))
+        if "related_earlier" in kept:   # history: only records of sources this package may carry (rights of the package, not of the feed)
+            shown = [r for r in kept["related_earlier"] if ok(r.get("source_id"))]
+            kept["related_withheld"] = kept.get("related_withheld", 0) + len(kept["related_earlier"]) - len(shown)
+            kept["related_earlier"] = shown
+        kept_cases.append(kept)
     kept_ids = {c["case_id"] for c in kept_cases}
     plan = feed["edition_plan"]
 
