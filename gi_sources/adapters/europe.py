@@ -295,7 +295,7 @@ class EurostatEuCore(SourceAdapter):
 
     def run(self, ctx: RunContext) -> None:
         today = ctx.today_warsaw()
-        checked = []
+        checked, members_without_values = [], {}
         for key, (dataset, query, frequency, months, *_rest) in self.DATASETS.items():
             url = EUROSTAT_DATA + "%s?%s&sinceTimePeriod=%s&lang=EN" % (dataset, query, self.since(frequency, months, today))
             data, response = ctx.get_json(url)
@@ -304,7 +304,18 @@ class EurostatEuCore(SourceAdapter):
             geos = set(_category_index(data, "geo") or {})
             if not set(EU27) <= geos:
                 raise SchemaError("MEMBER_SET", "eurostat." + dataset)       # a cut-off answer must not shrink coverage
-            checked.append((key, data, response, jsonstat_values(data)))
+            rows = jsonstat_values(data)
+            # GI-I18: the declared member list is not data. An answer with no usable number at all is a format error (nothing
+            # stored, the previous values stay); members without any usable number make the run PARTIAL and are named.
+            with_values = {coords.get("geo") for coords, value, _flag in rows
+                           if value is not None and not isinstance(value, bool) and isinstance(value, (int, float))
+                           and coords.get("freq") in (None, frequency) and period_ok(coords.get("time"), frequency, today)}
+            if not with_values & (set(EU27) | {EU_AGGREGATE}):
+                raise SchemaError("NO_VALUES", "eurostat." + dataset)
+            missing = sorted(EU27[code] for code in EU27 if code not in with_values)
+            if missing:
+                members_without_values[key] = missing
+            checked.append((key, data, response, rows))
         for key, data, response, rows in checked:
             dataset, _query, frequency, _months, measure, unit, name, adjustment, basis = self.DATASETS[key]
             updated = clean_text(data.get("updated"), 40)
@@ -337,3 +348,6 @@ class EurostatEuCore(SourceAdapter):
                     ctx.put_observation(Observation(series_id=series_id, period=period, period_start=start, period_end=end,
                                                     value_text=repr(value) if isinstance(value, float) else str(value),
                                                     response_sha256=response.sha256, published_at=updated[:10] if updated else None, status_flag=flag))
+        if members_without_values:
+            ctx.notes["members_without_values"] = members_without_values
+            ctx.mark_partial("MEMBERS_WITHOUT_VALUES")
