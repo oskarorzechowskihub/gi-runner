@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text
+from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, identity_conflict
 from ..store import Observation, Series
 
 API = "https://api.worldbank.org/v2/"
@@ -124,9 +124,17 @@ class WorldBankCoreIndicators(SourceAdapter):
                     iso3 = row.get("countryiso3code") if isinstance(row, dict) else None
                     if iso3 not in known:
                         continue                                    # aggregates and unknown codes are not countries
-                    indicator = row.get("indicator")
-                    if isinstance(indicator, dict) and indicator.get("id") != code:
-                        ctx.reject(where, "INDICATOR")              # GI-I19: never stored under the code that was asked for
+                    # GI-I19/I34: the row states its indicator (the API always sends indicator.id); a row of another or of no
+                    # stated indicator is never stored under the code that was asked for. A stated ISO2 country must be the
+                    # economy of the ISO3 code (the ISO3 code alone identifies it when the country object is absent).
+                    indicator, country = row.get("indicator"), row.get("country")
+                    expected = {"indicator": code}
+                    stated = {"indicator": indicator.get("id")} if isinstance(indicator, dict) else {}
+                    if isinstance(country, dict) and "id" in country:
+                        expected["country"], stated["country"] = known[iso3]["iso2"], country["id"]
+                    conflict = identity_conflict(expected, stated)
+                    if conflict:
+                        ctx.reject(where, "SERIES_IDENTITY:" + conflict)
                         continue
                     year, value = row.get("date"), row.get("value")
                     if not (isinstance(year, str) and len(year) == 4 and year.isascii() and year.isdigit()) or not first <= int(year) <= last:

@@ -14,8 +14,14 @@ import unittest
 
 from gi_sources.newsroom import build_feed, render_markdown
 from gi_sources.store import Link, Record, SourceStore
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_claude_v51_newsroom_20261220 import source  # noqa: E402
 
 SOURCE = 'fixture-source'
+# GI-I07: rekordy źródła bez adaptera nie dają treści sprawy (brak praw = nie pokazujemy) — fixture ma prawo ALLOW
+ADAPTERS = {SOURCE: source(SOURCE)}
 START = '2026-12-01T19:45:00Z'
 
 
@@ -37,7 +43,7 @@ class EarlierWithoutRepeatsTests(unittest.TestCase):
                                  rights_ref='fixture')
             for from_id, relation, to_id in links(process, print_, report, voting, today):
                 store.put_link(Link(from_id, relation, to_id, {}), source_id=SOURCE, now='2026-12-01T00:00:00Z')
-            feed = build_feed(store, {}, edition=date(2026, 12, 2), now=datetime.fromisoformat('2026-12-03T08:00:00Z'),
+            feed = build_feed(store, ADAPTERS, edition=date(2026, 12, 2), now=datetime.fromisoformat('2026-12-03T08:00:00Z'),
                               since_at=datetime.fromisoformat(START))
         return next(case for case in feed['cases'] if today in case['items']), feed
 

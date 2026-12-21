@@ -138,6 +138,18 @@ def main():
     from gi_sources.store import SourceStore
     from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render
 
+    adapters = build_adapters()
+    # Reguła rekordów pakietu (prawo kodu zawężone rejestrem praw; katalog: tylko PRODUCTION) — ustalona przed odczytem
+    # bazy, bo stosują ją także metadane szczegółów niepobranych (GI-I11).
+    policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
+              for sid, adapter in adapters.items()}
+    production = ({p['source_id'] for p in rights_view['sources'] if p['stage'] == 'PRODUCTION'}
+                  if rights_view is not None else None)
+    withheld = []
+    if ledger is not None:   # blokada tylko użycia bez zgody: źródło bez zgody prywatnej wypada z dostawy, reszta zostaje
+        permitted = private_permitted(ledger, args.date)
+        withheld = sorted(sid for sid, rule in policy.items() if rule['public'] and sid not in permitted)
+        policy = {sid: {**rule, 'public': rule['public'] and sid in permitted} for sid, rule in policy.items()}
     try:
         meta, raw = load_consistent(KV.from_env(), cutoff)
     except KVError as error:   # GI-026: typowany błąd magazynu — komunikat i kod 1 jak dawny SystemExit z runner.kv
@@ -150,7 +162,6 @@ def main():
             if sql.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                 raise ValueError('Niespójna baza GI.')
             cutoff_utc = cutoff.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
-        adapters = build_adapters()
         with closing(SourceStore(db_path, readonly=True)) as store:
             # GI-I14: luki źródeł i ocena wydania z jednego stanu — na chwilę cutoffu (SourceStore.source_states_at).
             at_cutoff = {state['source_id']: state for state in store.source_states_at(cutoff_utc)}
@@ -160,7 +171,8 @@ def main():
                 from gi_sources.incomplete import for_package, unrecovered_details
 
                 since_utc = since.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
-                unrecovered = for_package(unrecovered_details(store, since_utc, cutoff_utc), adapters)
+                unrecovered = for_package(unrecovered_details(store, since_utc, cutoff_utc), adapters, policy=policy,
+                                          production=production)
                 unrecovered_error = None
             except Exception as error:  # noqa: BLE001 — błąd raportu nie zatrzymuje pakietu; jest w nim podany
                 unrecovered, unrecovered_error = None, type(error).__name__
@@ -173,15 +185,6 @@ def main():
         raise ValueError('Generator nie potwierdził zamknięcia okna.')
     if args.planned_window and feed['window']['since_source'] != 'PLANNED_WINDOW':
         raise ValueError('Generator nie potwierdził okna planowanego.')
-    policy = {sid: {'public': adapter.rights.public_projection == 'ALLOW', 'attribution': adapter.rights.attribution}
-              for sid, adapter in adapters.items()}
-    production = ({p['source_id'] for p in rights_view['sources'] if p['stage'] == 'PRODUCTION'}
-                  if rights_view is not None else None)
-    withheld = []
-    if ledger is not None:   # blokada tylko użycia bez zgody: źródło bez zgody prywatnej wypada z dostawy, reszta zostaje
-        permitted = private_permitted(ledger, args.date)
-        withheld = sorted(sid for sid, rule in policy.items() if rule['public'] and sid not in permitted)
-        policy = {sid: {**rule, 'public': rule['public'] and sid in permitted} for sid, rule in policy.items()}
     package = build(feed, policy, production)
     gaps = []
     # GI-I14: cała skonfigurowana populacja źródeł — źródło bez wiersza stanu nigdy nie było czytane, więc jest luką;
@@ -194,7 +197,8 @@ def main():
         gap, held = is_source_gap(last, status, backoff, cutoff, adapters[source].schedule.freshness_seconds)
         if gap:
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,
-                         'last_status': status, 'in_backoff': held})
+                         'last_status': status, 'in_backoff': held,
+                         **({'state_missing': True} if source not in at_cutoff else {})})
     package['source_gaps'] = gaps
     package['unrecovered_details'] = unrecovered
     if unrecovered_error:

@@ -83,10 +83,10 @@ class _RunContext(RunContext):
 
     observations_seen = 0
 
-    def put_observation(self, observation: Observation) -> str:
-        outcome = super().put_observation(observation)
-        if outcome != "REJECTED":              # odrzucona obserwacja nie dotarła do magazynu
-            self.observations_seen += 1
+    def _write_observation(self, observation: Observation) -> str:
+        # liczona dopiero przy zapisie: odrzucona (także sprzeczny duplikat, GI-I35) nie dotarła do magazynu
+        outcome = super()._write_observation(observation)
+        self.observations_seen += 1
         return outcome
 
     def _tallies(self) -> Any:
@@ -188,9 +188,7 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
                         detail={"run_id": run_id, "trigger": trigger})
         try:
             adapter.run(ctx)
-            ctx.flush_series_changes()
         except TransportError as error:
-            ctx.flush_series_changes()
             error_code = error.code
             retry_after = error.retry_after
             # Our own rolling quota (not the source) left this run fewer requests than one run may use.
@@ -217,12 +215,20 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             else:
                 error_detail = "attempts=%d" % error.attempts
         except SchemaError as error:
-            ctx.flush_series_changes()
             status, error_code, error_detail = "FAILED_SOURCE_FORMAT", error.code, error.where[:160]
         except (StoreError, sqlite3.Error) as error:
             status, error_code, error_detail = "FAILED_INTERNAL", getattr(error, "code", "STORE_ERROR"), _failure_detail(error)
         except Exception as error:  # noqa: BLE001 - the journal must record every outcome
             status, error_code, error_detail = "FAILED_INTERNAL", "INTERNAL_ERROR", _failure_detail(error)
+        # GI-I13: observations are committed one by one, so whatever ended the adapter (success, a source error, a store
+        # error or a bug), the ones it stored get their OBSERVATION_NEW entries before the run ends. When that write fails,
+        # the run says so (series_changes_pending) and the next start of the source writes them (store.start_run).
+        try:
+            ctx.flush_series_changes()
+        except (StoreError, sqlite3.Error) as error:
+            ctx.notes["series_changes_pending"] = True
+            if status == "OK":
+                status, error_code, error_detail = "FAILED_INTERNAL", getattr(error, "code", "STORE_ERROR"), _failure_detail(error)
         counters = ctx.counters.as_dict()
         counters["requests"] = budget.requests
         counters["bytes_fetched"] = budget.bytes
@@ -268,14 +274,18 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             # (partial_retry_seconds), a porażka wraca dotychczasowym backoffem — źródło w stanie FAILED w chwili
             # zamknięcia wydania jest luką w pakiecie, więc powrót po porażce nie może czekać na rytm
             delay = quiet_delay(store, adapter, finished, delay, notes)
-        store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
-                         error_code=error_code, error_detail=error_detail, notes=notes)
-        store.update_state_after_run(source_id, status=status, now=finished_text, success=success, changed=changed,
-                                     next_due_at=utc_text(finished + timedelta(seconds=delay)), backoff_until=next_backoff)
-        store.log_event(now=finished_text, log_class="operational", component=COMPONENT, action="source.run.finished",
-                        status=status, correlation_id=correlation, subject=source_id, duration_ms=duration_ms,
-                        error_code=error_code, app_version=APP_VERSION,
-                        detail={"run_id": run_id, "trigger": trigger, **counters})
+        # GI-I09: the result, the source state and the journal entry of the end are one transaction. An interruption
+        # between them left a run recorded as OK next to the old state (last success, next due, failure streak) or
+        # without its end in the journal; now it leaves the run RUNNING and the next start closes it (store.start_run).
+        with store.unit():
+            store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
+                             error_code=error_code, error_detail=error_detail, notes=notes)
+            store.update_state_after_run(source_id, status=status, now=finished_text, success=success, changed=changed,
+                                         next_due_at=utc_text(finished + timedelta(seconds=delay)), backoff_until=next_backoff)
+            store.log_event(now=finished_text, log_class="operational", component=COMPONENT, action="source.run.finished",
+                            status=status, correlation_id=correlation, subject=source_id, duration_ms=duration_ms,
+                            error_code=error_code, app_version=APP_VERSION,
+                            detail={"run_id": run_id, "trigger": trigger, **counters})
         if answered is not None:
             answered.update(client.answered_hosts)
         return RunResult(source_id, status, run_id, error_code, counters, duration_ms)

@@ -96,6 +96,11 @@ def seal(view, payload):
                       for row in rows}
     if not record_sources <= allowed_sources:
         raise ValueError("Paczka GI zawiera rekord bez zgodnego produkcyjnego profilu praw.")
+    # GI-I11: identyfikatory szczegółów niepobranych podlegają tej samej regule co rekordy (same liczby nie są rekordem)
+    detail_sources = {item["source_id"] for item in package.get("unrecovered_details") or []
+                      if item.get("given_up") or item.get("deferred")}
+    if not detail_sources <= allowed_sources:
+        raise ValueError("Paczka GI zawiera identyfikatory szczegółów źródła bez zgodnego produkcyjnego profilu praw.")
     data = {
         **view, "generation": snapshot["gi_generation"],
         "feed_sha256": snapshot["feed_sha256"], "payload_sha256": sha256(payload).hexdigest(),

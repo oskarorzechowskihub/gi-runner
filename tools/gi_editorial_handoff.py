@@ -112,10 +112,15 @@ def input_problem(feed: dict, status: dict, day: str, ready: bool) -> str | None
     from zoneinfo import ZoneInfo
     if cutoff != until or cutoff.astimezone(ZoneInfo("Europe/Warsaw")).date().isoformat() != day:
         return "feed_window_cutoff_mismatch"
-    planned = status.get("window")
-    if isinstance(planned, dict) and "since_utc" in planned and (
-            _instant(planned["since_utc"]) != since or _instant(planned["until_utc"]) != until):
-        return "feed_window_mismatch"
+    # Older statuses have no plan. When a plan is present both boundaries are required.
+    if "window" in status:
+        planned = status["window"]
+        try:
+            bounds = _instant(planned["since_utc"]), _instant(planned["until_utc"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return "feed_window_invalid"
+        if bounds != (since, until):
+            return "feed_window_mismatch"
     return None
 
 
@@ -146,7 +151,9 @@ def source_gaps(at_text: str | None) -> list[dict] | None:
         adapters = build_adapters()
     finally:
         sys.path.remove(str(GI_CODE))
-    at = datetime.fromisoformat(at_text.replace("Z", "+00:00"))
+    # finished_at is stored as UTC seconds. SQLite compares these stamps as text.
+    at = _instant(at_text)
+    at_text = at.isoformat(timespec="seconds").replace("+00:00", "Z")
     with closing(SourceStore(store, readonly=True)) as source_store:
         states = {state["source_id"]: state for state in source_store.source_states_at(at_text)}
     gaps = []
@@ -161,7 +168,8 @@ def source_gaps(at_text: str | None) -> list[dict] | None:
         in_backoff = bool(backoff) and datetime.fromisoformat(backoff.replace("Z", "+00:00")) > at
         if age is None or age > adapter.schedule.freshness_seconds or in_backoff or status == "PARTIAL" \
                 or str(status or "").startswith("FAILED"):
-            gaps.append({"source_id": sid, "title": adapter.title, "last_success_at": last_ok, "last_status": status, "in_backoff": in_backoff})
+            gaps.append({"source_id": sid, "title": adapter.title, "last_success_at": last_ok, "last_status": status,
+                         "in_backoff": in_backoff, **({"state_missing": True} if sid not in states else {})})
     return gaps
 
 
@@ -172,6 +180,13 @@ MD_RELEASES, MD_DATES_AHEAD, MD_KONESER = 40, 30, 80
 def omitted_line(total: int, shown: int, where: str) -> list[str]:
     """'- … pominięto tu: 25 z 65 (pełna lista w GI_PAKIET.json: statistics.releases)' albo nic, gdy lista jest cała."""
     return [f"- … pominięto tu: {total - shown} z {total} (pełna lista w GI_PAKIET.json: {where})"] if total > shown else []
+
+
+WITHHELD_DETAILS = {   # GI-I11: powód, dla którego szczegóły źródła są w pakiecie tylko liczbami (gi_sources.incomplete.for_package)
+    "CODE_RIGHTS": "źródło bez prawa publicznej projekcji",
+    "RIGHTS_LEDGER": "źródło wstrzymane w tej dostawie przez rejestr praw",
+    "CATALOG_STAGE": "źródło bez profilu PRODUCTION w przypiętym katalogu praw",
+}
 
 
 def unrecovered_lines(pkg: dict) -> list[str]:
@@ -189,8 +204,9 @@ def unrecovered_lines(pkg: dict) -> list[str]:
     for entry in details:
         parts = []
         if entry.get("withheld"):
-            parts.append("porzucone w oknie: %d; odłożone, czekają na ponowienie: %d (bez identyfikatorów: źródło bez prawa publicznej "
-                         "projekcji)" % (entry["given_up_total"], entry["deferred_total"]))
+            parts.append("porzucone w oknie: %d; odłożone, czekają na ponowienie: %d (bez identyfikatorów: %s)"
+                         % (entry["given_up_total"], entry["deferred_total"],
+                            WITHHELD_DETAILS.get(entry.get("withheld_reason"), WITHHELD_DETAILS["CODE_RIGHTS"])))
             lines.append("- %s (`%s`): %s" % (entry.get("title") or entry["source_id"], entry["source_id"], "; ".join(parts)))
             continue
         if entry["given_up_total"]:
@@ -263,10 +279,18 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
     kept_cases = []
     for c in feed["cases"]:
         members = [events.get(i) or stats_by_id.get(i) for i in c["items"]]
-        if c["verification"] == "BLOCKED_RIGHTS" or any(m is None or not ok(m["source_id"]) for m in members):
+        # GI-I07: the anchor of a case (its identifier and title) follows the same rule as its items
+        if c["verification"] == "BLOCKED_RIGHTS" or any(m is None or not ok(m["source_id"]) for m in members) \
+                or c.get("anchor_public") is False:
             excluded["cases_with_restricted_items"] += 1
             continue
-        kept_cases.append(pick(c, ("case_id", "title", "topic", "geo", "importance", "why", "related_earlier", "verification", "items", "linked_records", "draft")))
+        kept = pick(c, ("case_id", "title", "topic", "geo", "importance", "why", "related_earlier", "related_withheld", "verification",
+                        "items", "linked_records", "linked_withheld", "draft"))
+        if "related_earlier" in kept:   # history: only records of sources this package may carry (rights of the package, not of the feed)
+            shown = [r for r in kept["related_earlier"] if ok(r.get("source_id"))]
+            kept["related_withheld"] = kept.get("related_withheld", 0) + len(kept["related_earlier"]) - len(shown)
+            kept["related_earlier"] = shown
+        kept_cases.append(kept)
     kept_ids = {c["case_id"] for c in kept_cases}
     plan = feed["edition_plan"]
 
@@ -346,7 +370,8 @@ def render(pkg: dict) -> str:
         lines += ["## Luki w źródłach GI", "", "- Stan źródeł nieznany (magazyn GI nieczytelny) — traktować pakiet jako niepełny.", ""]
     elif gaps:
         lines += ["## Luki w źródłach GI w chwili cutoffu (uzupełnić researchem)", ""]
-        lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy", g["last_status"],
+        lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy",
+                                                                 g["last_status"] or ("brak wpisu w magazynie" if g.get("state_missing") else "nieznany"),
                                                                  ", odroczone" if g["in_backoff"] else "") for g in gaps] + [""]
     later = pkg.get("source_state_after_cutoff") or []
     if later:

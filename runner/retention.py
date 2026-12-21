@@ -15,6 +15,9 @@ Zasady retencji:
 - chronione przebiegi każdego źródła (od nich zależą luki w pakiecie i Check-GiRunner24h): ostatni, wskazany w
   source_state.last_run_id i ostatni udany (OK / OK_NO_CHANGE) zakończony najpóźniej PROTECT_SUCCESS_BEFORE temu — razem
   z ich potwierdzeniami pobrań; KAŻDY przebieg niezakończony (finished_at IS NULL) razem z potwierdzeniami (GI-055);
+- dowód utrwalonych rewizji (GI-I15): dla każdej pary (źródło, skrót odpowiedzi) rekordu, rewizji albo odczytu serii
+  zostaje najwcześniejsze potwierdzenie pobrania — receipt_bound (status VERIFIED, potwierdzenia między źródłami) daje po
+  retencji ten sam wynik co przed nią;
 - archiwum JSON Lines: rekordy rozdziela wyłącznie LF (GI-023) — U+0085/U+2028/U+2029 w wartościach to treść, nie koniec
   linii; restore rozlicza wiersze wstawione, identyczne i konfliktowe (GI-024), a błąd ograniczenia cofa całość;
 - samo DELETE nie zmniejsza bazy (zwolnione strony zostają w pliku ze starą treścią, secure_delete jest wyłączone),
@@ -43,7 +46,8 @@ MODES = ('off', 'plan', 'apply')
 # tabela, kolumna czasu, klucz (kolejność w archiwum), dodatkowy warunek
 TABLES = (
     ('runs', 'started_at', 'run_id', 'finished_at IS NOT NULL AND run_id NOT IN (SELECT run_id FROM temp.keep_runs)'),
-    ('fetch_receipts', 'requested_at', 'fetch_id', 'run_id NOT IN (SELECT run_id FROM temp.keep_runs)'),
+    ('fetch_receipts', 'requested_at', 'fetch_id', 'run_id NOT IN (SELECT run_id FROM temp.keep_runs) '
+                                                   'AND fetch_id NOT IN (SELECT fetch_id FROM temp.keep_receipts)'),
     ('event_log', 'occurred_at', 'event_id', "log_class = 'operational'"),
 )
 
@@ -110,6 +114,28 @@ def _select(con, now, keep_days):
         FROM (SELECT DISTINCT source_id FROM runs) AS s
     """, (*OK_STATUSES, protect_before))
     con.execute('DELETE FROM temp.keep_runs WHERE run_id IS NULL')
+    # GI-I15: dowód utrwalonych rewizji. receipt_bound (GI-057: verify, confirmation, evidence.receipt) uznaje skrót odpowiedzi
+    # rekordu, jego rewizji albo odczytu serii tylko z potwierdzeniem pobrania tego źródła zapisanym najpóźniej w chwili
+    # `until`. Dla każdej takiej pary (źródło, skrót) zostaje więc najwcześniejsze potwierdzenie — rozstrzyga każdą chwilę
+    # tak samo jak przed retencją. Późniejsze duplikaty skrótu i potwierdzenia bez utrwalonych danych idą do archiwum.
+    con.execute('CREATE TEMP TABLE IF NOT EXISTS evidence(source_id TEXT NOT NULL, digest TEXT NOT NULL, '
+                'PRIMARY KEY(source_id, digest)) WITHOUT ROWID')
+    con.execute('DELETE FROM temp.evidence')
+    con.execute('INSERT OR IGNORE INTO temp.evidence SELECT source_id, response_sha256 FROM records')
+    con.execute('INSERT OR IGNORE INTO temp.evidence SELECT r.source_id, v.response_sha256 FROM record_revisions AS v '
+                'JOIN records AS r ON r.canonical_id = v.canonical_id')
+    con.execute('INSERT OR IGNORE INTO temp.evidence SELECT s.source_id, o.response_sha256 FROM observations AS o '
+                'JOIN series AS s ON s.series_id = o.series_id')
+    con.execute('CREATE TEMP TABLE IF NOT EXISTS keep_receipts(fetch_id INTEGER PRIMARY KEY)')
+    con.execute('DELETE FROM temp.keep_receipts')
+    con.execute("""
+        INSERT OR IGNORE INTO temp.keep_receipts
+        SELECT fetch_id FROM (
+            SELECT f.fetch_id, ROW_NUMBER() OVER (PARTITION BY f.source_id, f.response_sha256
+                                                  ORDER BY f.requested_at, f.fetch_id) AS n
+            FROM fetch_receipts AS f JOIN temp.evidence AS e ON e.source_id = f.source_id AND e.digest = f.response_sha256)
+        WHERE n = 1
+    """)
     return cutoff
 
 
@@ -128,9 +154,11 @@ def plan(con, now, keep_days=KEEP_DAYS):
         rows = {name: con.execute(f'SELECT COUNT(*) FROM {name} WHERE {_where(name)[0]}', (cutoff,)).fetchone()[0]
                 for name, *_ in TABLES}
         protected = con.execute('SELECT COUNT(*) FROM temp.keep_runs').fetchone()[0]
+        evidence = con.execute('SELECT COUNT(*) FROM temp.keep_receipts').fetchone()[0]
     finally:
         con.rollback()
-    return {'cutoff': cutoff, 'keep_days': keep_days, 'rows': rows, 'protected_runs': protected}
+    return {'cutoff': cutoff, 'keep_days': keep_days, 'rows': rows, 'protected_runs': protected,
+            'protected_receipts': evidence}
 
 
 def build_archive(con, cutoff, header):
