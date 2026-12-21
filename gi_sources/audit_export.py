@@ -36,7 +36,8 @@ RUN_STATUS = {"OK": "PASS", "OK_NO_CHANGE": "PASS", "PARTIAL": "PASS", "RUNNING"
 NEXT_ACTION = {"PARTIAL": "CONTINUE_NEXT_RUN", "FAILED_RATE_LIMITED": "WAIT_PROVIDER_BACKOFF", "INTERRUPTED": "RESUME_FROM_CHECKPOINT",
                "FAILED_SOURCE_UNAVAILABLE": "CHECK_PROVIDER", "FAILED_SOURCE_FORMAT": "REVIEW_PARSER",
                "FAILED_BLOCKED_BY_POLICY": "REVIEW_SOURCE_POLICY", "FAILED_INTERNAL": "REVIEW_APPLICATION_ERROR"}
-FRESHNESS_STATUS = {"FRESH": "CONNECTED", "STALE": "STALE", "UNAVAILABLE": "OFFLINE", "NEVER_FETCHED": "NOT_CONFIGURED", "CLOCK_SKEW": "UNKNOWN"}
+FRESHNESS_STATUS = {"FRESH": "CONNECTED", "STALE": "STALE", "UNAVAILABLE": "OFFLINE", "NEVER_FETCHED": "NOT_CONFIGURED",
+                    "FUTURE": "UNKNOWN"}     # GI-I43: a success from the future proves nothing about the channel
 
 
 def _hex(text: str) -> str:
@@ -222,8 +223,8 @@ def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: s
         result["next_action"] = "CHECK_PROVIDER"
     elif freshness_state == "NEVER_FETCHED":
         result["next_action"] = "RUN_FIRST_IMPORT"
-    elif freshness_state == "CLOCK_SKEW":   # GI-I43: sukces „z przyszłości” — stan kanału nieznany do czasu sprawdzenia zegara
-        result["blocker"] = "CLOCK_SKEW"
+    elif freshness_state == "FUTURE":
+        result["blocker"] = "CLOCK_INCONSISTENT"
         result["next_action"] = "CHECK_CLOCK"
     elif state.get("last_success_at") and (state.get("last_full_success_at") or "") < state["last_success_at"]:
         # V51 GI-068: świeże dane z częściowego przebiegu — kanał działa, ale pełne pokrycie wymaga kolejnego przebiegu

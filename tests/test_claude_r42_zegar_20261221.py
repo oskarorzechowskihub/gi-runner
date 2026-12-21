@@ -36,7 +36,7 @@ def stamp(moment: datetime) -> str:
 
 
 class FreshnessClock(unittest.TestCase):
-    """GI-I43: przyszły sukces poza tolerancją = CLOCK_SKEW; granice tolerancji, brak sukcesu i zwykłe starzenie."""
+    """GI-I43: przyszły sukces poza tolerancją = FUTURE; granice tolerancji, brak sukcesu i zwykłe starzenie."""
 
     def setUp(self) -> None:
         self.adapter = SejmVotings()
@@ -45,13 +45,14 @@ class FreshnessClock(unittest.TestCase):
         return runner.freshness({"last_success_at": stamp(success) if success else None, "last_status": status}, self.adapter, NOW)
 
     def test_future_success_is_clock_skew_not_fresh(self) -> None:
-        self.assertEqual(self.fresh(NOW + timedelta(hours=48)), "CLOCK_SKEW")
-        self.assertEqual(self.fresh(NOW + timedelta(hours=48), status="FAILED_TIMEOUT"), "CLOCK_SKEW")   # zegar przed porażką
+        self.assertEqual(self.fresh(NOW + timedelta(hours=48)), "FUTURE")
+        self.assertEqual(self.fresh(NOW + timedelta(hours=48), status="FAILED_TIMEOUT"), "FUTURE")   # zegar przed porażką
 
     def test_tolerance_boundaries(self) -> None:
         self.assertEqual(self.fresh(NOW), "FRESH")
-        self.assertEqual(self.fresh(NOW + runner.CLOCK_TOLERANCE), "FRESH")                          # koniec tolerancji włącznie
-        self.assertEqual(self.fresh(NOW + runner.CLOCK_TOLERANCE + timedelta(seconds=1)), "CLOCK_SKEW")
+        self.assertEqual(self.fresh(NOW + timedelta(seconds=300)), "FUTURE")
+        self.assertEqual(self.fresh(NOW + timedelta(seconds=runner.FUTURE_TOLERANCE_SECONDS)), "FRESH")                          # koniec tolerancji włącznie
+        self.assertEqual(self.fresh(NOW + timedelta(seconds=runner.FUTURE_TOLERANCE_SECONDS) + timedelta(seconds=1)), "FUTURE")
 
     def test_no_success_and_normal_ageing_are_unchanged(self) -> None:
         self.assertEqual(self.fresh(None), "NEVER_FETCHED")
@@ -66,9 +67,9 @@ class FreshnessClock(unittest.TestCase):
         self.addCleanup(shutil.rmtree, directory, True)
         with closing(SourceStore(directory / "store.sqlite3", data_nature="TEST_FIXTURE")) as store:
             store.ensure_source(self.adapter.source_id, 900)
-            status = audit_export.module_status(store, self.adapter, "CLOCK_SKEW")
+            status = audit_export.module_status(store, self.adapter, "FUTURE")
         jsonschema.validate(status, audit_export.load_schema("module-status.v1.json"))
-        self.assertEqual((status["status"], status["blocker"], status["next_action"]), ("UNKNOWN", "CLOCK_SKEW", "CHECK_CLOCK"))
+        self.assertEqual((status["status"], status["blocker"], status["next_action"]), ("UNKNOWN", "CLOCK_INCONSISTENT", "CHECK_CLOCK"))
 
 
 def finished_ok(store: SourceStore, source_id: str, at: str) -> None:
