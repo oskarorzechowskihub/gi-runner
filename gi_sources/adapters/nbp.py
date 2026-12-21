@@ -46,6 +46,16 @@ def decimal_text(value: Any, where: str) -> str:
     return format(number.normalize(), "f")
 
 
+def usable_day(text: Any, today: date) -> bool:
+    """A checkpoint day that can be continued from: an ISO date that is not after today."""
+    if not isinstance(text, str):
+        return False
+    try:
+        return date.fromisoformat(text) <= today and len(text) == 10
+    except ValueError:
+        return False
+
+
 def windows(start: date, end: date) -> list[tuple[date, date]]:
     """Split an inclusive date range into query windows within the documented limit."""
     result = []
@@ -75,6 +85,15 @@ class _NbpBase(SourceAdapter):
         today = ctx.today_warsaw()
         last = ctx.checkpoint(key + ".last_date")
         earliest = ctx.checkpoint(key + ".earliest_date")
+        if last is not None and not usable_day(last, today):
+            # A position after today would stop the forward reads until that day comes: the recent window is read
+            # again instead (values already stored come back unchanged) and the position is set back.
+            last = (today - timedelta(days=self.initial_days)).isoformat()
+            ctx.notes.setdefault("checkpoint_repaired", []).append(key + ".last_date")
+            with ctx.unit():
+                ctx.set_checkpoint(key + ".last_date", last)
+        if earliest is not None and not usable_day(earliest, today):
+            earliest = None
         plan: list[tuple[str, date, date]] = []
         if last is None:
             start = today - timedelta(days=self.initial_days - 1)
@@ -127,14 +146,15 @@ class NbpExchangeRates(_NbpBase):
                 newest: str | None = None
                 if response.status == 200:
                     with ctx.unit():
-                        newest = self._store_tables(ctx, table, data, response.sha256, known)
+                        newest = self._store_tables(ctx, table, data, response.sha256, known, begin, stop)
                         self._advance(ctx, key, kind, begin, stop, newest)
                 else:
                     ctx.notes.setdefault("no_table_ranges", []).append("%s:%s..%s" % (table, begin, stop))
                     with ctx.unit():
                         self._advance(ctx, key, kind, begin, stop, None)
 
-    def _store_tables(self, ctx: RunContext, table: str, data: Any, response_sha256: str, known: set[str]) -> str | None:
+    def _store_tables(self, ctx: RunContext, table: str, data: Any, response_sha256: str, known: set[str],
+                      begin: date, stop: date) -> str | None:
         if not isinstance(data, list):
             raise SchemaError("ROOT_TYPE", "tables")
         newest: str | None = None
@@ -146,6 +166,9 @@ class NbpExchangeRates(_NbpBase):
             if not _TABLE_NO.match(number):
                 raise SchemaError("TABLE_NUMBER", where)
             effective = date_text(require(item, "effectiveDate", str, where), where + ".effectiveDate")
+            if effective is None or not begin.isoformat() <= effective <= stop.isoformat():
+                ctx.reject(where, "DATE_OUTSIDE_QUERY")            # a table for a day not asked for (or not yet come)
+                continue
             trading = date_text(item.get("tradingDate"), where + ".tradingDate") if table == "C" else None
             rates = require(item, "rates", list, where)
             for position, rate in enumerate(rates):
@@ -223,6 +246,8 @@ class NbpGoldPrice(_NbpBase):
                         where = "cenyzlota[%d]" % index
                         try:
                             day = date_text(require(item, "data", str, where), where + ".data")
+                            if day is None or not begin.isoformat() <= day <= stop.isoformat():
+                                raise SchemaError("DATE_OUTSIDE_QUERY", where)
                             value_text = decimal_text(require(item, "cena", (int, float), where), where + ".cena")
                         except SchemaError as error:
                             ctx.reject(where, error.code)
