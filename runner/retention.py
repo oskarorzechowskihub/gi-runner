@@ -30,6 +30,7 @@ import tempfile
 import time
 
 from .kv import KVError
+from gi_sources.store import FETCH_ID_HIGH_WATER
 from .dbstore import strict_json_loads, XZ_MEMORY_LIMIT, READ_VALUE_LIMIT, RAW_READ_LIMIT
 
 KEEP_DAYS = 35
@@ -220,6 +221,11 @@ def apply(db_path, now, *, put, get, generation, keep_days=KEEP_DAYS, sleep=time
             read_archive(back)
         except (ValueError, KeyError, lzma.LZMAError) as error:
             raise ArchiveNotVerified('archiwum nieczytelne') from error
+        # GI-I32: zanim zniknie najwyższy klucz potwierdzenia pobrania, jego wartość trafia do meta — SQLite przydzieliłby go
+        # ponownie, a nowe pobranie pod kluczem z archiwum robi z restore konflikt. Tylko w górę, w tej samej transakcji.
+        con.execute("INSERT INTO meta(key, value) SELECT ?, CAST(MAX(fetch_id) AS TEXT) FROM fetch_receipts HAVING MAX(fetch_id) IS NOT NULL "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                    "WHERE CAST(excluded.value AS INTEGER) > CAST(meta.value AS INTEGER)", (FETCH_ID_HIGH_WATER,))
         for name, *_ in TABLES:
             deleted = con.execute(f'DELETE FROM {name} WHERE {_where(name)[0]}', (cutoff,)).rowcount
             if deleted != rows[name]:

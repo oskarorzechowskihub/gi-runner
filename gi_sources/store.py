@@ -232,6 +232,8 @@ class Observation:
     status_flag: str | None = None
 
 
+FETCH_ID_HIGH_WATER = "fetch_receipts.high_water"   # GI-I32: highest fetch_id ever given out (meta)
+
 _OBSERVATION_METADATA = ("period_start", "period_end", "published_at", "source_ref")
 
 
@@ -461,10 +463,14 @@ class SourceStore:
                      status: int | None, outcome: str, byte_length: int, elapsed_ms: int,
                      response_sha256: str | None, etag: str | None, last_modified: str | None) -> None:
         with self.unit():
+            # GI-I32: an explicit key above every key ever given out. SQLite reuses the highest rowid once its row is deleted,
+            # and retention archives old receipts; a new receipt under an archived key would make restoring that archive a
+            # conflict. Retention records the highest key it archived in meta (FETCH_ID_HIGH_WATER).
             self.db.execute(
-                "INSERT INTO fetch_receipts(run_id,source_id,url,requested_at,attempt,status,outcome,byte_length,"
-                "elapsed_ms,response_sha256,etag,last_modified) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (run_id, source_id, url, requested_at, attempt, status, outcome, byte_length, elapsed_ms,
+                "INSERT INTO fetch_receipts(fetch_id,run_id,source_id,url,requested_at,attempt,status,outcome,byte_length,"
+                "elapsed_ms,response_sha256,etag,last_modified) VALUES(MAX(COALESCE((SELECT MAX(fetch_id) FROM fetch_receipts),0),"
+                "COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key=?),0))+1,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (FETCH_ID_HIGH_WATER, run_id, source_id, url, requested_at, attempt, status, outcome, byte_length, elapsed_ms,
                  response_sha256, etag, last_modified))
 
     def receipt_bound(self, source_id: str, response_sha256: Any, until: str) -> bool:
