@@ -92,6 +92,11 @@ def flag_label(flag: Any) -> str:
     return _FLAG_PL.get(raw.lower()) or "oznaczenie źródła „%s”" % raw[:40]
 
 
+def is_provisional(flag: Any) -> bool:
+    """GI-I42: ta sama klasyfikacja co flag_label — p, P, provisional, A:PROV… to dane wstępne; „A” i brak flagi nie."""
+    return _FLAG_PL.get(str(flag or "").strip().lower()) == "wstępna"
+
+
 _RECORD_TIMES = frozenset({"occurred_at", "published_at", "source_updated_at"})
 
 
