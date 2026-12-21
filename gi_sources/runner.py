@@ -136,39 +136,45 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
     lease_name = "source:" + source_id
     if not store.acquire_lease(lease_name, holder, started, limits.max_run_seconds):
         return RunResult(source_id, "SKIPPED_ALREADY_RUNNING")
-    # GI-049: the rolling quota is read only while holding the source's lease, so a run that finished while this one
-    # waited for the lease is already counted (its fetch receipts); a run without room releases the lease it took.
-    # Every rolling quota of the provider is checked; the run gets what is left in the tightest one.
-    windows = ([(limits.window_seconds, limits.window_max_requests)] if limits.window_seconds and limits.window_max_requests else [])
-    windows += [w for w in limits.extra_windows if w[0] > 0 and w[1] > 0]
-    window_room: int | None = None     # requests left in the tightest rolling window (fetch receipts count every retry)
-    for seconds, ceiling in windows:
-        used = store.requests_since(source_id, utc_text(started - timedelta(seconds=seconds)))
-        if used >= ceiling:
-            store.release_lease(lease_name, holder)
-            return RunResult(source_id, "SKIPPED_REQUEST_WINDOW")
-        window_room = ceiling - used if window_room is None else min(window_room, ceiling - used)
-    window_left = limits.max_requests_per_run if window_room is None else min(limits.max_requests_per_run, window_room)
-    # retries never take a provider's rolling quota beyond its ceiling
-    retries = limits.max_retries_per_run if window_room is None else min(limits.max_retries_per_run, window_room - window_left)
-    run_id = uuid.uuid4().hex
-    correlation = correlation_id or run_id
-    budget = RequestBudget(window_left, limits.max_bytes_per_run, max_retries=retries,
-                           deadline=monotonic() + limits.max_fetch_seconds, monotonic=monotonic)
+    # GI-I08: everything between taking the lease and the run's own try/finally (quota read, client, context) gives the
+    # lease back if it raises; the error still reaches the caller, and the next run does not wait for the lease to expire.
+    try:
+        # GI-049: the rolling quota is read only while holding the source's lease, so a run that finished while this one
+        # waited for the lease is already counted (its fetch receipts); a run without room releases the lease it took.
+        # Every rolling quota of the provider is checked; the run gets what is left in the tightest one.
+        windows = ([(limits.window_seconds, limits.window_max_requests)] if limits.window_seconds and limits.window_max_requests else [])
+        windows += [w for w in limits.extra_windows if w[0] > 0 and w[1] > 0]
+        window_room: int | None = None     # requests left in the tightest rolling window (fetch receipts count every retry)
+        for seconds, ceiling in windows:
+            used = store.requests_since(source_id, utc_text(started - timedelta(seconds=seconds)))
+            if used >= ceiling:
+                store.release_lease(lease_name, holder)
+                return RunResult(source_id, "SKIPPED_REQUEST_WINDOW")
+            window_room = ceiling - used if window_room is None else min(window_room, ceiling - used)
+        window_left = limits.max_requests_per_run if window_room is None else min(limits.max_requests_per_run, window_room)
+        # retries never take a provider's rolling quota beyond its ceiling
+        retries = limits.max_retries_per_run if window_room is None else min(limits.max_retries_per_run, window_room - window_left)
+        run_id = uuid.uuid4().hex
+        correlation = correlation_id or run_id
+        budget = RequestBudget(window_left, limits.max_bytes_per_run, max_retries=retries,
+                               deadline=monotonic() + limits.max_fetch_seconds, monotonic=monotonic)
 
-    def observe(attempt: Attempt) -> None:
-        store.record_fetch(run_id=run_id, source_id=source_id, url=attempt.url,
-                           requested_at=utc_text(datetime.fromtimestamp(attempt.requested_at, timezone.utc)),
-                           attempt=attempt.attempt, status=attempt.status, outcome=attempt.outcome,
-                           byte_length=attempt.byte_length, elapsed_ms=attempt.elapsed_ms,
-                           response_sha256=attempt.sha256, etag=attempt.etag, last_modified=attempt.last_modified)
+        def observe(attempt: Attempt) -> None:
+            store.record_fetch(run_id=run_id, source_id=source_id, url=attempt.url,
+                               requested_at=utc_text(datetime.fromtimestamp(attempt.requested_at, timezone.utc)),
+                               attempt=attempt.attempt, status=attempt.status, outcome=attempt.outcome,
+                               byte_length=attempt.byte_length, elapsed_ms=attempt.elapsed_ms,
+                               response_sha256=attempt.sha256, etag=attempt.etag, last_modified=attempt.last_modified)
 
-    client = HttpClient(allowed_hosts=adapter.allowed_hosts, sender=sender, sleeper=sleeper, monotonic=monotonic,
-                        clock=lambda: now().timestamp(), timeout_seconds=limits.timeout_seconds,
-                        max_response_bytes=limits.max_response_bytes, max_attempts=limits.max_attempts,
-                        minimum_interval_seconds=limits.minimum_interval_seconds, observer=observe, budget=budget)
-    ctx = _RunContext(store=store, adapter=adapter, run_id=run_id, client=client, budget=budget, now=now,
-                      lease=(lease_name, holder, limits.max_run_seconds))
+        client = HttpClient(allowed_hosts=adapter.allowed_hosts, sender=sender, sleeper=sleeper, monotonic=monotonic,
+                            clock=lambda: now().timestamp(), timeout_seconds=limits.timeout_seconds,
+                            max_response_bytes=limits.max_response_bytes, max_attempts=limits.max_attempts,
+                            minimum_interval_seconds=limits.minimum_interval_seconds, observer=observe, budget=budget)
+        ctx = _RunContext(store=store, adapter=adapter, run_id=run_id, client=client, budget=budget, now=now,
+                          lease=(lease_name, holder, limits.max_run_seconds))
+    except BaseException:
+        store.release_lease(lease_name, holder)
+        raise
     clock_started = monotonic()
     status = "OK"
     error_code: str | None = None
