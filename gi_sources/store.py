@@ -438,8 +438,16 @@ class SourceStore:
     def start_run(self, *, run_id: str, source_id: str, trigger: str, correlation_id: str, now: str,
                   app_version: str, parser_version: str) -> None:
         with self.unit():
-            self.db.execute("UPDATE runs SET status='INTERRUPTED',finished_at=?,error_code='INTERRUPTED' "
-                            "WHERE source_id=? AND status='RUNNING'", (now, source_id))
+            # GI-I09: a run left RUNNING by an interrupted process is closed here, and its end reaches the journal in the
+            # same transaction — once, with the status the runs table gets (the journal had no end for such runs).
+            for old in self.db.execute("SELECT run_id, trigger, correlation_id FROM runs WHERE source_id=? AND status='RUNNING'",
+                                       (source_id,)).fetchall():
+                self.db.execute("UPDATE runs SET status='INTERRUPTED',finished_at=?,error_code='INTERRUPTED' WHERE run_id=?",
+                                (now, old["run_id"]))
+                self.log_event(now=now, log_class="operational", component="gi.sources", action="source.run.finished",
+                               status="INTERRUPTED", correlation_id=old["correlation_id"] or old["run_id"], subject=source_id,
+                               error_code="INTERRUPTED", app_version=app_version,
+                               detail={"run_id": old["run_id"], "trigger": old["trigger"], "closed_by_run_id": run_id})
             self.db.execute("INSERT INTO runs(run_id,source_id,trigger,correlation_id,started_at,status,app_version,parser_version) "
                             "VALUES(?,?,?,?,?,'RUNNING',?,?)",
                             (run_id, source_id, trigger, correlation_id, now, app_version, parser_version))

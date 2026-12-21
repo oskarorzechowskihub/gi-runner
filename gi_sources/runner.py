@@ -268,14 +268,18 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             # (partial_retry_seconds), a porażka wraca dotychczasowym backoffem — źródło w stanie FAILED w chwili
             # zamknięcia wydania jest luką w pakiecie, więc powrót po porażce nie może czekać na rytm
             delay = quiet_delay(store, adapter, finished, delay, notes)
-        store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
-                         error_code=error_code, error_detail=error_detail, notes=notes)
-        store.update_state_after_run(source_id, status=status, now=finished_text, success=success, changed=changed,
-                                     next_due_at=utc_text(finished + timedelta(seconds=delay)), backoff_until=next_backoff)
-        store.log_event(now=finished_text, log_class="operational", component=COMPONENT, action="source.run.finished",
-                        status=status, correlation_id=correlation, subject=source_id, duration_ms=duration_ms,
-                        error_code=error_code, app_version=APP_VERSION,
-                        detail={"run_id": run_id, "trigger": trigger, **counters})
+        # GI-I09: the result, the source state and the journal entry of the end are one transaction. An interruption
+        # between them left a run recorded as OK next to the old state (last success, next due, failure streak) or
+        # without its end in the journal; now it leaves the run RUNNING and the next start closes it (store.start_run).
+        with store.unit():
+            store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
+                             error_code=error_code, error_detail=error_detail, notes=notes)
+            store.update_state_after_run(source_id, status=status, now=finished_text, success=success, changed=changed,
+                                         next_due_at=utc_text(finished + timedelta(seconds=delay)), backoff_until=next_backoff)
+            store.log_event(now=finished_text, log_class="operational", component=COMPONENT, action="source.run.finished",
+                            status=status, correlation_id=correlation, subject=source_id, duration_ms=duration_ms,
+                            error_code=error_code, app_version=APP_VERSION,
+                            detail={"run_id": run_id, "trigger": trigger, **counters})
         if answered is not None:
             answered.update(client.answered_hosts)
         return RunResult(source_id, status, run_id, error_code, counters, duration_ms)
