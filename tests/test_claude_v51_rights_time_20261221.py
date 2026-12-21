@@ -6,6 +6,13 @@ GI-I03 (odtworzone niezależnie przez Codexa na 90d0d3f): rejestr przyjmował ch
 i import sprawdzają istniejącą chwilę UTC; odrzucenie nie zmienia poprzedniego stanu; starszy niespójny wpis daje
 czytelny błąd z numerem wiersza.
 
+GI-I01: termin użycia wynika z zatwierdzonych warunków — zgoda (także decyzja właściciela lub stan z katalogu) nie trwa
+dłużej niż zweryfikowana licencja terminowa tych samych warunków; zapis poza termin odrzucony, zgoda sprzed weryfikacji
+kończy się z licencją (dzień przed końcem, ostatni dzień, dzień po).
+
+GI-I02: po zmianie warunków zgody sprzed zmiany wymagają ponownego potwierdzenia także wtedy, gdy wraca dawna treść
+(A→B→A): użycie zewnętrzne stoi (TERMS_CHANGED), wewnętrzne trwa z alarmem przeglądu, aż do nowej decyzji.
+
 GI-I04: raport z 21 XII zmieniał alarm z UNVERIFIED_TERMS na LICENSE_EXPIRING po dopisaniu zdarzenia z 23 XII — raport
 liczył stan z całego pliku bez względu na czas zdarzeń. Teraz raport wydania D to wiedza na chwilę zamknięcia D
 (20:45 Europe/Warsaw, granica włącznie jak okno treści); późniejsza wiedza tylko jako jawnie oznaczona rekonstrukcja,
@@ -245,6 +252,104 @@ class KnowledgeAtCloseTests(unittest.TestCase):
                     self.assertEqual((result['knowledge'], result['known_as_of'], alpha_alerts(result)), expected)
             with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, 'nie istnieje'):
                 rights.main(base + ['--as-of', '2026-12-21T28:15:00Z'])
+
+
+def observed(sha, at):
+    return {'kind': 'TERMS_OBSERVED', 'source_id': 'alpha', 'url': 'https://example.invalid/terms/alpha', 'terms_sha256': sha,
+            'checked_at': at[:10], 'assessment': {}, 'attribution': 'Źródło: alpha', 'obligations': '',
+            'basis_kind': 'LICENCE_OR_TERMS', 'evidence': 'test:' + str(sha)}
+
+
+class LicenceTermTests(unittest.TestCase):
+    """GI-I01: koniec licencji 31 XII — 30 XII i 31 XII dozwolone, 1 I zablokowane, niezależnie od podstawy zgody."""
+
+    DAYS = ((date(2026, 12, 30), True), (date(2026, 12, 31), True), (date(2027, 1, 1), False))
+
+    def test_a_grant_beyond_the_licence_term_is_refused_whatever_its_basis(self):
+        raw = rights.record_event(boot(), terms_verified(), '2026-12-21T08:00:00Z', 'owner')
+        before = bytes(raw)
+        for basis, use in (('OWNER_DECISION', 'public_display'), ('OWNER_DECISION', 'processing'), ('VERIFIED_TERMS', 'processing')):
+            for until in (None, '2027-01-01', '2027-06-30'):
+                with self.subTest(basis=basis, use=use, until=until), self.assertRaisesRegex(ValueError, 'termin licencji'):
+                    rights.record_event(raw, grant('alpha', use, basis=basis, valid_until=until), '2026-12-21T09:00:00Z', 'owner')
+        self.assertEqual(raw, before)
+        ok = rights.record_event(raw, grant('alpha', 'public_display', valid_until='2026-12-31'), '2026-12-21T09:00:00Z', 'owner')
+        state = rights.load_ledger(ok)
+        for day, allowed in self.DAYS:
+            with self.subTest(day=day):
+                check = rights.evaluate(state, 'alpha', 'public_display', day)
+                self.assertEqual((check['allowed'], check['reason']), (allowed, 'ALLOWED' if allowed else 'EXPIRED'))
+        denial = rights.record_event(raw, grant('alpha', 'redistribution', allowed=False), '2026-12-21T09:00:00Z', 'owner')
+        self.assertEqual(rights.evaluate(rights.load_ledger(denial), 'alpha', 'redistribution', DAY)['reason'], 'DENIED')
+
+    def test_grants_recorded_before_the_verification_end_with_the_licence(self):
+        raw = rights.record_event(boot(), grant('alpha', 'public_display'), '2026-12-21T08:00:00Z', 'owner')
+        raw = rights.record_event(raw, terms_verified(), '2026-12-21T09:00:00Z', 'owner')
+        state = rights.load_ledger(raw)
+        for use in ('public_display', 'storage', 'processing'):          # decyzja właściciela i stan z katalogu
+            for day, allowed in self.DAYS:
+                with self.subTest(use=use, day=day):
+                    check = rights.evaluate(state, 'alpha', use, day)
+                    self.assertEqual((check['allowed'], check['reason']), (allowed, 'ALLOWED' if allowed else 'LICENSE_EXPIRED'))
+                    self.assertEqual(check['licence_until'], '2026-12-31')
+        self.assertIn('alpha', rights.private_permitted(state, date(2026, 12, 31)))
+        self.assertNotIn('alpha', rights.private_permitted(state, date(2027, 1, 1)))     # tylko to źródło
+        self.assertIn('beta', rights.private_permitted(state, date(2027, 1, 1)))
+        codes = lambda day: sorted(a['code'] for a in rights.watch(state, day) if a['source_id'] == 'alpha')  # noqa: E731
+        self.assertEqual(codes(date(2026, 12, 30)), ['LICENSE_EXPIRING'])
+        self.assertEqual(codes(date(2027, 1, 1)), ['LICENSE_EXPIRED'])
+        md = '\n'.join(handoff.ledger_lines(rights.ledger_report(state, date(2027, 1, 1), ['alpha'])))
+        self.assertIn('zgody oparte na niej nie obowiązują', md)
+
+    def test_a_grant_with_its_own_earlier_end_reports_that_end(self):
+        raw = rights.record_event(boot(), terms_verified('2027-01-05'), '2026-12-21T08:00:00Z', 'owner')
+        raw = rights.record_event(raw, grant('alpha', 'public_display', valid_until='2027-01-02'), '2026-12-21T09:00:00Z', 'owner')
+        alerts = rights.watch(rights.load_ledger(raw), date(2026, 12, 23))
+        self.assertIn({'level': 'warning', 'code': 'EXPIRING', 'source_id': 'alpha', 'use': 'public_display',
+                       'valid_until': '2027-01-02', 'days_left': 10}, alerts)
+        self.assertIn({'level': 'warning', 'code': 'LICENSE_EXPIRING', 'source_id': 'alpha', 'valid_until': '2027-01-05',
+                       'days_left': 13}, alerts)
+
+
+class TermsReconfirmationTests(unittest.TestCase):
+    """GI-I02: A → B → A nie przywraca automatycznie zgód sprzed zmiany."""
+
+    def ledger(self):
+        raw = rights.record_event(boot(), grant('alpha', 'public_display'), '2026-12-21T08:00:00Z', 'owner')
+        raw = rights.record_event(raw, observed('b' * 64, '2026-12-22T08:00:00Z'), '2026-12-22T08:00:00Z', 'monitor')
+        return rights.record_event(raw, observed(TERMS_A, '2026-12-23T08:00:00Z'), '2026-12-23T08:00:00Z', 'monitor')
+
+    def test_restored_old_terms_still_need_a_new_decision(self):
+        state = rights.load_ledger(self.ledger())
+        day = date(2026, 12, 23)
+        self.assertEqual(rights.evaluate(state, 'alpha', 'public_display', day)['reason'], 'TERMS_CHANGED')
+        check = rights.evaluate(state, 'alpha', 'storage', day)
+        self.assertEqual((check['allowed'], check['reason']), (True, 'ALLOWED_TERMS_CHANGED_REVIEW'))
+        codes = sorted(a['code'] for a in rights.watch(state, day) if a['source_id'] == 'alpha')
+        self.assertEqual(codes, ['TERMS_CHANGED', 'TERMS_CHANGED_REVIEW', 'UNVERIFIED_TERMS'])
+        self.assertIn('alpha', rights.private_permitted(state, day))              # proces prywatny nie staje
+        # wiedza na zamknięcie 22 XII (warunki B) i 21 XII (przed zmianą) — historia czytelna
+        self.assertEqual(alpha_alerts(rights.ledger_report(state, DAY, ['alpha'])), ['UNVERIFIED_TERMS'])
+
+    def test_a_new_decision_on_the_restored_terms_reconfirms_only_that_use(self):
+        raw = rights.record_event(self.ledger(), grant('alpha', 'public_display'), '2026-12-23T09:00:00Z', 'owner')
+        raw = rights.record_event(raw, grant('alpha', 'storage'), '2026-12-23T09:00:00Z', 'owner')
+        state = rights.load_ledger(raw)
+        day = date(2026, 12, 23)
+        self.assertEqual(rights.evaluate(state, 'alpha', 'public_display', day)['reason'], 'ALLOWED')
+        self.assertEqual(rights.evaluate(state, 'alpha', 'storage', day)['reason'], 'ALLOWED')
+        self.assertEqual(rights.evaluate(state, 'alpha', 'history', day)['reason'], 'ALLOWED_TERMS_CHANGED_REVIEW')
+
+    def test_the_same_terms_observed_again_do_not_start_a_new_epoch(self):
+        raw = rights.record_event(boot(), grant('alpha', 'public_display'), '2026-12-21T08:00:00Z', 'owner')
+        raw = rights.record_event(raw, observed(TERMS_A, '2026-12-22T08:00:00Z'), '2026-12-22T08:00:00Z', 'monitor')
+        state = rights.load_ledger(raw)
+        self.assertEqual(rights.evaluate(state, 'alpha', 'public_display', date(2026, 12, 22))['reason'], 'ALLOWED')
+        same, changed = rights.observe_terms(raw, 'alpha', 'https://example.invalid/terms/alpha', b'x', '2026-12-22',
+                                             '2026-12-22T09:00:00Z', 'monitor')
+        self.assertTrue(changed)                                                   # inna treść = nowa suma = nowa epoka
+        self.assertEqual(rights.evaluate(rights.load_ledger(same), 'alpha', 'public_display', date(2026, 12, 22))['reason'],
+                         'TERMS_CHANGED')
 
 
 class PackageKnowledgeTests(unittest.TestCase):

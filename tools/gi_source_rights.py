@@ -276,7 +276,8 @@ def fold(events):
         # R40: blok bootstrapu = nieprzerwany początek rejestru z czasem i wykonawcą nagłówka. Tylko w nim wolno zapisać
         # stan obowiązujący z katalogu (CATALOG_IN_FORCE); każda późniejsza zgoda wymaga weryfikacji albo decyzji właściciela.
         bootstrap_open = bootstrap_open and event["at"] == genesis["at"] and event["actor"] == genesis["actor"]
-        src = sources.setdefault(sid, {"terms": None, "verified": None, "permissions": {}, "history": []})
+        src = sources.setdefault(sid, {"terms": None, "terms_since": None, "verified": None, "licences": {},
+                                       "permissions": {}, "history": []})
         if kind == "TERMS_OBSERVED":
             if not isinstance(event["url"], str) or not event["url"].startswith("https://"):
                 raise ValueError("Rejestr praw: warunki %s bez adresu https." % sid)
@@ -294,6 +295,10 @@ def fold(events):
             _text(event["evidence"], "evidence")
             if src["verified"] is not None and src["verified"]["terms_sha256"] != event["terms_sha256"]:
                 src["verified"] = None            # weryfikacja dotyczyła poprzednich warunków
+            if src["terms"] is None or src["terms"]["terms_sha256"] != event["terms_sha256"]:
+                # GI-I02: nowa epoka warunków. Zgody zapisane wcześniej wymagają ponownego potwierdzenia także wtedy,
+                # gdy później wraca dawna treść (ta sama suma co przed zmianą).
+                src["terms_since"] = event["seq"]
             src["terms"] = event
         elif kind == "TERMS_VERIFIED":
             if (src["terms"] is None or src["terms"]["terms_sha256"] is None
@@ -308,6 +313,7 @@ def fold(events):
             if not event["perpetual"]:
                 _day(event["valid_until"], "valid_until licencji terminowej")
             src["verified"] = event
+            src["licences"][event["terms_sha256"]] = event     # GI-I01: termin licencji tych warunków ogranicza każdą zgodę
         elif kind == "PERMISSION":
             _check_permission(event, src, sid)
             if event["basis"] == "CATALOG_IN_FORCE" and event["allowed"] and not bootstrap_open:   # odmowa zawsze wolno
@@ -352,6 +358,12 @@ def _check_permission(event, src, sid):
             raise ValueError("Rejestr praw: sztuczny termin dla zweryfikowanej licencji bezterminowej (%s/%s)." % (sid, use))
         if not verified["perpetual"] and (event["valid_until"] is None or event["valid_until"] > verified["valid_until"]):
             raise ValueError("Rejestr praw: zgoda %s/%s wykracza poza termin licencji." % (sid, use))
+    licence = src["licences"].get(event["terms_sha256"])
+    if event["allowed"] and licence is not None and not licence["perpetual"] and (
+            event["valid_until"] is None or event["valid_until"] > licence["valid_until"]):
+        # GI-I01: termin użycia wynika z zatwierdzonych warunków — także decyzja właściciela nie wykracza poza licencję
+        raise ValueError("Rejestr praw: zgoda %s/%s wykracza poza termin licencji %s tych warunków."
+                         % (sid, use, licence["valid_until"]))
 
 
 def evaluate(state, source_id, use, day):
@@ -371,7 +383,12 @@ def evaluate(state, source_id, use, day):
         return {**out, "reason": "NOT_YET_VALID"}
     if record["valid_until"] is not None and day > _day(record["valid_until"], "valid_until"):
         return {**out, "reason": "EXPIRED"}
-    if src["terms"]["terms_sha256"] != record["terms_sha256"]:
+    licence = src["licences"].get(record["terms_sha256"])
+    if licence is not None and not licence["perpetual"]:      # GI-I01: zgoda nie trwa dłużej niż licencja jej warunków
+        out["licence_until"] = licence["valid_until"]
+        if day > _day(licence["valid_until"], "valid_until"):
+            return {**out, "reason": "LICENSE_EXPIRED"}
+    if src["terms"]["terms_sha256"] != record["terms_sha256"] or record["seq"] < src["terms_since"]:   # GI-I02
         if USE_CLASS[use] in OUTWARD:           # na zewnątrz tylko na warunkach, które oceniono przy decyzji
             return {**out, "reason": "TERMS_CHANGED"}
         return {**out, "allowed": True, "reason": "ALLOWED_TERMS_CHANGED_REVIEW"}
@@ -397,11 +414,13 @@ def watch(state, day, horizon_days=14):
         changed_reported = False
         for use in sorted(src["permissions"]):
             check = evaluate(state, sid, use, day)
-            if check["allowed"] and check.get("valid_until"):
-                left = (_day(check["valid_until"], "valid_until") - day).days
+            until = min(filter(None, (check.get("valid_until"), check.get("licence_until"))), default=None) \
+                if check.get("valid_until") else None              # termin własny zgody, skrócony przez licencję
+            if check["allowed"] and until:
+                left = (_day(until, "valid_until") - day).days
                 if left <= horizon_days:
                     alerts.append({"level": "warning", "code": "EXPIRING", "source_id": sid, "use": use,
-                                   "valid_until": check["valid_until"], "days_left": left})
+                                   "valid_until": until, "days_left": left})
             elif check["reason"] == "EXPIRED":
                 alerts.append({"level": "warning", "code": "EXPIRED", "source_id": sid, "use": use,
                                "valid_until": check["valid_until"]})
@@ -412,15 +431,18 @@ def watch(state, day, horizon_days=14):
                 alerts.append({"level": "warning", "code": "TERMS_CHANGED_REVIEW", "source_id": sid,
                                "terms_sha256": src["terms"]["terms_sha256"]})
                 changed_reported = True
-        verified = src["verified"]
-        if verified is not None and not verified["perpetual"]:      # R40: termin samej zweryfikowanej licencji
-            left = (_day(verified["valid_until"], "valid_until") - day).days
+        # R40: termin samej zweryfikowanej licencji — obecnych warunków i warunków, na których stoją zapisane zgody (GI-I01)
+        shas = {src["terms"]["terms_sha256"]} | {record["terms_sha256"] for record in src["permissions"].values()
+                                                 if record["kind"] == "PERMISSION" and record["allowed"]}
+        ends = sorted({src["licences"][sha]["valid_until"] for sha in shas
+                       if sha in src["licences"] and not src["licences"][sha]["perpetual"]})
+        for end in ends:
+            left = (_day(end, "valid_until") - day).days
             if left < 0:
-                alerts.append({"level": "warning", "code": "LICENSE_EXPIRED", "source_id": sid,
-                               "valid_until": verified["valid_until"]})
+                alerts.append({"level": "warning", "code": "LICENSE_EXPIRED", "source_id": sid, "valid_until": end})
             elif left <= horizon_days:
-                alerts.append({"level": "warning", "code": "LICENSE_EXPIRING", "source_id": sid,
-                               "valid_until": verified["valid_until"], "days_left": left})
+                alerts.append({"level": "warning", "code": "LICENSE_EXPIRING", "source_id": sid, "valid_until": end,
+                               "days_left": left})
         if src["terms"] is not None and src["terms"]["terms_sha256"] is None:
             alerts.append({"level": "warning", "code": "TERMS_EVIDENCE_MISSING", "source_id": sid})
         if src["verified"] is None and any(
