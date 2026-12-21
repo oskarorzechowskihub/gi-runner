@@ -251,6 +251,14 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
     ahead_ids: set[str] = set()
     recent = days_before(since, 7)   # the same 7 days as for an update of an event (EVENT_UPDATE)
     imported: dict[str, str | None] = {}
+    # GI-I06: every run writes one OBSERVATION_NEW per series (the newest period it brought), so a window can hold several.
+    # A series is decided on all of them, not on the first: a new period anywhere is the release (from the run that brought
+    # the newest period) and an older period anywhere is one backfill — whatever their order and number.
+    series_runs: dict[str, list[tuple[str, Any]]] = {}
+    for change in rows:
+        if change["kind"] == "OBSERVATION_NEW" and change["entity_kind"] == "series" and change["detected_at"] <= until:
+            period = json.loads(change["detail_json"] or "{}").get("period_start") or ""
+            series_runs.setdefault(change["entity_id"], []).append((period, change))
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
         if kind == "OBSERVATION_METADATA":
@@ -364,14 +372,19 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                          "validation_status": "VALID" if latest[0]["value"] is not None else "PARTIAL",
                          "evidence": {"response_sha256": latest[0]["response_sha256"], "revision": latest[0]["revision"],
                                       "receipt": store.receipt_bound(series["source_id"], latest[0]["response_sha256"], until)}})
+            runs = series_runs.get(entity) or [(detail.get("period_start") or "", change)]
             if before is None or series["first_fetched_at"] > since:
                 out["BACKFILL"].append({**item, "reason": "pierwszy import serii — to nie jest nowy odczyt"})
-            elif (detail.get("period_start") or "") > before:
+                continue
+            if any(period <= before for period, _ in runs):
+                out["STAT_BACKFILL"].append(dict(item))
+            newest_period, newest = max(runs, key=lambda run: (run[0], run[1]["change_id"]))
+            if newest_period > before:
                 changed = _num(item["value"]) != _num(item["previous_value"])
-                item["headline"] = entity in HEADLINE_SERIES and (entity not in POLICY_RATES or changed)
+                item.update({"change_id": newest["change_id"], "detected_at": newest["detected_at"],
+                             "source_id": newest["source_id"],
+                             "headline": entity in HEADLINE_SERIES and (entity not in POLICY_RATES or changed)})
                 out["STAT_RELEASE"].append(item)
-            else:
-                out["STAT_BACKFILL"].append(item)
     out["AHEAD"] = [item for _, _, item in sorted(ahead, key=lambda entry: entry[:2])]   # chronologicznie, najbliższe pierwsze
     return out
 
