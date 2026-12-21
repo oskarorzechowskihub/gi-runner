@@ -304,8 +304,14 @@ def quiet_delay(store: SourceStore, adapter: SourceAdapter, moment: datetime, de
     return quiet
 
 
+# GI-I43: a last success later than now by more than this is an inconsistent clock, not fresh data (the same tolerance as
+# Sergio's GI status, SER-I07).
+FUTURE_TOLERANCE_SECONDS = 60
+
+
 def freshness(state: Mapping[str, Any] | None, adapter: SourceAdapter, now: datetime) -> str:
-    """FRESH, STALE, UNAVAILABLE or NEVER_FETCHED. Absence of new data is never implied by a failure."""
+    """FRESH, STALE, UNAVAILABLE, NEVER_FETCHED or FUTURE (last success beyond FUTURE_TOLERANCE_SECONDS ahead of now).
+    Absence of new data is never implied by a failure."""
     if not state or not state.get("last_success_at"):
         if state and state.get("last_status", "") and str(state["last_status"]).startswith("FAILED"):
             return "UNAVAILABLE"
@@ -314,6 +320,8 @@ def freshness(state: Mapping[str, Any] | None, adapter: SourceAdapter, now: date
     failing = str(state.get("last_status") or "").startswith("FAILED")
     if failing:
         return "UNAVAILABLE"
+    if age < -FUTURE_TOLERANCE_SECONDS:
+        return "FUTURE"
     if age > adapter.schedule.freshness_seconds:
         return "STALE"
     return "FRESH"
