@@ -160,6 +160,7 @@ class EliLegalActs(SourceAdapter):
             start = (today - timedelta(days=self.initial_days)) if last is None else \
                 max(today - timedelta(days=self.tracking_days), _date(last) - timedelta(days=self.overlap_days))
             offset = 0
+            complete = True
             while True:
                 if not ctx.can_fetch():
                     ctx.mark_partial("REQUEST_BUDGET")
@@ -167,14 +168,21 @@ class EliLegalActs(SourceAdapter):
                 url = "%s/acts/search?publisher=%s&pubDateFrom=%s&pubDateTo=%s&limit=%d&offset=%d&sortBy=position&sortDir=asc" % (
                     API, publisher, start.isoformat(), today.isoformat(), self.page_size, offset)
                 data, response = ctx.get_json(url)
-                items = self._items(data, "search")
+                items, total = self._page(data, offset, "search")
                 with ctx.unit():
                     self._store(ctx, items, response.sha256, "search", track_all=True)
                 offset += len(items)
-                total = data.get("totalCount") if isinstance(data.get("totalCount"), int) else offset
-                if not items or offset >= total:
+                if offset >= total:
                     break
-            ctx.set_checkpoint(key, today.isoformat())
+                if not items:
+                    # GI-I37: an empty page before the declared end is no end of the listing: the publications not read
+                    # are read again next run (the position of this publisher stays), the run is PARTIAL.
+                    ctx.notes.setdefault("search_incomplete", {})[publisher] = {"offset": offset, "total": total}
+                    ctx.mark_partial("SEARCH_INCOMPLETE")
+                    complete = False
+                    break
+            if complete:
+                ctx.set_checkpoint(key, today.isoformat())
         self._changes(ctx)
 
     def _changes(self, ctx: RunContext) -> None:
@@ -203,15 +211,21 @@ class EliLegalActs(SourceAdapter):
                 return
             url = "%s/changes/acts?since=%s&limit=%d&offset=%d" % (API, asked_since(since), self.change_page_size, offset)
             data, response = ctx.get_json(url)
-            items = self._items(data, "changes")
+            items, total = self._page(data, offset, "changes")
             with ctx.unit():
                 skipped += self._store(ctx, items, response.sha256, "changes", track_all=False)
                 ctx.set_checkpoint("changes_pass", {"pass_since": since, "pass_started": started,
                                                     "offset": offset + len(items)})
             offset += len(items)
-            total = data.get("totalCount") if isinstance(data.get("totalCount"), int) else offset
-            if not items or offset >= total:
+            if offset >= total:
                 break
+            if not items:
+                # GI-I37: an empty page before the declared end (no progress) is not the end of the feed. The pass is
+                # not committed: changes_since stays, changes_pass keeps its position and the next run continues it.
+                ctx.notes["changes_incomplete"] = {"offset": offset, "total": total}
+                ctx.notes["changes_out_of_scope"] = skipped
+                ctx.mark_partial("CHANGES_INCOMPLETE")
+                return
         ctx.notes["changes_out_of_scope"] = skipped
         with ctx.unit():
             ctx.set_checkpoint("changes_since", started)
@@ -222,6 +236,23 @@ class EliLegalActs(SourceAdapter):
         if not isinstance(data, dict):
             raise SchemaError("ROOT_TYPE", where)
         return require(data, "items", list, where)
+
+    @classmethod
+    def _page(cls, data: Any, offset: int, where: str) -> tuple[list[Any], int]:
+        """GI-I37: (items, totalCount) of one page, checked before anything of it is stored. The listing's end is known
+        only from a numeric totalCount; a page for another offset than asked, or whose count is not its number of items,
+        is not this page. Each is a format error of the source (FAILED_SOURCE_FORMAT): no cursor moves."""
+        items = cls._items(data, where)
+        total = data.get("totalCount")
+        if type(total) is not int or total < 0:
+            raise SchemaError("PAGE_TOTAL", where)
+        stated = data.get("offset")
+        if stated is not None and (type(stated) is not int or stated != offset):
+            raise SchemaError("PAGE_OFFSET", where)
+        count = data.get("count")
+        if count is not None and (type(count) is not int or count != len(items)):
+            raise SchemaError("PAGE_COUNT", where)
+        return items, total
 
     def _store(self, ctx: RunContext, items: list[Any], response_sha256: str, where: str, *, track_all: bool) -> int:
         cutoff = (ctx.today_warsaw() - timedelta(days=self.tracking_days)).isoformat()
