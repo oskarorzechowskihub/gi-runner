@@ -292,13 +292,22 @@ def quiet_delay(store: SourceStore, adapter: SourceAdapter, moment: datetime, de
     return quiet
 
 
+# GI-I43: sukces zapisany później niż teraz + tolerancja to niespójny zegar (magazyn, runner albo host), a nie świeże dane.
+CLOCK_TOLERANCE = timedelta(minutes=5)
+
+
 def freshness(state: Mapping[str, Any] | None, adapter: SourceAdapter, now: datetime) -> str:
-    """FRESH, STALE, UNAVAILABLE or NEVER_FETCHED. Absence of new data is never implied by a failure."""
+    """FRESH, STALE, UNAVAILABLE, NEVER_FETCHED or CLOCK_SKEW. Absence of new data is never implied by a failure.
+
+    CLOCK_SKEW: last_success_at is more than CLOCK_TOLERANCE after `now`; the age cannot be known, so the source is not FRESH."""
     if not state or not state.get("last_success_at"):
         if state and state.get("last_status", "") and str(state["last_status"]).startswith("FAILED"):
             return "UNAVAILABLE"
         return "NEVER_FETCHED"
-    age = (now - parse_utc(state["last_success_at"])).total_seconds()
+    success = parse_utc(state["last_success_at"])
+    if success > now + CLOCK_TOLERANCE:
+        return "CLOCK_SKEW"
+    age = (now - success).total_seconds()
     failing = str(state.get("last_status") or "").startswith("FAILED")
     if failing:
         return "UNAVAILABLE"

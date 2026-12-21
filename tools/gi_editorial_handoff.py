@@ -100,6 +100,11 @@ def source_gaps(at_text: str | None) -> list[dict] | None:
         if age is None or age > adapter.schedule.freshness_seconds or in_backoff or status == "PARTIAL" \
                 or str(status or "").startswith("FAILED"):
             gaps.append({"source_id": sid, "title": adapter.title, "last_success_at": last_ok, "last_status": status, "in_backoff": in_backoff})
+    # R42 (GI-I14/GI-068/R10-R4-01): populacją jest cała konfiguracja źródeł, nie tabela stanu. Źródło bez wiersza stanu
+    # (np. nowo dodane, nigdy nieuruchomione) jest luką, a nie pominięciem.
+    known = {row[0] for row in db.execute("SELECT source_id FROM source_state")}
+    gaps += [{"source_id": sid, "title": adapters[sid].title, "last_success_at": None, "last_status": None, "in_backoff": False,
+              "state_missing": True} for sid in sorted(set(adapters) - known)]
     db.close()
     return gaps
 
@@ -283,7 +288,8 @@ def render(pkg: dict) -> str:
         lines += ["## Luki w źródłach GI", "", "- Stan źródeł nieznany (magazyn GI nieczytelny) — traktować pakiet jako niepełny.", ""]
     elif gaps:
         lines += ["## Luki w źródłach GI w chwili cutoffu (uzupełnić researchem)", ""]
-        lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy", g["last_status"],
+        lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy",
+                                                                 g["last_status"] or ("brak wpisu w magazynie" if g.get("state_missing") else "nieznany"),
                                                                  ", odroczone" if g["in_backoff"] else "") for g in gaps] + [""]
     lines += unrecovered_lines(pkg)
     lines += ["## Kandydaci do Ekspresu", ""]

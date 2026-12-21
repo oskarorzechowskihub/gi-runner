@@ -169,6 +169,8 @@ def main():
                 """,
                 (cutoff_utc, cutoff_utc),
             ).fetchall()
+            # R42 (GI-I14/GI-068/R10-R4-01): skonfigurowane źródło bez wiersza stanu też jest luką (populacja = konfiguracja).
+            known = {row[0] for row in sql.execute('SELECT source_id FROM source_state')}
         adapters = build_adapters()
         with closing(SourceStore(db_path, readonly=True)) as store:
             feed = build_feed(store, adapters, edition=args.date, now=now, cutoff=cutoff.time(), since_at=since)
@@ -208,6 +210,8 @@ def main():
         if gap:
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,
                          'last_status': status, 'in_backoff': held})
+    gaps += [{'source_id': source, 'title': adapters[source].title, 'last_success_at': None, 'last_status': None,
+              'in_backoff': False, 'state_missing': True} for source in sorted(set(adapters) - known)]
     package['source_gaps'] = gaps
     package['unrecovered_details'] = unrecovered
     if unrecovered_error:
