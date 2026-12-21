@@ -227,6 +227,13 @@ def check_rights_pin(parts, expected_rights):
         raise SystemExit('Dostawa nie zawiera widoku przypiętego katalogu praw.')
 
 
+def has_exact_ticket(drive, folder, parts, edition):
+    """GI-I30: jedna definicja zakończonej dostawy (wznowienie, weryfikacja istniejącej, porównanie z poprzednią): pliki
+    zgodne z manifestem i oknem wydania (editorial_ticket to sprawdza) i dokładne pokwitowanie REDAKCJA_READY.json, które
+    deliver zapisuje na końcu. Pokwitowanie jest przy każdej dostawie od pierwszych wydań chmurowych (7 XII 2026)."""
+    return read_part(drive, folder, EDITORIAL_READY) == editorial_ticket(parts, edition)
+
+
 def verify_existing_delivery(drive, folder, edition, expected_generation, expected_rights=None):
     if folder is None:
         raise ValueError('Nie ma zatwierdzonego folderu dostawy dziennej.')
@@ -237,9 +244,8 @@ def verify_existing_delivery(drive, folder, edition, expected_generation, expect
     if rights is not None:
         parts[rights_name] = rights
     verify_parts(parts, edition)
-    ticket = editorial_ticket(parts, edition)
     check_rights_pin(parts, expected_rights)
-    if read_part(drive, folder, EDITORIAL_READY) != ticket:
+    if not has_exact_ticket(drive, folder, parts, edition):
         raise ValueError('Niekompletna dostawa: brak dokładnego pokwitowania.')
     manifest = json.loads(parts['MANIFEST.json'])
     if manifest['gi_generation'] != expected_generation:
@@ -301,8 +307,9 @@ def resume_delivery(drive, folder, edition, candidate):
 
 def fetch_previous(drive, edition, first_edition, lookback=7):
     """Ostatni dostarczony pakiet sprzed wydania, tylko do odczytu, zweryfikowany jak każda dostawa (manifest, sumy, okno,
-    przypięcie praw). Folder bez kompletu plików (dostawa tego dnia się nie udała) jest pomijany; pakiet niezgodny
-    z manifestem zatrzymuje szukanie — porównanie z nim albo ze starszym byłoby mylące."""
+    przypięcie praw). Folder bez kompletu plików albo bez dokładnego pokwitowania (dostawa tego dnia się nie zakończyła,
+    GI-I30: has_exact_ticket, ta sama definicja co verify_existing_delivery) jest pomijany; pakiet niezgodny z manifestem
+    zatrzymuje szukanie — porównanie z nim albo ze starszym byłoby mylące."""
     for back in range(1, lookback + 1):
         day = edition - timedelta(days=back)
         if day < first_edition:
@@ -318,6 +325,8 @@ def fetch_previous(drive, edition, first_edition, lookback=7):
             parts[SIDECAR] = rights
         verify_parts(parts, day)
         validate_window(parts, day)
+        if not has_exact_ticket(drive, folder, parts, day):
+            continue
         return day, parts['GI_PAKIET.json']
     return None, None
 
