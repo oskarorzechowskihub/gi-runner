@@ -232,10 +232,11 @@ class MetaJsonAndBootstrap(Base):
             get = Recorder(self.kv, {'gi/db.sqlite3.gz': value})
             with self.assertRaises(dbstore.Inconsistent, msg=label):
                 dbstore.read_db(get, good_meta)
-        try:
+        # Surowy wyjątek biblioteki — dlatego normalizacja. Który z nich, zależy od treści strumienia (UUID i czasy w bazie):
+        # odwrócony bajt daje niepoprawny kod deflate (zlib.error) albo poprawny strumień o złej sumie CRC (BadGzipFile).
+        # Dotąd tylko zlib.error był przyjmowany, a brak wyjątku przechodził po cichu.
+        with self.assertRaises((zlib.error, gzip.BadGzipFile, EOFError), msg='surowy błąd gzip'):
             gzip.decompress(bytes(body))
-        except zlib.error:
-            pass                                                 # surowy wyjątek zlib — dlatego normalizacja
         self.assertEqual(dbstore.read_db(self.kv.get, good_meta), raw, 'poprawny gzip')
         trunc = self.kv.get(self.meta()['store']['parts'][0]['key']) if self.meta().get('store') else None
         self.assertIsNone(trunc)
