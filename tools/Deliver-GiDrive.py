@@ -173,12 +173,13 @@ def validate_window(parts, edition):
         raise ValueError('Okno pakietu różni się od planowanego okna wydania.')
 
 
-def recover_package(snapshot, edition, rights_sidecar=None):
-    # The first uploaded file fixes the complete delivery payload across runner retries.
+def recover_package(snapshot, edition, rights_sidecar=None, markdown=None):
+    # The first uploaded file fixes the complete delivery payload across runner retries. `markdown`: the rendering already
+    # written next to it (GI-I29), kept byte for byte instead of rendering again.
     from gi_editorial_handoff import render
 
     package = json.loads(snapshot)
-    parts = {'GI_PAKIET.json': snapshot, 'GI_PAKIET.md': render(package).encode()}
+    parts = {'GI_PAKIET.json': snapshot, 'GI_PAKIET.md': render(package).encode() if markdown is None else markdown}
     if CATALOG_PIN in package:
         if rights_sidecar is None:
             raise ValueError('Nie można odtworzyć przypiętego widoku praw bez jego danych.')
@@ -293,7 +294,11 @@ def resume_delivery(drive, folder, edition, candidate):
             if candidate is None:
                 return None
             rights = candidate.get(SIDECAR)
-        return recover_package(frozen, edition, rights)
+        # GI-I29: a Markdown file already written next to the frozen JSON is that JSON's original rendering (deliver writes
+        # the JSON first and never replaces a file; read_part checks the writer's checksum, so a damaged part still stops
+        # here). It is kept as written: a renderer changed since then must not make the delivery impossible to finish.
+        markdown = read_part(drive, folder, 'GI_PAKIET.md')
+        return recover_package(frozen, edition, rights, markdown=markdown)
     if rights is not None:
         raise ValueError('Znaleziono widok praw bez utrwalonej paczki GI.')
     if candidate is None:
