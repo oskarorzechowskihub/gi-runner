@@ -362,15 +362,41 @@ def date_text(value: Any, where: str) -> str | None:
     return value
 
 
+def warsaw_wall_to_utc(wall: datetime) -> datetime:
+    """The earliest real instant at which a Warsaw clock showed `wall` (naive) or later, in UTC (GI-I16).
+
+    Two hours a year are not one instant, and both are settled here rather than by zoneinfo's default reading:
+    * the repeated hour (last Sunday of October, 02:00-02:59 shown twice) is its first pass (CEST), the reading the
+      wall-time cursors already assume (sejm.asked_since);
+    * the missing hour (last Sunday of March, 02:00-02:59 never shown) is the moment the clocks jumped (03:00 CEST).
+      The default reading put 02:30 after a real 03:00-03:29 and on the same instant as 03:30, so stored times lost
+      the wall-time order the sources sort and filter by.
+    """
+    wall = wall.replace(tzinfo=None)
+    moment = wall.replace(tzinfo=WARSAW, fold=0).astimezone(timezone.utc)
+    if moment.astimezone(WARSAW).replace(tzinfo=None) == wall:
+        return moment                                   # an ordinary time, or the first pass of the repeated hour
+    # The missing hour: read with the winter offset the instant is already past the jump, read with the summer offset
+    # it is still before it. The jump is the first whole second in between whose wall time is not earlier than `wall`.
+    low = int(wall.replace(tzinfo=WARSAW, fold=1).timestamp())
+    high = int(moment.timestamp())
+    while high - low > 1:
+        middle = (low + high) // 2
+        if datetime.fromtimestamp(middle, WARSAW).replace(tzinfo=None) >= wall:
+            high = middle
+        else:
+            low = middle
+    return datetime.fromtimestamp(high, timezone.utc)
+
+
 def warsaw_local_to_utc(value: Any, where: str) -> str | None:
-    """Sejm/ELI publish local Warsaw wall time without an offset."""
+    """Sejm/ELI publish local Warsaw wall time without an offset (both clock changes: warsaw_wall_to_utc)."""
     if value is None or value == "":
         return None
     if not isinstance(value, str) or not _LOCAL_DATETIME.match(value):
         raise SchemaError("DATETIME_FORMAT", where)
     try:
-        local = datetime.fromisoformat(value.split(".", 1)[0]).replace(tzinfo=WARSAW)
-        return utc_text(local.astimezone(timezone.utc))
+        return utc_text(warsaw_wall_to_utc(datetime.fromisoformat(value.split(".", 1)[0])))
     except (ValueError, OverflowError) as exc:                      # OverflowError: 0001-01-01T00:xx is before UTC day one
         raise SchemaError("DATETIME_FORMAT", where) from exc
 
