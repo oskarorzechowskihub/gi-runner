@@ -11,6 +11,9 @@ czytać pakiet tylko jako dodatkowe źródło; redakcja od nich nie zależy.
 * Dostarczenie: zawsze lokalnie (--local-dir, domyślnie private-local/editorial-handoff/<data>); na Drive (--drive-dir/<data> oraz
   --drive-dir/NAJNOWSZY) wyłącznie po cutoffie (status GI_PACKAGE_READY). Podgląd sprzed cutoffu nigdy nie opuszcza komputera.
   Zapis atomowy (plik tymczasowy → os.replace). Nic nie jest usuwane. To nie jest wydanie: approval_required=true, published=false.
+* R42 (ED-D02–05, port z portalu): wcześniej zapieczętowana data zachowuje swoje bajty po ponowieniu; inna treść tej daty = odmowa (3);
+  wejście sprawdzane przed pierwszym zapisem (data, zamknięte okno, cutoff = koniec okna; REFUSED_INVALID_INPUT, 2); NAJNOWSZY nie cofa się;
+  stan materiału GI (GI_PACKAGE_READY) i ręczna budowa gazety (edition_build.status) to osobne pola.
 """
 from __future__ import annotations
 
@@ -20,7 +23,9 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+import tempfile
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +33,12 @@ GI_CODE = ROOT / "private-local" / "gi-continuous-20261125" / "code"
 from edition_standard import STANDARD, coverage_seed
 
 CONTRACT = "gi-editorial-handoff/1"
+SEALED_STATUSES = {"GI_PACKAGE_READY", "EDITION_READY_HOLD", "PLAN_READY_HOLD_BUILD_FAILED"}   # the last two: sealed before R42
+PACKAGE_NAMES = {"GI_PAKIET.json", "GI_PAKIET.md"}
+MATERIAL_READY = "GI_PACKAGE_READY"
+# ED-D05: before R42 a manual newspaper build overwrote the GI material status. Those files are still read: material ready + build outcome.
+LEGACY_BUILD_STATUS = {"EDITION_READY_HOLD": "BUILT_HOLD", "PLAN_READY_HOLD_BUILD_FAILED": "BUILD_FAILED"}
+BUILD_STATES = {"NOT_REQUESTED", "BUILT_HOLD", "BUILD_FAILED"}
 EVENT_KEYS = ("canonical_id", "title", "record_type", "event_kind", "topic", "geo", "importance", "occurred_at", "published_at", "detected_at",
               "official_url", "source", "source_id", "status", "change_kind", "draft_sentence", "importance_reasons")
 STAT_KEYS = ("series_id", "name", "geo", "unit", "period", "value", "status_flag", "previous_period", "previous_value", "official_url",
@@ -58,6 +69,54 @@ Jak korzystać (redakcja: właściciel + Claude, czat „gazety”; automatyzacj
 
 Pakiet to wejście dla redakcji, nie wydanie. Zawiera wyłącznie źródła z prawem publicznej projekcji (bez NBP i IMF) i dane publiczne.
 """
+
+
+def split_status(status: dict) -> tuple[str | None, str]:
+    """ED-D05: (GI material status, private newspaper build) — two separate facts read the same way by the tool, the verifier and
+    the central status. The build never changes the material status and never the publication decision (HOLD)."""
+    raw = status.get("status")
+    build = status.get("edition_build")
+    build = build.get("status") if isinstance(build, dict) else None
+    if raw in LEGACY_BUILD_STATUS:
+        return MATERIAL_READY, build if build in BUILD_STATES else LEGACY_BUILD_STATUS[raw]
+    return raw, build if build in BUILD_STATES else "NOT_REQUESTED"
+
+
+def _instant(text):
+    value = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    if value.tzinfo is None:
+        raise ValueError("naive time")
+    return value.astimezone(timezone.utc)
+
+
+def input_problem(feed: dict, status: dict, day: str, ready: bool) -> str | None:
+    """ED-D04: the checks of the scheduled path (edition_cutoff) repeated at the entry of the standalone tool, before the first write.
+    A mismatch leaves every folder and the last receipt untouched. A preview (not ready) is only checked for its date: it stays local."""
+    if feed.get("edition_date") != day:
+        return "feed_date_mismatch"
+    if status.get("edition_date") not in (None, day):
+        return "status_date_mismatch"
+    if not ready:
+        return None
+    window = feed.get("window")
+    if feed.get("plan_status") != "CUTOFF_REACHED":
+        return "feed_plan_not_closed"
+    try:
+        since, until = _instant(window["since"]), _instant(window["until"])
+        effective = _instant(window.get("effective_until", window["until"]))
+        cutoff = _instant(status["cutoff"])
+    except (KeyError, TypeError, ValueError):
+        return "feed_window_invalid"
+    if not since < until or effective != until:
+        return "feed_window_invalid"
+    from zoneinfo import ZoneInfo
+    if cutoff != until or cutoff.astimezone(ZoneInfo("Europe/Warsaw")).date().isoformat() != day:
+        return "feed_window_cutoff_mismatch"
+    planned = status.get("window")
+    if isinstance(planned, dict) and "since_utc" in planned and (
+            _instant(planned["since_utc"]) != since or _instant(planned["until_utc"]) != until):
+        return "feed_window_mismatch"
+    return None
 
 
 def public_rights() -> dict[str, dict]:
@@ -382,6 +441,94 @@ def deliver(target: Path, files: dict[str, bytes], manifest: bytes) -> None:
     write_atomic(target / "MANIFEST.json", manifest)      # last: a consumer that sees the manifest sees complete files
 
 
+@contextmanager
+def delivery_lock(target: Path):
+    key = hashlib.sha256(os.fsencode(os.path.normcase(str(target.resolve())))).hexdigest()
+    lock_dir = Path(tempfile.gettempdir()) / "sd-gi-delivery"
+    lock_dir.mkdir(exist_ok=True)
+    with (lock_dir / key).open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def read_sealed_manifest(target: Path):
+    manifest_path = target / "MANIFEST.json"
+    if not manifest_path.exists():
+        return None
+    raw = manifest_path.read_bytes()
+    manifest = json.loads(raw)
+    if manifest["edition_status"] == "PREVIEW_LOCAL_ONLY":
+        return None
+    entries = manifest["files"]
+    day = date.fromisoformat(manifest["edition_date"])
+    if (manifest["contract"] != CONTRACT or manifest["edition_status"] not in SEALED_STATUSES
+            or manifest["published"] is not False or manifest["edition_date"] != day.isoformat()
+            or not isinstance(entries, list) or len(entries) != len(PACKAGE_NAMES)
+            or {row["name"] for row in entries} != PACKAGE_NAMES
+            or any(type(row["bytes"]) is not int or row["bytes"] < 0 or not re.fullmatch(r"[a-f0-9]{64}", row["sha256"])
+                   for row in entries)):
+        raise ValueError("invalid_sealed_manifest")
+    return manifest, raw
+
+
+def sealed_payload(target: Path, manifest: dict):
+    payload = {}
+    for entry in manifest["files"]:
+        name = entry["name"]
+        data = (target / name).read_bytes()
+        if len(data) != entry["bytes"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            raise ValueError("invalid_sealed_payload")
+        payload[name] = data
+    return payload
+
+
+def deliver_drive(target: Path, day: str, files: dict, raw: bytes, *, latest=False):
+    with delivery_lock(target):
+        previous = read_sealed_manifest(target)
+        if previous is not None:
+            manifest, original = previous
+            previous_day = date.fromisoformat(manifest["edition_date"])
+            delivery_day = date.fromisoformat(day)
+            if latest and previous_day > delivery_day:
+                return
+            if original == raw:
+                sealed_payload(target, manifest)
+                return
+            if not latest or previous_day == delivery_day:
+                raise ValueError("different_sealed_delivery")
+            # Only the rolling alias may be resumed from a partially written older snapshot.
+            # The caller has already verified the canonical dated copy of the new package.
+        deliver(target, files, raw)
+
+
+def create_package(feed_bytes: bytes, ready: bool, status: dict, local: Path, day: str):
+    pkg = build(json.loads(feed_bytes), public_rights())
+    pkg["changes_vs_previous"] = changes_vs_previous(pkg, local.parent, day)
+    try:
+        pkg["source_gaps"] = source_gaps((pkg.get("window") or {}).get("until"))
+    except Exception as exc:  # noqa: BLE001 — the receipt reports unavailable source status
+        pkg["source_gaps"] = None
+        pkg["source_gaps_error"] = type(exc).__name__
+    files = {"GI_PAKIET.json": (json.dumps(pkg, ensure_ascii=False, indent=1) + "\n").encode("utf-8"),
+             "GI_PAKIET.md": render(pkg).encode("utf-8")}
+    if any(_LOCAL_PATH.search(data.decode("utf-8")) for data in files.values()):
+        raise ValueError("REFUSED_LOCAL_PATH_IN_PACKAGE")
+    manifest = {"contract": CONTRACT, "edition_date": day, "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "edition_status": MATERIAL_READY if ready else "PREVIEW_LOCAL_ONLY", "cutoff": status.get("cutoff"),
+                "approval_required": True, "published": False, "feed_sha256": hashlib.sha256(feed_bytes).hexdigest(),
+                "files": [{"name": n, "bytes": len(d), "sha256": hashlib.sha256(d).hexdigest()} for n, d in files.items()],
+                "counts": {"cases": len(pkg["cases"]), "ekspres": len(pkg["edition_plan"]["ekspres_candidates"]), "events": len(pkg["events"]),
+                           "stat_releases": len(pkg["statistics"]["releases"]), "excluded": pkg["excluded"]}}
+    raw = (json.dumps(manifest, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    return manifest, raw, files
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", required=True)
@@ -391,35 +538,44 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-preview", action="store_true", help="build a local package from a pre-cutoff preview (never sent to Drive)")
     ap.add_argument("--result-file", type=Path, help="also write the result JSON here (read by edition_cutoff.py)")
     a = ap.parse_args(argv)
+    try:
+        if date.fromisoformat(a.date).isoformat() != a.date:
+            raise ValueError
+    except ValueError:
+        ap.error("--date must have format YYYY-MM-DD")
     src = a.source_dir or ROOT / "private-local" / "editions" / a.date
     status = json.loads((src / "EDITION_STATUS.json").read_text(encoding="utf-8"))
-    ready = status.get("status") in ("GI_PACKAGE_READY", "EDITION_READY_HOLD", "PLAN_READY_HOLD_BUILD_FAILED")
+    ready = split_status(status)[0] == MATERIAL_READY
     if not ready and not a.allow_preview:
         print(json.dumps({"status": "REFUSED_NOT_AFTER_CUTOFF", "edition_status": status.get("status")}, ensure_ascii=False))
         return 2
     feed_bytes = (src / f"newsroom_{a.date}.json").read_bytes()
-    pkg = build(json.loads(feed_bytes), public_rights())
-    pkg["changes_vs_previous"] = changes_vs_previous(pkg, (a.local_dir or ROOT / "private-local" / "editorial-handoff" / a.date).parent, a.date)
     try:
-        pkg["source_gaps"] = source_gaps((pkg.get("window") or {}).get("until"))
-    except Exception as exc:  # noqa: BLE001 — a store problem must not stop the package; it is reported instead
-        pkg["source_gaps"] = None
-        pkg["source_gaps_error"] = type(exc).__name__
-    files = {"GI_PAKIET.json": (json.dumps(pkg, ensure_ascii=False, indent=1) + "\n").encode("utf-8"),
-             "GI_PAKIET.md": render(pkg).encode("utf-8")}
-    leaks = [name for name, data in files.items() if _LOCAL_PATH.search(data.decode("utf-8"))]
-    if leaks:
-        print(json.dumps({"status": "REFUSED_LOCAL_PATH_IN_PACKAGE", "files": leaks}, ensure_ascii=False))
-        return 3
-    manifest = {"contract": CONTRACT, "edition_date": a.date, "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "edition_status": status.get("status") if ready else "PREVIEW_LOCAL_ONLY", "cutoff": status.get("cutoff"),
-                "approval_required": True, "published": False, "feed_sha256": hashlib.sha256(feed_bytes).hexdigest(),
-                "files": [{"name": n, "bytes": len(d), "sha256": hashlib.sha256(d).hexdigest()} for n, d in files.items()],
-                "counts": {"cases": len(pkg["cases"]), "ekspres": len(pkg["edition_plan"]["ekspres_candidates"]), "events": len(pkg["events"]),
-                           "stat_releases": len(pkg["statistics"]["releases"]), "excluded": pkg["excluded"]}}
-    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+        problem = input_problem(json.loads(feed_bytes), status, a.date, ready)
+    except ValueError:
+        problem = "feed_unreadable"
+    if problem:
+        print(json.dumps({"status": "REFUSED_INVALID_INPUT", "error": problem}))
+        return 2
     local = a.local_dir or ROOT / "private-local" / "editorial-handoff" / a.date
-    deliver(local, files, manifest_bytes)
+    try:
+        with delivery_lock(local):
+            previous = read_sealed_manifest(local)
+            if previous is None:
+                manifest, manifest_bytes, files = create_package(feed_bytes, ready, status, local, a.date)
+                deliver(local, files, manifest_bytes)
+            else:
+                manifest, manifest_bytes = previous
+                if (not ready or manifest["edition_date"] != a.date or manifest["cutoff"] != status.get("cutoff")
+                        or manifest["feed_sha256"] != hashlib.sha256(feed_bytes).hexdigest()):
+                    raise ValueError("different_sealed_delivery")
+                files = sealed_payload(local, manifest)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if str(exc) == "REFUSED_LOCAL_PATH_IN_PACKAGE":
+            print(json.dumps({"status": "REFUSED_LOCAL_PATH_IN_PACKAGE"}))
+        else:
+            print(json.dumps({"status": "REFUSED_PACKAGE_WRITE", "error": str(exc) if type(exc) is ValueError else type(exc).__name__}))
+        return 3
     result = {"status": "LOCAL_ONLY_PREVIEW" if not ready else "LOCAL_ONLY", "local_dir": str(local), "counts": manifest["counts"],
               "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest()}
     if ready and a.drive_dir:
@@ -427,13 +583,13 @@ def main(argv=None) -> int:
             result["status"] = "LOCAL_ONLY_DRIVE_UNAVAILABLE"
         else:
             try:
-                deliver(a.drive_dir / a.date, files, manifest_bytes)
-                deliver(a.drive_dir / "NAJNOWSZY", files, manifest_bytes)
+                deliver_drive(a.drive_dir / a.date, a.date, files, manifest_bytes)
+                deliver_drive(a.drive_dir / "NAJNOWSZY", a.date, files, manifest_bytes, latest=True)
                 readme = a.drive_dir / "README_DLA_AUTOMATYZACJI.md"
                 if not readme.exists() or readme.read_bytes() != README.encode("utf-8"):
                     write_atomic(readme, README.encode("utf-8"))
                 result.update(status="DELIVERED_TO_DRIVE", drive_dir=str(a.drive_dir / a.date))
-            except OSError as exc:
+            except (OSError, ValueError, KeyError, TypeError) as exc:
                 result.update(status="LOCAL_ONLY_DRIVE_WRITE_FAILED", error=type(exc).__name__)
     # The result also goes to a file: under the Windows task (pythonw, no console) stdout of a child may be lost (25.11.2026 20:46:
     # delivery succeeded, stdout came back empty). The file is the contract; stdout is a convenience. ASCII-escaped, encoding-proof.
