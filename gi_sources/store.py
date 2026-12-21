@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")       # ASCII lowercase hex, as hashlib writes it
 
@@ -440,14 +440,28 @@ class SourceStore:
         with self.unit():
             # GI-I09: a run left RUNNING by an interrupted process is closed here, and its end reaches the journal in the
             # same transaction — once, with the status the runs table gets (the journal had no end for such runs).
+            # GI-I13: the run that ended without its OBSERVATION_NEW entries (interrupted, or its own write of them failed:
+            # series_changes_pending) gets them here, in this transaction, from the observations it stored.
             for old in self.db.execute("SELECT run_id, trigger, correlation_id FROM runs WHERE source_id=? AND status='RUNNING'",
                                        (source_id,)).fetchall():
                 self.db.execute("UPDATE runs SET status='INTERRUPTED',finished_at=?,error_code='INTERRUPTED' WHERE run_id=?",
                                 (now, old["run_id"]))
+                recovered = self.add_series_changes(run_id=old["run_id"], source_id=source_id, now=now)
+                detail = {"run_id": old["run_id"], "trigger": old["trigger"], "closed_by_run_id": run_id}
+                if recovered:
+                    detail["series_changes_recovered"] = recovered
                 self.log_event(now=now, log_class="operational", component="gi.sources", action="source.run.finished",
                                status="INTERRUPTED", correlation_id=old["correlation_id"] or old["run_id"], subject=source_id,
-                               error_code="INTERRUPTED", app_version=app_version,
-                               detail={"run_id": old["run_id"], "trigger": old["trigger"], "closed_by_run_id": run_id})
+                               error_code="INTERRUPTED", app_version=app_version, detail=detail)
+            previous = self.db.execute("SELECT run_id, correlation_id, notes_json FROM runs WHERE source_id=? "
+                                       "ORDER BY started_at DESC, rowid DESC LIMIT 1", (source_id,)).fetchone()
+            if previous is not None and json.loads(previous["notes_json"] or "{}").get("series_changes_pending"):
+                recovered = self.add_series_changes(run_id=previous["run_id"], source_id=source_id, now=now)
+                self.log_event(now=now, log_class="operational", component="gi.sources",
+                               action="source.run.series_changes_recovered", status="RECOVERED",
+                               correlation_id=previous["correlation_id"] or previous["run_id"], subject=source_id,
+                               app_version=app_version,
+                               detail={"run_id": previous["run_id"], "recovered_by_run_id": run_id, "series": recovered})
             self.db.execute("INSERT INTO runs(run_id,source_id,trigger,correlation_id,started_at,status,app_version,parser_version) "
                             "VALUES(?,?,?,?,?,'RUNNING',?,?)",
                             (run_id, source_id, trigger, correlation_id, now, app_version, parser_version))
@@ -539,6 +553,39 @@ class SourceStore:
             "INSERT INTO changes(detected_at,run_id,source_id,kind,entity_kind,entity_id,record_type,title,detail_json) "
             "VALUES(?,?,?,?,?,?,?,?,?)",
             (now, run_id, source_id, kind, entity_kind, entity_id, record_type, title, canonical_json(detail)))
+
+    def add_series_changes(self, *, run_id: str, source_id: str, now: str, series_ids: Iterable[str] | None = None) -> int:
+        """GI-I13: one OBSERVATION_NEW entry per series that run `run_id` gave new observations, derived from what the store
+        holds (revision 1 rows of that run), never from memory: an observation rolled back with its unit gets no entry, and
+        one committed before an interruption or a failure gets one when the run ends or, at the latest, when the next run
+        of the source starts. Idempotent: a series that already has the run's entry is skipped. `series_ids` limits the
+        look-up to the series the run reported (the run's own end); without it every series of the source is read (the
+        recovery of an interrupted run). Returns the number of entries written."""
+        if series_ids is None:
+            candidates = [row[0] for row in self.db.execute("SELECT series_id FROM series WHERE source_id=? ORDER BY series_id",
+                                                            (source_id,))]
+        else:
+            candidates = sorted(set(series_ids))
+        if not candidates:
+            return 0
+        # no bound on detected_at: an entry written under a clock that went back is still found
+        done = {row[0] for row in self.db.execute(
+            "SELECT entity_id FROM changes WHERE run_id=? AND kind='OBSERVATION_NEW'", (run_id,))}
+        written = 0
+        with self.unit():
+            for series_id in candidates:
+                if series_id in done:
+                    continue
+                newest = self.db.execute(
+                    "SELECT period_start, value_text FROM observations WHERE series_id=? AND run_id=? AND revision=1 "
+                    "ORDER BY period_start DESC, period DESC LIMIT 1", (series_id, run_id)).fetchone()
+                if newest is None:
+                    continue
+                self.add_change(now=now, run_id=run_id, source_id=source_id, kind="OBSERVATION_NEW", entity_kind="series",
+                                entity_id=series_id, record_type=None, title=None,
+                                detail={"period_start": newest[0], "value": newest[1]})
+                written += 1
+        return written
 
     # --------------------------------------------------------------- normalized
 

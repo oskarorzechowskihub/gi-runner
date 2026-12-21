@@ -188,9 +188,7 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
                         detail={"run_id": run_id, "trigger": trigger})
         try:
             adapter.run(ctx)
-            ctx.flush_series_changes()
         except TransportError as error:
-            ctx.flush_series_changes()
             error_code = error.code
             retry_after = error.retry_after
             # Our own rolling quota (not the source) left this run fewer requests than one run may use.
@@ -217,12 +215,20 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             else:
                 error_detail = "attempts=%d" % error.attempts
         except SchemaError as error:
-            ctx.flush_series_changes()
             status, error_code, error_detail = "FAILED_SOURCE_FORMAT", error.code, error.where[:160]
         except (StoreError, sqlite3.Error) as error:
             status, error_code, error_detail = "FAILED_INTERNAL", getattr(error, "code", "STORE_ERROR"), _failure_detail(error)
         except Exception as error:  # noqa: BLE001 - the journal must record every outcome
             status, error_code, error_detail = "FAILED_INTERNAL", "INTERNAL_ERROR", _failure_detail(error)
+        # GI-I13: observations are committed one by one, so whatever ended the adapter (success, a source error, a store
+        # error or a bug), the ones it stored get their OBSERVATION_NEW entries before the run ends. When that write fails,
+        # the run says so (series_changes_pending) and the next start of the source writes them (store.start_run).
+        try:
+            ctx.flush_series_changes()
+        except (StoreError, sqlite3.Error) as error:
+            ctx.notes["series_changes_pending"] = True
+            if status == "OK":
+                status, error_code, error_detail = "FAILED_INTERNAL", getattr(error, "code", "STORE_ERROR"), _failure_detail(error)
         counters = ctx.counters.as_dict()
         counters["requests"] = budget.requests
         counters["bytes_fetched"] = budget.bytes

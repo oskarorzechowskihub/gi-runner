@@ -296,16 +296,13 @@ class RunContext:
         self.store.set_checkpoint(self.adapter.source_id, name, value, self.now_text())
 
     def flush_series_changes(self) -> None:
-        """One change-feed entry per series that received new observations in this run."""
+        """One change-feed entry per series that received new observations in this run. GI-I13: the entry is derived from
+        the observations the store holds for this run (store.add_series_changes), so a repeated call, or the recovery of an
+        interrupted run by the next start, never writes it twice; the in-memory tally only says which series to look at."""
         if not self._series_updates:
             return
-        now = self.now_text()
-        with self.store.unit():
-            for series_id, (period_start, value_text) in sorted(self._series_updates.items()):
-                self.store.add_change(now=now, run_id=self.run_id, source_id=self.adapter.source_id,
-                                      kind="OBSERVATION_NEW", entity_kind="series", entity_id=series_id,
-                                      record_type=None, title=None,
-                                      detail={"period_start": period_start, "value": value_text})
+        self.store.add_series_changes(run_id=self.run_id, source_id=self.adapter.source_id, now=self.now_text(),
+                                      series_ids=self._series_updates)
         self._series_updates.clear()
 
 
