@@ -63,6 +63,15 @@ def coverage_matrix(store: SourceStore, now: datetime | None = None, adapters: d
         records = db.execute("SELECT COUNT(*) FROM records WHERE source_id = ?", (source_id,)).fetchone()[0]
         observations = db.execute("SELECT COUNT(*) FROM observations o JOIN series s ON s.series_id = o.series_id WHERE s.source_id = ?",
                                   (source_id,)).fetchone()[0]
+        # GI-I40: katalog, historia i aktualna liczba osobno. Aktualna = bieżąca rewizja z wartością liczbową (zero też);
+        # „..” w bieżącej rewizji to brak aktualnej liczby, choć starsza rewizja zostaje w historii.
+        series_count, series_with_observations, series_with_current_value = db.execute(
+            "SELECT COUNT(*), SUM(EXISTS (SELECT 1 FROM observations o WHERE o.series_id = s.series_id)), "
+            "SUM(EXISTS (SELECT 1 FROM observations o WHERE o.series_id = s.series_id AND o.is_current = 1 AND o.value IS NOT NULL)) "
+            "FROM series s WHERE s.source_id = ?", (source_id,)).fetchone()
+        current_geos = {country(row[0]) for row in db.execute(
+            "SELECT DISTINCT s.geo FROM series s WHERE s.source_id = ? AND EXISTS (SELECT 1 FROM observations o WHERE o.series_id = s.series_id "
+            "AND o.is_current = 1 AND o.value IS NOT NULL)", (source_id,)) if row[0]}
         if records and jurisdiction(source_id):
             geos.add(jurisdiction(source_id))
         # Global record sources (e.g. earthquakes) carry their own ISO country in payload.geo; unknown stays unknown.
@@ -75,13 +84,17 @@ def coverage_matrix(store: SourceStore, now: datetime | None = None, adapters: d
                         "public": rights == "ALLOW", "key_required": False, "paid": False,
                         "interval_hours": round(adapter.schedule.interval_seconds / 3600, 1), "freshness": status,
                         "last_success_at": (state or {}).get("last_success_at"), "last_status": (state or {}).get("last_status"),
-                        "countries": len(geos), "subdivisions": len(subdivisions), "records": records, "observations": observations})
+                        "countries": len(geos), "subdivisions": len(subdivisions), "records": records, "observations": observations,
+                        "series": series_count, "series_with_observations": series_with_observations or 0,
+                        "series_with_current_value": series_with_current_value or 0})
         for geo in subdivisions:
             regions.setdefault(country(geo), {}).setdefault(geo, []).append(source_id)
         for geo in geos:
             matrix.setdefault(geo, {}).setdefault(domain, []).append(source_id)
         for geo in {country(g) for g in raw}:
             kinds.setdefault(geo, set()).add("statistics")
+        for geo in current_geos:
+            kinds.setdefault(geo, set()).add("current_statistics")
         marks = ",".join("?" * len(EVENT_RECORD_TYPES))
         for row in db.execute("SELECT COALESCE(json_extract(payload_json, '$.geo'), ?) AS g, COUNT(*) FROM records WHERE source_id = ? "
                               "AND record_type IN (%s) AND COALESCE(published_at, occurred_at) >= ? GROUP BY g" % marks,
@@ -101,8 +114,15 @@ def coverage_matrix(store: SourceStore, now: datetime | None = None, adapters: d
                     "territories_with_data": sorted(geo for geo in matrix if geo in TERRITORIES),
                     "regions_with_data": sum(len(v) for v in regions.values()),
                     "countries_with_statistics": sum(1 for geo, k in kinds.items() if "statistics" in k and geo not in AREAS),
+                    "countries_with_current_statistics": sum(1 for geo, k in kinds.items() if "current_statistics" in k and geo not in AREAS),
+                    "sources_with_current_values": sum(1 for s in sources if s["series_with_current_value"]),
+                    "series_in_catalog": sum(s["series"] for s in sources),
+                    "series_with_observations": sum(s["series_with_observations"] for s in sources),
+                    "series_with_current_value": sum(s["series_with_current_value"] for s in sources),
                     "countries_with_current_events_7d": sorted(geo for geo, k in kinds.items() if "events" in k and geo not in AREAS),
-                    "note": "Dane statystyczne (np. PKB) nie oznaczają monitorowania bieżących wydarzeń w danym kraju.",
+                    "note": "Dane statystyczne (np. PKB) nie oznaczają monitorowania bieżących wydarzeń w danym kraju. "
+                            "countries_with_statistics liczy kraje z jakąkolwiek obserwacją (także historyczną lub „..”); "
+                            "countries_with_current_statistics — kraje z aktualną liczbą (bieżąca rewizja, zero też jest wartością).",
                     "domains": sorted({s["domain"] for s in working})},
         "sources": sources,
         "matrix": {geo: {DOMAIN_LABELS.get(k, k): sorted(v) for k, v in sorted(domains.items())} for geo, domains in sorted(matrix.items())},
@@ -110,6 +130,7 @@ def coverage_matrix(store: SourceStore, now: datetime | None = None, adapters: d
         "data_kinds": {geo: sorted(k) for geo, k in sorted(kinds.items())},
         "recent_events_7d": dict(sorted(recent_events.items())),
         "gaps": {"sources_without_data": [s["source_id"] for s in sources if not (s["records"] or s["observations"])],
+                 "sources_without_current_values": [s["source_id"] for s in sources if s["series_with_observations"] and not s["series_with_current_value"]],
                  "not_public": [s["source_id"] for s in sources if not s["public"]],
                  "stale_or_failing": [s["source_id"] for s in sources if s["freshness"] not in ("FRESH",) and (s["records"] or s["observations"])]},
     }
