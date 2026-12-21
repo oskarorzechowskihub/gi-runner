@@ -172,7 +172,7 @@ class WorldBankRun(StoreCase):
     def script(self, failing_code):
         self.source.on(r"/v2/country\?format=json", reply(ECONOMIES))
         for index, code in enumerate(self.CODES):
-            ok = wb_indicator(code, 100 + index)
+            ok = wb_indicator(code, 10 + index)          # GI-I39: liczby dopuszczalne dla każdego wskaźnika (udziały ≤ 100)
             answers = (unavailable(), ok) if code == failing_code else (ok,)
             self.source.on(r"/indicator/" + code.replace(".", r"\.") + r"\?", *answers)
 

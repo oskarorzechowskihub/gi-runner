@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from . import APP_VERSION, READ_CONTRACT, comparison
 from .adapter import WARSAW, SourceAdapter
+from .lifecycle import ELI_SOURCE, GOV_SOURCE, VOTE_SOURCE
 from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT, LABELS as LIFECYCLE_LABELS, PHASES as LIFECYCLE_PHASES, build_lifecycle, latest_stage
 from .runner import coverage, freshness, utc_now
 from .store import SourceStore, StoreError, parse_utc, utc_text
@@ -63,18 +64,26 @@ def matches(text: str | None, needle: str) -> bool:
     return needle in (text or "").casefold()
 
 
-def process_lifecycle(store: SourceStore, record: Mapping[str, Any]) -> dict[str, Any]:
+def process_lifecycle(store: SourceStore, record: Mapping[str, Any], *,
+                      permitted: Collection[str] | None = None) -> dict[str, Any]:
     """Phases of one Sejm process from the identifiers its sources give (gi-legislative-lifecycle/1)."""
     links = store.links_from(record["canonical_id"])
+    # GI-I10: the public lifecycle must be computed from eligible inputs, including linked sources.
+    # The unfiltered local API continues to use every link.
+    if permitted is not None:
+        dependencies = {"PUBLISHED_AS": ELI_SOURCE, "HAS_GOVERNMENT_STAGE": GOV_SOURCE, "DECIDED_IN_VOTING": VOTE_SOURCE}
+        links = [link for link in links if link["source_id"] in permitted and dependencies.get(link["relation"]) in permitted]
     government, government_ids = [], []
     for link in links:
         if link["relation"] == "HAS_GOVERNMENT_STAGE":
             target = store.record(link["to_id"])
             if target:
-                government.append(target)
+                if permitted is None or target["source_id"] in permitted:
+                    government.append(target)
             else:
                 government_ids.append(link["evidence"].get("value") or link["to_id"])
-    acts = [act for act in (store.record(link["to_id"]) for link in links if link["relation"] == "PUBLISHED_AS") if act]
+    acts = [act for act in (store.record(link["to_id"]) for link in links if link["relation"] == "PUBLISHED_AS")
+            if act and (permitted is None or act["source_id"] in permitted)]
     votings = [{"canonical_id": link["to_id"], "stage": link["evidence"].get("stage"), "date": link["evidence"].get("date")}
                for link in links if link["relation"] == "DECIDED_IN_VOTING"]
     return build_lifecycle(record, government=government, government_ids=government_ids, acts=acts, votings=votings)
@@ -917,6 +926,10 @@ class Api:
 
     # ------------------------------------------------------------------- economy
 
+    def dates(self, series: Mapping[str, Any]) -> dict[str, Any]:
+        """GI-I36: how the series' source dates its values (comparison.publication keywords)."""
+        return comparison.series_dates(self.adapters.get(series["source_id"]), series.get("metadata"))
+
     def economy_series(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         source = query.get("source")
         if source and source not in self.adapters:
@@ -927,7 +940,7 @@ class Api:
             if needle and not (matches(series["name"], needle) or matches(series["series_id"], needle)):
                 continue
             latest = store.latest_observations(series["series_id"], 1)
-            result.append({**_series(series), "latest": _observation(latest[0]) if latest else None})
+            result.append({**_series(series), "latest": _observation(latest[0], self.dates(series)) if latest else None})
         return {"series": result}, tuple(sorted({item["source_id"] for item in result}))
 
     def economy_observations(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
@@ -946,7 +959,8 @@ class Api:
         since = self.day(query.get("since"), "since")
         revisions = query.get("revisions") == "1"
         rows = store.observations(series_id, since=since, limit=limit, include_superseded=revisions)
-        return ({"series": _series(series), "observations": [_observation(row) for row in rows],
+        dates = self.dates(series)
+        return ({"series": _series(series), "observations": [_observation(row, dates) for row in rows],
                  "gaps_interpolated": False}, (series["source_id"],))
 
     def economy_poland(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
@@ -973,7 +987,7 @@ class Api:
                 change = comparison.change(series_rule, latest["value_text"], previous["value_text"], latest["period"], previous["period"])
                 if change is not None:
                     change.update({"previous_period": previous["period"], "previous_value": previous["value_text"]})
-            cards.append({"series": _series(series), "latest": _observation(latest) if latest else None,
+            cards.append({"series": _series(series), "latest": _observation(latest, self.dates(series)) if latest else None,
                           "change_from_previous": change, **({"change_unavailable_reason": unavailable} if unavailable else {}),
                           "points": [{"period": row["period"], "value": row["value"]} for row in numeric]})
         return {"cards": cards, "gaps_interpolated": False}, tuple(sorted(sources))
@@ -998,11 +1012,11 @@ def _series(series: Mapping[str, Any]) -> dict[str, Any]:
     return item
 
 
-def _observation(row: Mapping[str, Any]) -> dict[str, Any]:
+def _observation(row: Mapping[str, Any], dates: Mapping[str, Any] | None = None) -> dict[str, Any]:
     item = {key: row[key] for key in (
         "period", "period_start", "period_end", "value", "value_text", "status_flag", "published_at", "source_ref",
         "revision", "recorded_at", "is_current", "response_sha256")}
-    item.update(comparison.publication(row))
+    item.update(comparison.publication(row, **(dates or {})))
     if row.get("run_id"):
         item["run_id"] = row["run_id"]
     return item

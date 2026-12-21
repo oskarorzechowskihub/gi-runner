@@ -93,6 +93,11 @@ class SourceAdapter:
     limits = Limits()
     schedule: SchedulePolicy
     domain = ""                    # grouping in the UI: poland-parliament, poland-law, economy...
+    # GI-I36: what the source dates. OBSERVATION: a published_at it gives belongs to that value. DATASET: it dates only the
+    # whole dataset or answer (WDI lastupdated, BDL lastUpdate, Eurostat updated) — kept with the series as
+    # metadata.dataset_updated_at, never as a value's publication date; published_at of such series (also one stored
+    # before) is not shown as one (comparison.publication).
+    observation_dates = "OBSERVATION"
 
     def run(self, ctx: "RunContext") -> None:
         raise NotImplementedError
@@ -154,6 +159,7 @@ class RunContext:
         self.notes: dict[str, Any] = {}
         self.rejections: list[dict[str, str]] = []
         self.partial_reason: str | None = None
+        self.partial_retry_early = True
         self._series_updates: dict[str, tuple[str, str]] = {}
         self.observations_metadata = 0     # GI-I27: versions that only filled in or corrected metadata
         # GI-I35: observations of the open outermost unit, by (series, period, response), written when the unit ends
@@ -311,11 +317,12 @@ class RunContext:
         if len(self.rejections) < 25:
             self.rejections.append({"where": where[:120], "code": code[:60]})
 
-    def mark_partial(self, reason: str) -> None:
-        """More work is pending (limits reached); checkpoints already hold the position."""
+    def mark_partial(self, reason: str, *, retry_early: bool = True) -> None:
+        """Retry pending work early. Completed responses with inconsistent totals wait for the next regular run."""
         if reason == "REQUEST_BUDGET" and self.budget.expired:
             reason = "TIME_BUDGET"     # can_fetch() said no because the run's time is up, not its request count
         self.partial_reason = reason
+        self.partial_retry_early = retry_early
 
     def checkpoint(self, name: str, default: Any = None) -> Any:
         return self.store.checkpoint(self.adapter.source_id, name, default)
