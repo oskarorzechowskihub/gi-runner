@@ -13,7 +13,7 @@ from time import sleep
 from zoneinfo import ZoneInfo
 
 from CloudGiWindow import edition_is_open, planned_window
-from gi_source_rights import CATALOG_PIN, SIDECAR, from_catalog, ledger_report, load_ledger, private_permitted, rights_status, seal
+from gi_source_rights import CATALOG_PIN, SIDECAR, delivery_permitted, from_catalog, ledger_report, load_ledger, rights_status, seal
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
@@ -194,10 +194,12 @@ def main():
               for sid, adapter in adapters.items()}
     production = ({p['source_id'] for p in rights_view['sources'] if p['stage'] == 'PRODUCTION'}
                   if rights_view is not None else None)
-    withheld = []
+    withheld, withheld_after_close = [], []
     if ledger is not None:   # blokada tylko użycia bez zgody: źródło bez zgody prywatnej wypada z dostawy, reszta zostaje
-        permitted = private_permitted(ledger, args.date)
+        # GI-I04: wiedza na zamknięcie wydania; zdarzenie zapisane później może tylko zawęzić dostawę (jawnie oznaczone)
+        permitted, narrowed = delivery_permitted(ledger, args.date)
         withheld = sorted(sid for sid, rule in policy.items() if rule['public'] and sid not in permitted)
+        withheld_after_close = [sid for sid in narrowed if sid in withheld]
         policy = {sid: {**rule, 'public': rule['public'] and sid in permitted} for sid, rule in policy.items()}
     package = build(feed, policy, production)
     gaps = []
@@ -226,7 +228,7 @@ def main():
     package['rights_catalog_status'] = rights_status(rights_view, args.date)
     if ledger is not None:
         package['source_rights_ledger'] = {**ledger_report(ledger, args.date, [s['source_id'] for s in package['sources']]),
-                                           'withheld_sources': withheld}
+                                           'withheld_sources': withheld, 'withheld_after_close': withheld_after_close}
     files = {'GI_PAKIET.json': (json.dumps(package, ensure_ascii=False, indent=1) + '\n').encode(),
              'GI_PAKIET.md': render(package).encode()}
     if rights_view is not None:

@@ -1,5 +1,7 @@
 """Build a pending, delivery-specific view of the shared rights catalog."""
 
+from bisect import bisect_right
+from datetime import date, datetime, timezone
 from hashlib import sha256
 import json
 import re
@@ -125,8 +127,10 @@ USE_CLASS = {use: name for name, uses in USE_CLASSES.items() for use in uses}
 OUTWARD = frozenset({"editorial", "public"})
 BASES = frozenset({"CATALOG_IN_FORCE", "VERIFIED_TERMS", "OWNER_DECISION"})
 GENESIS = "0" * 64
-_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
-_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")                    # [0-9], nie \d: \d przepuszcza cyfry spoza ASCII
+_INSTANT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_INSTANT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+KNOWLEDGE = ("AT_EDITION_CLOSE", "BEFORE_EDITION_CLOSE", "LATER_RECONSTRUCTION")
 _COMMON = {"seq", "at", "actor", "kind", "prev"}
 _FIELDS = {
     "LEDGER": {"schema", "note"},
@@ -156,12 +160,40 @@ def _reject_constant(name):
     raise ValueError("Rejestr praw: niedozwolona wartość %s." % name)
 
 
-def _day(value, what):
-    from datetime import date
+def _shown(value):
+    return repr(value)[:40]
 
+
+def _day(value, what):
+    """Data RRRR-MM-DD istniejąca w kalendarzu (GI-I03: sam wzorzec przepuszczał np. 31 lutego)."""
     if not isinstance(value, str) or not _DATE.fullmatch(value):
-        raise ValueError("Rejestr praw: %s musi być datą RRRR-MM-DD." % what)
-    return date.fromisoformat(value)
+        raise ValueError("Rejestr praw: %s musi być datą RRRR-MM-DD (jest %s)." % (what, _shown(value)))
+    try:
+        return date(int(value[:4]), int(value[5:7]), int(value[8:]))
+    except ValueError:
+        raise ValueError("Rejestr praw: %s %s nie istnieje w kalendarzu." % (what, value)) from None
+
+
+def _instant(value, what):
+    """Chwila UTC RRRR-MM-DDTGG:MM:SSZ istniejąca w kalendarzu i na zegarze (GI-I03: sam wzorzec przepuszczał
+    2027-02-31T12:00:00Z i godzinę 28). Wspólna dla zapisu (append/record/observe), odczytu (load) i importu (bootstrap)."""
+    if not isinstance(value, str) or not _INSTANT.fullmatch(value):
+        raise ValueError("Rejestr praw: %s musi być chwilą UTC RRRR-MM-DDTGG:MM:SSZ (jest %s)." % (what, _shown(value)))
+    try:
+        return datetime(int(value[:4]), int(value[5:7]), int(value[8:10]), int(value[11:13]), int(value[14:16]),
+                        int(value[17:19]), tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError("Rejestr praw: %s %s nie istnieje w kalendarzu UTC (dzień, godzina, minuta lub sekunda poza "
+                         "zakresem)." % (what, value)) from None
+
+
+def _moment(value, what):
+    """Chwila jako tekst rejestru albo datetime ze strefą (zamieniana na UTC)."""
+    if isinstance(value, datetime):
+        if value.utcoffset() is None:
+            raise ValueError("Rejestr praw: %s bez strefy czasowej." % what)
+        return value.astimezone(timezone.utc)
+    return _instant(value, what)
 
 
 def _text(value, what):
@@ -177,7 +209,7 @@ def load_ledger(raw, expected_sha=None):
     if not raw.endswith(b"\n"):
         raise ValueError("Rejestr praw: plik musi kończyć się znakiem nowego wiersza.")
     lines = raw[:-1].split(b"\n")
-    events, prev, last_at = [], GENESIS, ""
+    events, times, prev, last_at = [], [], GENESIS, None
     for seq, line in enumerate(lines):
         try:
             text = line.decode("ascii")
@@ -193,16 +225,38 @@ def load_ledger(raw, expected_sha=None):
             raise ValueError("Rejestr praw: nagłówek LEDGER tylko jako pierwsze zdarzenie.")
         if type(event["seq"]) is not int or event["seq"] != seq or event["prev"] != prev:
             raise ValueError("Rejestr praw: przerwany łańcuch w wierszu %d (numer lub poprzednik)." % seq)
-        if not isinstance(event["at"], str) or not _INSTANT.fullmatch(event["at"]) or event["at"] < last_at:
-            raise ValueError("Rejestr praw: czas zdarzenia %d nieprawidłowy lub cofnięty." % seq)
+        moment = _instant(event["at"], "czas zdarzenia w wierszu %d" % seq)      # czytelny błąd także dla starszych wpisów
+        if last_at is not None and moment < last_at:                                # równe chwile są dozwolone
+            raise ValueError("Rejestr praw: czas zdarzenia w wierszu %d (%s) cofnięty względem poprzedniego (%s)."
+                             % (seq, event["at"], last_at.strftime(_INSTANT_FORMAT)))
         _text(event["actor"], "actor")
         events.append(event)
-        prev, last_at = sha256(line).hexdigest(), event["at"]
+        times.append(moment)
+        prev, last_at = sha256(line).hexdigest(), moment
     if not events or events[0]["schema"] != LEDGER_SCHEMA:
         raise ValueError("Rejestr praw: oczekiwano schematu %s." % LEDGER_SCHEMA)
     state = fold(events)
     state["sha256_read"] = sha256(raw).hexdigest()
+    state["log"], state["times"] = events, times
     return state
+
+
+def edition_close(day):
+    """Chwila zamknięcia wydania `day` w UTC: koniec okna planowanego (D 20:45 Europe/Warsaw, włącznie) —
+    ta sama granica co okno treści (CloudGiWindow.planned_window), więc także w dni zmiany czasu."""
+    from CloudGiWindow import planned_window
+
+    return planned_window(day)[1].astimezone(timezone.utc)
+
+
+def knowledge_at(state, as_of):
+    """GI-I04: stan rejestru z wiedzą dostępną w chwili as_of — tylko zdarzenia zapisane nie później niż as_of
+    (granica włącznie, jak okno wydania). Zdarzenia rejestru mają niemalejący czas, więc to zawsze początek pliku;
+    starsza wersja rejestru (prefiks) daje ten sam stan co nowsza z dopisanymi później zdarzeniami."""
+    known = state["log"][:bisect_right(state["times"], _moment(as_of, "as_of"))]
+    if not known:
+        return {"schema": LEDGER_SCHEMA, "events": 0, "head": None, "sources": {}}
+    return fold(known)
 
 
 def check_extension(previous_raw, raw):
@@ -377,25 +431,50 @@ def watch(state, day, horizon_days=14):
     return sorted(alerts, key=lambda alert: (_LEVELS[alert["level"]], alert["source_id"], alert.get("use", "")))
 
 
-def ledger_report(state, day, used_sources, horizon_days=14):
-    """Sekcja pakietu: stan klas użycia dla źródeł pakietu i alarmy całego rejestru (bez treści warunków)."""
-    sources = [{"source_id": sid, "classes": {name: status["state"] for name, status in class_status(state, sid, day).items()}}
+def ledger_report(state, day, used_sources, horizon_days=14, as_of=None):
+    """Sekcja pakietu: stan klas użycia dla źródeł pakietu i alarmy całego rejestru (bez treści warunków).
+
+    GI-I04: wiedza na chwilę known_as_of — domyślnie zamknięcie wydania `day` (edition_close). Zdarzenie zapisane później
+    nie zmienia tego raportu. Jawne as_of po zamknięciu to rekonstrukcja z późniejszą wiedzą (knowledge
+    LATER_RECONSTRUCTION). Pola sha256_read i events opisują odczytany plik (pochodzenie); wszystkie pozostałe są funkcją
+    wyłącznie wiedzy na known_as_of i nie zmieniają się po dopisaniu późniejszych zdarzeń."""
+    close = edition_close(day)
+    as_of = close if as_of is None else _moment(as_of, "as_of")
+    known = knowledge_at(state, as_of)
+    sources = [{"source_id": sid, "classes": {name: status["state"] for name, status in class_status(known, sid, day).items()}}
                for sid in sorted(used_sources)]
-    alerts = watch(state, day, horizon_days)
+    alerts = watch(known, day, horizon_days)
     return {"schema": LEDGER_SCHEMA, "sha256_read": state["sha256_read"], "events": state["events"],
             "edition_date": day.isoformat(), "horizon_days": horizon_days,
+            "edition_close": close.strftime(_INSTANT_FORMAT), "known_as_of": as_of.strftime(_INSTANT_FORMAT),
+            "knowledge": KNOWLEDGE[0] if as_of == close else KNOWLEDGE[1] if as_of < close else KNOWLEDGE[2],
+            "events_known": known["events"], "head_known": known["head"],
             "allowed_sources": {name: sum(1 for row in sources if row["classes"][name] == "ALLOWED") for name in USE_CLASSES},
             "sources": sources, "alerts": alerts}
 
 
-def private_permitted(state, day):
-    """Źródła, których rekordy mogą trafić do prywatnej dostawy: zbieranie i prywatne użycie dozwolone w całości."""
-    return {sid for sid in state["sources"]
-            if all(class_status(state, sid, day)[name]["state"] == "ALLOWED" for name in ("collection", "private_use"))}
+def private_permitted(state, day, as_of=None):
+    """Źródła, których rekordy mogą trafić do prywatnej dostawy: zbieranie i prywatne użycie dozwolone w całości —
+    według wiedzy na chwilę as_of (domyślnie zamknięcie wydania `day`)."""
+    known = knowledge_at(state, edition_close(day) if as_of is None else as_of)
+    return {sid for sid in known["sources"]
+            if all(class_status(known, sid, day)[name]["state"] == "ALLOWED" for name in ("collection", "private_use"))}
+
+
+def delivery_permitted(state, day):
+    """Prywatna dostawa wydania `day`: źródła dozwolone według wiedzy na zamknięcie wydania, zawężone — nigdy
+    rozszerzone — przez zdarzenia zapisane później (odwołanie po zamknięciu wstrzymuje źródło, późniejsza zgoda nie działa
+    wstecz). Zwraca (dozwolone, wstrzymane wyłącznie na podstawie wiedzy późniejszej niż zamknięcie)."""
+    at_close = private_permitted(state, day)
+    latest = private_permitted(state, day, as_of=state["times"][-1]) if state["times"][-1] > edition_close(day) else at_close
+    return at_close & latest, sorted(at_close - latest)
 
 
 def append_event(raw, event, at, actor):
-    """Dopisuje jedno zdarzenie na końcu zweryfikowanego rejestru (numer i poprzednik liczone tutaj)."""
+    """Dopisuje jedno zdarzenie na końcu zweryfikowanego rejestru (numer i poprzednik liczone tutaj). Wejście nie jest
+    zmieniane: przy błędzie (np. chwila spoza kalendarza, cofnięty czas) nie powstaje żadna nowa wersja."""
+    _instant(at, "at")
+    _text(actor, "actor")
     load_ledger(raw)
     lines = raw[:-1].split(b"\n")
     full = {**event, "seq": len(lines), "prev": sha256(lines[-1]).hexdigest(), "at": at, "actor": actor}
@@ -458,6 +537,7 @@ def bootstrap_ledger(catalog_raw, expected_sha, at, actor):
     """Pierwsza wersja rejestru z katalogu sd-ecosystem-rights/1: obserwacje warunków każdego źródła i stan
     obowiązujący dla zbierania i prywatnego użycia (profile PRODUCTION). Żadnych zgód redakcyjnych ani publicznych,
     żadnych weryfikacji — tych katalog nie zawiera i silnik ich nie wymyśla."""
+    _instant(at, "at")
     if sha256(catalog_raw).hexdigest() != expected_sha:
         raise ValueError("Katalog praw GI nie zgadza się z przypiętą sumą.")
     catalog = json.loads(catalog_raw)
@@ -496,7 +576,6 @@ def bootstrap_ledger(catalog_raw, expected_sha, at, actor):
 
 def main(argv=None):
     import argparse
-    from datetime import date
     from pathlib import Path
 
     parser = argparse.ArgumentParser(description="Rejestr praw źródeł GI (sd-source-rights-ledger/1).")
@@ -518,6 +597,8 @@ def main(argv=None):
         if name == "watch":
             cmd.add_argument("--date", type=date.fromisoformat, required=True)
             cmd.add_argument("--horizon-days", type=int, default=14)
+            cmd.add_argument("--as-of", help="Chwila wiedzy RRRR-MM-DDTGG:MM:SSZ (domyślnie zamknięcie wydania --date); "
+                                             "późniejsza = jawnie oznaczona rekonstrukcja.")
         if name in ("append", "observe"):
             cmd.add_argument("--at", required=True)
             cmd.add_argument("--actor", required=True)
@@ -559,8 +640,11 @@ def main(argv=None):
         print(json.dumps({"schema": LEDGER_SCHEMA, "sha256_read": state["sha256_read"], "events": state["events"],
                           "sources": len(state["sources"]), "bootstrap_events": bootstrap}, ensure_ascii=False))
         return 0
-    alerts = watch(state, args.date, args.horizon_days)
-    print(json.dumps({"date": args.date.isoformat(), "alerts": alerts}, ensure_ascii=False))
+    report = ledger_report(state, args.date, [], args.horizon_days, as_of=args.as_of)
+    alerts = report["alerts"]
+    print(json.dumps({"date": args.date.isoformat(), **{key: report[key] for key in (
+        "edition_close", "known_as_of", "knowledge", "events_known")}, "events": state["events"], "alerts": alerts},
+                     ensure_ascii=False))
     return 1 if any(alert["level"] == "error" for alert in alerts) else 0
 
 
