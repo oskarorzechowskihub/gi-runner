@@ -290,14 +290,15 @@ class GusDbwIndicators(SourceAdapter):
             if response.status == 200:
                 # Network and the presentations cache stay outside the write transaction below: no HTTP request
                 # holds the store's write lock, and a unit that rolls back cannot erase the receipt of a request.
-                for presentation_id in _presentation_ids(indicator, positions, data):
+                for presentation_id in _presentation_ids(indicator, positions, data, year, dictionary[symbol]):
                     self._presentation(ctx, presentation_id)
             with ctx.unit():
                 if response.status == 404:
                     if label not in state["missing"]:
                         state["missing"].append(label)
                 else:
-                    stored = self._store_period(ctx, indicator, meta, positions, data, response.sha256, year, index)
+                    stored = self._store_period(ctx, indicator, meta, positions, data, response.sha256, year, index,
+                                                dictionary[symbol])
                     if stored:
                         published.add(label)
                         if label in state["missing"]:
@@ -307,7 +308,7 @@ class GusDbwIndicators(SourceAdapter):
                 ctx.set_checkpoint(state_key, state)
 
     def _store_period(self, ctx: RunContext, indicator: Indicator, meta: Mapping[str, Any], positions: Mapping[int, int],
-                      data: Any, response_sha256: str, year: int, index: int) -> int:
+                      data: Any, response_sha256: str, year: int, index: int, period_id: int) -> int:
         rows = data.get("data") if isinstance(data, dict) else None
         if not isinstance(rows, list):
             raise SchemaError("ROOT_TYPE", "variable-data-section")
@@ -329,6 +330,9 @@ class GusDbwIndicators(SourceAdapter):
                     matches = False
                     break
             if not matches:
+                continue
+            if not _same_period(row, year, period_id):
+                ctx.reject(where, "PERIOD_MISMATCH")               # a number for another year or period is not this one
                 continue
             presentation_id = row.get("id-sposob-prezentacji-miara")
             if not isinstance(presentation_id, int) or isinstance(presentation_id, bool):
@@ -366,7 +370,13 @@ class GusDbwIndicators(SourceAdapter):
         return len(seen)
 
 
-def _presentation_ids(indicator: Indicator, positions: Mapping[int, int], data: Any) -> list[int]:
+def _same_period(row: Mapping[str, Any], year: int, period_id: int) -> bool:
+    """The row is for the year and the period id that were asked for (both fields present and equal)."""
+    return all(isinstance(row.get(key), int) and not isinstance(row.get(key), bool) and row[key] == wanted
+               for key, wanted in (("id-daty", year), ("id-okres", period_id)))
+
+
+def _presentation_ids(indicator: Indicator, positions: Mapping[int, int], data: Any, year: int, period_id: int) -> list[int]:
     """The presentation ids _store_period will look up, in its order: the same row walk, stopping where it refuses
     the period, so exactly the dictionary requests it used to make are made, only before the write transaction."""
     rows = data.get("data") if isinstance(data, dict) else None
@@ -385,7 +395,7 @@ def _presentation_ids(indicator: Indicator, positions: Mapping[int, int], data: 
             if positions.get(dimension) != row.get("id-pozycja-%d" % number):
                 matches = False
                 break
-        if not matches:
+        if not matches or not _same_period(row, year, period_id):
             continue
         presentation_id = row.get("id-sposob-prezentacji-miara")
         if not isinstance(presentation_id, int) or isinstance(presentation_id, bool) or presentation_id in seen:
