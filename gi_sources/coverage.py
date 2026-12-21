@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .adapter import WARSAW
 from .registry import build_adapters, store_path
 from .runner import freshness
 from .store import SourceStore
@@ -52,7 +53,13 @@ def coverage_matrix(store: SourceStore, now: datetime | None = None, adapters: d
     sources, matrix, regions = [], {}, {}
     kinds: dict[str, set[str]] = {}                                 # geo → {"statistics", "events"}
     recent_events: dict[str, int] = {}                              # geo → event records dated within 7 days
-    week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    future_events: dict[str, int] = {}                              # geo → event records dated after the report (planned/misdated)
+    # GI-I28: the 7 days are (now − 7 d, now], both bounds. A timestamp is compared as such; a source's bare date by the
+    # Warsaw calendar day (the day of the lower bound counts, a day after today does not).
+    week_ago = (now - timedelta(days=7)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    until = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    first_day = (now - timedelta(days=7)).astimezone(WARSAW).date().isoformat()
+    today = now.astimezone(WARSAW).date().isoformat()
     for source_id, adapter in adapters.items():
         state = store.source_state(source_id)
         raw = {row[0] for row in db.execute(
@@ -96,12 +103,20 @@ def coverage_matrix(store: SourceStore, now: datetime | None = None, adapters: d
         for geo in current_geos:
             kinds.setdefault(geo, set()).add("current_statistics")
         marks = ",".join("?" * len(EVENT_RECORD_TYPES))
-        for row in db.execute("SELECT COALESCE(json_extract(payload_json, '$.geo'), ?) AS g, COUNT(*) FROM records WHERE source_id = ? "
-                              "AND record_type IN (%s) AND COALESCE(published_at, occurred_at) >= ? GROUP BY g" % marks,
-                              (jurisdiction(source_id), source_id, *EVENT_RECORD_TYPES, week_ago[:10])):
-            if row[0]:
-                kinds.setdefault(row[0], set()).add("events")
-                recent_events[row[0]] = recent_events.get(row[0], 0) + row[1]
+        for geo, recent, future in db.execute(
+                "SELECT g, SUM(CASE WHEN length(t) <= 10 THEN t >= ? AND t <= ? ELSE t >= ? AND t <= ? END), "
+                "SUM(CASE WHEN length(t) <= 10 THEN t > ? ELSE t > ? END) "
+                "FROM (SELECT COALESCE(json_extract(payload_json, '$.geo'), ?) AS g, COALESCE(published_at, occurred_at) AS t "
+                "FROM records WHERE source_id = ? AND record_type IN (%s) AND COALESCE(published_at, occurred_at) IS NOT NULL) "
+                "GROUP BY g" % marks,
+                (first_day, today, week_ago, until, today, until, jurisdiction(source_id), source_id, *EVENT_RECORD_TYPES)):
+            if not geo:
+                continue
+            if recent:
+                kinds.setdefault(geo, set()).add("events")
+                recent_events[geo] = recent_events.get(geo, 0) + recent
+            if future:
+                future_events[geo] = future_events.get(geo, 0) + future
     working = [s for s in sources if s["records"] or s["observations"]]
     return {
         "schema": "gi-coverage-matrix/1", "generated_at": now.isoformat(timespec="seconds"),
@@ -129,6 +144,7 @@ def coverage_matrix(store: SourceStore, now: datetime | None = None, adapters: d
         "subdivisions": {geo: {sub: sorted(v) for sub, v in sorted(subs.items())} for geo, subs in sorted(regions.items())},
         "data_kinds": {geo: sorted(k) for geo, k in sorted(kinds.items())},
         "recent_events_7d": dict(sorted(recent_events.items())),
+        "future_dated_events": dict(sorted(future_events.items())),   # GI-I28: planned or misdated, never counted as recent
         "gaps": {"sources_without_data": [s["source_id"] for s in sources if not (s["records"] or s["observations"])],
                  "sources_without_current_values": [s["source_id"] for s in sources if s["series_with_observations"] and not s["series_with_current_value"]],
                  "not_public": [s["source_id"] for s in sources if not s["public"]],
