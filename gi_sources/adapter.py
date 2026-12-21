@@ -402,6 +402,19 @@ def https_url(value: Any, allowed_hosts: Iterable[str], where: str) -> str | Non
     return "https://" + value.split("://", 1)[1]
 
 
+def identity_conflict(expected: Mapping[str, Any], stated: Mapping[str, Any]) -> str | None:
+    """GI-I34: the first field of a series' identity that a source row does not state as expected, else None.
+
+    The identity of a stored number comes from the answer, not from the request: a well-formed finite number of another
+    indicator, currency, frequency, sex, age group or adjustment is still another series. A field the contract requires
+    that is absent counts as a conflict. The caller rejects the row (ctx.reject, "SERIES_IDENTITY:<field>") or fails the
+    answer; it never assigns the number to the series that was asked for."""
+    for name, value in expected.items():
+        if name not in stated or stated[name] != value:
+            return name
+    return None
+
+
 def days_ago(day: date, count: int) -> date:
     return day - timedelta(days=count)
 
