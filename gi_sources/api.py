@@ -964,15 +964,17 @@ class Api:
             numeric = [row for row in points if row["value"] is not None]
             latest = numeric[-1] if numeric else None
             previous = numeric[-2] if len(numeric) > 1 else None
-            change = None
+            change = unavailable = None
             if latest and previous:
                 # A step between two consecutive published values of the same series; no annualisation.
                 # Percent-type series change in p.p., base-100 indices in index points (gi-series-comparison/1).
-                change = comparison.change(comparison.rule(series["measure"], series["unit"]), latest["value"], previous["value"])
+                series_rule = comparison.rule(series["measure"], series["unit"])
+                unavailable = comparison.not_comparable(series_rule, latest["period"], previous["period"])   # GI-I41
+                change = comparison.change(series_rule, latest["value"], previous["value"], latest["period"], previous["period"])
                 if change is not None:
                     change.update({"previous_period": previous["period"], "previous_value": previous["value_text"]})
             cards.append({"series": _series(series), "latest": _observation(latest) if latest else None,
-                          "change_from_previous": change,
+                          "change_from_previous": change, **({"change_unavailable_reason": unavailable} if unavailable else {}),
                           "points": [{"period": row["period"], "value": row["value"]} for row in numeric]})
         return {"cards": cards, "gaps_interpolated": False}, tuple(sorted(sources))
 

@@ -59,7 +59,10 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
                  "revision": latest[0]["revision"], "period_start": latest[0]["period_start"], "period_end": latest[0]["period_end"],
                  "run_id": latest[0].get("run_id"), "comparison": comparison.rule(series["measure"], series["unit"]),
                  "change": comparison.change(comparison.rule(series["measure"], series["unit"]), latest[0]["value"],
-                                             latest[1]["value"] if len(latest) > 1 else None),
+                                             latest[1]["value"] if len(latest) > 1 else None,
+                                             latest[0]["period"], latest[1]["period"] if len(latest) > 1 else None),
+                 **({"change_unavailable_reason": reason} if len(latest) > 1 and (reason := comparison.not_comparable(
+                     comparison.rule(series["measure"], series["unit"]), latest[0]["period"], latest[1]["period"])) else {}),
                  **comparison.publication(latest[0])}
         if country(geo) != geo:
             target["regions"].setdefault(geo, []).append(entry)

@@ -470,7 +470,7 @@ def _stat_sentence(item: Mapping[str, Any], *, with_geo: bool = False) -> str:
     name = _display_name(item, with_geo=with_geo)
     prev = (" (poprzednio %s za %s)" % (_pl_number(item["previous_value"]), item["previous_period"])
             if item.get("previous_value") is not None else "")
-    flag = " — dane wstępne" if item.get("status_flag") == "p" else ""
+    flag = " — dane wstępne" if comparison.is_provisional(item.get("status_flag")) else ""   # GI-I42: jedna klasyfikacja flag
     return "%s: %s %s za %s%s%s." % (name, _pl_number(item["value"]), comparison.unit_after(item["value"], item["unit"]),
                                      item["period"], prev, flag)
 

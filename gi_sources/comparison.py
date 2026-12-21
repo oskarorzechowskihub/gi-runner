@@ -14,7 +14,11 @@ from typing import Any, Mapping
 CONTRACT = "gi-series-comparison/1"
 PCT_MEASURES = {"RATE_PCT", "SHARE_OF_POPULATION_PCT", "SHARE_OF_GDP_PCT", "YOY_CHANGE_PCT", "QOQ_CHANGE_PCT", "MOM_CHANGE_PCT"}
 BASE100 = {"INDEX_PREVIOUS_PERIOD_100": "poprzedni okres = 100",
-           "INDEX_SAME_PERIOD_PREVIOUS_YEAR_100": "analogiczny okres roku poprzedniego = 100"}
+           "INDEX_SAME_PERIOD_PREVIOUS_YEAR_100": "analogiczny okres roku poprzedniego = 100",
+           "INDEX_DECEMBER_PREVIOUS_YEAR_100": "grudzień roku poprzedniego = 100"}
+# GI-I41: baza „grudzień roku poprzedniego” jest wspólna tylko w obrębie roku kalendarzowego; przejście grudzień → styczeń
+# zmienia bazę, więc różnica dwóch publikacji z różnych lat nie jest zwykłą dynamiką.
+_BASE_WITHIN_YEAR = frozenset({"INDEX_DECEMBER_PREVIOUS_YEAR_100"})
 # Jednostki będące rzeczownikiem policzalnym: forma przy liczbie 1, 2–4 (bez 12–14), pozostałych całkowitych i przy ułamku.
 _COUNT_NOUNS = {"identyfikatory": ("identyfikator", "identyfikatory", "identyfikatorów", "identyfikatora"),
                 "lata": ("rok", "lata", "lat", "roku"),
@@ -25,9 +29,13 @@ _DECIMAL = re.compile(r"-?(\d+)(\.\d+)?")
 def rule(measure: str | None, unit: str | None) -> dict[str, Any]:
     measure, unit = measure or "", unit or ""
     if measure in BASE100:
-        return {"contract": CONTRACT, "rule": "INDEX_BASE100_POINTS", "change_unit": "pkt",
-                "reading": "Wartość minus 100 to zmiana w procentach względem okresu bazowego (%s)." % BASE100[measure],
-                "between_releases": "różnica w punktach indeksu, nie w %"}
+        result = {"contract": CONTRACT, "rule": "INDEX_BASE100_POINTS", "change_unit": "pkt",
+                  "reading": "Wartość minus 100 to zmiana w procentach względem okresu bazowego (%s)." % BASE100[measure],
+                  "between_releases": "różnica w punktach indeksu, nie w %"}
+        if measure in _BASE_WITHIN_YEAR:
+            result.update({"comparable_between_releases": "WITHIN_CALENDAR_YEAR",
+                           "between_releases": "różnica w punktach indeksu, nie w %; tylko w obrębie jednego roku (baza zmienia się w styczniu)"})
+        return result
     if measure.startswith("INDEX"):
         return {"contract": CONTRACT, "rule": "INDEX_LEVEL", "change_unit": "pkt i %", "reading": "Indeks o stałej bazie (%s)." % unit,
                 "between_releases": "różnica w punktach i względna zmiana w %"}
@@ -40,8 +48,21 @@ def rule(measure: str | None, unit: str | None) -> dict[str, Any]:
             "between_releases": "różnica bezwzględna i względna zmiana w %"}
 
 
-def change(series_rule: Mapping[str, Any], latest: float | None, previous: float | None) -> dict[str, Any] | None:
+def not_comparable(series_rule: Mapping[str, Any], latest_period: Any = None, previous_period: Any = None) -> str | None:
+    """Powód, dla którego dwóch publikacji nie wolno porównać wprost, albo None. GI-I41: baza zmienia się z rokiem."""
+    if series_rule.get("comparable_between_releases") == "WITHIN_CALENDAR_YEAR":
+        if not latest_period or not previous_period:
+            return "BASE_UNKNOWN"
+        if str(latest_period)[:4] != str(previous_period)[:4]:
+            return "BASE_CHANGED"
+    return None
+
+
+def change(series_rule: Mapping[str, Any], latest: float | None, previous: float | None,
+           latest_period: Any = None, previous_period: Any = None) -> dict[str, Any] | None:
     if latest is None or previous is None:
+        return None
+    if not_comparable(series_rule, latest_period, previous_period):
         return None
     diff = round(latest - previous, 6)
     kind = series_rule["rule"]
@@ -90,6 +111,11 @@ def flag_label(flag: Any) -> str:
     if raw.startswith("trading_date="):
         return "dzień notowania " + raw.split("=", 1)[1][:20]
     return _FLAG_PL.get(raw.lower()) or "oznaczenie źródła „%s”" % raw[:40]
+
+
+def is_provisional(flag: Any) -> bool:
+    """GI-I42: ta sama klasyfikacja co flag_label — p, P, provisional, A:PROV… to dane wstępne; „A” i brak flagi nie."""
+    return _FLAG_PL.get(str(flag or "").strip().lower()) == "wstępna"
 
 
 _RECORD_TIMES = frozenset({"occurred_at", "published_at", "source_updated_at"})
