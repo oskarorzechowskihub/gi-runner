@@ -15,7 +15,7 @@ import traceback
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from . import APP_VERSION
 from .adapter import Limits, RunContext, SchemaError, SourceAdapter
@@ -117,8 +117,10 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
                sender: Sender = https_sender, now: Callable[[], datetime] = utc_now,
                sleeper: Callable[[float], None] = time.sleep,
                monotonic: Callable[[], float] = time.monotonic,
-               correlation_id: str | None = None, holder: str | None = None) -> RunResult:
-    """Execute one adapter run. Safe to call again after any interruption."""
+               correlation_id: str | None = None, holder: str | None = None,
+               answered: set[str] | None = None) -> RunResult:
+    """Execute one adapter run. Safe to call again after any interruption. A finished run adds to `answered` the hosts
+    that gave a response the source accepted (GI-I33: the evidence Scheduler.release_host_backoffs needs)."""
     source_id = adapter.source_id
     store.ensure_source(source_id, adapter.schedule.interval_seconds)
     state = store.source_state(source_id) or {}
@@ -268,6 +270,8 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
                         status=status, correlation_id=correlation, subject=source_id, duration_ms=duration_ms,
                         error_code=error_code, app_version=APP_VERSION,
                         detail={"run_id": run_id, "trigger": trigger, **counters})
+        if answered is not None:
+            answered.update(client.answered_hosts)
         return RunResult(source_id, status, run_id, error_code, counters, duration_ms)
     finally:
         try:
@@ -368,11 +372,12 @@ class Scheduler:
         if adapter is None:
             return RunResult(source_id, "UNKNOWN_SOURCE")
         started = utc_text(self.now())
+        answered: set[str] = set()
         result = run_source(store, adapter, trigger=trigger, sender=self.sender, now=self.now, sleeper=self.sleeper,
-                            monotonic=self.monotonic, correlation_id=correlation_id)
+                            monotonic=self.monotonic, correlation_id=correlation_id, answered=answered)
         if result.status in RELEASING_SUCCESSES:
             try:  # zwolnienie backoffu innych źródeł nie może zmienić wyniku tego przebiegu
-                self.release_host_backoffs(store, adapter, started, correlation_id=correlation_id)
+                self.release_host_backoffs(store, adapter, started, answered_hosts=answered, correlation_id=correlation_id)
             except Exception as error:  # noqa: BLE001
                 with contextlib.suppress(Exception):
                     store.log_event(now=utc_text(self.now()), log_class="operational", component=COMPONENT,
@@ -381,11 +386,16 @@ class Scheduler:
         return result
 
     def release_host_backoffs(self, store: SourceStore, adapter: SourceAdapter, started: str, *,
-                              correlation_id: str | None = None) -> list[str]:
-        """After a complete success of `adapter` (its run started at `started`): every other enabled source sharing one of
-        its hosts, in backoff after a transport failure (RELEASABLE_FAILURES) that ended by `started`, without Retry-After
-        and not yet released in its current failure streak, becomes due now. Returns the released source ids."""
-        hosts = set(adapter.allowed_hosts)
+                              answered_hosts: Iterable[str] = (), correlation_id: str | None = None) -> list[str]:
+        """After a complete success of `adapter` (its run started at `started`): every other enabled source sharing a host
+        that answered that run (`answered_hosts`: a response the source accepted), in backoff after a transport failure
+        (RELEASABLE_FAILURES) that ended by `started`, without Retry-After and not yet released in its current failure
+        streak, becomes due now. Returns the released source ids.
+
+        GI-I33: only an answer is evidence that a host is back. A run without requests (NBP gold already up to date) or a
+        multi-host run answered only by another host released the backoff before, and the one release per failure streak
+        was spent without any evidence."""
+        hosts = {host.lower() for host in answered_hosts} & {host.lower() for host in adapter.allowed_hosts}
         if not hosts:
             return []
         stamp = utc_text(self.now())
@@ -394,7 +404,7 @@ class Scheduler:
             other = self.adapters.get(state["source_id"])
             if other is None or other.source_id == adapter.source_id or not state["enabled"]:
                 continue
-            shared = sorted(hosts & set(other.allowed_hosts))
+            shared = sorted(hosts & {host.lower() for host in other.allowed_hosts})
             backoff = state["backoff_until"]
             if not shared or state["last_status"] not in RELEASABLE_FAILURES or not backoff or backoff <= stamp:
                 continue

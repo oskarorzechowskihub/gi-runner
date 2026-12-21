@@ -173,12 +173,13 @@ def validate_window(parts, edition):
         raise ValueError('Okno pakietu różni się od planowanego okna wydania.')
 
 
-def recover_package(snapshot, edition, rights_sidecar=None):
-    # The first uploaded file fixes the complete delivery payload across runner retries.
+def recover_package(snapshot, edition, rights_sidecar=None, markdown=None):
+    # The first uploaded file fixes the complete delivery payload across runner retries. `markdown`: the rendering already
+    # written next to it (GI-I29), kept byte for byte instead of rendering again.
     from gi_editorial_handoff import render
 
     package = json.loads(snapshot)
-    parts = {'GI_PAKIET.json': snapshot, 'GI_PAKIET.md': render(package).encode()}
+    parts = {'GI_PAKIET.json': snapshot, 'GI_PAKIET.md': render(package).encode() if markdown is None else markdown}
     if CATALOG_PIN in package:
         if rights_sidecar is None:
             raise ValueError('Nie można odtworzyć przypiętego widoku praw bez jego danych.')
@@ -227,6 +228,13 @@ def check_rights_pin(parts, expected_rights):
         raise SystemExit('Dostawa nie zawiera widoku przypiętego katalogu praw.')
 
 
+def has_exact_ticket(drive, folder, parts, edition):
+    """GI-I30: jedna definicja zakończonej dostawy (wznowienie, weryfikacja istniejącej, porównanie z poprzednią): pliki
+    zgodne z manifestem i oknem wydania (editorial_ticket to sprawdza) i dokładne pokwitowanie REDAKCJA_READY.json, które
+    deliver zapisuje na końcu. Pokwitowanie jest przy każdej dostawie od pierwszych wydań chmurowych (7 XII 2026)."""
+    return read_part(drive, folder, EDITORIAL_READY) == editorial_ticket(parts, edition)
+
+
 def verify_existing_delivery(drive, folder, edition, expected_generation, expected_rights=None):
     if folder is None:
         raise ValueError('Nie ma zatwierdzonego folderu dostawy dziennej.')
@@ -237,9 +245,8 @@ def verify_existing_delivery(drive, folder, edition, expected_generation, expect
     if rights is not None:
         parts[rights_name] = rights
     verify_parts(parts, edition)
-    ticket = editorial_ticket(parts, edition)
     check_rights_pin(parts, expected_rights)
-    if read_part(drive, folder, EDITORIAL_READY) != ticket:
+    if not has_exact_ticket(drive, folder, parts, edition):
         raise ValueError('Niekompletna dostawa: brak dokładnego pokwitowania.')
     manifest = json.loads(parts['MANIFEST.json'])
     if manifest['gi_generation'] != expected_generation:
@@ -287,7 +294,11 @@ def resume_delivery(drive, folder, edition, candidate):
             if candidate is None:
                 return None
             rights = candidate.get(SIDECAR)
-        return recover_package(frozen, edition, rights)
+        # GI-I29: a Markdown file already written next to the frozen JSON is that JSON's original rendering (deliver writes
+        # the JSON first and never replaces a file; read_part checks the writer's checksum, so a damaged part still stops
+        # here). It is kept as written: a renderer changed since then must not make the delivery impossible to finish.
+        markdown = read_part(drive, folder, 'GI_PAKIET.md')
+        return recover_package(frozen, edition, rights, markdown=markdown)
     if rights is not None:
         raise ValueError('Znaleziono widok praw bez utrwalonej paczki GI.')
     if candidate is None:
@@ -301,8 +312,9 @@ def resume_delivery(drive, folder, edition, candidate):
 
 def fetch_previous(drive, edition, first_edition, lookback=7):
     """Ostatni dostarczony pakiet sprzed wydania, tylko do odczytu, zweryfikowany jak każda dostawa (manifest, sumy, okno,
-    przypięcie praw). Folder bez kompletu plików (dostawa tego dnia się nie udała) jest pomijany; pakiet niezgodny
-    z manifestem zatrzymuje szukanie — porównanie z nim albo ze starszym byłoby mylące."""
+    przypięcie praw). Folder bez kompletu plików albo bez dokładnego pokwitowania (dostawa tego dnia się nie zakończyła,
+    GI-I30: has_exact_ticket, ta sama definicja co verify_existing_delivery) jest pomijany; pakiet niezgodny z manifestem
+    zatrzymuje szukanie — porównanie z nim albo ze starszym byłoby mylące."""
     for back in range(1, lookback + 1):
         day = edition - timedelta(days=back)
         if day < first_edition:
@@ -318,6 +330,8 @@ def fetch_previous(drive, edition, first_edition, lookback=7):
             parts[SIDECAR] = rights
         verify_parts(parts, day)
         validate_window(parts, day)
+        if not has_exact_ticket(drive, folder, parts, day):
+            continue
         return day, parts['GI_PAKIET.json']
     return None, None
 

@@ -51,8 +51,11 @@ def package(day, cases, generation=5):
 
 
 def delivered(day, cases):
+    """Zakończona dostawa jak na Drive: pliki, manifest i pokwitowanie REDAKCJA_READY.json (GI-I30)."""
     with patch('gi_editorial_handoff.render', return_value='Markdown'):
-        return delivery.recover_package(json.dumps(package(day, cases)).encode(), day)
+        parts = dict(delivery.recover_package(json.dumps(package(day, cases)).encode(), day))
+    parts[delivery.EDITORIAL_READY] = delivery.editorial_ticket(parts, day)
+    return parts
 
 
 class DaysDrive:

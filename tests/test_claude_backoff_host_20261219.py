@@ -225,9 +225,11 @@ class HostRecovery(StoreCase):
         before = utc_text(self.clock.now())
         self.later(60)
         self.fail_source("proceedings")
-        released = self.scheduler.release_host_backoffs(self.store, self.adapters["legislative"], before)
+        # GI-I33: wywołanie wprost podaje odpowiedź hosta (answered_hosts), której dowodem jest przebieg sąsiada
+        released = self.scheduler.release_host_backoffs(self.store, self.adapters["legislative"], before, answered_hosts=(SEJM,))
         self.assertEqual(released, [])
-        self.assertEqual(self.scheduler.release_host_backoffs(self.store, self.adapters["legislative"], utc_text(self.clock.now())),
+        self.assertEqual(self.scheduler.release_host_backoffs(self.store, self.adapters["legislative"], utc_text(self.clock.now()),
+                                                              answered_hosts=(SEJM,)),
                          ["proceedings"])
 
     def test_a_disabled_source_stays_untouched(self) -> None:

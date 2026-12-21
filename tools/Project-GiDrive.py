@@ -307,15 +307,20 @@ def main():
             pending = ledger.pending()
             if not pending or pending["edition_date"] != args.date.isoformat():
                 raise ValueError("No matching durable intent to finalize")
+            recorded = None
             for delay in READBACK_DELAYS:
                 if delay:
                     sleep(delay)
                 try:
                     recorded = recover(ledger, inspection, pending, inspection.pointer(), now)
-                    break
                 except ProjectionReadPending:
                     if delay == READBACK_DELAYS[-1]:
                         raise
+                    continue
+                # GI-I31: a pointer still read as before_pointer (None) may be a stale read; it gets the same planned
+                # waits. Any other disagreement raises in recover and stops at once.
+                if recorded is not None:
+                    break
             if recorded is None:
                 raise ValueError("GI pointer has not advanced; retain the durable intent")
             print(json.dumps(recorded))
