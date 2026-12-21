@@ -149,7 +149,7 @@ class ReleasesDoNotPushEventsOutOfTheProjection(StatBase):
         self.assertIn("fixture:rate:PL", countries)
 
     def test_public_export_keeps_all_fifty_events(self) -> None:
-        result = build_export(self.store, self.adapters, now=NOW, edition=EDITION)
+        result = build_export(self.store, self.adapters, now=NOW, edition=EDITION, permitted=set(self.adapters))
         events = [e["id"] for area in (result["countries"], result["areas"]) for entry in area.values() for e in entry["events"]]
         self.assertEqual(sorted(events), ["src-a:press:%03d" % n for n in range(50)])
 

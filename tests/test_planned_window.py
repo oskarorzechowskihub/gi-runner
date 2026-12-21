@@ -1,6 +1,7 @@
 """sd-planned-window/1: jedna definicja okna (D−1 20:45, D 20:45] Europe/Warsaw, sprawdzana wektorami ze specyfikacji."""
 from contextlib import closing, redirect_stdout
 from datetime import date, datetime, time, timedelta, timezone
+import hashlib
 import importlib.util
 import inspect
 import io
@@ -20,6 +21,15 @@ from CloudGiWindow import planned_window
 from gi_sources import newsroom, portal_export
 from gi_sources.newsroom import build_feed, edition_window
 from gi_sources.store import SourceStore
+from gi_sources.registry import build_adapters
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_claude_v51_rights_ledger_20261220 import PRIVATE, add, boot, grant, profile  # noqa: E402
+
+# GI-I10: projekcja publiczna powstaje tylko z decyzją właściciela w rejestrze praw (public_display i użycie prywatne
+# ważne w dniu wydania). Fikcyjny rejestr: jedno źródło z prawem projekcji, zgody od 1 I 2026 (przed każdym wektorem).
+PUBLIC_SOURCE = sorted(sid for sid, adapter in build_adapters().items() if adapter.rights.public_projection == 'ALLOW')[0]
+LEDGER = add(boot(profile(PUBLIC_SOURCE)),
+             *(grant(PUBLIC_SOURCE, use, valid_from='2026-01-01') for use in PRIVATE + ['public_display']))
 
 VECTORS = json.loads((ROOT / 'tests/OKNO_PLANOWANE_WEKTORY.json').read_bytes())
 
@@ -139,8 +149,11 @@ class CloudPackageEndToEndTests(unittest.TestCase):
                 pass
             load = Mock(return_value=({'generation': 7, 'at': utc(now)}, (temp / 'kv.sqlite3').read_bytes()))
             out, public = temp / 'out', temp / 'public'
+            (temp / 'ledger.jsonl').write_bytes(LEDGER)
             argv = ['Build-CloudGiPackage.py', '--date', day.isoformat(), '--planned-window', '--out', str(out),
-                    '--repo', str(ROOT), '--tools', str(ROOT / 'tools'), '--public-out', str(public)]
+                    '--repo', str(ROOT), '--tools', str(ROOT / 'tools'), '--public-out', str(public),
+                    '--rights-ledger', str(temp / 'ledger.jsonl'),
+                    '--rights-ledger-sha256', hashlib.sha256(LEDGER).hexdigest()]
             error = None
             with patch.object(sys, 'argv', argv), patch.object(sys, 'path', list(sys.path)), \
                     patch.object(build_cloud, 'datetime', clock(now)), patch.object(build_cloud, 'load_consistent', load), \
@@ -157,6 +170,7 @@ class CloudPackageEndToEndTests(unittest.TestCase):
         load.assert_called_once_with('kv', cutoff)
         self.assertEqual([(call['edition'], call['cutoff'], call['since_at']) for call in feeds], [(day, time(20, 45), start)])
         self.assertEqual([call['since_at'] for call in exports], [start])
+        self.assertEqual([set(call['permitted']) for call in exports], [{PUBLIC_SOURCE}])
         return {'error': error, 'parts': parts, 'public_created': public_created, 'write': write, 'now': now}
 
     def test_planned_window_never_yields_assumed_or_previous_marker(self):

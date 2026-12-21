@@ -13,11 +13,31 @@ from time import sleep
 from zoneinfo import ZoneInfo
 
 from CloudGiWindow import edition_is_open, planned_window
-from gi_source_rights import CATALOG_PIN, SIDECAR, from_catalog, ledger_report, load_ledger, private_permitted, rights_status, seal
+from gi_source_rights import (CATALOG_PIN, SIDECAR, evaluate, from_catalog, ledger_report, load_ledger, private_permitted,
+                              rights_status, seal)
 
 
 WARSAW = ZoneInfo('Europe/Warsaw')
 READ_DELAYS = (0, 5, 15, 20, 30)
+
+
+def public_permitted(adapters, rights_view, ledger, day):
+    """GI-I10: źródła, z których wolno wygenerować projekcję publiczną dnia `day`. Zgodę na użycie publiczne tworzy wyłącznie
+    jawna decyzja właściciela w rejestrze praw (public_display ważne tego dnia, na ocenionych warunkach — evaluate); katalog
+    bez decyzji daje public_use HOLD także w zatwierdzonym zakresie prywatnego wydania, więc bez rejestru zbiór jest pusty.
+    Użycie publiczne jest nadbudową nad prywatnym: źródło bez ważnego tego dnia zbierania i użycia prywatnego
+    (private_permitted — np. LAB albo odwołane automatic_fetch) wypada także z projekcji, mimo zgody public_display.
+    Przypięty katalog dodatkowo zostawia tylko źródła PRODUCTION, a prawo kodu (public_projection == ALLOW) obowiązuje
+    zawsze. Pusty zbiór = brak artefaktu publicznego."""
+    if ledger is None:
+        return set()
+    private = private_permitted(ledger, day)
+    allowed = {sid for sid, adapter in adapters.items()
+               if adapter.rights.public_projection == 'ALLOW' and sid in private
+               and evaluate(ledger, sid, 'public_display', day)['allowed']}
+    if rights_view is not None:
+        allowed &= {profile['source_id'] for profile in rights_view['sources'] if profile['stage'] == 'PRODUCTION'}
+    return allowed
 
 
 def load_consistent(kv, cutoff):
@@ -138,6 +158,16 @@ def main():
     from gi_sources.store import SourceStore
     from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render
 
+    adapters = build_adapters()
+    public_sources = None
+    if args.public_out is not None:
+        # GI-I10: prawa przed generacją projekcji publicznej, jak przed pakietem prywatnym; bez podstawy nic nie powstaje
+        # i baza nie jest nawet odczytywana.
+        public_sources = public_permitted(adapters, rights_view, ledger, args.date)
+        if not public_sources:
+            raise SystemExit('Projekcja publiczna wstrzymana: brak decyzji właściciela o użyciu publicznym (rejestr praw, '
+                             'public_display) ważnej %s dla źródła z prawem projekcji — artefakt publiczny nie powstaje.'
+                             % args.date.isoformat())
     try:
         meta, raw = load_consistent(KV.from_env(), cutoff)
     except KVError as error:   # GI-026: typowany błąd magazynu — komunikat i kod 1 jak dawny SystemExit z runner.kv
@@ -150,7 +180,6 @@ def main():
             if sql.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                 raise ValueError('Niespójna baza GI.')
             cutoff_utc = cutoff.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
-        adapters = build_adapters()
         with closing(SourceStore(db_path, readonly=True)) as store:
             # GI-I14: luki źródeł i ocena wydania z jednego stanu — na chwilę cutoffu (SourceStore.source_states_at).
             at_cutoff = {state['source_id']: state for state in store.source_states_at(cutoff_utc)}
@@ -168,7 +197,7 @@ def main():
                 from gi_sources.portal_export import build_export
 
                 public_result = build_export(store, adapters, now=datetime.fromisoformat(meta['at']),
-                                             edition=args.date, since_at=since)
+                                             permitted=public_sources, edition=args.date, since_at=since)
     if feed['plan_status'] != 'CUTOFF_REACHED':
         raise ValueError('Generator nie potwierdził zamknięcia okna.')
     if args.planned_window and feed['window']['since_source'] != 'PLANNED_WINDOW':
