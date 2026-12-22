@@ -25,7 +25,9 @@ KV_VALUE_LIMIT = 25 * MIB                       # twardy limit wartości Workers
 # Read-side safety budgets, separate from the writer's three-part budget. The
 # 64-part ceiling preserves historical small-part fixtures; byte total stays at
 # the writer's full capacity. 512 MiB is a candidate safety ceiling (no rollout
-# before checking actual current/prev size and approved growth forecast).
+# before checking actual current/prev size and approved growth forecast). The
+# writer refuses a larger database (stage_xz) and size_alarm counts towards it:
+# otherwise a cycle would commit a generation that no reader accepts.
 META_READ_LIMIT = 1024 * 1024
 RAW_READ_LIMIT = 512 * MIB
 READ_PART_LIMIT = 64
@@ -40,7 +42,7 @@ class Inconsistent(Exception):
 
 
 class TooLarge(Exception):
-    """Baza po kompresji przekracza MAX_PARTS × PART_BYTES — nic nie zapisano."""
+    """Baza po kompresji przekracza MAX_PARTS × PART_BYTES albo rozpakowana przekracza RAW_READ_LIMIT — nic nie zapisano."""
 
 
 def sha(data):
@@ -207,6 +209,8 @@ def compress(raw, encoding, preset=6):
 def stage_xz(raw, meta, part_bytes=PART_BYTES, max_parts=MAX_PARTS, preset=6):
     """Przygotowuje zapis xz-ab: (store, [(key, data)]). Nic nie zapisuje. preset 9 (DEC-17 krok 2, kompakcja): słownik
     64 MiB zamiast 8 MiB — czytelnik bez zmian, lzma.decompress bierze parametry ze strumienia."""
+    if len(raw) > RAW_READ_LIMIT:     # read_db odrzuca większą: takiej generacji nie odczytałby nikt, także następny cykl
+        raise TooLarge(f'{len(raw)} B rozpakowanej bazy > {RAW_READ_LIMIT} B limitu odczytu')
     comp = compress(raw, 'xz', preset)
     n = max(1, -(-len(comp) // part_bytes))
     if n > max_parts:
@@ -220,13 +224,15 @@ def stage_xz(raw, meta, part_bytes=PART_BYTES, max_parts=MAX_PARTS, preset=6):
     return store, parts
 
 
-def size_alarm(largest_value, total_stored, kind='gzip-legacy', max_parts=None, part_bytes=None):
+def size_alarm(largest_value, total_stored, kind='gzip-legacy', max_parts=None, part_bytes=None, raw_bytes=0):
     """'ok' | 'warn' | 'alarm'.
     gzip-legacy: jedyna wartość bazy względem progów WARN_BYTES / ALARM_BYTES (limit KV 25 MiB na wartość).
     xz-ab: każda część ma z konstrukcji ≤ PART_BYTES (< 25 MiB), więc pełna część przy ≥ 2 częściach to stan normalny —
-    liczy się tylko zajętość pułapu MAX_PARTS × PART_BYTES (CAP_WARN / CAP_ALARM); po jego przekroczeniu stage_xz → TooLarge."""
+    liczy się zajętość pułapu MAX_PARTS × PART_BYTES i limitu odczytu RAW_READ_LIMIT przez rozpakowaną bazę (`raw_bytes`),
+    ta większa (CAP_WARN / CAP_ALARM); po przekroczeniu któregokolwiek stage_xz → TooLarge. Limit odczytu kończy się
+    pierwszy: baza 512 MiB zajmuje po xz ok. 74 % pułapu części (pomiar na powiększonej kopii, 22 XII 2026)."""
     if kind == 'xz-ab':
-        used = total_stored / ((max_parts or MAX_PARTS) * (part_bytes or PART_BYTES))
+        used = max(total_stored / ((max_parts or MAX_PARTS) * (part_bytes or PART_BYTES)), raw_bytes / RAW_READ_LIMIT)
         return 'alarm' if used >= CAP_ALARM else 'warn' if used >= CAP_WARN else 'ok'
     if largest_value >= ALARM_BYTES:
         return 'alarm'
@@ -415,7 +421,7 @@ def restore_file_plan(raw, meta, now, nature=GI_NATURE):
     new['restored_from'] = 'file'
     new.pop('restored_generation', None)
     new['summary'] = restore_summary('restore-file', raw, store, report, data_at, now)
-    new['size_state'] = size_alarm(max(p['bytes'] for p in store['parts']), store['stored_bytes'], 'xz-ab')
+    new['size_state'] = size_alarm(max(p['bytes'] for p in store['parts']), store['stored_bytes'], 'xz-ab', raw_bytes=len(raw))
     return new, parts, report
 
 
@@ -477,7 +483,8 @@ def main(argv=None):
         report = check_gi_db(raw)   # i być bazą GI o obsługiwanym schemacie, bez naruszeń kluczy obcych
         new['data_at'] = new.get('data_at') or data_time(raw)  # prev_store sprzed tej zmiany nie ma data_at
         new['summary'] = restore_summary('restore-prev', raw, new['store'], report, new['data_at'], now)
-        new['size_state'] = size_alarm(max(p['bytes'] for p in new['store']['parts']), new['store']['stored_bytes'], 'xz-ab')
+        new['size_state'] = size_alarm(max(p['bytes'] for p in new['store']['parts']), new['store']['stored_bytes'], 'xz-ab',
+                                       raw_bytes=len(raw))
     else:
         path = Path(args[1])
         data = path.read_bytes()
