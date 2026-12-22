@@ -1,8 +1,8 @@
 """IND-009: niezależna, sprawdzona kopia bazy lokalnego harmonogramu i jej odtworzenie. Bez KV, Drive i sieci.
 
 Kopia to katalog `gi-<kwadrans UTC>` z bazą źródeł, dziennikiem kwadransów i spisem KOPIA.json. Powstaje pod nazwą roboczą,
-jest odczytywana z dysku i dopiero sprawdzona dostaje swoją nazwę, więc każdy widoczny katalog jest kompletny. Znikają tylko
-starsze kopie tej samej bazy i tylko wtedy, gdy dwie najnowsze zgadzają się ze swoimi sumami.
+jest odczytywana z dysku i dopiero sprawdzona dostaje swoją nazwę, więc każdy widoczny katalog jest kompletny. Znika tylko
+wcześniejszy stan tej samej bazy, i to dopiero wtedy, gdy dwie jej najnowsze kopie zgadzają się ze swoimi sumami.
 """
 from __future__ import annotations
 
@@ -28,7 +28,9 @@ FILES = (DB_NAME, LEDGER)
 
 
 class CopyError(RuntimeError):
-    pass
+    def __init__(self, code, names=()):
+        super().__init__(code)
+        self.names = list(names)                                 # kopie, o które chodzi
 
 
 def _open(path):
@@ -52,19 +54,29 @@ def _sync(path):
         os.close(handle)
 
 
-def _slots(path):
-    """Pierwszy wiersz dziennika odróżnia bazy, które trafiłyby do jednego folderu; ostatni zakończony nazywa kopię."""
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        first = db.execute("SELECT slot, started_at FROM slots ORDER BY slot LIMIT 1").fetchone()
-        last = db.execute("SELECT max(slot) FROM slots WHERE status<>'RUNNING'").fetchone()[0]
-    return first and f"{first[0]} {first[1]}", last
+def _history(db):
+    """Zakończone kwadranse. Taki wiersz już się nie zmienia, więc dziennik wcześniejszego stanu bazy to początek jej dziennika."""
+    return db.execute("SELECT slot, started_at, finished_at, status, missed_slots, counts, error FROM slots WHERE status<>'RUNNING' ORDER BY slot").fetchall()
 
 
-def _origin(copy):
+def _ours(copy, history):
+    """Czy kopia to wcześniejszy stan tej bazy. Nie jest nim kopia innej bazy ani drugiej gałęzi: bazy odtworzonej z tej samej
+    kopii, która dalej zbierała osobno. Dziennika nie da się odczytać: też nie."""
     try:
-        return json.loads((copy / MANIFEST).read_text(encoding="utf-8")).get("origin")
-    except (OSError, ValueError, AttributeError):
-        return None                                              # uszkodzoną zgłosi check()
+        with _open(copy / LEDGER) as db:
+            own = _history(db)
+    except sqlite3.Error:
+        return False
+    return bool(own) and own == history[:len(own)]
+
+
+def _refuse_foreign(present, history, code):
+    """Dobra kopia z inną historią zatrzymuje pracę, zamiast po cichu zniknąć albo zostać odtworzona za właściwą. Uszkodzona nie
+    zatrzymuje: po odtworzeniu ze starszej zostaje w folderze."""
+    foreign = [copy for copy in present if not _ours(copy, history)]
+    if any(good(copy) for copy in foreign):
+        raise CopyError(code, [copy.name for copy in foreign])
+    return foreign
 
 
 def _remove(copy):
@@ -94,19 +106,22 @@ def check(copy):
     return manifest
 
 
-def _rotate(folder, keep, origin):
-    """Zostaje `keep` najnowszych kopii. Dopóki dwie najnowsze nie są dobre, nic nie znika; nie znika też kopia, której spis nie
-    mówi, że to ta sama baza. Zwraca nazwy uszkodzonych."""
-    present, damaged = copies(folder), []
-    for copy in present[:2]:
-        try:
-            check(copy)
-        except CopyError:
-            damaged.append(copy.name)
-    for old in [] if damaged else present[keep:]:
-        if _origin(old) == origin:
-            _remove(old)
-    return damaged
+def good(copy):
+    try:
+        return bool(check(copy))
+    except CopyError:
+        return False
+
+
+def _rotate(folder, keep, history):
+    """Zostaje `keep` najnowszych kopii tej bazy. Dopóki dwie najnowsze nie są dobre, nic nie znika, a kopia, której historii ta
+    baza nie zawiera, nie znika nigdy. Zwraca nazwy uszkodzonych."""
+    present = copies(folder)
+    ours = [copy for copy in present if _ours(copy, history)]
+    damaged = [copy for copy in ours[:2] if not good(copy)]
+    for old in [] if damaged else ours[keep:]:
+        _remove(old)
+    return [copy.name for copy in present if copy in damaged or copy not in ours]
 
 
 def make(directory, folder, *, hours, keep):
@@ -120,21 +135,23 @@ def make(directory, folder, *, hours, keep):
         raise CopyError("LOCAL_COPY_FOLDER_MISSING")            # np. dysk nie jest podłączony; nie tworzymy go po cichu
     if folder.is_relative_to(source):
         raise CopyError("LOCAL_COPY_FOLDER_INSIDE_DATA")
-    origin, slot = _slots(source / LEDGER)
-    if slot is None:
+    with closing(sqlite3.connect((source / LEDGER).as_uri() + "?mode=ro", uri=True)) as db:
+        history = _history(db)
+    if not history:
         return {"copy": "WAITING"}                               # żaden kwadrans się jeszcze nie zakończył
-    moment, earlier = datetime.fromtimestamp(slot, timezone.utc), copies(folder)
-    if any(_origin(copy) not in (origin, None) for copy in earlier):
-        raise CopyError("LOCAL_COPY_FOLDER_OF_ANOTHER_STORE")
+    present = copies(folder)
+    damaged = _refuse_foreign(present, history, "LOCAL_COPY_FOLDER_OF_ANOTHER_STORE")
+    moment, earlier = datetime.fromtimestamp(history[-1][0], timezone.utc), [copy for copy in present if copy not in damaged]
+    final = folder / moment.strftime("gi-%Y%m%dT%H%MZ")
+    if final in damaged:
+        raise CopyError("LOCAL_COPY_DAMAGED", [final.name])      # nazwę zajmuje uszkodzona; następny kwadrans zrobi nową
     if earlier:
         newest = datetime.strptime(earlier[0].name, "gi-%Y%m%dT%H%MZ").replace(tzinfo=timezone.utc)
-        if newest > moment:                                      # zegar na chwilę wyprzedził czas albo folder dzielą dwie kopie bazy
-            raise CopyError("LOCAL_COPY_NEWER_THAN_STORE")
         if moment == newest or (moment - newest).total_seconds() < hours * 3600:
             return {"copy": "CURRENT", "name": earlier[0].name}
     for abandoned in folder.glob(".gi-*.czesc"):               # po przerwaniu; pracuje tu jeden proces (blokada katalogu danych)
         shutil.rmtree(abandoned)
-    _rotate(folder, keep, origin)                              # zmniejszenie --copies-keep zwalnia miejsce, zanim będzie potrzebne
+    _rotate(folder, keep, history)                             # zmniejszenie --copies-keep zwalnia miejsce, zanim będzie potrzebne
     work, sums = Path(tempfile.mkdtemp(prefix=".gi-", suffix=".czesc", dir=folder)), {}
     try:
         for name in FILES:
@@ -145,18 +162,17 @@ def make(directory, folder, *, hours, keep):
         with _open(work / DB_NAME) as db:
             records = db.execute("SELECT count(*) FROM record_revisions").fetchone()[0]
             observations = db.execute("SELECT count(*) FROM observations").fetchone()[0]
-        manifest = {"schema": SCHEMA, "slot": slot, "origin": origin, "revisions": records, "observations": observations, "sha256": sums}
+        manifest = {"schema": SCHEMA, "slot": history[-1][0], "revisions": records, "observations": observations, "sha256": sums}
         (work / MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         _sync(work / MANIFEST)
         _sync(work)
         check(work)
-        final = folder / moment.strftime("gi-%Y%m%dT%H%MZ")
         os.rename(work, final)
         _sync(folder)
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
-    damaged = _rotate(folder, keep, origin)
+    damaged = _rotate(folder, keep, history)
     return {"copy": "SAVED", "name": final.name, "revisions": records, "observations": observations,
             "same_disk": folder.stat().st_dev == source.stat().st_dev, **({"damaged": damaged} if damaged else {})}
 
@@ -171,8 +187,6 @@ def restore(folder, directory):
     if target.exists() and (not target.is_dir() or any(target.iterdir())):
         raise CopyError("LOCAL_RUNTIME_DIRECTORY_NOT_EMPTY")
     present, damaged = copies(folder), []
-    if len({_origin(copy) for copy in present} - {None}) > 1:
-        raise CopyError("LOCAL_COPY_FOLDER_OF_SEVERAL_STORES")      # najnowsza mogłaby być z innej bazy niż utracona
     for abandoned in target.parent.glob(f".{glob.escape(target.name)}-*.czesc"):   # po przerwanym odtwarzaniu
         shutil.rmtree(abandoned)
     for copy in present:
@@ -181,6 +195,8 @@ def restore(folder, directory):
         except CopyError:
             damaged.append(copy.name)
             continue
+        with _open(copy / LEDGER) as db:                         # najnowsza mogłaby być z innej bazy niż utracona; wybiera właściciel
+            _refuse_foreign([other for other in present if other.name not in damaged], _history(db), "LOCAL_COPY_FOLDER_OF_SEVERAL_STORES")
         target.parent.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix=f".{target.name}-", suffix=".czesc", dir=target.parent))
         try:

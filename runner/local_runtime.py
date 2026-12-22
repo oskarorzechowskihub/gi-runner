@@ -24,7 +24,7 @@ import time
 from gi_sources.registry import DB_NAME, build_adapters, data_dir
 from gi_sources.runner import DEFERRED_STATUS, SUCCESS_STATUSES, Scheduler
 from gi_sources.store import SourceStore, utc_text
-from runner.local_copies import LEDGER, CopyError, check, copies, make, restore
+from runner.local_copies import LEDGER, CopyError, copies, good, make, restore
 
 SLOT_SECONDS = 900
 SLOT_OFFSET = 240
@@ -405,17 +405,14 @@ def copy(args):
         result = make(args.data_dir, args.copies_to, hours=args.copy_hours, keep=args.copies_keep)
     except (CopyError, OSError, ValueError, sqlite3.Error) as error:
         name = str(error) if isinstance(error, CopyError) else getattr(error, "strerror", None) or getattr(error, "sqlite_errorname", None)
-        result = {"copy": "FAILED", "error": name or type(error).__name__}
+        result = {"copy": "FAILED", "error": name or type(error).__name__, **named(error)}
     print(json.dumps(result), flush=True)
     return int(result["copy"] == "FAILED" or "damaged" in result)
 
 
-def verdict(path):
-    try:
-        check(path)
-        return "OK"
-    except CopyError:
-        return "DAMAGED"
+def named(error):
+    """Kopie, o które chodzi, żeby właściciel wiedział, co przenieść."""
+    return {"copies": error.names} if getattr(error, "names", None) else {}
 
 
 def main(argv=None):
@@ -452,7 +449,7 @@ def main(argv=None):
                 parser.error("status is read-only")
             parts, report, code = {"slots": lambda: LocalRuntime.status(args.data_dir)}, {}, 0
             if args.copies_to:
-                parts["copies"] = lambda: {path.name: verdict(path) for path in copies(args.copies_to)}
+                parts["copies"] = lambda: {path.name: "OK" if good(path) else "DAMAGED" for path in copies(args.copies_to)}
             for part, read in parts.items():                     # each on its own: after losing a disk one of them is gone
                 try:
                     report[part] = read()
@@ -482,7 +479,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 0
     except (LocalRuntimeError, CopyError, ValueError, OSError, sqlite3.Error) as error:
-        print(json.dumps({"status": "FAILED", "error": str(error) if isinstance(error, (LocalRuntimeError, CopyError)) else type(error).__name__}),
+        print(json.dumps({"status": "FAILED", "error": str(error) if isinstance(error, (LocalRuntimeError, CopyError)) else type(error).__name__, **named(error)}),
               file=sys.stderr, flush=True)
         return 1
 

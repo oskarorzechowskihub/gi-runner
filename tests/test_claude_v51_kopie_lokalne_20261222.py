@@ -231,15 +231,118 @@ class LocalCopies(unittest.TestCase):
         for copy in copies(self.folder):
             check(copy)
 
-    def test_a_copy_dated_ahead_is_reported_instead_of_stopping_the_next_ones(self):
+    def together(self, *directories):
+        """Ten sam kwadrans w kilku bazach, jedna kilka sekund po drugiej."""
+        self.clock.advance(SLOT)
+        for directory in directories:
+            with self.runtime(directory) as runtime:
+                self.assertEqual(runtime.run_slot()["status"], "SUCCESS")
+            self.clock.advance(5)
+        self.clock.advance(-5 * len(directories))
+
+    def refused(self, directory, names):
+        with self.assertRaisesRegex(CopyError, "LOCAL_COPY_FOLDER_OF_ANOTHER_STORE") as raised:
+            make(directory, self.folder, hours=0, keep=2)
+        self.assertEqual(raised.exception.names, names)
+
+    def test_two_stores_from_one_copy_never_push_out_each_others_copies(self):
+        """Baza odtworzona na próbę pracuje obok oryginału z tym samym folderem."""
         self.three_copies()
-        ahead = self.folder / "gi-20361220T1004Z"
-        shutil.copytree(self.folder / self.names()[0], ahead)
+        trial = self.base / "próba"
+        restore(self.folder, trial)
+        self.together(trial, self.data)
+        make(trial, self.folder, hours=0, keep=8)
+        first, common = self.names()[:1], self.names()[1:]
+        for _ in range(4):
+            self.together(trial, self.data)
+            self.refused(self.data, first)                       # od pierwszego kwadransa, także gdy próbna już nic nie zapisuje
+        self.assertEqual(self.names(), first + common)
+        self.assertEqual(make(trial, self.folder, hours=0, keep=2)["copy"], "SAVED")
+        self.assertEqual((len(self.names()), self.names()[1:]), (2, first))   # wspólne wcześniejsze stany są w obu nowszych
+
+    def test_going_back_to_the_old_store_keeps_the_copies_of_the_restored_one(self):
+        """Po awarii praca trwa na odtworzonej bazie, a potem ktoś uruchamia harmonogram na starym katalogu."""
+        self.three_copies()
+        restored = self.base / "odtworzona"
+        restore(self.folder, restored)
+        for _ in range(3):
+            self.slot(restored)
+            self.assertEqual(make(restored, self.folder, hours=0, keep=4)["copy"], "SAVED")
+        kept, only_there = self.names(), self.names()[:3]
+        for _ in range(4):
+            self.slot(self.data)
+            self.refused(self.data, only_there)
+        self.assertEqual(self.names(), kept)
+        self.slot(restored)
+        self.assertEqual(make(restored, self.folder, hours=0, keep=4)["copy"], "SAVED")   # właściwa baza pracuje dalej
+
+    def test_a_copy_made_during_a_slot_is_still_an_earlier_state_of_the_store(self):
+        """Wiersz trwającego kwadransa jeszcze się zmieni, więc nie rozstrzyga, czyja to kopia."""
         self.slot()
-        with self.assertRaisesRegex(CopyError, "NEWER_THAN_STORE"):
-            self.make()
-        shutil.rmtree(ahead)
+        self.clock.advance(SLOT)
+        with self.runtime(self.data) as runtime:
+            slot = local_runtime.slot_for(self.clock.now())
+            with runtime.journal:
+                runtime.journal.execute("INSERT INTO slots VALUES(?,?,NULL,'RUNNING',0,'{}',NULL)", (slot, "2026-12-20T10:34:00Z"))
+            self.assertEqual(self.make()["copy"], "SAVED")
+            runtime._finish(slot, "SUCCESS", {"OK": 1})
+        self.assertEqual((self.make()["copy"], len(self.names())), ("SAVED", 2))
+        self.assertEqual(restore(self.folder, self.base / "nowa")["restore"], "RESTORED")
+
+    def test_copies_of_both_branches_in_one_folder_are_never_chosen_by_chance(self):
+        self.three_copies()
+        trial, other = self.base / "próba", self.base / "kopie próby"
+        restore(self.folder, trial)
+        other.mkdir()
+        self.together(trial, self.data)
+        make(trial, other, hours=0, keep=8)
+        self.together(trial, self.data)
+        self.make()
+        moved = copies(other)[0].name
+        os.rename(other / moved, self.folder / moved)
+        code, said = self.cli("--data-dir", self.base / "nowa", "--copies-to", self.folder, "restore")
+        self.assertEqual((code, said), (1, [{"status": "FAILED", "error": "LOCAL_COPY_FOLDER_OF_SEVERAL_STORES", "copies": [moved]}]))
+        os.rename(self.folder / moved, other / moved)
+        self.assertEqual(restore(self.folder, self.base / "nowa")["restore"], "RESTORED")
+
+    def test_after_going_on_from_an_older_copy_the_damaged_newer_one_neither_blocks_nor_vanishes(self):
+        self.three_copies()
+        newest = self.names()[0]
+        self.damage(self.folder / newest)
+        restored = self.base / "odtworzona"
+        self.assertEqual(restore(self.folder, restored)["damaged"], [newest])
+        for _ in range(4):
+            self.slot(restored)
+            told = make(restored, self.folder, hours=0, keep=2)
+            self.assertEqual((told["copy"], told["damaged"]), ("SAVED", [newest]))
+        self.assertEqual((len(self.names()), self.names()[-1]), (3, newest))
+        # Ta sama data co nowa kopia: nazwa zajęta przez uszkodzoną, więc błąd, a następny kwadrans robi nową.
+        self.slot(restored)
+        with self.runtime(restored) as runtime:
+            slot = runtime.journal.execute("SELECT max(slot) FROM slots").fetchone()[0]
+        taken = self.folder / datetime.fromtimestamp(slot, timezone.utc).strftime("gi-%Y%m%dT%H%MZ")
+        shutil.copytree(self.folder / newest, taken)
+        with self.assertRaisesRegex(CopyError, "DAMAGED") as raised:
+            make(restored, self.folder, hours=0, keep=2)
+        self.assertEqual(raised.exception.names, [taken.name])
+        self.slot(restored)
+        self.assertEqual(make(restored, self.folder, hours=0, keep=2)["copy"], "SAVED")
+
+    def test_after_a_clock_jump_the_store_goes_on_from_a_copy_made_before_it(self):
+        """Data na chwilę skoczyła o rok: dziennik i kopia mają kwadrans z przyszłości, więc baza czekałaby do tej daty."""
+        self.three_copies()
+        before, year = self.names(), 365 * 86400
+        self.clock.advance(year)
+        self.slot()
         self.assertEqual(self.make()["copy"], "SAVED")
+        self.clock.advance(-year)
+        self.assertEqual((self.slot()["error"], self.make()["copy"]), ("CLOCK_INCONSISTENT", "CURRENT"))
+        ahead, aside, restored = self.folder / self.names()[0], self.base / "z przyszłości", self.base / "odtworzona"
+        os.rename(ahead, aside)
+        self.assertEqual((restore(self.folder, restored)["name"], self.slot(restored)["status"]), (before[0], "SUCCESS"))
+        self.assertEqual(make(restored, self.folder, hours=0, keep=8)["copy"], "SAVED")
+        os.rename(aside, ahead)
+        self.refused(restored, [ahead.name])
 
     def test_a_clock_far_behind_the_ledger_is_an_error_not_a_quiet_wait(self):
         with mock.patch.object(local_runtime, "LocalRuntime", lambda directory, **_: self.runtime(directory)):
