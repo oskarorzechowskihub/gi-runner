@@ -544,8 +544,10 @@ class SourceStore:
         """GI-057: the digest names a response this source's own fetch receipt recorded no later than `until`."""
         if not isinstance(response_sha256, str) or not _SHA256.fullmatch(response_sha256):
             return False
-        return self.db.execute("SELECT 1 FROM fetch_receipts WHERE source_id=? AND response_sha256=? AND requested_at<=? LIMIT 1",
-                               (source_id, response_sha256, until)).fetchone() is not None
+        # Newest first: the digest asked about is almost always a recent one. The answer (is there any) does not depend on
+        # the order, but from the oldest end the index is read through the source's whole history for every event.
+        return self.db.execute("SELECT 1 FROM fetch_receipts WHERE source_id=? AND response_sha256=? AND requested_at<=? "
+                               "ORDER BY requested_at DESC LIMIT 1", (source_id, response_sha256, until)).fetchone() is not None
 
     def requests_since(self, source_id: str, since: str) -> int:
         return self.db.execute("SELECT COUNT(*) FROM fetch_receipts WHERE source_id=? AND requested_at>=?",
