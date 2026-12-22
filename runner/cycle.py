@@ -33,7 +33,8 @@ DEC-17 krok 2 (runner.retention), domyślnie wyłączony: GI_DB_COMPACT=1 — pr
 skompresowana presetem 9 (te same dane, mniej bajtów); GI_DB_RETENTION=plan — raz na dobę liczba wierszy operacyjnych do
 archiwizacji, bez zmian; GI_DB_RETENTION=apply (tylko z GI_DB_COMPACT=1) — raz na dobę archiwum w KV, odczyt zwrotny, DELETE.
 Alarm rozmiaru w chmurze (po udanym zapisie — dane są bezpieczne): gzip-legacy — ::warning:: od 15 MiB, ::error:: i kod 6 od 20 MiB;
-xz-ab — ::warning:: od 75 %, ::error:: i kod 6 od 90 % pułapu MAX_PARTS × PART_BYTES.
+xz-ab — ::warning:: od 75 %, ::error:: i kod 6 od 90 % pułapu MAX_PARTS × PART_BYTES albo limitu odczytu rozpakowanej bazy
+(RAW_READ_LIMIT), zależnie od tego, co bliżej. Baza ponad którykolwiek z nich nie jest zapisywana (kod 7).
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
 Porażka źródła w podsumowaniu (`failed_detail`): ostatnie próby z dziennika pobrań (numer, wynik, status HTTP, ms) i dobowy
 profil czasu odpowiedzi tego źródła — bez adresów; sam kod TIMEOUT nie odróżnia zawieszenia od zbyt wolnej odpowiedzi.
@@ -563,9 +564,9 @@ def main() -> int:
         try:
             store, parts = dbstore.stage_xz(raw, meta, preset=retention.COMPACT_PRESET if summary.get('compacted') else 6)
         except dbstore.TooLarge as e:
-            print(f'::error::Baza GI za duża na budżet części KV ({e}) — {nothing_written("baza bez zmian")}; '
+            print(f'::error::Baza GI za duża na magazyn KV ({e}) — {nothing_written("baza bez zmian")}; '
                   'potrzebny krok 2 magazynu')
-            print(json.dumps({**summary, 'error': nothing_written('baza za duża na budżet części'), **effects()})); return 7
+            print(json.dumps({**summary, 'error': nothing_written('baza za duża na magazyn'), **effects()})); return 7
         for key, data in parts:          # części najpierw, do slotu, na który nie wskazuje bieżąca meta
             put(key, data)
         new_meta['store'] = store
@@ -610,7 +611,7 @@ def main() -> int:
             new_meta['last_brief_date'], new_meta['last_brief_until'] = today, pending_brief['until']
             new_meta['brief_refs'] = keep_brief_refs(meta.get('brief_refs'), today, ref)
             summary['brief'] = pending_brief['counts']
-    new_meta['size_state'] = state = dbstore.size_alarm(largest, total, want_layout)
+    new_meta['size_state'] = state = dbstore.size_alarm(largest, total, want_layout, raw_bytes=len(raw))
     try:
         put(KEY_META, json.dumps(new_meta).encode(), if_generation=gen)
     except Conflict:
@@ -635,11 +636,12 @@ def main() -> int:
     print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw), 'layout': want_layout, 'stored_bytes': total,
                       'largest_value': largest, 'kv_writes': len(written), 'size_state': state}))
     if state == 'alarm':
-        print(f'::error::Magazyn GI ({want_layout}): największa wartość {largest} B, razem {total} B — próg alarmu (DEC-17); wymagany następny krok')
+        print(f'::error::Magazyn GI ({want_layout}): największa wartość {largest} B, razem {total} B, rozpakowana baza {len(raw)} B — '
+              'próg alarmu (DEC-17); wymagany następny krok')
         return 6
     if state == 'warn':
-        print(f'::warning::Magazyn GI ({want_layout}): największa wartość {largest} B, razem {total} B — próg ostrzeżenia '
-              f'(gzip-legacy: 15 MiB na wartość; xz-ab: 75 % pułapu części) (DEC-17)')
+        print(f'::warning::Magazyn GI ({want_layout}): największa wartość {largest} B, razem {total} B, rozpakowana baza {len(raw)} B — '
+              'próg ostrzeżenia (gzip-legacy: 15 MiB na wartość; xz-ab: 75 % pułapu części albo limitu odczytu) (DEC-17)')
     return 0 if r.returncode == 0 else 1
 
 

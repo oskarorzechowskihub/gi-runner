@@ -36,10 +36,10 @@ Drugie, osobne zgłoszenie dotyczy dostawy redakcyjnej (gi-drive-daily.yml):
 Trzecie zgłoszenie dotyczy magazynu bazy (DEC-17):
 
 - STORAGE_SIZE: wiersz podsumowania najnowszego zakończonego cyklu (log joba `cycle`) ma `size_state` `warn` albo
-  `alarm`. Progi liczy sam cykl (runner/dbstore.size_alarm: xz-ab 75 % / 90 % pułapu części), więc alarm ich nie
-  powiela. Przy `warn` cykl kończy się sukcesem, a ostrzeżenie trafiało tylko do logu; przy `alarm` cykl kończy się
-  kodem 6. Zgłoszenie przy `warn` daje wyprzedzenie na decyzję właściciela o kroku 2 DEC-17, zanim cykle zaczną kończyć
-  się kodem 6.
+  `alarm`. Progi liczy sam cykl (runner/dbstore.size_alarm: xz-ab 75 % / 90 % pułapu części albo limitu odczytu
+  rozpakowanej bazy), więc alarm ich nie powiela. Przy `warn` cykl kończy się sukcesem, a ostrzeżenie trafiało tylko
+  do logu; przy `alarm` cykl kończy się kodem 6. Zgłoszenie przy `warn` daje wyprzedzenie na decyzję właściciela
+  o kroku 2 DEC-17, zanim cykle zaczną kończyć się kodem 6.
 
 Czwarte zgłoszenie dotyczy jakości pakietu redakcyjnego:
 
@@ -317,7 +317,7 @@ def cycle_summary(log_text):
 def evaluate_storage(github, runs, now):
     """Stan magazynu z najnowszego zakończonego cyklu na main, który zapisał generację (ma wiersz podsumowania)."""
     state = {'checked_at': iso(now), 'checked': False, 'run': None, 'generation': None, 'layout': None,
-             'stored_bytes': None, 'largest_value': None, 'size_state': None, 'alarms': []}
+             'stored_bytes': None, 'largest_value': None, 'db_bytes': None, 'size_state': None, 'alarms': []}
     completed = sorted((r for r in runs if r.get('status') == 'completed' and r.get('conclusion') in ('success', 'failure')),
                        key=lambda r: parse_time(r['created_at']), reverse=True)
     for run in completed[:MAX_LOG_LOOKUPS]:
@@ -329,12 +329,13 @@ def evaluate_storage(github, runs, now):
             continue
         state.update(checked=True, run=run.get('id'), generation=summary.get('generation'), layout=summary.get('layout'),
                      stored_bytes=summary.get('stored_bytes'), largest_value=summary.get('largest_value'),
-                     size_state=summary.get('size_state'))
+                     db_bytes=summary.get('db_bytes'), size_state=summary.get('size_state'))
         if state['size_state'] in STORAGE_STATES:
             state['alarms'].append({'code': 'STORAGE_SIZE',
                                     'detail': f'size_state {state["size_state"]} w cyklu {run.get("id")} '
                                               f'(generacja {state["generation"]}, {state["layout"]}, razem '
-                                              f'{state["stored_bytes"]} B, największa wartość {state["largest_value"]} B)'})
+                                              f'{state["stored_bytes"]} B, największa wartość {state["largest_value"]} B, '
+                                              f'rozpakowana baza {state["db_bytes"]} B)'})
         return state
     return state
 
@@ -343,10 +344,10 @@ def storage_issue_body(state):
     lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml).', '']
     for alarm in state['alarms']:
         lines.append(f'- **{alarm["code"]}**: {alarm["detail"]}')
-    lines += ['', 'Progi liczy cykl (runner/dbstore.size_alarm): xz-ab — warn od 75 %, alarm od 90 % pułapu części; '
-                  'przy alarmie cykl kończy się kodem 6.', '',
+    lines += ['', 'Progi liczy cykl (runner/dbstore.size_alarm): xz-ab — warn od 75 %, alarm od 90 % pułapu części albo limitu '
+                  'odczytu rozpakowanej bazy; przy alarmie cykl kończy się kodem 6.', '',
               'Decyzja właściciela (DEC-17 krok 2, opis w gi-runner #33): najpierw zmienna repozytorium GI_DB_COMPACT=1 '
-              'i obserwacja stored_bytes, potem GI_DB_RETENTION=plan, potem apply. Zgłoszenie zamknie się samo, gdy '
+              'i obserwacja stored_bytes i db_bytes, potem GI_DB_RETENTION=plan, potem apply. Zgłoszenie zamknie się samo, gdy '
               'size_state wróci do ok.']
     return '\n'.join(lines)
 
