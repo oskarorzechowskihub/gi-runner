@@ -7,7 +7,6 @@ gi-store z runner/kv.py: PUT z If-Generation = 204 przy zgodnej generacji meta, 
 import json
 import socket
 import threading
-import time
 import unittest
 import urllib.request
 from unittest import mock
@@ -88,13 +87,6 @@ def drop(conn, *_):          # połączenie zamknięte bez żadnej odpowiedzi
     return None
 
 
-def stall(seconds, raw=b''):
-    def step(conn, *_):
-        conn.sendall(raw)
-        time.sleep(seconds)
-    return step
-
-
 def gi_store(conn, line, headers, body, store, respond=True):
     """Kontrakt gi-store: GET → 200/404; PUT z If-Generation → 409, gdy generacja bieżącej meta się różni."""
     method, path = line.split(' ')[:2]
@@ -156,9 +148,22 @@ class TransportMatrix(unittest.TestCase):
 
     def test_stall_mid_body_times_out_then_full(self):
         head = b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe'
+        gave_up = threading.Event()
+
+        def stall(conn, *_):                 # część treści, potem cisza, aż klient sam zrezygnuje
+            conn.sendall(head)
+            conn.settimeout(10)
+            try:
+                conn.recv(1)
+            except ConnectionError:
+                pass
+            gave_up.set()
+
         with mock.patch.object(kvmod, 'ATTEMPT_TIMEOUT', 0.5):
-            server, kv = self.run_get([stall(2.0, head), send(OK)])
+            server, kv = self.run_get([stall, send(OK)])
+            kv.sleep = lambda _s: setattr(kvmod, 'ATTEMPT_TIMEOUT', 300)     # krótki limit tylko dla próby, która utknęła
             self.assertEqual(kv.get('k'), b'hello')
+        self.assertTrue(gave_up.wait(10))
         self.assertEqual(len(server.requests), 2)
 
     def test_429_with_retry_after_then_full(self):
