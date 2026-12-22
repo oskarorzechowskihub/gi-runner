@@ -91,12 +91,17 @@ def brief_clock(now=None):
 
 
 def clear_dead_leases(path) -> int:
-    """Blokady `run --due` zabitego przy limicie czasu (SIGKILL: bez `finally`, bez zwolnienia). Ich właściciel nie żyje,
-    a cykl jest jedynym zapisującym tej prywatnej kopii bazy (CAS generacji w KV). Zapisane do KV kazałyby następnemu
-    cyklowi czekać do wygaśnięcia — harmonogram 30 min > odstęp cykli 15 min: SCHEDULER_ALREADY_RUNNING, exit 1."""
+    """Blokady `run --due`, który skończył się bez ich zwolnienia: zabity przy limicie czasu albo z braku pamięci (bez
+    `finally`) lub z pełnym dyskiem. Ich właściciel nie żyje, a cykl jest jedynym zapisującym tej prywatnej kopii bazy
+    (CAS generacji w KV). Zapisane do KV kazałyby następnemu cyklowi czekać do wygaśnięcia — harmonogram 30 min > odstęp
+    cykli 15 min: SCHEDULER_ALREADY_RUNNING, exit 1. Bez blokad plik zostaje bajt w bajt (nieudany cykl bez zmian nic
+    nie zapisuje; samo DELETE na pustej tabeli zmienia nagłówek)."""
+    if not Path(path).exists():
+        return 0
     con = sqlite3.connect(path)
     try:
-        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leases'").fetchone():
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leases'").fetchone() \
+                or not con.execute('SELECT 1 FROM leases').fetchone():
             return 0
         cleared = con.execute('DELETE FROM leases').rowcount
         con.commit()
@@ -386,11 +391,15 @@ def main() -> int:
         print('::warning::Cykl GI: za mało czasu na `run --due` po rezerwie na zapis — bez zapytań do źródeł (zostają należne)')
     if r.returncode == 124:
         summary['timeout_seconds'] = round(run_timeout)
-        cleared = clear_dead_leases(DB)
-        if cleared:
-            summary['dead_leases_cleared'] = cleared
     if r.returncode:  # komunikat błędu (bez danych rekordów) do diagnozy
         summary['stderr_tail'] = r.stderr.strip()[-300:]
+        try:
+            cleared = clear_dead_leases(DB)
+        except sqlite3.Error as e:       # np. nadal pełny dysk: baza z cudzą blokadą nie może trafić do KV
+            print(json.dumps({**summary, 'error': nothing_written(f'nie da się zwolnić blokad przerwanego przebiegu ({type(e).__name__})'),
+                              **effects()})); return 5
+        if cleared:
+            summary['dead_leases_cleared'] = cleared
     try:
         out = json.loads(r.stdout)
         runs = [x for x in (out if isinstance(out, list) else out.get('runs', [out])) if isinstance(x, dict)]
