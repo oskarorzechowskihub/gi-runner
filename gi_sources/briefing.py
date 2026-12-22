@@ -259,6 +259,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
 
     indicators = []
     seen_series: set[str] = set()
+    unannounced = store.unannounced(until)
     other_series = 0
     # A correction = the value changed. A revision that only changed the source's status flag (Eurostat 'p' → final,
     # same value) is listed among the source changes, but it does not mark a series as corrected.
@@ -269,7 +270,8 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
             continue
         seen_series.add(change["entity_id"])
         series = store.series(change["entity_id"])
-        latest = store.latest_observations(change["entity_id"], 2, until=until)   # GI-I25: no value read after the cutoff
+        # GI-I25: no value read after the cutoff, nor one its run announced only after it (that is the next edition's news)
+        latest = store.latest_observations(change["entity_id"], 2, until=until, unannounced=unannounced)
         if not series or not latest:
             continue
         # The package lists the headline series and every corrected one; the rest are counted.

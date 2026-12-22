@@ -265,6 +265,9 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
         if change["kind"] == "OBSERVATION_NEW" and change["entity_kind"] == "series" and change["detected_at"] <= until:
             period = json.loads(change["detail_json"] or "{}").get("period_start") or ""
             series_runs.setdefault(change["entity_id"], []).append((period, change))
+    # A run crossing a cutoff stores a reading before it and announces it after it: the reading belongs to the later edition,
+    # so the earlier one does not show it and the later one does not take it for already known.
+    unannounced = {moment: store.unannounced(moment) for moment in (since, until)}
     for change in rows:
         kind, entity = change["kind"], change["entity_id"]
         if kind == "OBSERVATION_METADATA":
@@ -365,8 +368,9 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 revised[entity] = entry
                 out["STAT_REVISION"].append(entry)
                 continue
-            before = store.db.execute("SELECT MAX(period_start) FROM observations WHERE series_id=? AND recorded_at<=?", (entity, since)).fetchone()[0]
-            latest = store.latest_observations(entity, 2, until=until)
+            before = store.db.execute("SELECT MAX(period_start) FROM observations WHERE series_id=? AND recorded_at<=? AND run_id IS NOT ?",
+                                      (entity, since, unannounced[since].get(entity))).fetchone()[0]
+            latest = store.latest_observations(entity, 2, until=until, unannounced=unannounced[until])
             if not latest:
                 continue
             # GI-I05: a release carries the same evidence as a record, from the version known at the cutoff: VALID only when
