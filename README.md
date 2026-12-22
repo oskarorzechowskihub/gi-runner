@@ -51,8 +51,8 @@ python -m runner.local_runtime --data-dir /private/gi-local status
 - Odbiór lokalny: syntetyczne odpowiedzi + rzeczywiste SQLite, doba 96 slotów
   w kontrolowanym zegarze, restart i zabicie osobnego procesu także podczas
   trwającej transakcji; brak rzeczywistej 24-godzinnej pracy na serwerze,
-  potwierdzenia kosztu utrzymania, migracji produkcyjnej bazy i odtworzenia
-  z niezależnej kopii. Nadal wymagana decyzja właściciela przed aktywacją.
+  potwierdzenia kosztu utrzymania i migracji produkcyjnej bazy. Nadal
+  wymagana decyzja właściciela przed aktywacją.
 
 ```sh
 python -m unittest discover -s tests -p test_codex_local_runtime.py -v
@@ -83,6 +83,7 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
   godzinę lub dłużej nie odpowiedziało żadne źródło (`NO_ANSWER`, zwykle sieć tego komputera).
 - Wydanie pominięte przez dłuższą przerwę jest dostarczane po powrocie, od najstarszego: do miesiąca wstecz, licząc od
   pierwszego kwadransa harmonogramu albo pierwszej dostawy w folderze. Nowy, pusty folder dostaje więc też te zaległe.
+  Wydania do archiwum kopiuj, nie przenoś: przeniesione wróci przy następnej dostawie, zbudowane z nowszej bazy.
 - Każdy plik jest zapisywany raz, w całości i nigdy zastępowany, a `REDAKCJA_READY.json` powstaje na końcu. Przerwana
   dostawa kończy się przy następnym kwadransie z plików już zapisanych; zmieniony plik jest zgłaszany, nie poprawiany.
 - Dwie dostawy uruchomione naraz nie przeszkadzają sobie: druga czeka i potwierdza komplet pierwszej. Blokada działa na
@@ -90,8 +91,8 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
 - Folder kopiuj w całości, z ukrytymi plikami (trzymają sumy kontrolne). Folder wewnątrz repozytorium jest odrzucany.
 - Generacją jest numer kwadransa ostatniego odczytu w bazie; jest większa od generacji chmurowych, a zaległe wydania oddane
   razem mają ten sam numer.
-- Zatrzymanie harmonogramu w trakcie dostawy usuwa jej pliki tymczasowe (prywatną kopię bazy); po zaniku zasilania mogą
-  zostać w katalogu tymczasowym systemu.
+- Zatrzymanie harmonogramu w trakcie dostawy, także przez zamknięcie okna terminala, usuwa jej pliki tymczasowe (prywatną
+  kopię bazy); po zaniku zasilania mogą zostać w katalogu tymczasowym systemu.
 - Prawa bez zmian: wydania 13–22 XII 2026 wymagają przypiętego katalogu (`--rights-catalog`), rejestr praw
   (`--rights-ledger` z sumą) tylko zawęża dostawę. Projekcja publiczna nie powstaje z bazy lokalnej.
 - Odtworzenie bez Drive: `gi_local_handoff.py` kopiuje pokwitowany pakiet na inny nośnik i porównuje bajty,
@@ -99,6 +100,43 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
 - Odbiór w chmurze: ta sama baza przez KV i z dysku daje identyczny pakiet poza numerem generacji (także na prywatnej
   kopii prawdziwej bazy); przerwania zapisu, 16 pełnych dysków, dwie dostawy naraz, komputer bez sieci, wyłączony na noc i na
   kilka zamknięć. Brak odbioru na komputerze właściciela i naturalnej doby.
+
+### IND-009 — niezależna kopia lokalnej bazy i jej odtworzenie (kandydat, Linux)
+
+```sh
+mkdir -m 700 /mnt/drugi-dysk/gi-kopie      # folder musi istnieć, najlepiej na innym dysku niż baza
+python -m runner.local_runtime --data-dir /private/gi-local --copies-to /mnt/drugi-dysk/gi-kopie watch
+# Stan kopii (każda czytana i sprawdzana od nowa) oraz odtworzenie do nowego albo pustego katalogu:
+python -m runner.local_runtime --data-dir /private/gi-local --copies-to /mnt/drugi-dysk/gi-kopie status
+python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/drugi-dysk/gi-kopie restore
+```
+
+- Kopia powstaje po kwadransie, co 6 godzin (`--copy-hours`, najwyżej 24): baza źródeł i dziennik kwadransów z jednego
+  zatwierdzonego stanu. Widoczna staje się dopiero po odczytaniu z dysku, z pominięciem pamięci systemu, i sprawdzeniu sum,
+  spójności i kluczy obcych.
+- Zostaje 8 kopii (`--copies-keep`, najmniej 2); na dysku potrzebne jest miejsce na jedną więcej. Znika tylko wcześniejszy
+  stan tej samej bazy, i to wtedy, gdy dwie najnowsze kopie są dobre. Uszkodzona, która nim nie jest (np. nowsza od tej,
+  z której odtworzono) albo której dziennika nie da się sprawdzić, zostaje, a każda nowa kopia wymienia ją w `damaged`
+  z kodem 1, dopóki jej nie usuniesz. Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który
+  przestał odpowiadać i nie zgłasza błędu, zatrzymuje też pobieranie.
+- `restore` bierze najnowszą dobrą kopię, wymienia nowsze uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
+  istniejących danych. Podaj podkatalog dysku, a nie sam punkt montowania. Kwadranse po kopii są potem widoczne jako
+  pominięte, a wydarzenia pobrane ponownie po odtworzeniu starszej kopii mogą jeszcze raz trafić do najbliższego wydania.
+- Jeden folder należy do jednej bazy. Dobra kopia z inną historią zatrzymuje kopiowanie (`LOCAL_COPY_FOLDER_OF_ANOTHER_STORE`)
+  i odtwarzanie (`LOCAL_COPY_FOLDER_OF_SEVERAL_STORES`), a `copies` wymienia jej nazwę. Tak jest też, gdy dwie bazy wyszły
+  z jednej kopii: odtworzona na próbę pracuje obok oryginału, harmonogram wrócił na stary katalog po pracy na odtworzonym
+  albo najnowszej kopii nie dało się odczytać tylko w chwili odtwarzania. Zdecyduj, która baza jest właściwa; kopie drugiej
+  przenieś, a jeśli ma dalej pracować, daj jej osobny folder. `restore` widzi tylko folder: jeśli zapisywała w nim jedna
+  z tych baz, oddaje jej stan.
+- `same_disk: true` ostrzega, że kopia nie przeżyje awarii dysku.
+- Dziennik wyprzedzający zegar (data komputera na chwilę skoczyła) to `CLOCK_INCONSISTENT` i kod 1: do tej daty nic nie jest
+  pobierane. Przenieś z folderu kopie z przyszłą datą i odtwórz wcześniejszą do nowego katalogu.
+- `status` zwraca 1, gdy któraś kopia jest uszkodzona (`DAMAGED`), ma inną historię (`OTHER_STORE`, kopiowanie stoi) albo
+  brakuje bazy lub folderu, i pokazuje to, co zostało.
+- Zapisuje jeden proces naraz: blokada katalogu danych obejmuje kwadrans i kopię.
+- Odbiór w chmurze: zabicie procesu na każdej linii kopiowania i odtwarzania, wyścig sześciu procesów, zapis w trakcie
+  kopiowania, dysk po cichu zapisujący inne bajty, dwie bazy z jednej kopii w jednym folderze, dziewięć za małych dysków
+  z prawdziwą bazą 85 MB (kopia ok. 1 s). Produkcyjny magazyn chmurowy bez zmian.
 
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 

@@ -36,6 +36,7 @@ from runner.local_runtime import LocalRuntime  # noqa: E402
 STEP_SECONDS = 300
 LOOKBACK_DAYS = 31
 LOCAL_NOTES = ('collection_breaks', 'read_after_cutoff')
+WRITER = '.sd_writer'           # Deliver-GiDrive.py oznacza tak folder wydania, który założyło; cudzy o nazwie daty go nie ma
 stopped, working = [], []       # kod wyjścia po sygnale zatrzymania; działające narzędzie
 
 
@@ -44,14 +45,16 @@ class StepFailed(RuntimeError):
 
 
 def clean_up_when_stopped():
-    """SIGTERM albo Ctrl+C kończy działające narzędzie, a potem to, po zwykłym sprzątaniu. Bez wyjątku z obsługi sygnału: sygnał
-    przychodzi nieraz dwa razy (do całej grupy procesów i od harmonogramu) i drugi przerywałby usuwanie prywatnej kopii bazy."""
+    """SIGTERM, Ctrl+C albo zamknięcie terminala kończy działające narzędzie, a potem to, po zwykłym sprzątaniu. Bez wyjątku
+    z obsługi sygnału: sygnał przychodzi nieraz dwa razy (do całej grupy procesów i od harmonogramu) i drugi przerywałby usuwanie
+    prywatnej kopii bazy. Pod nohup zamknięcie terminala nadal niczego nie zatrzymuje."""
     def stop(number, _frame):
         stopped.append(128 + number)
         for process in working:
             process.kill()
-    for number in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(number, stop)
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if number != signal.SIGHUP or signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, stop)
 
 
 def run_tool(temp, name, *args, accept=(0,)):
@@ -87,14 +90,16 @@ def editions(folder, last, first):
 
 
 def deliver(args, edition, last, temp):
-    """Raport o wydaniu albo None: wcześniejsze wydanie, w którego oknie komputer nie pracował, nie ma czego oddać."""
+    """Raport o wydaniu albo None: wcześniejsze wydanie, w którego oknie komputer nie pracował, nie ma czego oddać, chyba że jego
+    dostawę zaczęto z innej bazy. Ta kończy się z plików już zapisanych albo jest zgłaszana."""
     tool, report = partial(run_tool, temp), {'edition': edition.isoformat()}
     if TOOLS.parent in (folder := args.folder.resolve(), *folder.parents):
         raise StepFailed('Folder dostaw musi leżeć poza repozytorium: pakiet jest prywatny.')
     since, cutoff = planned_window(edition)
     collected = LocalRuntime.answered(args.data_dir, since, cutoff)
-    if edition != last and not collected:
-        return {**report, 'delivery': 'UNFINISHED'} if (folder / edition.isoformat()).exists() else None
+    started = (folder / edition.isoformat() / WRITER).is_file()
+    if edition != last and not (collected or started):
+        return None
     build_rights, expected = [], []
     if in_scope(edition):
         if args.rights_catalog is None:
@@ -111,7 +116,7 @@ def deliver(args, edition, last, temp):
     if LocalRuntime.collecting(args.data_dir, cutoff):
         return {**report, 'delivery': 'WAITING'}
     if not collected:
-        return {**report, 'delivery': 'EMPTY'}
+        return {**report, 'delivery': 'UNFINISHED' if started else 'EMPTY'}
     package, before = Path(temp) / 'package', Path(temp) / 'GI_PAKIET.json'
     status = json.loads(tool('Deliver-GiDrive.py', *target, '--fetch-previous', before).stdout)['status']
     previous = ['--previous-package', before] if status == 'PREVIOUS_VERIFIED' else ['--previous-status', status]

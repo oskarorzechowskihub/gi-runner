@@ -24,10 +24,10 @@ import time
 from gi_sources.registry import DB_NAME, build_adapters, data_dir
 from gi_sources.runner import DEFERRED_STATUS, SUCCESS_STATUSES, Scheduler
 from gi_sources.store import SourceStore, utc_text
+from runner.local_copies import LEDGER, CopyError, make, restore, states
 
 SLOT_SECONDS = 900
 SLOT_OFFSET = 240
-LEDGER = "local-runtime.sqlite3"
 LOCK = "local-runtime.lock"
 SCHEMA_VERSION = 1
 FULL = frozenset(("OK", "OK_NO_CHANGE"))
@@ -49,7 +49,7 @@ class RuntimeBusy(LocalRuntimeError):
 
 
 class StopRequested(KeyboardInterrupt):
-    """Routine SIGTERM stop (systemd stop, host shutdown, timeout) handled like Ctrl+C."""
+    """Routine stop (systemd stop, host shutdown, timeout, closed terminal) handled like Ctrl+C."""
 
 
 def _stop_requested(signum, _frame):
@@ -61,8 +61,11 @@ def install_stop_signal():
     # scheduler lease (30 min) and the source lease stay in the store and the next
     # slots report BLOCKED until they expire. As with Ctrl+C, the source unit rolls
     # back (BaseException) and both leases are released; the RUNNING slot becomes
-    # INTERRUPTED on the next start, never SUCCESS.
+    # INTERRUPTED on the next start, never SUCCESS. A closed terminal (SIGHUP) is
+    # the same stop, unless the process was started to outlive it (nohup).
     signal.signal(signal.SIGTERM, _stop_requested)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, _stop_requested)
 
 
 def now_utc():
@@ -223,7 +226,10 @@ class LocalRuntime:
         with self.journal:
             last = self.journal.execute("SELECT slot,status FROM slots ORDER BY slot DESC LIMIT 1").fetchone()
             if last is not None and slot <= last["slot"]:
-                return {"slot": slot, "status": "NOT_DUE", "last_slot": last["slot"], "last_status": last["status"]}
+                # A ledger well ahead of the clock means one of them is wrong. Nothing is collected under a doubtful date,
+                # so say it: otherwise harvesting would stand still, looking healthy, until that date.
+                wrong_clock = {"error": "CLOCK_INCONSISTENT"} if last["slot"] - slot > SLOT_SECONDS else {}
+                return {"slot": slot, "status": "NOT_DUE", "last_slot": last["slot"], "last_status": last["status"], **wrong_clock}
             missed = 0 if last is None else (slot - last["slot"]) // SLOT_SECONDS - 1
             self.journal.execute("INSERT INTO slots VALUES(?,?,NULL,'RUNNING',?,'{}',NULL)",
                                  (slot, utc_text(moment), missed))
@@ -308,8 +314,15 @@ class LocalRuntime:
 
     @staticmethod
     def collecting(directory, until):
-        """Czy trwa jeszcze przebieg rozpoczęty najpóźniej o `until`: jego odczyty mogą należeć do okna, które się wtedy zamknęło."""
-        return any(row["status"] == "RUNNING" and row["started_at"] <= utc_text(until) for row in LocalRuntime.status(directory, limit=1))
+        """Czy trwa jeszcze przebieg rozpoczęty najpóźniej o `until`: jego odczyty mogą należeć do okna, które się wtedy zamknęło.
+        Wpis RUNNING bez działającego harmonogramu to przebieg przerwany (np. zanik zasilania), na który nie ma co czekać."""
+        if not any(row["status"] == "RUNNING" and row["started_at"] <= utc_text(until) for row in LocalRuntime.status(directory, limit=1)):
+            return False
+        try:
+            with process_lock(data_dir(str(directory))):
+                return False
+        except RuntimeBusy:
+            return True
 
     @staticmethod
     def breaks(directory, since, until):
@@ -385,6 +398,23 @@ def deliver(args):
     return process.returncode
 
 
+def copy(args):
+    """Po kwadransie: sprawdzona kopia bazy na innym nośniku (runner/local_copies.py), wynik w jednym wierszu. Błąd kopii nie
+    zatrzymuje pobierania i nie rusza wcześniejszych kopii."""
+    try:
+        result = make(args.data_dir, args.copies_to, hours=args.copy_hours, keep=args.copies_keep)
+    except (CopyError, OSError, ValueError, sqlite3.Error) as error:
+        name = str(error) if isinstance(error, CopyError) else getattr(error, "strerror", None) or getattr(error, "sqlite_errorname", None)
+        result = {"copy": "FAILED", "error": name or type(error).__name__, **named(error)}
+    print(json.dumps(result), flush=True)
+    return int(result["copy"] == "FAILED" or "damaged" in result)
+
+
+def named(error):
+    """Kopie, o które chodzi, żeby właściciel wiedział, co przenieść."""
+    return {"copies": error.names} if getattr(error, "names", None) else {}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", required=True, help="dedicated private local directory, outside checkout")
@@ -395,7 +425,11 @@ def main(argv=None):
                         help="existing private folder: before each slot deliver the closed editions' editorial packages there")
     for name in DELIVERY_RIGHTS:
         parser.add_argument("--" + name, help="passed to tools/gi_local_delivery.py")
-    parser.add_argument("command", choices=("once", "watch", "status"))
+    parser.add_argument("--copies-to", metavar="FOLDER",
+                        help="existing private folder, best on another disk: verified copies of the store; `restore` reads them")
+    parser.add_argument("--copy-hours", type=float, default=6, help="time between copies")
+    parser.add_argument("--copies-keep", type=int, default=8, help="how many copies stay (at least 2)")
+    parser.add_argument("command", choices=("once", "watch", "status", "restore"))
     args = parser.parse_args(argv)
     # Private artifacts on the owner's Linux host. Never write production
     # secrets or configure a service from this CLI.
@@ -403,28 +437,49 @@ def main(argv=None):
     install_stop_signal()
     try:
         bounded(args.poll, 1, 60, "poll")
+        bounded(args.copy_hours, 0, 24, "copy-hours")          # each new copy re-reads the two newest, so damage shows within a day
+        bounded(args.copies_keep, 2, 1000, "copies-keep")
+        if args.command == "restore":
+            if not args.copies_to:
+                parser.error("restore needs --copies-to")
+            print(json.dumps(restore(args.copies_to, args.data_dir)))
+            return 0
         if args.command == "status":
             if args.initialize:
                 parser.error("status is read-only")
-            print(json.dumps({"slots": LocalRuntime.status(args.data_dir)}, ensure_ascii=False))
-            return 0
+            parts, report, code = {"slots": lambda: LocalRuntime.status(args.data_dir)}, {}, 0
+            if args.copies_to:
+                parts["copies"] = lambda: states(args.data_dir, args.copies_to)
+            for part, read in parts.items():                     # each on its own: after losing a disk one of them is gone
+                try:
+                    report[part] = read()
+                    code |= part == "copies" and any(state != "OK" for state in report[part].values())
+                except (LocalRuntimeError, OSError, sqlite3.Error) as error:
+                    if len(parts) == 1:
+                        raise
+                    report[part], code = {"error": str(error) if isinstance(error, LocalRuntimeError) else type(error).__name__}, 1
+            print(json.dumps(report, ensure_ascii=False))
+            return int(code)
         with LocalRuntime(args.data_dir, initialize=args.initialize, budget=args.budget) as runtime:
-            previous, delivered = None, 0
+            previous, delivered, uncopied = None, 0, 0
             while True:
                 if args.deliver_to and (previous is None or runtime.due()):
                     delivered = deliver(args)
                 result = runtime.run_slot()
                 if result != previous:
                     print(json.dumps(result, ensure_ascii=False), flush=True)
+                    if args.copies_to:
+                        uncopied = copy(args)
                 previous = result
                 if args.command == "once":
                     effective_status = result.get("last_status") if result["status"] == "NOT_DUE" else result["status"]
-                    return 1 if effective_status in ("FAILED", "BLOCKED", "INTERRUPTED") or delivered not in (0, 3) else 0
+                    failed = effective_status in ("FAILED", "BLOCKED", "INTERRUPTED") or result.get("error") == "CLOCK_INCONSISTENT"
+                    return 1 if failed or delivered not in (0, 3) or uncopied else 0
                 time.sleep(args.poll)
     except KeyboardInterrupt:
         return 0
-    except (LocalRuntimeError, ValueError, OSError, sqlite3.Error) as error:
-        print(json.dumps({"status": "FAILED", "error": str(error) if isinstance(error, LocalRuntimeError) else type(error).__name__}),
+    except (LocalRuntimeError, CopyError, ValueError, OSError, sqlite3.Error) as error:
+        print(json.dumps({"status": "FAILED", "error": str(error) if isinstance(error, (LocalRuntimeError, CopyError)) else type(error).__name__, **named(error)}),
               file=sys.stderr, flush=True)
         return 1
 
