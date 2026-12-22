@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -113,6 +114,18 @@ class Editions(unittest.TestCase):
         self.assertEqual((code, result['status'], result['error']), (3, 'REFUSED_PACKAGE_WRITE', 'different_sealed_delivery'))
         self.assertEqual((tree(self.drive / '2026-11-25'), tree(self.root / 'handoff' / '2026-11-25'), tree(self.drive / 'NAJNOWSZY')), before)
         self.assertEqual((self.root / 'editions' / '2026-11-25' / 'result.json').read_bytes(), receipt)
+
+    def test_step_4_another_version_is_refused_by_the_drive_alone(self):
+        """ED-D03: folder lokalny przepadł (albo dostarcza inny komputer), więc odmówić może tylko paczka leżąca już na Dysku."""
+        self.assertEqual(self.run_day('2026-11-25')[0], 0)
+        delivered = tree(self.drive / '2026-11-25')
+        other = feed('2026-11-25', generated='2026-11-25T20:01:00Z')
+        shutil.rmtree(self.root / 'handoff' / '2026-11-25')
+        self.assertEqual(self.run_day('2026-11-25', other)[1]['status'], 'LOCAL_ONLY_DRIVE_WRITE_FAILED')
+        self.assertEqual((tree(self.drive / '2026-11-25'), tree(self.drive / 'NAJNOWSZY')), (delivered, delivered))
+        shutil.rmtree(self.drive / '2026-11-25')   # sam NAJNOWSZY też nie przyjmuje innej wersji swojego dnia
+        self.assertEqual(self.run_day('2026-11-25', other)[1]['status'], 'LOCAL_ONLY_DRIVE_WRITE_FAILED')
+        self.assertEqual(tree(self.drive / 'NAJNOWSZY'), delivered)
 
     def test_step_5_invalid_input_is_refused_before_any_write(self):
         cases = {

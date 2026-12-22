@@ -351,9 +351,10 @@ class ArchiveKeys(Fixture):
         side = {}                                       # ta sama treść w osobnym magazynie wyznacza adres archiwum
         key = retention.apply(self.copy('probe.sqlite3'), NOW, put=side.__setitem__, get=side.get, generation=7)['archive']
         self.kv.put(key, b'cudza tresc')
-        before = self.snapshot()
-        with self.assertRaises(retention.ArchiveNotVerified):
-            retention.apply(self.db, NOW, put=self.kv.put, get=self.kv.get, generation=7)
+        before, waits = self.snapshot(), []
+        with self.assertRaisesRegex(retention.ArchiveNotVerified, 'leży inna treść'):
+            retention.apply(self.db, NOW, put=self.kv.put, get=self.kv.get, generation=7, sleep=waits.append)
+        self.assertEqual(waits, [])                     # odmowa od razu i z tą przyczyną, a nie po próbach odczytu zwrotnego
         self.assertEqual(self.kv.get(key), b'cudza tresc')
         self.assertEqual(self.snapshot(), before)
 

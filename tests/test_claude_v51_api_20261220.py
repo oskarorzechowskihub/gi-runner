@@ -111,6 +111,20 @@ class SinceIsARealMoment(Base):
         self.assertEqual(self.get("/ecosystem/audit", {"since": "2026-01-01"})[0], 400)     # ten kontrakt wymaga godziny
         self.assertEqual(self.get("/editorial/brief", {"since": "2026-12-16T19:45:00Z"})[0], 200)
 
+    def test_a_day_that_does_not_exist_is_refused_not_ignored(self) -> None:
+        """Dzień spoza kalendarza potraktowany jak brak daty dałby odpowiedź dla dzisiaj, wyglądającą na prawidłową."""
+        with closing(SourceStore(self.path, data_nature="TEST_FIXTURE")) as store:
+            store.put_series(Series("s:1", "sejm-votings", "s:1", "Seria", "%", "M", "PL", "LEVEL", "https://sejm.gov.pl/1"),
+                             now=STAMP, parser_version="1", rights_ref="fixture")
+        for route, name, rest in (("/calendar", "from", {}), ("/calendar", "to", {}), ("/editorial/newsroom", "date", {}),
+                                  ("/overview/current", "date", {}), ("/poland/sejm/votings", "date", {}),
+                                  ("/poland/sejm/overview", "date", {}), ("/economy/observations", "since", {"id": "s:1"})):
+            self.assertEqual(self.get(route, {**rest, name: "2026-12-17"})[0], 200, route)
+            for value in ("2026-02-30", "2027-02-29", "2026-04-31", "2026-13-01", "2026-00-10", "2026-12-00"):
+                with self.subTest(route=route, name=name, value=value):
+                    status, body = self.get(route, {**rest, name: value})
+                    self.assertEqual((status, body.get("error")), (400, "INVALID_DATE"), body)
+
 
 class CalendarPagesForward(Base):
     """GI-038: każda strona kalendarza posuwa się naprzód; dzień ponad limit nie zapętla czytelnika."""
@@ -216,6 +230,18 @@ class StatisticsAnnouncements(Base):
                    if e["kind"] == "STATISTICS_RELEASE"]
         self.assertEqual(sorted((e["date"], e["canonical_id"]) for e in entries),
                          [("2026-12-21", "ecb:b"), ("2026-12-21", "gus:a"), ("2026-12-22", "gus:c1"), ("2026-12-22", "gus:d")])
+
+    def test_neither_a_missing_key_nor_a_shared_one_merges_two_publications(self) -> None:
+        with closing(SourceStore(self.path, data_nature="TEST_FIXTURE")) as store:
+            for item in (self.series("gus:a", "gus-dbw-indicators", "2026-12-21", None),      # jedno źródło, dwie serie bez wskaźnika
+                         self.series("gus:b", "gus-dbw-indicators", "2026-12-21", None),
+                         self.series("gus:c", "gus-dbw-indicators", "2026-12-22", "CPI"),     # ten sam wskaźnik dwóch źródeł
+                         self.series("ecb:c", "ecb-data", "2026-12-22", "CPI")):
+                store.put_series(item, now=STAMP, parser_version="1", rights_ref="fixture")
+        entries = [e for e in self.ok("/calendar", {"from": "2026-12-18", "to": "2026-12-31"})["entries"]
+                   if e["kind"] == "STATISTICS_RELEASE"]
+        self.assertEqual(sorted((e["date"], e["canonical_id"]) for e in entries),
+                         [("2026-12-21", "gus:a"), ("2026-12-21", "gus:b"), ("2026-12-22", "ecb:c"), ("2026-12-22", "gus:c")])
 
 
 class WholeProcesses(Base):

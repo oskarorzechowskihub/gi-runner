@@ -653,6 +653,19 @@ class RunBudget(CycleBase):
         self.assertLessEqual(sum(t for _, t in calls) + cycle.SAVE_RESERVE,
                              cycle.SAVE_RESERVE + cycle.BRIEF_TIMEOUT + 59)
 
+    def test_store_operations_share_the_deadline_of_the_cycle(self):
+        """GI-020: termin magazynu = koniec budżetu cyklu + KV_GRACE. Bez niego zapis czekałby, aż zadanie ubije GitHub."""
+        self.assertEqual(self.cycle('xz-ab'), 0)
+        made, real = [], KV.from_env
+
+        def from_env(**kw):
+            made.append(real(**kw))
+            return made[-1]
+        with mock.patch.object(cycle.KV, 'from_env', side_effect=from_env):
+            code, out, _, _ = self.cycle_with_left(75)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([kv.deadline for kv in made], [500.0 + cycle.SAVE_RESERVE + 75 + cycle.KV_GRACE])
+
 
 if __name__ == '__main__':
     unittest.main()
