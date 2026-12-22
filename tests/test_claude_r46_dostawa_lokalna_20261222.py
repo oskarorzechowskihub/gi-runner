@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -123,6 +124,31 @@ class FolderInPlaceOfDrive(Case):
             self.command("--package", str(self.source))
         self.assertFalse(self.root.exists())
 
+    def test_a_second_delivery_waits_and_confirms_the_first(self):
+        """Harmonogram i ręczne uruchomienie naraz, każde z innym pakietem: jeden komplet, oba bez błędu."""
+        other = fixture.bundle()
+        other["delivery_snapshot"]["gi_generation"] = 3
+        other = delivery.recover_package(json.dumps(other).encode(), DAY)
+        drive = delivery.Folder(self.root)
+        command = [sys.executable, str(ROOT / "tools" / "Deliver-GiDrive.py"), "--date", DAY.isoformat(), "--folder", str(self.root),
+                   "--package", str(self.source)]
+        with drive.writing():
+            second = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env={k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"})
+            with self.assertRaises(subprocess.TimeoutExpired):
+                second.wait(3)
+            self.assertEqual(list(self.root.iterdir()), [])
+            folder = delivery.destination(drive, DAY.isoformat(), create=True)
+            delivery.deliver(drive, folder, other, delivery.editorial_ticket(other, DAY))
+        receipt = json.loads(second.communicate(timeout=60)[0])
+        self.assertEqual((second.returncode, [f["created"] for f in receipt["files"]]), (0, [False] * 4))
+        self.assertEqual(self.visible(), {**other, "REDAKCJA_READY.json": delivery.editorial_ticket(other, DAY)})
+
+    def test_a_refused_write_leaves_the_checksum_of_the_existing_file(self):
+        self.command("--package", str(self.source))
+        with self.assertRaises(FileExistsError):
+            delivery.Folder(self.root).put(str(self.target), "GI_PAKIET.md", b"inny")
+        self.assertFalse(any(f["created"] for f in self.command("--check-existing")["files"]))
+
     def test_disk_without_hard_links_keeps_the_same_rules(self):
         with mock.patch("os.link", side_effect=PermissionError("brak twardych dowiązań")):
             self.command("--package", str(self.source))
@@ -132,9 +158,13 @@ class FolderInPlaceOfDrive(Case):
         self.assertEqual(self.visible(), self.parts)
 
 
+OK = [RunResult("ec-press-corner", "OK")]
+OFFLINE = [RunResult("ec-press-corner", "FAILED_SOURCE_UNAVAILABLE")]
+
+
 class FakeScheduler:
-    """Zapisuje jeden komunikat przed zamknięciem wydania; reszta (baza, rejestr kwadransów, blokada) jest prawdziwa."""
-    results, moment = [RunResult("ec-press-corner", "OK", "r", None, {}, 1)], None
+    """Zapisuje jeden komunikat, wykryty w podanej chwili; reszta (baza, rejestr kwadransów, blokada) jest prawdziwa."""
+    results, moment, name = OK, None, "lokalny"
 
     def __init__(self, path, adapters, now):
         self.adapters = adapters
@@ -150,17 +180,17 @@ class FakeScheduler:
             store.ensure_source(sid, adapter.schedule.interval_seconds)
 
     def run_due(self, store, deadline_seconds):
-        adapter, at, sha = self.adapters["ec-press-corner"], utc_text(self.moment), "a" * 64
-        if self.results and store.record("press:lokalny") is None:
-            store.start_run(run_id="r", source_id=adapter.source_id, trigger="schedule", correlation_id="c", now=at, app_version="t",
+        adapter, at, sha, name = self.adapters["ec-press-corner"], utc_text(self.moment), "a" * 64, self.name
+        if self.results == OK and store.record("press:" + name) is None:
+            store.start_run(run_id=name, source_id=adapter.source_id, trigger="schedule", correlation_id="c", now=at, app_version="t",
                             parser_version=adapter.parser_version)
-            url = "https://%s/lokalny" % adapter.allowed_hosts[0]
-            store.record_fetch(run_id="r", source_id=adapter.source_id, url=url, requested_at=at, attempt=1, status=200, outcome="OK",
+            url = "https://%s/%s" % (adapter.allowed_hosts[0], name)
+            store.record_fetch(run_id=name, source_id=adapter.source_id, url=url, requested_at=at, attempt=1, status=200, outcome="OK",
                                byte_length=10, elapsed_ms=1, response_sha256=sha, etag=None, last_modified=None)
-            store.put_record(Record("press:lokalny", "press_release", adapter.source_id, "lokalny", {"institution": adapter.publisher}, sha,
-                                    title="Komunikat z lokalnej bazy", occurred_at=at, published_at=at, document_url=url, status="komunikat"),
-                             run_id="r", now=at, parser_version=adapter.parser_version, rights_ref=adapter.rights.ref)
-            store.finish_run("r", now=at, status="OK", duration_ms=1, counters={}, error_code=None, error_detail=None, notes={})
+            store.put_record(Record("press:" + name, "press_release", adapter.source_id, name, {"institution": adapter.publisher}, sha,
+                                    title="Komunikat " + name, occurred_at=at, published_at=at, document_url=url, status="komunikat"),
+                             run_id=name, now=at, parser_version=adapter.parser_version, rights_ref=adapter.rights.ref)
+            store.finish_run(name, now=at, status="OK", duration_ms=1, counters={}, error_code=None, error_detail=None, notes={})
             store.update_state_after_run(adapter.source_id, status="OK", now=at, success=True, changed=True, next_due_at=at, backoff_until=None)
         return self.results
 
@@ -174,19 +204,25 @@ class FromLocalDatabase(Case):
         self.edition = now.date() if now.time() > CUTOFF else now.date() - timedelta(days=1)
         self.cutoff = planned_window(self.edition)[1]
 
-    def slot(self, moment, results=FakeScheduler.results):
-        with mock.patch.multiple(FakeScheduler, moment=self.cutoff - timedelta(minutes=30), results=results), \
+    def slot(self, moment, results=OK, name="lokalny", found=None):
+        with mock.patch.multiple(FakeScheduler, moment=found or self.cutoff - timedelta(minutes=30), results=results, name=name), \
                 LocalRuntime(self.data, initialize=True, now=lambda: moment.astimezone(timezone.utc),
                              scheduler_factory=FakeScheduler) as runtime:
             return runtime.run_slot()
 
-    def deliver(self, patient=True):
+    def deliveries(self):
         """Prawdziwe procesy narzędzi; martwe proxy: każda próba sieci skończyłaby się błędem. Przypięcie praw 13-22 XII osobno."""
         out, dead = io.StringIO(), {k: "http://127.0.0.1:9" for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")}
-        with mock.patch.object(local, "in_scope", return_value=False), mock.patch.dict(os.environ, dead), redirect_stdout(out), \
-                mock.patch.object(local, "patience_end", return_value=datetime.now(WARSAW) + timedelta(days=1 if patient else -1)):
+        with mock.patch.object(local, "in_scope", return_value=False), mock.patch.dict(os.environ, dead), redirect_stdout(out):
             code = local.main(["--data-dir", str(self.data), "--folder", str(self.root)])
-        return code, json.loads(out.getvalue())
+        return code, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def deliver(self):
+        code, (report,) = self.deliveries()
+        return code, report
+
+    def package(self, day=None):
+        return json.loads((self.root / (day or self.edition).isoformat() / "GI_PAKIET.json").read_bytes())
 
     def test_from_the_scheduler_database_to_a_receipted_package(self):
         self.slot(self.cutoff - timedelta(minutes=20))
@@ -198,7 +234,7 @@ class FromLocalDatabase(Case):
         self.assertEqual((code, report["delivery"], report["previous"]), (0, "DELIVERED", "NO_PREVIOUS_DELIVERY"), report)
         folder = self.root / self.edition.isoformat()
         package = json.loads((folder / "GI_PAKIET.json").read_bytes())
-        self.assertIn("Komunikat z lokalnej bazy", json.dumps(package, ensure_ascii=False))
+        self.assertEqual([e["title"] for e in package["events"]], ["Komunikat lokalny"])
         run = LocalRuntime.last_run(self.data)
         self.assertEqual(package["delivery_snapshot"]["gi_generation"], run["slot"] // 900)
         ticket = json.loads((folder / "REDAKCJA_READY.json").read_bytes())
@@ -209,23 +245,102 @@ class FromLocalDatabase(Case):
         self.assertEqual((code, report["delivery"]), (0, "READY"))
         self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
 
-    def test_waits_for_the_network_and_the_backlog_but_not_past_the_morning(self):
-        """Dostawy nie da się zastąpić, więc pierwszy kwadrans po przerwie w pracy komputera nie może jej zamknąć."""
-        after = self.cutoff + timedelta(minutes=5)
-        for name, results in (("bez sieci", [RunResult("x", "FAILED_SOURCE_UNAVAILABLE")]),
-                              ("nadrabianie", [RunResult("x", "OK"), RunResult("y", DEFERRED_STATUS)])):
-            with self.subTest(name=name):
-                self.slot(after, results)
-                self.assertEqual(self.deliver()[1]["delivery"], "WAITING")
-                self.assertEqual(list(self.root.iterdir()), [])
-            after += timedelta(minutes=15)
-        self.slot(after, [RunResult("x", DEFERRED_STATUS)])                    # niczego nie przeczytano: nigdy
-        with mock.patch.object(LocalRuntime, "status", return_value=LocalRuntime.status(self.data)[:1]):
-            self.assertEqual(self.deliver(patient=False)[1]["delivery"], "WAITING")
-        code, report = self.deliver(patient=False)                             # rano: to, co jest, z jawnymi brakami
+    def test_the_edition_is_what_was_known_at_the_cutoff(self):
+        """Późniejsza budowa (sieć wróciła, przybyły dane) niesie to samo wydanie, więc nie ma na co czekać."""
+        self.slot(self.cutoff - timedelta(minutes=20))
+        self.assertEqual(self.slot(self.cutoff + timedelta(minutes=5), OFFLINE)["status"], "FAILED")
+        code, report = self.deliver()
         self.assertEqual((code, report["delivery"]), (0, "DELIVERED"), report)
-        package = json.loads((self.root / self.edition.isoformat() / "GI_PAKIET.json").read_bytes())
-        self.assertGreater(len(package["source_gaps"]), 0)
+        first = self.package()
+        self.slot(self.cutoff + timedelta(minutes=20), name="wieczorny", found=self.cutoff + timedelta(minutes=20))
+        self.root = self.root.parent / "drugi"
+        self.root.mkdir(mode=0o700)
+        self.assertEqual(self.deliver()[1]["delivery"], "DELIVERED")
+        later = self.package()
+        for key in ("events", "cases", "edition_plan", "statistics", "dates_ahead", "source_gaps", "collection_breaks", "window"):
+            self.assertEqual(first[key], later[key], key)
+        self.assertEqual([e["title"] for e in later["events"]], ["Komunikat lokalny"])
+        self.assertEqual([p["excluded"]["after_cutoff_next_edition"] for p in (first, later)], [0, 1])
+
+    def test_an_edition_skipped_by_a_break_is_delivered_after_the_return(self):
+        """Komputer wyłączony przez dwa zamknięcia: wydanie sprzed przerwy nie znika, a dzień bez pracy nie udaje dostawy."""
+        day = timedelta(days=1)
+        self.slot(self.cutoff - 2 * day - timedelta(hours=1), name="pierwszy", found=self.cutoff - 2 * day - timedelta(hours=1))
+        self.slot(self.cutoff - 2 * day + timedelta(minutes=5), OFFLINE)
+        with mock.patch.object(local, "editions", return_value=[self.edition - 2 * day]):
+            self.assertEqual(self.deliver()[1]["delivery"], "DELIVERED")
+        self.slot(self.cutoff - day - timedelta(hours=1), name="przed-przerwa", found=self.cutoff - day - timedelta(hours=1))
+        self.slot(self.cutoff + timedelta(minutes=5), name="po-powrocie", found=self.cutoff + timedelta(minutes=5))
+        code, (late, last) = self.deliveries()
+        self.assertEqual((late["edition"], late["delivery"], late["previous"]), ((self.edition - day).isoformat(), "DELIVERED", "PREVIOUS_VERIFIED"))
+        self.assertEqual((code, last), (3, {"edition": self.edition.isoformat(), "delivery": "EMPTY"}))
+        package = self.package(self.edition - day)
+        self.assertEqual([e["title"] for e in package["events"]], ["Komunikat przed-przerwa"])
+        self.assertEqual(package["changes_vs_previous"]["previous_date"], (self.edition - 2 * day).isoformat())
+        self.assertEqual(package["collection_breaks"], late["collection_breaks"])
+        self.assertEqual(package["collection_breaks"][-1]["to"], utc_text(self.cutoff - day))
+        self.assertFalse((self.root / self.edition.isoformat()).exists())
+        self.assertEqual(self.deliveries(), (3, [last]))                       # zaległe już pokwitowane
+
+    def test_which_editions_are_due(self):
+        day = datetime(2027, 1, 16).date()
+        self.assertEqual(local.editions(self.root, day), [day])                # pusty folder: od ostatniego zamkniętego
+        (self.root / "2027-01-15").mkdir()                                     # pierwsza dostawa urwana przed pokwitowaniem
+        self.assertEqual([d.day for d in local.editions(self.root, day)], [15, 16])
+        for name in ("2027-01-10", "2027-01-13", "2027-01-14"):
+            (self.root / name).mkdir()
+            (self.root / name / "REDAKCJA_READY.json").write_bytes(b"{}")
+        self.assertEqual([d.day for d in local.editions(self.root, day)], [11, 12, 15, 16])
+        self.assertEqual(len(local.editions(self.root, day + timedelta(days=100))), local.LOOKBACK_DAYS + 1)
+
+    def test_breaks_in_collecting_are_listed_and_the_clock_change_is_not_one(self):
+        for edition, slots in ((datetime(2027, 1, 16).date(), 96), (datetime(2027, 3, 28).date(), 92), (datetime(2026, 10, 25).date(), 100)):
+            since, until = planned_window(edition)
+            first = local_runtime.slot_for(since) + 900
+            rows = [{"slot": first + 900 * i, "finished_at": "x", "status": "SUCCESS", "counts": {"OK": 1}} for i in range(slots)]
+            self.assertLessEqual(rows[-1]["slot"], until.timestamp())
+            self.assertGreater(rows[-1]["slot"] + 900, until.timestamp())
+
+            def breaks(kept):
+                with mock.patch.object(LocalRuntime, "status", return_value=kept):
+                    return [(b["from"], b["to"]) for b in LocalRuntime.breaks(self.data, since, until)]
+            stamp = lambda index: utc_text(datetime.fromtimestamp(first + 900 * index, timezone.utc))  # noqa: E731
+            self.assertEqual(breaks(rows), [])
+            self.assertEqual(breaks([]), [(stamp(0), utc_text(until))])
+            self.assertEqual(breaks(rows[:10] + rows[12:20] + rows[21:-1]),
+                             [(stamp(10), stamp(12)), (stamp(20), stamp(21)), (stamp(slots - 1), utc_text(until))])
+            idle = [{**row, "status": "IDLE", "counts": {}} for row in rows]
+            self.assertEqual(breaks(idle), [])                                 # nic nie było należne: to nie przerwa
+            self.assertEqual(breaks([{**row, "status": "BLOCKED", "counts": {}} for row in rows]), [(stamp(0), utc_text(until))])
+
+    def test_a_problem_with_the_place_is_reported_in_one_line(self):
+        self.slot(self.cutoff + timedelta(minutes=5))
+        folder, self.root = self.root, ROOT / "tests"
+        code, report = self.deliver()
+        self.assertEqual((code, report["delivery"]), (1, "FAILED"))
+        self.assertIn("poza repozytorium", report["error"])
+        self.assertFalse((ROOT / "tests" / self.edition.isoformat()).exists())
+        self.root = folder
+        (self.data / local_runtime.LEDGER).write_bytes(b"uszkodzony rejestr" * 100)
+        code, report = self.deliver()
+        self.assertEqual((code, report["delivery"]), (1, "FAILED"), report)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_stopping_during_the_build_leaves_no_private_files(self):
+        self.slot(self.cutoff - timedelta(minutes=20))
+        self.slot(self.cutoff + timedelta(minutes=5))
+        temp = self.root.parent / "tymczasowe"
+        temp.mkdir()
+        code = ("import sys, gi_local_delivery as local; local.in_scope = lambda day: False; local.clean_up_when_stopped(); "
+                "sys.exit(local.main(sys.argv[1:]))")
+        process = subprocess.Popen([sys.executable, "-c", code, "--data-dir", str(self.data), "--folder", str(self.root)],
+                                   env={**os.environ, "TMPDIR": str(temp), "PYTHONPATH": str(ROOT / "tools")}, stdout=subprocess.DEVNULL)
+        while process.poll() is None and not list(temp.glob("*/*/" + DB_NAME)):  # kopia bazy w procesie budującym pakiet
+            time.sleep(0.005)
+        process.terminate()
+        self.assertEqual(process.wait(60), 143)
+        self.assertEqual(list(temp.iterdir()), [])
+        self.assertEqual(self.deliver()[1]["delivery"], "DELIVERED")
 
     def test_only_a_run_that_read_the_sources_counts_as_current(self):
         after = self.cutoff + timedelta(minutes=5)
@@ -254,15 +369,14 @@ class FromLocalDatabase(Case):
             self.assertEqual(con.execute("SELECT count(*) FROM voting_votes").fetchone()[0], 0)
             self.assertEqual(con.execute("SELECT count(*) FROM records").fetchone()[0], 1)
 
-    def test_patience_ends_at_six_in_warsaw(self):
-        self.assertEqual(local.patience_end(datetime(2026, 12, 23).date()).isoformat(), "2026-12-24T06:00:00+01:00")
-        self.assertEqual(local.patience_end(datetime(2027, 7, 1).date()).isoformat(), "2027-07-02T06:00:00+02:00")
-
     def test_approved_window_requires_the_pinned_catalog(self):
+        self.slot(self.cutoff + timedelta(minutes=5))
         out = io.StringIO()
         with mock.patch.object(local, "in_scope", return_value=True), redirect_stdout(out):
             code = local.main(["--data-dir", str(self.data), "--folder", str(self.root)])
-        self.assertEqual((code, json.loads(out.getvalue())["delivery"]), (1, "FAILED"))
+        report = json.loads(out.getvalue())
+        self.assertEqual((code, report["delivery"]), (1, "FAILED"))
+        self.assertIn("katalogu praw", report["error"])
         self.assertEqual(list(self.root.iterdir()), [])
 
 

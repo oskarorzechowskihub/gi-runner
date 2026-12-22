@@ -397,6 +397,10 @@ def render(pkg: dict) -> str:
         lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy",
                                                                  g["last_status"] or ("brak wpisu w magazynie" if g.get("state_missing") else "nieznany"),
                                                                  ", odroczone" if g["in_backoff"] else "") for g in gaps] + [""]
+    breaks = pkg.get("collection_breaks")
+    if breaks:          # IND-008: tylko pakiet z lokalnego harmonogramu; źródło świeże według swojego rytmu nie jest luką
+        lines += ["## Przerwy w zbieraniu: komputer nie pracował (uzupełnić researchem)", ""]
+        lines += ["- %s → %s (UTC)" % (b["from"], b["to"]) for b in breaks] + [""]
     later = pkg.get("source_state_after_cutoff") or []
     if later:
         lines += ["## Stan źródeł GI po cutoffie (bieżący; ocena wydania pozostaje według stanu w chwili cutoffu)", ""]

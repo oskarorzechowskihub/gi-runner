@@ -22,7 +22,7 @@ import tempfile
 import time
 
 from gi_sources.registry import DB_NAME, build_adapters, data_dir
-from gi_sources.runner import DEFERRED_STATUS, Scheduler
+from gi_sources.runner import DEFERRED_STATUS, SUCCESS_STATUSES, Scheduler
 from gi_sources.store import SourceStore, utc_text
 
 SLOT_SECONDS = 900
@@ -261,7 +261,7 @@ class LocalRuntime:
         return {**self._finish(slot, status, counts, error_code), "missed_slots": missed}
 
     @staticmethod
-    def status(directory, *, limit=20):
+    def status(directory, *, limit=20, until=None):
         directory = data_dir(str(directory))
         path = directory / LEDGER
         checked_regular(path)
@@ -278,22 +278,41 @@ class LocalRuntime:
             if con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
                 raise LocalRuntimeError("LOCAL_RUNTIME_LEDGER_VERSION")
             return [dict(row, counts=json.loads(row["counts"])) for row in con.execute(
-                "SELECT * FROM slots ORDER BY slot DESC LIMIT ?", (limit,))]
+                "SELECT * FROM slots WHERE slot<=? ORDER BY slot DESC LIMIT ?", (2**63 - 1 if until is None else until, limit))]
         finally:
             con.close()
 
+    @staticmethod
+    def _worked(row):
+        """Próbowano czytać źródła albo żadne nie było należne; przebieg przerwany, zablokowany albo bez czasu na pracę: nie."""
+        return bool(row["finished_at"] and (row["status"] == "IDLE" or set(row["counts"]) - {DEFERRED_STATUS}))
 
     @staticmethod
-    def last_run(directory, *, settled=False):
-        """Ostatni kwadrans z ostatniej doby, w którym próbowano czytać źródła albo żadne nie było należne; przebieg
-        przerwany, zablokowany albo bez czasu na pracę nie mówi nic o aktualności bazy. `settled`: ponadto choć jedno
-        źródło odpowiedziało i żadnego nie odłożono (komputer nie był bez sieci i nadrobił przerwę w pracy)."""
-        for row in LocalRuntime.status(directory, limit=86400 // SLOT_SECONDS):
-            tried = set(row["counts"]) - {DEFERRED_STATUS}
-            if row["finished_at"] and (row["status"] == "IDLE" or (
-                    tried & FULL and DEFERRED_STATUS not in row["counts"] if settled else tried)):
-                return row
-        return None
+    def last_run(directory):
+        """Ostatni przepracowany kwadrans z ostatnich 96 zapisanych."""
+        return next(filter(LocalRuntime._worked, LocalRuntime.status(directory, limit=86400 // SLOT_SECONDS)), None)
+
+    @staticmethod
+    def breaks(directory, since, until):
+        """Okresy z (since, until] bez przepracowanego kwadransa: komputer był wyłączony albo przebieg się nie odbył."""
+        first, end = slot_for(since) + SLOT_SECONDS, int(until.timestamp())
+        worked = {row["slot"] for row in LocalRuntime.status(directory, limit=100, until=end) if LocalRuntime._worked(row)}
+        result = []
+        for slot in range(first, end + 1, SLOT_SECONDS):
+            if slot in worked:
+                continue
+            if not result or result[-1][1] != slot:
+                result.append([slot, slot])
+            result[-1][1] = slot + SLOT_SECONDS
+        return [{"from": utc_text(datetime.fromtimestamp(start, timezone.utc)),
+                 "to": utc_text(datetime.fromtimestamp(min(stop, end), timezone.utc))} for start, stop in result]
+
+    @staticmethod
+    def answered(directory, since, until):
+        """Czy w (since, until] choć jedno źródło odpowiedziało, czyli czy wydanie z tego okna ma z czego powstać."""
+        with closing(sqlite3.connect((data_dir(str(directory)) / DB_NAME).as_uri() + "?mode=ro", uri=True)) as con:
+            return con.execute("SELECT 1 FROM runs WHERE status IN (?,?,?) AND finished_at>? AND finished_at<=? LIMIT 1",
+                               (*SUCCESS_STATUSES, utc_text(since), utc_text(until))).fetchone() is not None
 
     @staticmethod
     def snapshot(directory):
@@ -307,8 +326,8 @@ class LocalRuntime:
 
 
 def deliver(args):
-    """Po kwadransie: dostawa ostatniego zamkniętego wydania (tools/gi_local_delivery.py) w osobnym procesie, wynik w jednym
-    wierszu. Błąd dostawy nie zatrzymuje pobierania; następny kwadrans próbuje ponownie i kończy to, co już zapisano."""
+    """Po kwadransie: dostawa zamkniętych wydań (tools/gi_local_delivery.py) w osobnym procesie, jeden wiersz wyniku na
+    wydanie. Błąd dostawy nie zatrzymuje pobierania; następny kwadrans próbuje ponownie i kończy to, co już zapisano."""
     command = [sys.executable, str(Path(__file__).resolve().parents[1] / "tools" / "gi_local_delivery.py"),
                "--data-dir", args.data_dir, "--folder", args.deliver_to]
     for name in DELIVERY_RIGHTS:
@@ -327,7 +346,7 @@ def main(argv=None):
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET)
     parser.add_argument("--poll", type=float, default=10)
     parser.add_argument("--deliver-to", metavar="FOLDER",
-                        help="existing private folder: after each slot deliver the last closed edition's editorial package there")
+                        help="existing private folder: after each slot deliver the closed editions' editorial packages there")
     for name in DELIVERY_RIGHTS:
         parser.add_argument("--" + name, help="passed to tools/gi_local_delivery.py")
     parser.add_argument("command", choices=("once", "watch", "status"))

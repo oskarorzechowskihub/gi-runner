@@ -60,29 +60,36 @@ python -m unittest discover -s tests -p test_codex_local_runtime.py -v
 
 ### IND-010 — codzienna dostawa bez Actions, KV i Google Drive (kandydat, Linux)
 
-Ten sam harmonogram może po każdym kwadransie dostarczyć pakiet redakcyjny ostatniego zamkniętego wydania do
+Ten sam harmonogram może po każdym kwadransie dostarczyć pakiety redakcyjne zamkniętych wydań do
 prywatnego folderu na dysku. Używa tych samych narzędzi co chmura (`Build-CloudGiPackage.py`, `Deliver-GiDrive.py`);
 zmieniają się tylko dwa końce: baza z katalogu harmonogramu (`--local-data`) i folder zamiast Drive (`--folder`).
 
 ```sh
-mkdir -m 700 /private/gi-dostawy      # folder musi istnieć; np. niepodłączony dysk nie zostanie utworzony po cichu
+mkdir -m 700 /private/gi-dostawy      # folder musi istnieć; podaj podfolder dysku, a nie sam punkt montowania
 python -m runner.local_runtime --data-dir /private/gi-local --deliver-to /private/gi-dostawy watch
 # Jednorazowo, bez harmonogramu (można powtarzać; gotowa dostawa jest tylko potwierdzana):
 python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private/gi-dostawy
 ```
 
-- Wynik to jeden wiersz: `DELIVERED`, `READY` (już gotowa, sumy sprawdzone), `WAITING` (jeszcze nie pora) albo `FAILED`.
+- Wynik to jeden wiersz na wydanie: `DELIVERED`, `READY` (już gotowe, sumy sprawdzone), `WAITING` (po 20:45 nie było
+  jeszcze przebiegu), `EMPTY` (przez całe okno komputer niczego nie pobrał, więc nie ma czego dostarczyć) albo `FAILED`.
+- Treść wydania to stan bazy z 20:45. Późniejsza budowa niczego nie dodaje ani nie traci, dlatego dostawa nie czeka na
+  powrót sieci. Okresy, w których komputer nie pracował, są wymienione w pakiecie (`collection_breaks`) jak luki w źródłach.
+- Wydanie pominięte przez dłuższą przerwę jest dostarczane po powrocie, od najstarszego: do miesiąca wstecz, licząc od
+  pierwszej rozpoczętej dostawy w folderze. Pusty folder zaczyna się od ostatniego zamkniętego wydania.
 - Każdy plik jest zapisywany raz, w całości i nigdy zastępowany, a `REDAKCJA_READY.json` powstaje na końcu. Przerwana
   dostawa kończy się przy następnym kwadransie z plików już zapisanych; zmieniony plik jest zgłaszany, nie poprawiany.
-- Dostawa czeka na przebieg po 20:45, w którym źródła odpowiadają i żadne nie zostało odłożone (komputer był wyłączony
-  albo bez sieci). Od 6:00 oddaje to, co jest; braki źródeł są wymienione w pakiecie.
+- Dwie dostawy uruchomione naraz nie przeszkadzają sobie: druga czeka i potwierdza komplet pierwszej. Blokada działa na
+  dysku tego komputera, nie na udziale sieciowym.
+- Folder kopiuj w całości, z ukrytymi plikami (trzymają sumy kontrolne). Folder wewnątrz repozytorium jest odrzucany.
 - Generacją jest numer kwadransa, więc zawsze rośnie i jest większa od generacji chmurowych.
 - Prawa bez zmian: wydania 13–22 XII 2026 wymagają przypiętego katalogu (`--rights-catalog`), rejestr praw
   (`--rights-ledger` z sumą) tylko zawęża dostawę. Projekcja publiczna nie powstaje z bazy lokalnej.
 - Odtworzenie bez Drive: `gi_local_handoff.py` kopiuje pokwitowany pakiet na inny nośnik i porównuje bajty,
   `gi_local_projection_input.py` robi to samo z zatwierdzonym wejściem projekcji.
 - Odbiór w chmurze: ta sama baza przez KV i z dysku daje identyczny pakiet poza numerem generacji (także na prywatnej
-  kopii prawdziwej bazy), 18 przerwań zapisu, 16 pełnych dysków. Brak odbioru na komputerze właściciela i naturalnej doby.
+  kopii prawdziwej bazy); przerwania zapisu, 16 pełnych dysków, dwie dostawy naraz, komputer bez sieci i wyłączony na
+  dwa zamknięcia. Brak odbioru na komputerze właściciela i naturalnej doby.
 
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 
