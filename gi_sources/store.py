@@ -269,6 +269,10 @@ class StoreError(RuntimeError):
         self.code = code
 
 
+# The traits that decide whether two values of a series can be compared (the app's APP-R3-01 list, gi_sources/store.py there).
+COMPARABLE = ("unit", "frequency", "geo", "seasonal_adjustment", "measure", "price_basis")
+
+
 class SourceStore:
     def __init__(self, path: str | Path, *, readonly: bool = False, data_nature: str = "REAL_PUBLIC_SOURCES") -> None:
         self.path = Path(path)
@@ -695,6 +699,15 @@ class SourceStore:
 
     def put_series(self, series: Series, *, now: str, parser_version: str, rights_ref: str) -> None:
         with self.unit():
+            previous = self.db.execute("SELECT * FROM series WHERE series_id=?", (series.series_id,)).fetchone()
+            if previous:
+                if (previous["source_id"], previous["source_series_key"]) != (series.source_id, series.source_series_key):
+                    raise StoreError("SERIES_IDENTITY_CONFLICT")
+                # This schema has nowhere to keep the former meaning, so a change that would relabel the values already
+                # stored is refused, as in the app reading the same store. A new dataset date, name, address, wording or
+                # parser version changes no value and is written as before.
+                if any(previous[name] != getattr(series, name) for name in COMPARABLE):
+                    raise StoreError("LEGACY_SERIES_REDEFINITION")
             self.db.execute(
                 "INSERT INTO series VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(series_id) DO UPDATE SET "
                 "name=excluded.name,definition=excluded.definition,unit=excluded.unit,frequency=excluded.frequency,"
