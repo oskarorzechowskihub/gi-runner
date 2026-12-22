@@ -67,11 +67,14 @@ class Manifest(Base):
             for label, bad in (('brak sha256', no_sha), ('pusty', {**good, 'sha256': ''}),
                                ('63 znaki', {**good, 'sha256': good['sha256'][:63]}),
                                ('65 znaków', {**good, 'sha256': good['sha256'] + '0'}),
+                               ('z końcem wiersza', {**good, 'sha256': good['sha256'] + '\n'}),
                                ('znak spoza hex', {**good, 'sha256': 'g' + good['sha256'][1:]}),
                                ('wielkie litery', {**good, 'sha256': good['sha256'].upper()}),
                                ('poprawny, ale niezgodny', {**good, 'sha256': '0' * 64}),
                                ('liczba', {**good, 'sha256': 1})):
-                self.assert_refused(bad, f'{layout}: {label}')
+                get = self.assert_refused(bad, f'{layout}: {label}')
+                if label != 'poprawny, ale niezgodny':        # zły zapis sumy: odmowa, zanim pobrano cokolwiek z bazy
+                    self.assertEqual(set(get.keys), {'gi/meta.json'}, f'{layout}: {label}')
             self.assert_cycle_holds(no_sha, f'{layout}: cykl przy meta bez sha256')
             self.kv.put('gi/meta.json', json.dumps(good).encode())
 
@@ -366,6 +369,20 @@ class Restore(Base):
                          'czas odzyskania i czas danych osobno')
         self.assertEqual(self.cycle('xz-ab'), 0)
         self.assertNotIn('restored_replaced_summary', self.meta(), 'zwykły cykl ma własne metryki')
+
+    def test_gi011_restore_file_recomputes_metrics(self):
+        self.cycle('xz-ab'); self.cycle('xz-ab', payload=8000)
+        m = self.meta()
+        good = gi_db(Path(self.tmp.name) / 'gi.sqlite3')
+        self.restore_file(good, '--apply', '--not-before', '2026-12-05T10:00:00Z')
+        r = self.meta()
+        self.assertEqual(r['restored_replaced_summary'], m['summary'], 'metryki poprzedniego stanu tylko jako historia')
+        self.assertEqual({k: v for k, v in r['summary'].items() if k != 'tables'},
+                         {'restore': 'restore-file', 'restored_at': r['at'], 'data_at': '2026-12-05T10:00:00Z', 'db_bytes': len(good),
+                          'stored_bytes': sum(p['bytes'] for p in r['store']['parts']), 'parts': len(r['store']['parts']),
+                          'extra_tables': []}, 'liczby odtworzonej kopii, nie zastąpionej generacji')
+        self.assertEqual((r['summary']['tables']['runs'], r['summary']['tables']['series']), (1, 1))
+        self.assertEqual(r['size_state'], dbstore.size_alarm(0, r['store']['stored_bytes'], 'xz-ab'))
 
 
 if __name__ == '__main__':

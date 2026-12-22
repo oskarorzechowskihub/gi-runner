@@ -225,6 +225,16 @@ class RunningIsFilteredBeforeTheLimit(Store):
                          (2, 3, 2, 4))
         self.assertEqual(api.get(PREFIX + "/ecosystem/audit", {"since": "2026-12-17T00:00:00Z", "offset": "-1"})[0], 400)
 
+    def test_the_export_to_a_file_has_finished_runs_only(self) -> None:
+        """`audit-export` czyta osobnym zapytaniem (bez stron) — przebieg w toku nie jest zdarzeniem zakończonym także tam."""
+        done = [audit_export.id32("gi-source-run", "done-%d" % n) for n in range(3)]
+        for schema in (audit_export.AUDIT_CONTRACT, audit_export.AUDIT_CONTRACT_V2):
+            for since in (None, "2026-12-17T00:00:00Z"):
+                with self.subTest(schema=schema, since=since):
+                    events = list(audit_export.export_rows(self.store, since=since, schema=schema))
+                    self.assertEqual([e["log_id"] for e in events], done)
+                    self.assertNotIn("RUNNING", {e["status"] for e in events})
+
 
 class RetriesComeFromReceipts(Store):
     """GI-067: retry_count z paragonów (attempt > 1); bez pełnego dowodu — nieznane, nie 0."""

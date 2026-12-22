@@ -52,6 +52,13 @@ class RightsAtClose(unittest.TestCase):
         self.assertEqual(self.permitted(raw), {"alpha"})
         self.assertEqual(self.permitted(raw, build_day=date(2026, 12, 22)), set())
 
+    def test_private_consent_expired_at_build_withholds_the_public_view(self):
+        for use in ("automatic_fetch", "storage"):          # zgoda publiczna trwa, ale materiału nie wolno już mieć ani pobierać
+            with self.subTest(use=use):
+                raw = add(self.granted, grant("alpha", use, valid_until="2026-12-21"))
+                self.assertEqual(self.permitted(raw), {"alpha"})
+                self.assertEqual(self.permitted(raw, build_day=date(2026, 12, 22)), set())
+
     def test_source_names_alone_do_not_prove_a_decision(self):
         with patch.object(portal_export, "SourceStore", side_effect=AssertionError("premature store read")), \
                 patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
