@@ -57,14 +57,17 @@ def load_consistent(kv, cutoff):
 
 
 def load_local(directory, since, cutoff):
-    """IND-008: spójna migawka bazy lokalnego harmonogramu (runner.local_runtime) zamiast KV. Jak w chmurze, ostatni
-    zakończony przebieg musi być po zamknięciu wydania; generacją jest numer kwadransa tego przebiegu (zawsze rośnie)."""
-    from runner.local_runtime import LocalRuntime, SLOT_SECONDS
-    run = LocalRuntime.last_run(directory)
-    if run is None or datetime.fromisoformat(run['finished_at']) < cutoff:
-        raise ValueError('Lokalny harmonogram nie zakończył jeszcze przebiegu po zamknięciu wydania.')
-    return {'generation': run['slot'] // SLOT_SECONDS, 'at': run['finished_at'],
-            'breaks': LocalRuntime.breaks(directory, since, cutoff)}, LocalRuntime.snapshot(directory)
+    """IND-008: spójna migawka bazy lokalnego harmonogramu (runner.local_runtime) zamiast KV. Okno jest domknięte, gdy nie trwa
+    przebieg rozpoczęty przed zamknięciem; na następny nie trzeba czekać. Generacją jest numer kwadransa ostatniego odczytu."""
+    from runner.local_runtime import LocalRuntime, SLOT_SECONDS, slot_for
+    if LocalRuntime.collecting(directory, cutoff):
+        raise ValueError('Trwa jeszcze przebieg lokalnego harmonogramu rozpoczęty przed zamknięciem wydania.')
+    raw, read_at = LocalRuntime.snapshot(directory)
+    if read_at is None:
+        raise ValueError('Baza lokalnego harmonogramu nie ma jeszcze żadnego odczytu.')
+    read_at = datetime.fromisoformat(read_at)
+    return {'generation': slot_for(read_at) // SLOT_SECONDS, 'breaks': LocalRuntime.breaks(directory, since, cutoff),
+            'later': read_at.isoformat().replace('+00:00', 'Z') if read_at > cutoff else None}, raw
 
 
 def is_source_gap(last, status, backoff, cutoff, freshness_seconds):
@@ -231,6 +234,8 @@ def main():
     package['source_gaps'] = gaps
     if args.local_data and meta['breaks']:
         package['collection_breaks'] = meta['breaks']
+    if args.local_data and meta['later']:
+        package['read_after_cutoff'] = meta['later']
     package['unrecovered_details'] = unrecovered
     if unrecovered_error:
         package['unrecovered_details_error'] = unrecovered_error
