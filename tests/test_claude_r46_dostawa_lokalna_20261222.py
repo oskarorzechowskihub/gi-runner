@@ -54,9 +54,9 @@ class FolderInPlaceOfDrive(Case):
         self.target = self.root / DAY.isoformat()
 
     def command(self, *args):
-        """Prawdziwe polecenie; sieć i poświadczenia Google niedostępne."""
+        """Prawdziwe polecenie, jak na komputerze właściciela (w Actions pokwitowanie jest celowo krótsze); bez sieci i konta Google."""
         out = io.StringIO()
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("GI_DRIVE")}
+        clean = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS" and not k.startswith("GI_DRIVE")}
         with mock.patch.object(sys, "argv", ["Deliver-GiDrive.py", "--date", DAY.isoformat(), "--folder", str(self.root), *args]), \
                 mock.patch.dict(os.environ, clean, clear=True), redirect_stdout(out), \
                 mock.patch("socket.socket.connect", side_effect=AssertionError("bez sieci")):
