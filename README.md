@@ -111,16 +111,24 @@ python -m runner.local_runtime --data-dir /private/gi-local --copies-to /mnt/dru
 python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/drugi-dysk/gi-kopie restore
 ```
 
-- Kopia powstaje po kwadransie, co 6 godzin (`--copy-hours`): baza źródeł i dziennik kwadransów z jednego zatwierdzonego
-  stanu. Widoczna staje się dopiero po odczytaniu z dysku i sprawdzeniu sum, spójności i kluczy obcych.
+- Kopia powstaje po kwadransie, co 6 godzin (`--copy-hours`, najwyżej 24): baza źródeł i dziennik kwadransów z jednego
+  zatwierdzonego stanu. Widoczna staje się dopiero po odczytaniu z dysku, z pominięciem pamięci systemu, i sprawdzeniu sum,
+  spójności i kluczy obcych.
 - Zostaje 8 kopii (`--copies-keep`, najmniej 2); na dysku potrzebne jest miejsce na jedną więcej. Dopóki dwie najnowsze
-  nie są dobre, żadna starsza nie znika. Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej.
+  nie są dobre, żadna starsza nie znika. Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który
+  przestał odpowiadać bez błędu, zatrzymuje też pobieranie, aż wróci albo zostanie odłączony.
 - `restore` bierze najnowszą dobrą kopię, wymienia uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
-  istniejących danych. Kwadranse po kopii są potem widoczne jako pominięte.
-- Jeden folder należy do jednej bazy; `same_disk: true` ostrzega, że kopia nie przeżyje awarii dysku.
+  istniejących danych. Podaj podkatalog dysku, a nie sam punkt montowania. Kwadranse po kopii są potem widoczne jako
+  pominięte, a wydarzenia pobrane ponownie po odtworzeniu starszej kopii mogą jeszcze raz trafić do najbliższego wydania.
+- Jeden folder należy do jednej bazy: kopie innej bazy nigdy nie znikają, a nowa baza dostaje `LOCAL_COPY_FOLDER_OF_ANOTHER_STORE`.
+  Baza odtworzona na próbę też potrzebuje osobnego folderu. `same_disk: true` ostrzega, że kopia nie przeżyje awarii dysku.
+- `LOCAL_COPY_NEWER_THAN_STORE`: w folderze jest kopia nowsza niż baza (dwie bazy z jednej kopii albo zegar, który wyprzedził
+  czas). Kopie wracają po przeniesieniu jej w inne miejsce. Dziennik wyprzedzający zegar to `CLOCK_INCONSISTENT` i kod 1.
+- `status` zwraca 1, gdy któraś kopia jest uszkodzona albo brakuje bazy lub folderu, i pokazuje to, co zostało.
 - Zapisuje jeden proces naraz: blokada katalogu danych obejmuje kwadrans i kopię.
 - Odbiór w chmurze: zabicie procesu na każdej linii kopiowania i odtwarzania, wyścig sześciu procesów, zapis w trakcie
-  kopiowania, dziewięć za małych dysków z prawdziwą bazą 85 MB (kopia 0,5 s). Produkcyjny magazyn chmurowy bez zmian.
+  kopiowania, dysk po cichu zapisujący inne bajty, dziewięć za małych dysków z prawdziwą bazą 85 MB (kopia 0,5 s).
+  Produkcyjny magazyn chmurowy bez zmian.
 
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 

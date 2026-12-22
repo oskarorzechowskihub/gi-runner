@@ -226,7 +226,10 @@ class LocalRuntime:
         with self.journal:
             last = self.journal.execute("SELECT slot,status FROM slots ORDER BY slot DESC LIMIT 1").fetchone()
             if last is not None and slot <= last["slot"]:
-                return {"slot": slot, "status": "NOT_DUE", "last_slot": last["slot"], "last_status": last["status"]}
+                # A ledger well ahead of the clock means one of them is wrong. Nothing is collected under a doubtful date,
+                # so say it: otherwise harvesting would stand still, looking healthy, until that date.
+                wrong_clock = {"error": "CLOCK_INCONSISTENT"} if last["slot"] - slot > SLOT_SECONDS else {}
+                return {"slot": slot, "status": "NOT_DUE", "last_slot": last["slot"], "last_status": last["status"], **wrong_clock}
             missed = 0 if last is None else (slot - last["slot"]) // SLOT_SECONDS - 1
             self.journal.execute("INSERT INTO slots VALUES(?,?,NULL,'RUNNING',?,'{}',NULL)",
                                  (slot, utc_text(moment), missed))
@@ -401,7 +404,8 @@ def copy(args):
     try:
         result = make(args.data_dir, args.copies_to, hours=args.copy_hours, keep=args.copies_keep)
     except (CopyError, OSError, ValueError, sqlite3.Error) as error:
-        result = {"copy": "FAILED", "error": str(error) if isinstance(error, CopyError) else getattr(error, "strerror", None) or type(error).__name__}
+        name = str(error) if isinstance(error, CopyError) else getattr(error, "strerror", None) or getattr(error, "sqlite_errorname", None)
+        result = {"copy": "FAILED", "error": name or type(error).__name__}
     print(json.dumps(result), flush=True)
     return int(result["copy"] == "FAILED" or "damaged" in result)
 
@@ -436,7 +440,7 @@ def main(argv=None):
     install_stop_signal()
     try:
         bounded(args.poll, 1, 60, "poll")
-        bounded(args.copy_hours, 0, 168, "copy-hours")
+        bounded(args.copy_hours, 0, 24, "copy-hours")          # each new copy re-reads the two newest, so damage shows within a day
         bounded(args.copies_keep, 2, 1000, "copies-keep")
         if args.command == "restore":
             if not args.copies_to:
@@ -446,11 +450,19 @@ def main(argv=None):
         if args.command == "status":
             if args.initialize:
                 parser.error("status is read-only")
-            report = {"slots": LocalRuntime.status(args.data_dir)}
+            parts, report, code = {"slots": lambda: LocalRuntime.status(args.data_dir)}, {}, 0
             if args.copies_to:
-                report["copies"] = {path.name: verdict(path) for path in copies(args.copies_to)}
+                parts["copies"] = lambda: {path.name: verdict(path) for path in copies(args.copies_to)}
+            for part, read in parts.items():                     # each on its own: after losing a disk one of them is gone
+                try:
+                    report[part] = read()
+                    code |= part == "copies" and "DAMAGED" in report[part].values()
+                except (LocalRuntimeError, OSError, sqlite3.Error) as error:
+                    if len(parts) == 1:
+                        raise
+                    report[part], code = {"error": str(error) if isinstance(error, LocalRuntimeError) else type(error).__name__}, 1
             print(json.dumps(report, ensure_ascii=False))
-            return 0
+            return int(code)
         with LocalRuntime(args.data_dir, initialize=args.initialize, budget=args.budget) as runtime:
             previous, delivered, uncopied = None, 0, 0
             while True:
@@ -464,7 +476,8 @@ def main(argv=None):
                 previous = result
                 if args.command == "once":
                     effective_status = result.get("last_status") if result["status"] == "NOT_DUE" else result["status"]
-                    return 1 if effective_status in ("FAILED", "BLOCKED", "INTERRUPTED") or delivered not in (0, 3) or uncopied else 0
+                    failed = effective_status in ("FAILED", "BLOCKED", "INTERRUPTED") or result.get("error") == "CLOCK_INCONSISTENT"
+                    return 1 if failed or delivered not in (0, 3) or uncopied else 0
                 time.sleep(args.poll)
     except KeyboardInterrupt:
         return 0

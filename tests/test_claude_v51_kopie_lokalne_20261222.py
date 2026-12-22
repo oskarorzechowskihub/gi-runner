@@ -161,10 +161,13 @@ class LocalCopies(unittest.TestCase):
             restore(self.folder, self.base / "nowe-2")
         self.assertFalse((self.base / "nowe-2").exists())
         code, said = self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")
-        self.assertEqual((code, said[0]["copies"]), (0, dict.fromkeys(self.names(), "DAMAGED")))
+        self.assertEqual((code, said[0]["copies"], len(said[0]["slots"])), (1, dict.fromkeys(self.names(), "DAMAGED"), 4))
 
     def test_restore_never_replaces_existing_data(self):
         self.make()
+        with mock.patch.object(Path, "is_mount", lambda path: path.name == "nowy-dysk"):
+            with self.assertRaisesRegex(CopyError, "IS_MOUNT_POINT"):
+                restore(self.folder, self.base / "nowy-dysk")
         before = {p.name: p.read_bytes() for p in self.data.iterdir()}
         code, said = self.cli("--data-dir", self.data, "--copies-to", self.folder, "restore")
         self.assertEqual((code, said), (1, [{"status": "FAILED", "error": "LOCAL_RUNTIME_DIRECTORY_NOT_EMPTY"}]))
@@ -179,10 +182,98 @@ class LocalCopies(unittest.TestCase):
             make(self.base / "inne", self.folder, hours=0, keep=2)
         self.assertEqual(len(self.names()), 1)
 
+    def test_a_new_store_never_pushes_out_copies_of_the_lost_one(self):
+        """Dysk z danymi przepadł, a harmonogram ruszył od nowa ze starym poleceniem: kopie utraconej bazy mają zostać."""
+        self.three_copies()
+        lost, newest = self.names(), self.folder / self.names()[0]
+        other = self.base / "nowa"
+        self.clock.advance(SLOT)
+        with self.runtime(other, initialize=True) as runtime:
+            runtime.run_slot()
+        good = (newest / MANIFEST).read_bytes()
+        for state in ("cały spis", "pusty spis", "brak spisu"):
+            with self.subTest(newest=state):
+                if state == "pusty spis":
+                    (newest / MANIFEST).write_bytes(b"")
+                elif state == "brak spisu":
+                    (newest / MANIFEST).unlink()
+                for _ in range(4):
+                    self.slot(other)
+                    with self.assertRaisesRegex(CopyError, "ANOTHER_STORE"):
+                        make(other, self.folder, hours=0, keep=2)
+                self.assertEqual(self.names(), lost)
+        # Gdy żaden spis nie mówi, czyje to kopie, nowa baza zapisuje swoje, ale cudzych nie usuwa, a odtworzenie nie zgaduje.
+        for copy in copies(self.folder):
+            (copy / MANIFEST).write_bytes(b"")
+        for _ in range(4):
+            self.slot(other)
+            self.assertEqual(make(other, self.folder, hours=0, keep=2)["copy"], "SAVED")
+        self.assertEqual((len(self.names()), self.names()[-3:]), (5, lost))
+        (newest / MANIFEST).write_bytes(good)
+        with self.assertRaisesRegex(CopyError, "SEVERAL_STORES"):
+            restore(self.folder, self.base / "odtworzona")
+
+    def test_a_disk_that_kept_something_else_than_was_written_is_not_a_copy(self):
+        """Np. pendrive o fałszywej pojemności: tuż po zapisie system oddaje z pamięci dobre bajty, a na nośniku są inne."""
+        self.three_copies()
+        before, real = self.names(), os.posix_fadvise
+        for name, written, kept in ((DB_NAME, b'{"id":', b'{"iq":'), (LEDGER, b'{"OK"', b'{"OQ"')):    # baza dalej jest spójna
+            def from_the_medium(fd, *args):                          # dopiero odczyt z pominięciem pamięci pokazuje, co zostało zapisane
+                path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                if path.name == name and path.parent.name.startswith(".gi-"):
+                    path.write_bytes(path.read_bytes().replace(written, kept))
+                return real(fd, *args)
+            self.slot()
+            with self.subTest(file=name), mock.patch.object(local_copies.os, "posix_fadvise", from_the_medium):
+                with self.assertRaisesRegex(CopyError, "DAMAGED"):
+                    self.make(keep=2)
+                self.assertEqual(self.names(), before[:2])           # --copies-keep 2 zwolniło miejsce, dwie najnowsze zostały
+        for copy in copies(self.folder):
+            check(copy)
+
+    def test_a_copy_dated_ahead_is_reported_instead_of_stopping_the_next_ones(self):
+        self.three_copies()
+        ahead = self.folder / "gi-20361220T1004Z"
+        shutil.copytree(self.folder / self.names()[0], ahead)
+        self.slot()
+        with self.assertRaisesRegex(CopyError, "NEWER_THAN_STORE"):
+            self.make()
+        shutil.rmtree(ahead)
+        self.assertEqual(self.make()["copy"], "SAVED")
+
+    def test_a_clock_far_behind_the_ledger_is_an_error_not_a_quiet_wait(self):
+        with mock.patch.object(local_runtime, "LocalRuntime", lambda directory, **_: self.runtime(directory)):
+            self.clock.advance(-3 * SLOT)
+            code, said = self.cli("--data-dir", self.data, "once")
+            self.assertEqual((code, said[0]["status"], said[0]["error"]), (1, "NOT_DUE", "CLOCK_INCONSISTENT"))
+            self.clock.advance(3 * SLOT)
+            self.assertEqual(self.cli("--data-dir", self.data, "once")[0], 0)
+
+    def test_status_shows_the_copies_when_the_store_is_lost_and_the_slots_when_the_copies_are(self):
+        self.three_copies()
+        names = self.names()
+        shutil.rmtree(self.data)
+        code, said = self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")
+        self.assertEqual((code, said), (1, [{"slots": {"error": "LOCAL_RUNTIME_NOT_INITIALIZED"}, "copies": dict.fromkeys(names, "OK")}]))
+        restore(self.folder, self.data)
+        code, said = self.cli("--data-dir", self.data, "--copies-to", self.base / "odlaczony", "status")
+        self.assertEqual((code, len(said[0]["slots"]), said[0]["copies"]), (1, 4, {"error": "FileNotFoundError"}))
+        self.assertEqual(self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")[0], 0)
+
+    def test_a_link_among_the_copies_is_neither_a_copy_nor_an_obstacle(self):
+        self.three_copies()
+        elsewhere = self.base / "archiwum"
+        os.rename(self.folder / self.names()[-1], elsewhere)
+        (self.folder / "gi-20261220T0004Z").symlink_to(elsewhere)
+        self.slot()
+        self.assertEqual((self.make(keep=2)["copy"], len(self.names())), ("SAVED", 2))
+        check(elsewhere)
+
     def test_the_folder_is_never_created_nor_placed_inside_the_data(self):
-        inside = self.data / "kopie"
+        inside, checkout = self.data / "kopie", Path(local_copies.__file__).resolve().parents[1]
         inside.mkdir()
-        for folder, error in ((self.base / "odlaczony", "FOLDER_MISSING"), (inside, "INSIDE_DATA"), (self.data, "INSIDE_DATA")):
+        for folder, error in ((self.base / "odlaczony", "FOLDER_MISSING"), (inside, "INSIDE_DATA"), (self.data, "INSIDE_DATA"),
+                              (checkout / "runner", "INSIDE_CHECKOUT")):
             with self.subTest(error=error), self.assertRaisesRegex(CopyError, error):
                 make(self.data, folder, hours=0, keep=2)
         self.assertFalse((self.base / "odlaczony").exists())
@@ -254,6 +345,7 @@ class LocalCopies(unittest.TestCase):
 
             @staticmethod
             def check(line):
+                self.assertLessEqual(len(list(target.parent.glob(".nowe-*"))), 1, line)   # resztkę po poprzednim przerwaniu usuwa następne
                 if target.exists():
                     self.assertEqual([local_copies._digest(target / n) for n in (DB_NAME, LEDGER)],
                                      [local_copies._digest(copies(folder)[0] / n) for n in (DB_NAME, LEDGER)], line)

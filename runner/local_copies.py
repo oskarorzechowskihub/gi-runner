@@ -1,13 +1,14 @@
 """IND-009: niezależna, sprawdzona kopia bazy lokalnego harmonogramu i jej odtworzenie. Bez KV, Drive i sieci.
 
 Kopia to katalog `gi-<kwadrans UTC>` z bazą źródeł, dziennikiem kwadransów i spisem KOPIA.json. Powstaje pod nazwą roboczą,
-jest odczytywana z dysku i dopiero sprawdzona dostaje swoją nazwę, więc każdy widoczny katalog jest kompletny. Starsze kopie
-znikają tylko wtedy, gdy dwie najnowsze zgadzają się ze swoimi sumami.
+jest odczytywana z dysku i dopiero sprawdzona dostaje swoją nazwę, więc każdy widoczny katalog jest kompletny. Znikają tylko
+starsze kopie tej samej bazy i tylko wtedy, gdy dwie najnowsze zgadzają się ze swoimi sumami.
 """
 from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timezone
+import glob
 import hashlib
 import json
 import os
@@ -35,8 +36,11 @@ def _open(path):
     return closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True))
 
 
-def _digest(path):
+def _digest(path, *, written=False):
+    """Suma tego, co jest na dysku. `written`: tego, co właśnie zapisaliśmy, czyli jeszcze z pamięci systemu."""
     with open(path, "rb") as stream:
+        if not written:                                          # inaczej system oddałby bajty z pamięci, a nie z nośnika
+            os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
@@ -72,7 +76,7 @@ def _remove(copy):
 
 def copies(folder):
     """Kompletne kopie od najnowszej (nazwa zaczyna się od daty)."""
-    return sorted((p for p in Path(folder).iterdir() if NAME.fullmatch(p.name) and p.is_dir()), reverse=True)
+    return sorted((p for p in Path(folder).iterdir() if NAME.fullmatch(p.name) and p.is_dir() and not p.is_symlink()), reverse=True)
 
 
 def check(copy):
@@ -90,8 +94,9 @@ def check(copy):
     return manifest
 
 
-def _rotate(folder, keep):
-    """Zostaje `keep` najnowszych kopii. Dopóki dwie najnowsze nie są dobre, nic nie znika. Zwraca nazwy uszkodzonych."""
+def _rotate(folder, keep, origin):
+    """Zostaje `keep` najnowszych kopii. Dopóki dwie najnowsze nie są dobre, nic nie znika; nie znika też kopia, której spis nie
+    mówi, że to ta sama baza. Zwraca nazwy uszkodzonych."""
     present, damaged = copies(folder), []
     for copy in present[:2]:
         try:
@@ -99,13 +104,18 @@ def _rotate(folder, keep):
         except CopyError:
             damaged.append(copy.name)
     for old in [] if damaged else present[keep:]:
-        _remove(old)
+        if _origin(old) == origin:
+            _remove(old)
     return damaged
 
 
 def make(directory, folder, *, hours, keep):
     """Kopia ostatniego zakończonego kwadransa, jeżeli od poprzedniej minęło co najmniej `hours` godzin."""
-    source, folder = data_dir(str(directory)), Path(folder).resolve()
+    source = data_dir(str(directory))
+    try:
+        folder = data_dir(str(folder))
+    except ValueError as error:                                  # repozytorium programu jest publiczne
+        raise CopyError("LOCAL_COPY_FOLDER_INSIDE_CHECKOUT") from error
     if not folder.is_dir():
         raise CopyError("LOCAL_COPY_FOLDER_MISSING")            # np. dysk nie jest podłączony; nie tworzymy go po cichu
     if folder.is_relative_to(source):
@@ -114,26 +124,28 @@ def make(directory, folder, *, hours, keep):
     if slot is None:
         return {"copy": "WAITING"}                               # żaden kwadrans się jeszcze nie zakończył
     moment, earlier = datetime.fromtimestamp(slot, timezone.utc), copies(folder)
+    if any(_origin(copy) not in (origin, None) for copy in earlier):
+        raise CopyError("LOCAL_COPY_FOLDER_OF_ANOTHER_STORE")
     if earlier:
-        if _origin(earlier[0]) not in (origin, None):
-            raise CopyError("LOCAL_COPY_FOLDER_OF_ANOTHER_STORE")
         newest = datetime.strptime(earlier[0].name, "gi-%Y%m%dT%H%MZ").replace(tzinfo=timezone.utc)
-        if moment <= newest or (moment - newest).total_seconds() < hours * 3600:
+        if newest > moment:                                      # zegar na chwilę wyprzedził czas albo folder dzielą dwie kopie bazy
+            raise CopyError("LOCAL_COPY_NEWER_THAN_STORE")
+        if moment == newest or (moment - newest).total_seconds() < hours * 3600:
             return {"copy": "CURRENT", "name": earlier[0].name}
     for abandoned in folder.glob(".gi-*.czesc"):               # po przerwaniu; pracuje tu jeden proces (blokada katalogu danych)
         shutil.rmtree(abandoned)
-    _rotate(folder, keep)                                      # zmniejszenie --copies-keep zwalnia miejsce, zanim będzie potrzebne
-    work = Path(tempfile.mkdtemp(prefix=".gi-", suffix=".czesc", dir=folder))
+    _rotate(folder, keep, origin)                              # zmniejszenie --copies-keep zwalnia miejsce, zanim będzie potrzebne
+    work, sums = Path(tempfile.mkdtemp(prefix=".gi-", suffix=".czesc", dir=folder)), {}
     try:
         for name in FILES:
             with closing(sqlite3.connect((source / name).as_uri() + "?mode=ro", uri=True)) as live, closing(sqlite3.connect(work / name)) as target:
                 live.backup(target)                              # jeden zatwierdzony stan, także gdy ktoś właśnie zapisuje
+            sums[name] = _digest(work / name, written=True)      # check() porówna to z tym, co naprawdę zostało na dysku
             _sync(work / name)
         with _open(work / DB_NAME) as db:
             records = db.execute("SELECT count(*) FROM record_revisions").fetchone()[0]
             observations = db.execute("SELECT count(*) FROM observations").fetchone()[0]
-        manifest = {"schema": SCHEMA, "slot": slot, "origin": origin, "revisions": records, "observations": observations,
-                    "sha256": {name: _digest(work / name) for name in FILES}}
+        manifest = {"schema": SCHEMA, "slot": slot, "origin": origin, "revisions": records, "observations": observations, "sha256": sums}
         (work / MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         _sync(work / MANIFEST)
         _sync(work)
@@ -144,7 +156,7 @@ def make(directory, folder, *, hours, keep):
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
-    damaged = _rotate(folder, keep)
+    damaged = _rotate(folder, keep, origin)
     return {"copy": "SAVED", "name": final.name, "revisions": records, "observations": observations,
             "same_disk": folder.stat().st_dev == source.stat().st_dev, **({"damaged": damaged} if damaged else {})}
 
@@ -154,17 +166,23 @@ def restore(folder, directory):
     folder, target = Path(folder).resolve(), data_dir(str(directory))
     if not folder.is_dir():
         raise CopyError("LOCAL_COPY_FOLDER_MISSING")
+    if target.is_mount():
+        raise CopyError("LOCAL_RUNTIME_DIRECTORY_IS_MOUNT_POINT")   # katalog powstaje przez zmianę nazwy; podaj podkatalog dysku
     if target.exists() and (not target.is_dir() or any(target.iterdir())):
         raise CopyError("LOCAL_RUNTIME_DIRECTORY_NOT_EMPTY")
-    damaged = []
-    for copy in copies(folder):
+    present, damaged = copies(folder), []
+    if len({_origin(copy) for copy in present} - {None}) > 1:
+        raise CopyError("LOCAL_COPY_FOLDER_OF_SEVERAL_STORES")      # najnowsza mogłaby być z innej bazy niż utracona
+    for abandoned in target.parent.glob(f".{glob.escape(target.name)}-*.czesc"):   # po przerwanym odtwarzaniu
+        shutil.rmtree(abandoned)
+    for copy in present:
         try:
             manifest = check(copy)
         except CopyError:
             damaged.append(copy.name)
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        work = Path(tempfile.mkdtemp(prefix=f".{target.name}-", dir=target.parent))
+        work = Path(tempfile.mkdtemp(prefix=f".{target.name}-", suffix=".czesc", dir=target.parent))
         try:
             for name in FILES:
                 shutil.copyfile(copy / name, work / name)
