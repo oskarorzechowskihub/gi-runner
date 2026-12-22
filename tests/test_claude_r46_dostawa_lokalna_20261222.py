@@ -371,19 +371,22 @@ class FromLocalDatabase(Case):
     def test_stopping_during_the_build_leaves_no_private_files(self):
         self.slot(self.cutoff - timedelta(minutes=20))
         self.slot(self.cutoff + timedelta(minutes=5))
-        temp = self.root.parent / "tymczasowe"
+        temp, build = self.root.parent / "tymczasowe", self.root.parent / "budowa.py"
         temp.mkdir()
+        build.write_text("import tempfile, time\nfrom pathlib import Path\nPath(tempfile.mkdtemp(), 'prywatna-kopia').write_text('x')\ntime.sleep(60)\n")
         # Drugi sygnał trafia w sam środek sprzątania: przy zatrzymaniu całej grupy procesów harmonogram przysyła go jeszcze raz.
-        code = ("import os, shutil, signal, sys, gi_local_delivery as local; remove = shutil.rmtree\n"
+        code = ("import os, shutil, signal, sys, gi_local_delivery as local; remove, tool = shutil.rmtree, local.run_tool\n"
                 "def again(*args, **more):\n    os.kill(os.getpid(), signal.SIGTERM)\n    remove(*args, **more)\n"
-                "shutil.rmtree = again; local.in_scope = lambda day: False; local.clean_up_when_stopped(); sys.exit(local.main(sys.argv[1:]))")
+                "def run(temp, name, *args, **more):\n    return tool(temp, %r if name.startswith('Build') else name, *args, **more)\n"
+                "shutil.rmtree, local.run_tool, local.in_scope = again, run, lambda day: False\n"
+                "local.clean_up_when_stopped(); sys.exit(local.main(sys.argv[1:]))") % str(build)
         for stop, result in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
             process = subprocess.Popen([sys.executable, "-c", code, "--data-dir", str(self.data), "--folder", str(self.root)],
                                        env={**os.environ, "TMPDIR": str(temp), "PYTHONPATH": str(ROOT / "tools")}, stdout=subprocess.DEVNULL)
-            while process.poll() is None and not list(temp.glob("*/*/" + DB_NAME)):  # kopia bazy w procesie budującym pakiet
+            while process.poll() is None and not list(temp.glob("*/*/prywatna-kopia")):
                 time.sleep(0.005)
             process.send_signal(stop)
-            self.assertEqual(process.wait(60), result)
+            self.assertEqual(process.wait(30), result)
             self.assertEqual(list(temp.iterdir()), [])
         self.assertEqual(self.deliver()[1]["delivery"], "DELIVERED")
 
