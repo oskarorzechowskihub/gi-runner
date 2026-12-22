@@ -116,20 +116,23 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   spójności i kluczy obcych.
 - Zostaje 8 kopii (`--copies-keep`, najmniej 2); na dysku potrzebne jest miejsce na jedną więcej. Znika tylko wcześniejszy
   stan tej samej bazy, i to wtedy, gdy dwie najnowsze kopie są dobre. Uszkodzona, która nim nie jest (np. nowsza od tej,
-  z której odtworzono), zostaje i jest wymieniana w `damaged` z kodem 1, dopóki jej nie usuniesz. Nieudana kopia to
-  `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który przestał odpowiadać i nie zgłasza błędu, zatrzymuje też
-  pobieranie.
+  z której odtworzono) albo której dziennika nie da się sprawdzić, zostaje, a każda nowa kopia wymienia ją w `damaged`
+  z kodem 1, dopóki jej nie usuniesz. Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który
+  przestał odpowiadać i nie zgłasza błędu, zatrzymuje też pobieranie.
 - `restore` bierze najnowszą dobrą kopię, wymienia nowsze uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
   istniejących danych. Podaj podkatalog dysku, a nie sam punkt montowania. Kwadranse po kopii są potem widoczne jako
   pominięte, a wydarzenia pobrane ponownie po odtworzeniu starszej kopii mogą jeszcze raz trafić do najbliższego wydania.
 - Jeden folder należy do jednej bazy. Dobra kopia z inną historią zatrzymuje kopiowanie (`LOCAL_COPY_FOLDER_OF_ANOTHER_STORE`)
   i odtwarzanie (`LOCAL_COPY_FOLDER_OF_SEVERAL_STORES`), a `copies` wymienia jej nazwę. Tak jest też, gdy dwie bazy wyszły
-  z jednej kopii: odtworzona na próbę pracuje obok oryginału albo harmonogram wrócił na stary katalog po pracy na odtworzonym.
-  Zdecyduj, która baza jest właściwa; kopie drugiej przenieś, a jeśli ma dalej pracować, daj jej osobny folder.
+  z jednej kopii: odtworzona na próbę pracuje obok oryginału, harmonogram wrócił na stary katalog po pracy na odtworzonym
+  albo najnowszej kopii nie dało się odczytać tylko w chwili odtwarzania. Zdecyduj, która baza jest właściwa; kopie drugiej
+  przenieś, a jeśli ma dalej pracować, daj jej osobny folder. `restore` widzi tylko folder: jeśli zapisywała w nim jedna
+  z tych baz, oddaje jej stan.
 - `same_disk: true` ostrzega, że kopia nie przeżyje awarii dysku.
 - Dziennik wyprzedzający zegar (data komputera na chwilę skoczyła) to `CLOCK_INCONSISTENT` i kod 1: do tej daty nic nie jest
   pobierane. Przenieś z folderu kopie z przyszłą datą i odtwórz wcześniejszą do nowego katalogu.
-- `status` zwraca 1, gdy któraś kopia jest uszkodzona albo brakuje bazy lub folderu, i pokazuje to, co zostało.
+- `status` zwraca 1, gdy któraś kopia jest uszkodzona (`DAMAGED`), ma inną historię (`OTHER_STORE`, kopiowanie stoi) albo
+  brakuje bazy lub folderu, i pokazuje to, co zostało.
 - Zapisuje jeden proces naraz: blokada katalogu danych obejmuje kwadrans i kopię.
 - Odbiór w chmurze: zabicie procesu na każdej linii kopiowania i odtwarzania, wyścig sześciu procesów, zapis w trakcie
   kopiowania, dysk po cichu zapisujący inne bajty, dwie bazy z jednej kopii w jednym folderze, dziewięć za małych dysków

@@ -24,7 +24,7 @@ import time
 from gi_sources.registry import DB_NAME, build_adapters, data_dir
 from gi_sources.runner import DEFERRED_STATUS, SUCCESS_STATUSES, Scheduler
 from gi_sources.store import SourceStore, utc_text
-from runner.local_copies import LEDGER, CopyError, copies, good, make, restore
+from runner.local_copies import LEDGER, CopyError, make, restore, states
 
 SLOT_SECONDS = 900
 SLOT_OFFSET = 240
@@ -449,11 +449,11 @@ def main(argv=None):
                 parser.error("status is read-only")
             parts, report, code = {"slots": lambda: LocalRuntime.status(args.data_dir)}, {}, 0
             if args.copies_to:
-                parts["copies"] = lambda: {path.name: "OK" if good(path) else "DAMAGED" for path in copies(args.copies_to)}
+                parts["copies"] = lambda: states(args.data_dir, args.copies_to)
             for part, read in parts.items():                     # each on its own: after losing a disk one of them is gone
                 try:
                     report[part] = read()
-                    code |= part == "copies" and "DAMAGED" in report[part].values()
+                    code |= part == "copies" and any(state != "OK" for state in report[part].values())
                 except (LocalRuntimeError, OSError, sqlite3.Error) as error:
                     if len(parts) == 1:
                         raise

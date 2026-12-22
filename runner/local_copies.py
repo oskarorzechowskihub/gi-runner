@@ -25,6 +25,7 @@ MANIFEST = "KOPIA.json"
 SCHEMA = "gi-local-copy/1"
 NAME = re.compile(r"gi-\d{8}T\d{4}Z")
 FILES = (DB_NAME, LEDGER)
+UNREADABLE = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)   # ValueError: także napis, którego po uszkodzeniu nie da się zdekodować
 
 
 class CopyError(RuntimeError):
@@ -59,13 +60,23 @@ def _history(db):
     return db.execute("SELECT slot, started_at, finished_at, status, missed_slots, counts, error FROM slots WHERE status<>'RUNNING' ORDER BY slot").fetchall()
 
 
+def _manifest(copy):
+    manifest = json.loads((copy / MANIFEST).read_text(encoding="utf-8"))
+    if manifest["schema"] != SCHEMA or any(type(manifest[name]) is not int for name in ("slot", "revisions", "observations")):
+        raise ValueError(MANIFEST)
+    return manifest
+
+
 def _ours(copy, history):
     """Czy kopia to wcześniejszy stan tej bazy. Nie jest nim kopia innej bazy ani drugiej gałęzi: bazy odtworzonej z tej samej
-    kopii, która dalej zbierała osobno. Dziennika nie da się odczytać: też nie."""
+    kopii, która dalej zbierała osobno. Dziennik nieczytelny albo niezgodny ze swoją sumą: też nie, bo po uszkodzeniu mógłby
+    udawać wcześniejszy stan."""
     try:
+        if _digest(copy / LEDGER) != _manifest(copy)["sha256"][LEDGER]:
+            return False
         with _open(copy / LEDGER) as db:
             own = _history(db)
-    except sqlite3.Error:
+    except UNREADABLE:
         return False
     return bool(own) and own == history[:len(own)]
 
@@ -94,14 +105,14 @@ def copies(folder):
 def check(copy):
     """Spis kopii, której pliki zgadzają się z sumami, a obie bazy otwierają się i są spójne; inaczej CopyError."""
     try:
-        manifest = json.loads((copy / MANIFEST).read_text(encoding="utf-8"))
-        if manifest["schema"] != SCHEMA or any(_digest(copy / name) != manifest["sha256"][name] for name in FILES):
+        manifest = _manifest(copy)
+        if any(_digest(copy / name) != manifest["sha256"][name] for name in FILES):
             raise CopyError("LOCAL_COPY_DAMAGED")
         for name in FILES:
             with _open(copy / name) as db:
                 if db.execute("PRAGMA quick_check").fetchone()[0] != "ok" or db.execute("PRAGMA foreign_key_check").fetchone():
                     raise CopyError("LOCAL_COPY_DAMAGED")
-    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+    except UNREADABLE as error:
         raise CopyError("LOCAL_COPY_DAMAGED") from error
     return manifest
 
@@ -111,6 +122,21 @@ def good(copy):
         return bool(check(copy))
     except CopyError:
         return False
+
+
+def states(directory, folder):
+    """Stan każdej kopii do pokazania. OTHER_STORE: dobra, ale z inną historią niż baza, więc zatrzymuje kopiowanie. Gdy bazy już
+    nie ma, porównanie jest z najnowszą dobrą kopią, tak jak przy odtwarzaniu."""
+    present = copies(folder)
+    usable = [copy for copy in present if good(copy)]
+    try:
+        with closing(sqlite3.connect((data_dir(str(directory)) / LEDGER).as_uri() + "?mode=ro", uri=True)) as db:
+            history = _history(db)
+    except UNREADABLE:
+        if usable:
+            with _open(usable[0] / LEDGER) as db:
+                history = _history(db)
+    return {copy.name: "DAMAGED" if copy not in usable else "OK" if _ours(copy, history) else "OTHER_STORE" for copy in present}
 
 
 def _rotate(folder, keep, history):

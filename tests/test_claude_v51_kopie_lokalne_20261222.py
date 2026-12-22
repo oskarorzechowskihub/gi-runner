@@ -328,6 +328,62 @@ class LocalCopies(unittest.TestCase):
         self.slot(restored)
         self.assertEqual(make(restored, self.folder, hours=0, keep=2)["copy"], "SAVED")
 
+    def test_one_flipped_bit_in_a_ledger_stops_neither_copying_nor_restoring(self):
+        """Bit w opisie tabeli: SQLite zgłasza wtedy błąd dekodowania, a nie błąd bazy."""
+        self.three_copies()
+        oldest, newest = self.names()[-1], self.names()[0]
+        ledger = self.folder / oldest / LEDGER
+        data = bytearray(ledger.read_bytes())
+        data[data.rindex(b"KEY", 0, 4096)] ^= 0x80
+        ledger.write_bytes(data)
+        with self.assertRaises(UnicodeDecodeError):
+            with local_copies._open(ledger) as db:
+                local_copies._history(db)
+        self.assertEqual(restore(self.folder, self.base / "nowa")["name"], newest)
+        self.slot()
+        told = self.make()
+        self.assertEqual((told["copy"], told["damaged"]), ("SAVED", [oldest]))
+
+    def test_a_damaged_newer_copy_that_looks_like_an_earlier_state_does_not_vanish(self):
+        self.three_copies()
+        newest, middle = self.names()[:2]
+        shutil.copyfile(self.folder / middle / LEDGER, self.folder / newest / LEDGER)   # czytelny, krótszy, ale nie jej dziennik
+        restored = self.base / "odtworzona"
+        self.assertEqual(restore(self.folder, restored)["damaged"], [newest])
+        for _ in range(4):
+            self.slot(restored)
+            told = make(restored, self.folder, hours=0, keep=2)
+            self.assertEqual((told["copy"], told["damaged"]), ("SAVED", [newest]))
+        self.assertIn(newest, self.names())
+
+    def test_a_damaged_list_of_a_copy_is_noticed_before_anything_is_restored(self):
+        self.three_copies()
+        newest, middle = self.names()[:2]
+        manifest = self.folder / newest / MANIFEST
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace("observations", "observatiojs"), encoding="utf-8")
+        told = restore(self.folder, self.base / "nowa")
+        self.assertEqual((told["restore"], told["name"], told["damaged"]), ("RESTORED_FROM_OLDER_COPY", middle, [newest]))
+
+    def test_status_says_that_copying_is_stopped_by_another_history(self):
+        self.three_copies()
+        common, trial = self.names(), self.base / "próba"
+        restore(self.folder, trial)
+        self.together(trial, self.data)
+        make(trial, self.folder, hours=0, keep=8)
+        other = self.names()[0]
+        self.refused(self.data, [other])
+        states = {store: self.cli("--data-dir", store, "--copies-to", self.folder, "status") for store in (self.data, trial)}
+        self.assertEqual((states[self.data][0], states[self.data][1][0]["copies"]), (1, {other: "OTHER_STORE", **dict.fromkeys(common, "OK")}))
+        self.assertEqual((states[trial][0], set(states[trial][1][0]["copies"].values())), (0, {"OK"}))
+        # Oba dyski z bazami przepadły, a w folderze są kopie obu gałęzi: odtwarzanie odmówi, więc status też nie mówi „OK”.
+        os.rename(self.folder / other, self.base / other)
+        self.together(trial, self.data)
+        newest = self.make()["name"]
+        os.rename(self.base / other, self.folder / other)
+        shutil.rmtree(self.data)
+        code, said = self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")
+        self.assertEqual((code, said[0]["copies"]), (1, {newest: "OK", other: "OTHER_STORE", **dict.fromkeys(common, "OK")}))
+
     def test_after_a_clock_jump_the_store_goes_on_from_a_copy_made_before_it(self):
         """Data na chwilę skoczyła o rok: dziennik i kopia mają kwadrans z przyszłości, więc baza czekałaby do tej daty."""
         self.three_copies()
