@@ -84,6 +84,27 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
 - Odbiór w chmurze: ta sama baza przez KV i z dysku daje identyczny pakiet poza numerem generacji (także na prywatnej
   kopii prawdziwej bazy), 18 przerwań zapisu, 16 pełnych dysków. Brak odbioru na komputerze właściciela i naturalnej doby.
 
+### IND-009 — niezależna kopia lokalnej bazy i jej odtworzenie (kandydat, Linux)
+
+```sh
+mkdir -m 700 /mnt/drugi-dysk/gi-kopie      # folder musi istnieć, najlepiej na innym dysku niż baza
+python -m runner.local_runtime --data-dir /private/gi-local --copies-to /mnt/drugi-dysk/gi-kopie watch
+# Stan kopii (każda czytana i sprawdzana od nowa) oraz odtworzenie do nowego albo pustego katalogu:
+python -m runner.local_runtime --data-dir /private/gi-local --copies-to /mnt/drugi-dysk/gi-kopie status
+python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/drugi-dysk/gi-kopie restore
+```
+
+- Kopia powstaje po kwadransie, co 6 godzin (`--copy-hours`): baza źródeł i dziennik kwadransów z jednego zatwierdzonego
+  stanu. Widoczna staje się dopiero po odczytaniu z dysku i sprawdzeniu sum, spójności i kluczy obcych.
+- Zostaje 8 kopii (`--copies-keep`, najmniej 2); na dysku potrzebne jest miejsce na jedną więcej. Dopóki dwie najnowsze
+  nie są dobre, żadna starsza nie znika. Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej.
+- `restore` bierze najnowszą dobrą kopię, wymienia uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
+  istniejących danych. Kwadranse po kopii są potem widoczne jako pominięte.
+- Jeden folder należy do jednej bazy; `same_disk: true` ostrzega, że kopia nie przeżyje awarii dysku.
+- Zapisuje jeden proces naraz: blokada katalogu danych obejmuje kwadrans i kopię.
+- Odbiór w chmurze: zabicie procesu na każdej linii kopiowania i odtwarzania, wyścig sześciu procesów, zapis w trakcie
+  kopiowania, dziewięć za małych dysków z prawdziwą bazą 85 MB (kopia 0,5 s). Produkcyjny magazyn chmurowy bez zmian.
+
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 
 `tools/gi_source_rights.py` prowadzi ewidencję warunków i decyzji dla każdego źródła jako dopisywany łańcuch zdarzeń JSONL. Każde zdarzenie jest zapisane kanonicznie i wskazuje SHA-256 poprzedniego wiersza. Nowa wersja rejestru musi bajt w bajt zawierać poprzednią (`check --previous`), więc historii decyzji, dowodów i zmian warunków nie da się usunąć ani przepisać. Dane rejestru leżą prywatnie, obok katalogu praw. To repozytorium zawiera tylko kod i dane syntetyczne w testach.

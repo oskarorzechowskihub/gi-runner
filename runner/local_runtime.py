@@ -24,10 +24,10 @@ import time
 from gi_sources.registry import DB_NAME, build_adapters, data_dir
 from gi_sources.runner import DEFERRED_STATUS, Scheduler
 from gi_sources.store import SourceStore, utc_text
+from runner.local_copies import LEDGER, CopyError, check, copies, make, restore
 
 SLOT_SECONDS = 900
 SLOT_OFFSET = 240
-LEDGER = "local-runtime.sqlite3"
 LOCK = "local-runtime.lock"
 SCHEMA_VERSION = 1
 FULL = frozenset(("OK", "OK_NO_CHANGE"))
@@ -320,6 +320,25 @@ def deliver(args):
     return done.returncode
 
 
+def copy(args):
+    """Po kwadransie: sprawdzona kopia bazy na innym nośniku (runner/local_copies.py), wynik w jednym wierszu. Błąd kopii nie
+    zatrzymuje pobierania i nie rusza wcześniejszych kopii."""
+    try:
+        result = make(args.data_dir, args.copies_to, hours=args.copy_hours, keep=args.copies_keep)
+    except (CopyError, OSError, ValueError, sqlite3.Error) as error:
+        result = {"copy": "FAILED", "error": str(error) if isinstance(error, CopyError) else getattr(error, "strerror", None) or type(error).__name__}
+    print(json.dumps(result), flush=True)
+    return int(result["copy"] == "FAILED" or "damaged" in result)
+
+
+def verdict(path):
+    try:
+        check(path)
+        return "OK"
+    except CopyError:
+        return "DAMAGED"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", required=True, help="dedicated private local directory, outside checkout")
@@ -330,7 +349,11 @@ def main(argv=None):
                         help="existing private folder: after each slot deliver the last closed edition's editorial package there")
     for name in DELIVERY_RIGHTS:
         parser.add_argument("--" + name, help="passed to tools/gi_local_delivery.py")
-    parser.add_argument("command", choices=("once", "watch", "status"))
+    parser.add_argument("--copies-to", metavar="FOLDER",
+                        help="existing private folder, best on another disk: verified copies of the store; `restore` reads them")
+    parser.add_argument("--copy-hours", type=float, default=6, help="time between copies")
+    parser.add_argument("--copies-keep", type=int, default=8, help="how many copies stay (at least 2)")
+    parser.add_argument("command", choices=("once", "watch", "status", "restore"))
     args = parser.parse_args(argv)
     # Private artifacts on the owner's Linux host. Never write production
     # secrets or configure a service from this CLI.
@@ -338,28 +361,40 @@ def main(argv=None):
     install_stop_signal()
     try:
         bounded(args.poll, 1, 60, "poll")
+        bounded(args.copy_hours, 0, 168, "copy-hours")
+        bounded(args.copies_keep, 2, 1000, "copies-keep")
+        if args.command == "restore":
+            if not args.copies_to:
+                parser.error("restore needs --copies-to")
+            print(json.dumps(restore(args.copies_to, args.data_dir)))
+            return 0
         if args.command == "status":
             if args.initialize:
                 parser.error("status is read-only")
-            print(json.dumps({"slots": LocalRuntime.status(args.data_dir)}, ensure_ascii=False))
+            report = {"slots": LocalRuntime.status(args.data_dir)}
+            if args.copies_to:
+                report["copies"] = {path.name: verdict(path) for path in copies(args.copies_to)}
+            print(json.dumps(report, ensure_ascii=False))
             return 0
         with LocalRuntime(args.data_dir, initialize=args.initialize, budget=args.budget) as runtime:
-            previous, delivered = None, 0
+            previous, delivered, uncopied = None, 0, 0
             while True:
                 result = runtime.run_slot()
                 if result != previous:
                     print(json.dumps(result, ensure_ascii=False), flush=True)
+                    if args.copies_to:
+                        uncopied = copy(args)
                     if args.deliver_to:
                         delivered = deliver(args)
                 previous = result
                 if args.command == "once":
                     effective_status = result.get("last_status") if result["status"] == "NOT_DUE" else result["status"]
-                    return 1 if effective_status in ("FAILED", "BLOCKED", "INTERRUPTED") or delivered not in (0, 3) else 0
+                    return 1 if effective_status in ("FAILED", "BLOCKED", "INTERRUPTED") or delivered not in (0, 3) or uncopied else 0
                 time.sleep(args.poll)
     except KeyboardInterrupt:
         return 0
-    except (LocalRuntimeError, ValueError, OSError, sqlite3.Error) as error:
-        print(json.dumps({"status": "FAILED", "error": str(error) if isinstance(error, LocalRuntimeError) else type(error).__name__}),
+    except (LocalRuntimeError, CopyError, ValueError, OSError, sqlite3.Error) as error:
+        print(json.dumps({"status": "FAILED", "error": str(error) if isinstance(error, (LocalRuntimeError, CopyError)) else type(error).__name__}),
               file=sys.stderr, flush=True)
         return 1
 
