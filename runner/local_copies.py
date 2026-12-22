@@ -61,6 +61,7 @@ def _history(db):
 
 
 def _manifest(copy):
+    """Spis kopii. O kopii decydują sumy obu plików; liczby są tylko do pokazania po odtworzeniu, więc nie mają własnej sumy."""
     manifest = json.loads((copy / MANIFEST).read_text(encoding="utf-8"))
     if manifest["schema"] != SCHEMA or any(type(manifest[name]) is not int for name in ("slot", "revisions", "observations")):
         raise ValueError(MANIFEST)
@@ -81,11 +82,20 @@ def _ours(copy, history):
     return bool(own) and own == history[:len(own)]
 
 
+def _state(copy, history):
+    """OK: wcześniejszy stan tej bazy. OTHER_STORE: dobra kopia z inną historią. DAMAGED: pozostałe. Dziennik dobrej kopii jest
+    czytany drugi raz, zanim będzie uznana za obcą: jeden nieudany odczyt nie świadczy o innej historii."""
+    if _ours(copy, history):
+        return "OK"
+    return "DAMAGED" if not good(copy) else "OK" if _ours(copy, history) else "OTHER_STORE"
+
+
 def _refuse_foreign(present, history, code):
     """Dobra kopia z inną historią zatrzymuje pracę, zamiast po cichu zniknąć albo zostać odtworzona za właściwą. Uszkodzona nie
     zatrzymuje: po odtworzeniu ze starszej zostaje w folderze."""
-    foreign = [copy for copy in present if not _ours(copy, history)]
-    if any(good(copy) for copy in foreign):
+    state = {copy: _state(copy, history) for copy in present}
+    foreign = [copy for copy in present if state[copy] != "OK"]
+    if "OTHER_STORE" in state.values():
         raise CopyError(code, [copy.name for copy in foreign])
     return foreign
 
@@ -125,18 +135,21 @@ def good(copy):
 
 
 def states(directory, folder):
-    """Stan każdej kopii do pokazania. OTHER_STORE: dobra, ale z inną historią niż baza, więc zatrzymuje kopiowanie. Gdy bazy już
-    nie ma, porównanie jest z najnowszą dobrą kopią, tak jak przy odtwarzaniu."""
-    present = copies(folder)
+    """Stan każdej kopii do pokazania; OTHER_STORE zatrzymuje kopiowanie. Gdy bazy już nie ma, porównanie jest z najnowszą dobrą
+    kopią, tak jak przy odtwarzaniu. Gdy jest, ale jej dziennika nie da się odczytać, nie ma z czym porównać dobrych kopii ani z
+    czego robić nowych: STORE_UNREADABLE."""
+    present, ledger = copies(folder), data_dir(str(directory)) / LEDGER
     usable = [copy for copy in present if good(copy)]
     try:
-        with closing(sqlite3.connect((data_dir(str(directory)) / LEDGER).as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
             history = _history(db)
     except UNREADABLE:
+        if ledger.exists():
+            return {copy.name: "STORE_UNREADABLE" if copy in usable else "DAMAGED" for copy in present}
         if usable:
             with _open(usable[0] / LEDGER) as db:
                 history = _history(db)
-    return {copy.name: "DAMAGED" if copy not in usable else "OK" if _ours(copy, history) else "OTHER_STORE" for copy in present}
+    return {copy.name: _state(copy, history) if copy in usable else "DAMAGED" for copy in present}
 
 
 def _rotate(folder, keep, history):
