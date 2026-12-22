@@ -397,6 +397,16 @@ def render(pkg: dict) -> str:
         lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy",
                                                                  g["last_status"] or ("brak wpisu w magazynie" if g.get("state_missing") else "nieznany"),
                                                                  ", odroczone" if g["in_backoff"] else "") for g in gaps] + [""]
+    breaks = pkg.get("collection_breaks")
+    if breaks:          # IND-008: tylko pakiet z lokalnego harmonogramu; źródło świeże według swojego rytmu nie jest luką
+        lines += ["## Przerwy w zbieraniu (uzupełnić researchem)", ""]
+        lines += ["- %s → %s (UTC): %s" % (b["from"], b["to"], {"NOT_RUNNING": "komputer nie pobierał danych", "NO_ANSWER": "nie odpowiedziało żadne źródło"}[b["cause"]])
+                  for b in breaks] + [""]
+    if pkg.get("read_after_cutoff"):
+        lines += ["## Pakiet zbudowany po późniejszych odczytach", "",
+                  "- Baza ma już odczyty po zamknięciu wydania (ostatni %s, UTC). Wydarzenia i dane są z okna wydania, ale terminy, które "
+                  "źródło skreśliło po zamknięciu, nie są wymienione, a szczegóły odłożone są według stanu z chwili budowy."
+                  % pkg["read_after_cutoff"], ""]
     later = pkg.get("source_state_after_cutoff") or []
     if later:
         lines += ["## Stan źródeł GI po cutoffie (bieżący; ocena wydania pozostaje według stanu w chwili cutoffu)", ""]

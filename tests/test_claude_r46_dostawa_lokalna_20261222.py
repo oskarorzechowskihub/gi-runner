@@ -8,10 +8,12 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -123,6 +125,31 @@ class FolderInPlaceOfDrive(Case):
             self.command("--package", str(self.source))
         self.assertFalse(self.root.exists())
 
+    def test_a_second_delivery_waits_and_confirms_the_first(self):
+        """Harmonogram i ręczne uruchomienie naraz, każde z innym pakietem: jeden komplet, oba bez błędu."""
+        other = fixture.bundle()
+        other["delivery_snapshot"]["gi_generation"] = 3
+        other = delivery.recover_package(json.dumps(other).encode(), DAY)
+        drive = delivery.Folder(self.root)
+        command = [sys.executable, str(ROOT / "tools" / "Deliver-GiDrive.py"), "--date", DAY.isoformat(), "--folder", str(self.root),
+                   "--package", str(self.source)]
+        with drive.writing():
+            second = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env={k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"})
+            with self.assertRaises(subprocess.TimeoutExpired):
+                second.wait(3)
+            self.assertEqual(list(self.root.iterdir()), [])
+            folder = delivery.destination(drive, DAY.isoformat(), create=True)
+            delivery.deliver(drive, folder, other, delivery.editorial_ticket(other, DAY))
+        receipt = json.loads(second.communicate(timeout=60)[0])
+        self.assertEqual((second.returncode, [f["created"] for f in receipt["files"]]), (0, [False] * 4))
+        self.assertEqual(self.visible(), {**other, "REDAKCJA_READY.json": delivery.editorial_ticket(other, DAY)})
+
+    def test_a_refused_write_leaves_the_checksum_of_the_existing_file(self):
+        self.command("--package", str(self.source))
+        with self.assertRaises(FileExistsError):
+            delivery.Folder(self.root).put(str(self.target), "GI_PAKIET.md", b"inny")
+        self.assertFalse(any(f["created"] for f in self.command("--check-existing")["files"]))
+
     def test_disk_without_hard_links_keeps_the_same_rules(self):
         with mock.patch("os.link", side_effect=PermissionError("brak twardych dowiązań")):
             self.command("--package", str(self.source))
@@ -132,9 +159,13 @@ class FolderInPlaceOfDrive(Case):
         self.assertEqual(self.visible(), self.parts)
 
 
+OK = [RunResult("ec-press-corner", "OK")]
+OFFLINE = [RunResult("ec-press-corner", "FAILED_SOURCE_UNAVAILABLE")]
+
+
 class FakeScheduler:
-    """Zapisuje jeden komunikat przed zamknięciem wydania; reszta (baza, rejestr kwadransów, blokada) jest prawdziwa."""
-    results, moment = [RunResult("ec-press-corner", "OK", "r", None, {}, 1)], None
+    """Zapisuje jeden komunikat, wykryty w podanej chwili; reszta (baza, rejestr kwadransów, blokada) jest prawdziwa."""
+    results, moment, name = OK, None, "lokalny"
 
     def __init__(self, path, adapters, now):
         self.adapters = adapters
@@ -150,17 +181,17 @@ class FakeScheduler:
             store.ensure_source(sid, adapter.schedule.interval_seconds)
 
     def run_due(self, store, deadline_seconds):
-        adapter, at, sha = self.adapters["ec-press-corner"], utc_text(self.moment), "a" * 64
-        if self.results and store.record("press:lokalny") is None:
-            store.start_run(run_id="r", source_id=adapter.source_id, trigger="schedule", correlation_id="c", now=at, app_version="t",
+        adapter, at, sha, name = self.adapters["ec-press-corner"], utc_text(self.moment), "a" * 64, self.name
+        if self.results == OK and store.record("press:" + name) is None:
+            store.start_run(run_id=name, source_id=adapter.source_id, trigger="schedule", correlation_id="c", now=at, app_version="t",
                             parser_version=adapter.parser_version)
-            url = "https://%s/lokalny" % adapter.allowed_hosts[0]
-            store.record_fetch(run_id="r", source_id=adapter.source_id, url=url, requested_at=at, attempt=1, status=200, outcome="OK",
+            url = "https://%s/%s" % (adapter.allowed_hosts[0], name)
+            store.record_fetch(run_id=name, source_id=adapter.source_id, url=url, requested_at=at, attempt=1, status=200, outcome="OK",
                                byte_length=10, elapsed_ms=1, response_sha256=sha, etag=None, last_modified=None)
-            store.put_record(Record("press:lokalny", "press_release", adapter.source_id, "lokalny", {"institution": adapter.publisher}, sha,
-                                    title="Komunikat z lokalnej bazy", occurred_at=at, published_at=at, document_url=url, status="komunikat"),
-                             run_id="r", now=at, parser_version=adapter.parser_version, rights_ref=adapter.rights.ref)
-            store.finish_run("r", now=at, status="OK", duration_ms=1, counters={}, error_code=None, error_detail=None, notes={})
+            store.put_record(Record("press:" + name, "press_release", adapter.source_id, name, {"institution": adapter.publisher}, sha,
+                                    title="Komunikat " + name, occurred_at=at, published_at=at, document_url=url, status="komunikat"),
+                             run_id=name, now=at, parser_version=adapter.parser_version, rights_ref=adapter.rights.ref)
+            store.finish_run(name, now=at, status="OK", duration_ms=1, counters={}, error_code=None, error_detail=None, notes={})
             store.update_state_after_run(adapter.source_id, status="OK", now=at, success=True, changed=True, next_due_at=at, backoff_until=None)
         return self.results
 
@@ -174,33 +205,44 @@ class FromLocalDatabase(Case):
         self.edition = now.date() if now.time() > CUTOFF else now.date() - timedelta(days=1)
         self.cutoff = planned_window(self.edition)[1]
 
-    def slot(self, moment, results=FakeScheduler.results):
-        with mock.patch.multiple(FakeScheduler, moment=self.cutoff - timedelta(minutes=30), results=results), \
+    def slot(self, moment, results=OK, name="lokalny", found=None):
+        with mock.patch.multiple(FakeScheduler, moment=found or self.cutoff - timedelta(minutes=30), results=results, name=name), \
                 LocalRuntime(self.data, initialize=True, now=lambda: moment.astimezone(timezone.utc),
                              scheduler_factory=FakeScheduler) as runtime:
             return runtime.run_slot()
 
-    def deliver(self, patient=True):
+    def deliveries(self):
         """Prawdziwe procesy narzędzi; martwe proxy: każda próba sieci skończyłaby się błędem. Przypięcie praw 13-22 XII osobno."""
         out, dead = io.StringIO(), {k: "http://127.0.0.1:9" for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")}
-        with mock.patch.object(local, "in_scope", return_value=False), mock.patch.dict(os.environ, dead), redirect_stdout(out), \
-                mock.patch.object(local, "patience_end", return_value=datetime.now(WARSAW) + timedelta(days=1 if patient else -1)):
+        with mock.patch.object(local, "in_scope", return_value=False), mock.patch.dict(os.environ, dead), redirect_stdout(out):
             code = local.main(["--data-dir", str(self.data), "--folder", str(self.root)])
-        return code, json.loads(out.getvalue())
+        return code, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def deliver(self):
+        code, (report,) = self.deliveries()
+        return code, report
+
+    def package(self, day=None):
+        return json.loads((self.root / (day or self.edition).isoformat() / "GI_PAKIET.json").read_bytes())
+
+    def ledger(self, sql, rows=((),)):
+        with closing(sqlite3.connect(self.data / local_runtime.LEDGER)) as con, con:
+            con.executemany(sql, rows)
 
     def test_from_the_scheduler_database_to_a_receipted_package(self):
-        self.slot(self.cutoff - timedelta(minutes=20))
+        self.assertEqual(self.slot(self.cutoff - timedelta(minutes=11))["status"], "SUCCESS")
+        self.ledger("UPDATE slots SET status='RUNNING', finished_at=NULL")
         code, report = self.deliver()
-        self.assertEqual((code, report["delivery"]), (3, "WAITING"))      # żaden przebieg po zamknięciu wydania
+        self.assertEqual((code, report["delivery"]), (3, "WAITING"))      # przebieg zaczęty przed zamknięciem jeszcze trwa
         self.assertEqual(list(self.root.iterdir()), [])
-        self.assertEqual(self.slot(self.cutoff + timedelta(minutes=5))["status"], "SUCCESS")
-        code, report = self.deliver()
+        self.ledger("UPDATE slots SET status='SUCCESS', finished_at=started_at")
+        code, report = self.deliver()                                     # na przebieg po zamknięciu nie trzeba czekać
         self.assertEqual((code, report["delivery"], report["previous"]), (0, "DELIVERED", "NO_PREVIOUS_DELIVERY"), report)
         folder = self.root / self.edition.isoformat()
         package = json.loads((folder / "GI_PAKIET.json").read_bytes())
-        self.assertIn("Komunikat z lokalnej bazy", json.dumps(package, ensure_ascii=False))
-        run = LocalRuntime.last_run(self.data)
-        self.assertEqual(package["delivery_snapshot"]["gi_generation"], run["slot"] // 900)
+        self.assertEqual([e["title"] for e in package["events"]], ["Komunikat lokalny"])
+        self.assertEqual(package["delivery_snapshot"]["gi_generation"], local_runtime.slot_for(self.cutoff - timedelta(minutes=30)) // 900)
+        self.assertNotIn("read_after_cutoff", package)
         ticket = json.loads((folder / "REDAKCJA_READY.json").read_bytes())
         self.assertEqual((ticket["publication"], ticket["manifest_sha256"]),
                          ("HOLD", sha256((folder / "MANIFEST.json").read_bytes()).hexdigest()))
@@ -209,37 +251,152 @@ class FromLocalDatabase(Case):
         self.assertEqual((code, report["delivery"]), (0, "READY"))
         self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
 
-    def test_waits_for_the_network_and_the_backlog_but_not_past_the_morning(self):
-        """Dostawy nie da się zastąpić, więc pierwszy kwadrans po przerwie w pracy komputera nie może jej zamknąć."""
-        after = self.cutoff + timedelta(minutes=5)
-        for name, results in (("bez sieci", [RunResult("x", "FAILED_SOURCE_UNAVAILABLE")]),
-                              ("nadrabianie", [RunResult("x", "OK"), RunResult("y", DEFERRED_STATUS)])):
-            with self.subTest(name=name):
-                self.slot(after, results)
-                self.assertEqual(self.deliver()[1]["delivery"], "WAITING")
-                self.assertEqual(list(self.root.iterdir()), [])
-            after += timedelta(minutes=15)
-        self.slot(after, [RunResult("x", DEFERRED_STATUS)])                    # niczego nie przeczytano: nigdy
-        with mock.patch.object(LocalRuntime, "status", return_value=LocalRuntime.status(self.data)[:1]):
-            self.assertEqual(self.deliver(patient=False)[1]["delivery"], "WAITING")
-        code, report = self.deliver(patient=False)                             # rano: to, co jest, z jawnymi brakami
-        self.assertEqual((code, report["delivery"]), (0, "DELIVERED"), report)
-        package = json.loads((self.root / self.edition.isoformat() / "GI_PAKIET.json").read_bytes())
-        self.assertGreater(len(package["source_gaps"]), 0)
+    def test_a_package_built_after_later_readings_says_so(self):
+        """Pierwsza próba się nie udała, baza poszła dalej: te same wydarzenia, a o nowszym stanie terminów mówi pakiet."""
+        self.slot(self.cutoff - timedelta(minutes=20))
+        self.assertEqual(self.deliver()[1]["delivery"], "DELIVERED")
+        first = self.package()
+        later = self.cutoff + timedelta(minutes=20)
+        self.slot(later, name="wieczorny", found=later)
+        self.root = self.root.parent / "drugi"
+        self.root.mkdir(mode=0o700)
+        code, report = self.deliver()
+        self.assertEqual((code, report["delivery"], report["read_after_cutoff"]), (0, "DELIVERED", utc_text(later)))
+        second = self.package()
+        for key in ("events", "cases", "edition_plan", "statistics", "dates_ahead", "source_gaps", "collection_breaks", "window"):
+            self.assertEqual(first[key], second[key], key)
+        self.assertEqual([e["title"] for e in second["events"]], ["Komunikat lokalny"])
+        self.assertEqual([p["excluded"]["after_cutoff_next_edition"] for p in (first, second)], [0, 1])
+        text = lambda root: (root / self.edition.isoformat() / "GI_PAKIET.md").read_text(encoding="utf-8")  # noqa: E731
+        self.assertIn(utc_text(later), text(self.root).split("## Pakiet zbudowany po późniejszych odczytach")[1].split("##")[0])
+        self.assertNotIn("późniejszych odczytach", text(self.root.parent / "dostawy"))
 
-    def test_only_a_run_that_read_the_sources_counts_as_current(self):
-        after = self.cutoff + timedelta(minutes=5)
-        for results, status, current in (([], "IDLE", True), ([RunResult("x", "FAILED_SOURCE_UNAVAILABLE")], "FAILED", True)):
-            with self.subTest(status=status):
-                self.assertEqual(self.slot(after, results)["status"], status)
-                self.assertEqual(LocalRuntime.last_run(self.data)["status"], status)
-            after += timedelta(minutes=15)
+    def test_editions_from_before_a_break_are_delivered_from_the_first_one(self):
+        """Folder pusty od początku pracy (np. dysk dołączono później), a potem komputer wyłączony przez zamknięcia: nic nie znika."""
+        day, hour = timedelta(days=1), timedelta(hours=1)
+        for back, name in ((2, "pierwszy"), (1, "przed-przerwa")):
+            self.slot(self.cutoff - back * day - hour, name=name, found=self.cutoff - back * day - hour)
+        code, (first, late, last) = self.deliveries()
+        self.assertEqual([(r["edition"], r["delivery"], r.get("previous")) for r in (first, late)],
+                         [((self.edition - 2 * day).isoformat(), "DELIVERED", "NO_PREVIOUS_DELIVERY"),
+                          ((self.edition - day).isoformat(), "DELIVERED", "PREVIOUS_VERIFIED")])
+        self.assertEqual((code, last), (3, {"edition": self.edition.isoformat(), "delivery": "EMPTY"}))
+        self.assertEqual([[e["title"] for e in self.package(self.edition - n * day)["events"]] for n in (2, 1)],
+                         [["Komunikat pierwszy"], ["Komunikat przed-przerwa"]])
+        package = self.package(self.edition - day)
+        self.assertEqual(package["changes_vs_previous"]["previous_date"], (self.edition - 2 * day).isoformat())
+        self.assertEqual(package["collection_breaks"], late["collection_breaks"])
+        self.assertEqual(package["collection_breaks"][-1]["to"], utc_text(self.cutoff - day))
+        self.assertFalse((self.root / self.edition.isoformat()).exists())
+        self.assertEqual(self.deliveries(), (3, [last]))                       # zaległe już pokwitowane
+
+    def test_an_interrupted_delivery_that_this_store_cannot_finish_is_reported(self):
+        self.slot(self.cutoff - timedelta(hours=1))
+        started = self.edition - timedelta(days=3)
+        (self.root / started.isoformat()).mkdir()                              # zaczęta z bazy, której już nie ma
+        code, (old, last) = self.deliveries()
+        self.assertEqual((code, old, last["delivery"]), (3, {"edition": started.isoformat(), "delivery": "UNFINISHED"}, "DELIVERED"))
+        self.assertEqual(list((self.root / started.isoformat()).iterdir()), [])
+
+    def test_which_editions_are_due(self):
+        day = datetime(2027, 1, 16).date()
+        due = lambda first, last=day: [d.day for d in local.editions(self.root, last, first)]  # noqa: E731
+        self.assertEqual(due(day), [16])
+        self.assertEqual(due(day - timedelta(days=2)), [14, 15, 16])           # pusty folder: od pierwszego kwadransa rejestru
+        (self.root / "2027-01-15").mkdir()                                     # dostawa urwana przed pokwitowaniem
+        self.assertEqual(due(day), [15, 16])
+        for name in ("2027-01-10", "2027-01-13", "2027-01-14"):
+            (self.root / name).mkdir()
+            (self.root / name / "REDAKCJA_READY.json").write_bytes(b"{}")
+        self.assertEqual(due(day), [11, 12, 15, 16])
+        self.assertEqual(len(due(day, day + timedelta(days=100))), local.LOOKBACK_DAYS + 1)
+        self.root = self.root / "odlaczony"
+        self.assertEqual(due(day - timedelta(days=9)), [16])                   # jeden błąd, nie po jednym na wydanie
+
+    def test_breaks_in_collecting_are_listed_and_the_clock_change_is_not_one(self):
+        self.slot(self.cutoff)
+        for edition, slots in ((datetime(2027, 1, 16).date(), 96), (datetime(2027, 3, 28).date(), 92), (datetime(2026, 10, 25).date(), 100)):
+            since, until = planned_window(edition)
+            first = local_runtime.slot_for(since) + 900
+            self.assertLessEqual(first + 900 * (slots - 1), until.timestamp())
+            self.assertGreater(first + 900 * slots, until.timestamp())
+            stamp = lambda index: utc_text(datetime.fromtimestamp(first + 900 * index, timezone.utc))  # noqa: E731
+
+            def breaks(kinds):
+                """Rejestr z jedną literą na kwadrans: O odpowiedź, F same błędy, I nic należnego, B zablokowany, . brak wiersza."""
+                rows = {"O": ("SUCCESS", '{"OK": 1, "FAILED_SOURCE_FORMAT": 1}'), "F": ("FAILED", '{"FAILED_SOURCE_UNAVAILABLE": 2}'),
+                        "I": ("IDLE", "{}"), "B": ("BLOCKED", "{}"), "D": ("PARTIAL", '{"%s": 3}' % DEFERRED_STATUS)}
+                self.assertEqual(len(kinds), slots)
+                self.ledger("DELETE FROM slots")
+                self.ledger("INSERT INTO slots VALUES(?,'x','x',?,0,?,NULL)",
+                            [(first + 900 * i, *rows[kind]) for i, kind in enumerate(kinds) if kind != "."])
+                return [(b["from"], b["to"], b["cause"]) for b in LocalRuntime.breaks(self.data, since, until)]
+            off, silent, end = "NOT_RUNNING", "NO_ANSWER", utc_text(until)
+            self.assertEqual(breaks("O" * slots), [])
+            self.assertEqual(breaks("I" * slots), [])                          # nic nie było należne: to nie przerwa
+            for kind in ".BD":
+                self.assertEqual(breaks(kind * slots), [(stamp(0), end, off)])
+            self.assertEqual(breaks("O" * 10 + ".." + "O" * 8 + "." + "O" * (slots - 22) + "."),
+                             [(stamp(10), stamp(12), off), (stamp(20), stamp(21), off), (stamp(slots - 1), end, off)])
+            self.assertEqual(breaks("O" * 5 + "FFF" + "O" * (slots - 8)), [])   # pojedyncze źródła, nie sieć komputera
+            self.assertEqual(breaks("O" * 5 + "FIIF" + "III" + "O" * (slots - 12)), [(stamp(5), stamp(12), silent)])
+            self.assertEqual(breaks("O" * 5 + "FFFFF" + ".." + "FF" + "O" * (slots - 14)),
+                             [(stamp(5), stamp(10), silent), (stamp(10), stamp(12), off)])
+
+    def test_time_before_an_adopted_store_is_judged_by_its_own_runs(self):
+        """Baza z historią i nowy rejestr: odczyty sprzed rejestru nie są przerwą w pracy komputera."""
+        since, until = planned_window(self.edition)
+        for hours in (20, 19):
+            moment = self.cutoff - timedelta(hours=hours)
+            self.slot(moment, name="h%d" % hours, found=moment)
+        (self.data / local_runtime.LEDGER).unlink()
+        self.slot(self.cutoff - timedelta(hours=1), name="po-przejeciu", found=self.cutoff - timedelta(hours=1))
+        slots = {local_runtime.slot_for(self.cutoff - timedelta(hours=h)) for h in (20, 19, 1)}
+        broken = [datetime.fromisoformat(b[k]).timestamp() for b in LocalRuntime.breaks(self.data, since, until) for k in ("from", "to")]
+        self.assertEqual(broken, [local_runtime.slot_for(since) + 900, *sorted(x for slot in slots for x in (slot, slot + 900)), until.timestamp()])
+
+    def test_a_problem_with_the_place_is_reported_in_one_line(self):
+        self.slot(self.cutoff + timedelta(minutes=5))
+        folder, self.root = self.root, ROOT / "tests"
+        code, report = self.deliver()
+        self.assertEqual((code, report["delivery"]), (1, "FAILED"))
+        self.assertIn("poza repozytorium", report["error"])
+        self.assertFalse((ROOT / "tests" / self.edition.isoformat()).exists())
+        self.root = folder
+        (self.data / local_runtime.LEDGER).write_bytes(b"uszkodzony rejestr" * 100)
+        code, report = self.deliver()
+        self.assertEqual((code, report["delivery"]), (1, "FAILED"), report)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_stopping_during_the_build_leaves_no_private_files(self):
+        self.slot(self.cutoff - timedelta(minutes=20))
+        self.slot(self.cutoff + timedelta(minutes=5))
+        temp, build = self.root.parent / "tymczasowe", self.root.parent / "budowa.py"
+        temp.mkdir()
+        build.write_text("import tempfile, time\nfrom pathlib import Path\nPath(tempfile.mkdtemp(), 'prywatna-kopia').write_text('x')\ntime.sleep(60)\n")
+        # Drugi sygnał trafia w sam środek sprzątania: przy zatrzymaniu całej grupy procesów harmonogram przysyła go jeszcze raz.
+        code = ("import os, shutil, signal, sys, gi_local_delivery as local; remove, tool = shutil.rmtree, local.run_tool\n"
+                "def again(*args, **more):\n    os.kill(os.getpid(), signal.SIGTERM)\n    remove(*args, **more)\n"
+                "def run(temp, name, *args, **more):\n    return tool(temp, %r if name.startswith('Build') else name, *args, **more)\n"
+                "shutil.rmtree, local.run_tool, local.in_scope = again, run, lambda day: False\n"
+                "local.clean_up_when_stopped(); sys.exit(local.main(sys.argv[1:]))") % str(build)
+        for stop, result in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
+            process = subprocess.Popen([sys.executable, "-c", code, "--data-dir", str(self.data), "--folder", str(self.root)],
+                                       env={**os.environ, "TMPDIR": str(temp), "PYTHONPATH": str(ROOT / "tools")}, stdout=subprocess.DEVNULL)
+            while process.poll() is None and not list(temp.glob("*/*/prywatna-kopia")):
+                time.sleep(0.005)
+            process.send_signal(stop)
+            self.assertEqual(process.wait(30), result)
+            self.assertEqual(list(temp.iterdir()), [])
+        self.assertEqual(self.deliver()[1]["delivery"], "DELIVERED")
+
+    def test_a_refused_or_failed_slot_did_not_collect(self):
         with mock.patch.object(FakeScheduler, "acquire", return_value=False):
-            self.assertEqual(self.slot(after)["status"], "BLOCKED")
+            self.assertEqual(self.slot(self.cutoff - timedelta(hours=2))["status"], "BLOCKED")
         with mock.patch.object(FakeScheduler, "register", side_effect=sqlite3.OperationalError("database or disk is full")):
-            self.assertEqual(self.slot(after + timedelta(minutes=15))["status"], "FAILED")
-        self.assertEqual(LocalRuntime.last_run(self.data)["status"], "FAILED")
-        self.assertEqual(LocalRuntime.last_run(self.data)["counts"], {"FAILED_SOURCE_UNAVAILABLE": 1})   # nie awaria zapisu
+            self.assertEqual(self.slot(self.cutoff - timedelta(hours=1))["status"], "FAILED")
+        self.assertEqual([b["cause"] for b in LocalRuntime.breaks(self.data, *planned_window(self.edition))], ["NOT_RUNNING"])
+        self.assertFalse(LocalRuntime.answered(self.data, *planned_window(self.edition)))
 
     def test_snapshot_never_contains_an_unfinished_write(self):
         self.slot(self.cutoff - timedelta(minutes=20))
@@ -247,45 +404,84 @@ class FromLocalDatabase(Case):
             writer.execute("BEGIN IMMEDIATE")
             writer.execute("INSERT INTO voting_votes VALUES('v',1,'x',NULL,'y')")
             copy = self.root / "kopia.sqlite3"
-            copy.write_bytes(LocalRuntime.snapshot(self.data))
+            raw, read_at = LocalRuntime.snapshot(self.data)
+            copy.write_bytes(raw)
             writer.execute("ROLLBACK")
+        self.assertEqual(read_at, utc_text(self.cutoff - timedelta(minutes=30)))
         with closing(sqlite3.connect(copy)) as con:
             self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(con.execute("SELECT count(*) FROM voting_votes").fetchone()[0], 0)
             self.assertEqual(con.execute("SELECT count(*) FROM records").fetchone()[0], 1)
 
-    def test_patience_ends_at_six_in_warsaw(self):
-        self.assertEqual(local.patience_end(datetime(2026, 12, 23).date()).isoformat(), "2026-12-24T06:00:00+01:00")
-        self.assertEqual(local.patience_end(datetime(2027, 7, 1).date()).isoformat(), "2027-07-02T06:00:00+02:00")
-
     def test_approved_window_requires_the_pinned_catalog(self):
+        self.slot(self.cutoff - timedelta(days=1, hours=1), name="wczoraj", found=self.cutoff - timedelta(days=1, hours=1))
+        self.slot(self.cutoff - timedelta(minutes=20))
         out = io.StringIO()
         with mock.patch.object(local, "in_scope", return_value=True), redirect_stdout(out):
             code = local.main(["--data-dir", str(self.data), "--folder", str(self.root)])
-        self.assertEqual((code, json.loads(out.getvalue())["delivery"]), (1, "FAILED"))
+        old, report = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual((code, report["delivery"], old["delivery"]), (1, "FAILED", "NO_RIGHTS_CATALOG"))
+        self.assertIn("katalogu praw", report["error"])
         self.assertEqual(list(self.root.iterdir()), [])
+        out = io.StringIO()                       # zaległe wydanie z okna praw nie zasłania stanu dzisiejszego
+        with mock.patch.object(local, "in_scope", side_effect=lambda day: day != self.edition), redirect_stdout(out):
+            code = local.main(["--data-dir", str(self.data), "--folder", str(self.root)])
+        self.assertEqual((code, [json.loads(line)["delivery"] for line in out.getvalue().splitlines()]), (3, ["NO_RIGHTS_CATALOG", "DELIVERED"]))
 
 
 @unittest.skipUnless(sys.platform == "linux", "lokalny harmonogram działa na Linuksie")
 class SchedulerDelivers(Case):
-    def once(self, slot_status, delivery_code):
-        calls = []
-
-        def run(command, **_kw):
-            calls.append(command)
-            return subprocess.CompletedProcess(command, delivery_code, stdout='{"delivery": "x"}\n')
-        with mock.patch.object(LocalRuntime, "run_slot", return_value={"slot": 1, "status": slot_status}), \
-                mock.patch.object(local_runtime.subprocess, "run", side_effect=run), redirect_stdout(io.StringIO()):
-            code = local_runtime.main(["--data-dir", str(self.root / "dane"), "--initialize", "--deliver-to", str(self.root), "once"])
-        return code, calls
+    def tool(self, text):
+        path = self.root.parent / "narzedzie.py"
+        path.write_text("import sys, time\n" + text, encoding="utf-8")
+        return path
 
     def test_exit_code_reports_the_slot_and_the_delivery(self):
         for slot_status, delivery_code, expected in (("SUCCESS", 0, 0), ("SUCCESS", 3, 0), ("SUCCESS", 1, 1), ("FAILED", 0, 1)):
             with self.subTest(slot=slot_status, delivery=delivery_code):
-                code, calls = self.once(slot_status, delivery_code)
-                self.assertEqual((code, len(calls)), (expected, 1))
-                self.assertEqual(Path(calls[0][1]), ROOT / "tools" / "gi_local_delivery.py")
-                self.assertEqual(calls[0][2:], ["--data-dir", str(self.root / "dane"), "--folder", str(self.root)])
+                out = io.StringIO()
+                with mock.patch.object(LocalRuntime, "run_slot", return_value={"slot": 1, "status": slot_status}), redirect_stdout(out), \
+                        mock.patch.object(local_runtime, "DELIVERY_TOOL", self.tool("print(sys.argv[1:]); sys.exit(%d)" % delivery_code)):
+                    code = local_runtime.main(["--data-dir", str(self.root / "dane"), "--initialize", "--deliver-to", str(self.root),
+                                               "--rights-catalog", "k.json", "once"])
+                self.assertEqual(code, expected)
+                self.assertEqual(out.getvalue().splitlines()[0], str(["--data-dir", str(self.root / "dane"), "--folder", str(self.root),
+                                                                      "--rights-catalog", "k.json"]))
+        self.assertEqual(local_runtime.DELIVERY_TOOL, ROOT / "tools" / "gi_local_delivery.py")
+
+    def test_the_delivery_goes_before_the_first_collection_after_the_closing(self):
+        """Tylko wtedy pakiet powstaje z bazy z chwili zamknięcia: rano źródła mogły już skreślić termin podany wieczorem."""
+        order, clock = [], [datetime(2027, 1, 14, 19, 50, tzinfo=timezone.utc)]
+
+        class Slots(FakeScheduler):
+            def run_due(self, store, deadline_seconds):
+                order.append("pobranie %s" % clock[0].strftime("%d %H:%M"))
+                return []
+
+        def sleep(_seconds):
+            clock[0] += timedelta(minutes=5) if len(order) < 4 else timedelta(hours=11)
+            if len(order) > 5:
+                raise local_runtime.StopRequested
+        with mock.patch.object(LocalRuntime.__init__, "__kwdefaults__", {**LocalRuntime.__init__.__kwdefaults__, "now": lambda: clock[0],
+                                                                        "scheduler_factory": Slots}), \
+                mock.patch.object(local_runtime, "deliver", side_effect=lambda _args: order.append("dostawa %s" % clock[0].strftime("%d %H:%M")) or 0), \
+                mock.patch.object(local_runtime.time, "sleep", side_effect=sleep), redirect_stdout(io.StringIO()):
+            local_runtime.main(["--data-dir", str(self.root / "dane"), "--initialize", "--deliver-to", str(self.root), "watch"])
+        self.assertEqual(order, ["dostawa 14 19:50", "pobranie 14 19:50", "dostawa 14 20:05", "pobranie 14 20:05",
+                                 "dostawa 15 07:05", "pobranie 15 07:05"])
+
+    def test_stopping_the_scheduler_lets_the_delivery_remove_its_private_files(self):
+        copy = self.root / "prywatna-kopia"
+        tool = self.tool("import signal\nfrom pathlib import Path\ncopy = Path(%r)\n" % str(copy) +
+                         "def stop(*_):\n    time.sleep(1)\n    copy.unlink()\n    sys.exit(143)\n"
+                         "signal.signal(signal.SIGTERM, stop)\ncopy.write_text('x')\ntime.sleep(60)\n")
+        code = "import sys; from pathlib import Path; from runner import local_runtime as r; r.DELIVERY_TOOL = Path(sys.argv[1]); sys.exit(r.main(sys.argv[2:]))"
+        process = subprocess.Popen([sys.executable, "-c", code, str(tool), "--data-dir", str(self.root / "dane"), "--initialize",
+                                    "--deliver-to", str(self.root), "watch"], cwd=ROOT, stdout=subprocess.DEVNULL)
+        while process.poll() is None and not copy.exists():
+            time.sleep(0.01)
+        process.terminate()
+        self.assertEqual((process.wait(30), copy.exists()), (0, False))
 
 
 if __name__ == "__main__":

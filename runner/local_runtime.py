@@ -22,7 +22,7 @@ import tempfile
 import time
 
 from gi_sources.registry import DB_NAME, build_adapters, data_dir
-from gi_sources.runner import DEFERRED_STATUS, Scheduler
+from gi_sources.runner import DEFERRED_STATUS, SUCCESS_STATUSES, Scheduler
 from gi_sources.store import SourceStore, utc_text
 from runner.local_copies import LEDGER, CopyError, check, copies, make, restore
 
@@ -34,7 +34,10 @@ FULL = frozenset(("OK", "OK_NO_CHANGE"))
 PARTIAL = frozenset(("PARTIAL", DEFERRED_STATUS))
 DEFAULT_BUDGET = 750
 MAX_BUDGET = 780  # reserve time before the next 15-minute boundary
+NO_ANSWER_SLOTS = 4  # an hour: in normal work some source answers at least every half an hour
+DELIVERY_TOOL = Path(__file__).resolve().parents[1] / "tools" / "gi_local_delivery.py"
 DELIVERY_RIGHTS = ("rights-catalog", "rights-ledger", "rights-ledger-sha256")
+STOP_SECONDS = 60
 
 
 class LocalRuntimeError(RuntimeError):
@@ -168,6 +171,7 @@ class LocalRuntime:
                 raise LocalRuntimeError("LOCAL_RUNTIME_LEDGER_INTEGRITY")
             # Verify schema exists before accepting any work.
             self.journal.execute("SELECT slot, started_at, finished_at, status, missed_slots, counts, error FROM slots LIMIT 0")
+            self._close_interrupted()
             return self
         except BaseException:
             self.__exit__(*sys.exc_info())
@@ -199,16 +203,24 @@ class LocalRuntime:
                 raise LocalRuntimeError("LOCAL_RUNTIME_LOST_SLOT")
         return {"slot": slot, "status": status, "counts": counts or {}, "error": error}
 
+    def _close_interrupted(self):
+        # Only this process holds the OS lock. A RUNNING row here means
+        # a previous owner died; report uncertainty, never falsely mark
+        # the prior slot successful or repeat it.
+        with self.journal:
+            self.journal.execute(
+                "UPDATE slots SET status='INTERRUPTED',finished_at=?,error='PREVIOUS_PROCESS_INTERRUPTED' WHERE status='RUNNING'",
+                (utc_text(self.now()),))
+
+    def due(self):
+        last = self.journal.execute("SELECT MAX(slot) FROM slots").fetchone()[0]
+        return last is None or slot_for(self.now()) > last
+
     def run_slot(self):
+        self._close_interrupted()
         moment = self.now()
         slot = slot_for(moment)
         with self.journal:
-            # Only this process holds the OS lock. A RUNNING row here means
-            # a previous owner died; report uncertainty, never falsely mark
-            # the prior slot successful or repeat it.
-            self.journal.execute(
-                "UPDATE slots SET status='INTERRUPTED',finished_at=?,error='PREVIOUS_PROCESS_INTERRUPTED' WHERE status='RUNNING'",
-                (utc_text(moment),))
             last = self.journal.execute("SELECT slot,status FROM slots ORDER BY slot DESC LIMIT 1").fetchone()
             if last is not None and slot <= last["slot"]:
                 return {"slot": slot, "status": "NOT_DUE", "last_slot": last["slot"], "last_status": last["status"]}
@@ -261,7 +273,9 @@ class LocalRuntime:
         return {**self._finish(slot, status, counts, error_code), "missed_slots": missed}
 
     @staticmethod
-    def status(directory, *, limit=20):
+    @contextmanager
+    def _read(directory):
+        """Rejestr kwadransów i baza źródeł (`source`), tylko do odczytu."""
         directory = data_dir(str(directory))
         path = directory / LEDGER
         checked_regular(path)
@@ -272,52 +286,103 @@ class LocalRuntime:
         checked_regular(source)
         if not source.is_file():
             raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_DB_MISSING")
-        con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-        try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as con:
             con.row_factory = sqlite3.Row
             if con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
                 raise LocalRuntimeError("LOCAL_RUNTIME_LEDGER_VERSION")
-            return [dict(row, counts=json.loads(row["counts"])) for row in con.execute(
-                "SELECT * FROM slots ORDER BY slot DESC LIMIT ?", (limit,))]
-        finally:
-            con.close()
-
+            con.execute("ATTACH ? AS source", (source.as_uri() + "?mode=ro",))
+            yield con
 
     @staticmethod
-    def last_run(directory, *, settled=False):
-        """Ostatni kwadrans z ostatniej doby, w którym próbowano czytać źródła albo żadne nie było należne; przebieg
-        przerwany, zablokowany albo bez czasu na pracę nie mówi nic o aktualności bazy. `settled`: ponadto choć jedno
-        źródło odpowiedziało i żadnego nie odłożono (komputer nie był bez sieci i nadrobił przerwę w pracy)."""
-        for row in LocalRuntime.status(directory, limit=86400 // SLOT_SECONDS):
-            tried = set(row["counts"]) - {DEFERRED_STATUS}
-            if row["finished_at"] and (row["status"] == "IDLE" or (
-                    tried & FULL and DEFERRED_STATUS not in row["counts"] if settled else tried)):
-                return row
-        return None
+    def status(directory, *, limit=20):
+        with LocalRuntime._read(directory) as con:
+            return [dict(row, counts=json.loads(row["counts"])) for row in con.execute(
+                "SELECT * FROM slots ORDER BY slot DESC LIMIT ?", (limit,))]
+
+    @staticmethod
+    def first_slot(directory):
+        """Początek pierwszego kwadransa w rejestrze (UTC) albo None."""
+        with LocalRuntime._read(directory) as con:
+            slot = con.execute("SELECT MIN(slot) FROM slots").fetchone()[0]
+        return None if slot is None else datetime.fromtimestamp(slot, timezone.utc)
+
+    @staticmethod
+    def collecting(directory, until):
+        """Czy trwa jeszcze przebieg rozpoczęty najpóźniej o `until`: jego odczyty mogą należeć do okna, które się wtedy zamknęło."""
+        return any(row["status"] == "RUNNING" and row["started_at"] <= utc_text(until) for row in LocalRuntime.status(directory, limit=1))
+
+    @staticmethod
+    def breaks(directory, since, until):
+        """Okresy z (since, until], z których nie ma odczytów. NOT_RUNNING: kwadrans się nie odbył (komputer wyłączony, przebieg
+        przerwany albo zablokowany). NO_ANSWER: przez godzinę lub dłużej nie odpowiedziało żadne źródło, choć próbowano
+        (zwykle sieć tego komputera). O czasie sprzed rejestru (baza przejęta) mówią przebiegi źródeł zapisane w bazie."""
+        first, end = slot_for(since) + SLOT_SECONDS, int(until.timestamp())
+        answered, tried, idle = set(), set(), set()
+        with LocalRuntime._read(directory) as con:
+            for finished_at, success in con.execute(
+                    "SELECT finished_at, status IN (?,?,?) FROM source.runs WHERE finished_at>? AND finished_at<=?",
+                    (*SUCCESS_STATUSES, utc_text(since), utc_text(until))):
+                (answered if success else tried).add(slot_for(datetime.fromisoformat(finished_at)))
+            for slot, status, counts in con.execute(
+                    "SELECT slot, status, counts FROM slots WHERE slot BETWEEN ? AND ? AND finished_at IS NOT NULL", (first, end)):
+                counts = set(json.loads(counts)) - {DEFERRED_STATUS}
+                (idle if status == "IDLE" else answered if counts & set(SUCCESS_STATUSES) else tried if counts else set()).add(slot)
+        result = []
+        for slot in range(first, end + 1, SLOT_SECONDS):
+            before = result[-1] if result and result[-1][1] == slot else [0, 0, None]
+            if slot in answered or slot in idle and before[2] != "NO_ANSWER":
+                continue
+            cause = "NO_ANSWER" if slot in tried or slot in idle else "NOT_RUNNING"
+            if before[2] == cause:
+                before[1] += SLOT_SECONDS
+            else:
+                result.append([slot, slot + SLOT_SECONDS, cause])
+        return [{"from": utc_text(datetime.fromtimestamp(start, timezone.utc)),
+                 "to": utc_text(datetime.fromtimestamp(min(stop, end), timezone.utc)), "cause": cause}
+                for start, stop, cause in result if cause == "NOT_RUNNING" or stop - start >= NO_ANSWER_SLOTS * SLOT_SECONDS]
+
+    @staticmethod
+    def answered(directory, since, until):
+        """Czy w (since, until] choć jedno źródło odpowiedziało, czyli czy wydanie z tego okna ma z czego powstać."""
+        with LocalRuntime._read(directory) as con:
+            return con.execute("SELECT 1 FROM source.runs WHERE status IN (?,?,?) AND finished_at>? AND finished_at<=? LIMIT 1",
+                               (*SUCCESS_STATUSES, utc_text(since), utc_text(until))).fetchone() is not None
 
     @staticmethod
     def snapshot(directory):
-        """Bajty bazy w jednym zatwierdzonym stanie, także gdy harmonogram właśnie zapisuje (kopia zapasowa SQLite)."""
+        """Bajty bazy w jednym zatwierdzonym stanie, także gdy harmonogram właśnie zapisuje (kopia zapasowa SQLite), i czas
+        ostatniego odczytu w tym stanie (UTC) albo None."""
         with tempfile.TemporaryDirectory() as temp:
             copy = Path(temp) / DB_NAME
             with closing(sqlite3.connect((data_dir(str(directory)) / DB_NAME).as_uri() + "?mode=ro", uri=True)) as live, \
                     closing(sqlite3.connect(copy)) as target:
                 live.backup(target)
-            return copy.read_bytes()
+                read_at = target.execute("SELECT MAX(finished_at) FROM runs").fetchone()[0]
+            return copy.read_bytes(), read_at
 
 
 def deliver(args):
-    """Po kwadransie: dostawa ostatniego zamkniętego wydania (tools/gi_local_delivery.py) w osobnym procesie, wynik w jednym
-    wierszu. Błąd dostawy nie zatrzymuje pobierania; następny kwadrans próbuje ponownie i kończy to, co już zapisano."""
-    command = [sys.executable, str(Path(__file__).resolve().parents[1] / "tools" / "gi_local_delivery.py"),
-               "--data-dir", args.data_dir, "--folder", args.deliver_to]
+    """Przed kwadransem: dostawa zamkniętych wydań (tools/gi_local_delivery.py) w osobnym procesie, jeden wiersz wyniku na
+    wydanie. Pierwsza próba po zamknięciu trafia więc na bazę dokładnie z chwili zamknięcia, także po nocy z wyłączonym
+    komputerem. Błąd dostawy nie zatrzymuje pobierania; przed następnym kwadransem próba się powtarza i kończy to, co zapisano."""
+    command = [sys.executable, str(DELIVERY_TOOL), "--data-dir", args.data_dir, "--folder", args.deliver_to]
     for name in DELIVERY_RIGHTS:
         value = getattr(args, name.replace("-", "_"))
         if value:
             command += ["--" + name, value]
-    done = subprocess.run(command, stdout=subprocess.PIPE, text=True)
-    print(done.stdout.strip() or json.dumps({"delivery": "FAILED", "error": f"exit {done.returncode}"}), flush=True)
-    return done.returncode
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+    try:
+        output = process.communicate()[0].strip()
+    except BaseException:
+        process.terminate()     # nie kill: narzędzie usuwa jeszcze prywatną kopię bazy
+        try:
+            process.wait(STOP_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        raise
+    print(output or json.dumps({"delivery": "FAILED", "error": f"exit {process.returncode}"}), flush=True)
+    return process.returncode
 
 
 def copy(args):
@@ -346,7 +411,7 @@ def main(argv=None):
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET)
     parser.add_argument("--poll", type=float, default=10)
     parser.add_argument("--deliver-to", metavar="FOLDER",
-                        help="existing private folder: after each slot deliver the last closed edition's editorial package there")
+                        help="existing private folder: before each slot deliver the closed editions' editorial packages there")
     for name in DELIVERY_RIGHTS:
         parser.add_argument("--" + name, help="passed to tools/gi_local_delivery.py")
     parser.add_argument("--copies-to", metavar="FOLDER",
@@ -379,13 +444,13 @@ def main(argv=None):
         with LocalRuntime(args.data_dir, initialize=args.initialize, budget=args.budget) as runtime:
             previous, delivered, uncopied = None, 0, 0
             while True:
+                if args.deliver_to and (previous is None or runtime.due()):
+                    delivered = deliver(args)
                 result = runtime.run_slot()
                 if result != previous:
                     print(json.dumps(result, ensure_ascii=False), flush=True)
                     if args.copies_to:
                         uncopied = copy(args)
-                    if args.deliver_to:
-                        delivered = deliver(args)
                 previous = result
                 if args.command == "once":
                     effective_status = result.get("last_status") if result["status"] == "NOT_DUE" else result["status"]

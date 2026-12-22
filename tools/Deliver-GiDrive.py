@@ -1,4 +1,5 @@
 import argparse
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta
 import hashlib
 import json
@@ -140,12 +141,27 @@ class Drive:
 class Folder:
     """IND-010: ten sam interfejs co Drive, ale prywatny folder na dysku — bez sieci i konta Google. Plik pojawia się pod
     swoją nazwą dopiero w całości, utrwalony, i nigdy nie jest zastępowany. `.NAZWA.sha256` to suma zapisującego (na Drive:
-    sd_sha256), `.sd_writer` oznacza folder tego obiegu. Folder główny musi już istnieć (np. dysk jest podłączony)."""
+    sd_sha256), `.sd_writer` oznacza folder tego obiegu. Folder główny musi już istnieć (np. dysk jest podłączony).
+    Suma i plik to dwa zapisy, więc cała dostawa odbywa się pod `writing()`."""
     WRITER = '.sd_writer'
 
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.root_folder = str(self.root)
+
+    @contextmanager
+    def writing(self):
+        """Jedna dostawa naraz: druga czeka, a potem potwierdza gotową. Blokadę zwalnia system, także po zabiciu procesu."""
+        if os.name != 'posix' or not self.root.is_dir():
+            yield
+            return
+        import fcntl
+        handle = os.open(self.root, os.O_RDONLY)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(handle)
 
     def metadata(self, ident):
         return {'id': ident, 'mimeType': FOLDER_MIME if Path(ident).is_dir() else None,
@@ -175,6 +191,8 @@ class Folder:
 
     def put(self, parent, name, data):
         path = Path(parent) / name
+        if path.exists():
+            raise FileExistsError(path)             # suma istniejącego pliku zostaje nietknięta
         self._write(path.with_name(f'.{name}.sha256'), sha(data).encode(), replace=True)
         self._write(path, data)
         return self.by_name(parent, name)
@@ -477,6 +495,11 @@ def main():
         if not args.acceptance and args.date < date.fromisoformat(os.environ['GI_DRIVE_FIRST_CLOUD_EDITION']):
             raise SystemExit('Ta data należy do istniejącego mechanizmu dostawy.')
         drive = Drive(json.loads(os.environ['GI_DRIVE_OAUTH']))
+    with drive.writing() if args.folder is not None else nullcontext():
+        exchange(args, drive, parts, expected_rights)
+
+
+def exchange(args, drive, parts, expected_rights):
     name = args.date.isoformat()
     if args.acceptance:
         name = 'PROBA_CHMUROWA-' + name

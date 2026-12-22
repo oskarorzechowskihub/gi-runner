@@ -60,29 +60,45 @@ python -m unittest discover -s tests -p test_codex_local_runtime.py -v
 
 ### IND-010 — codzienna dostawa bez Actions, KV i Google Drive (kandydat, Linux)
 
-Ten sam harmonogram może po każdym kwadransie dostarczyć pakiet redakcyjny ostatniego zamkniętego wydania do
+Ten sam harmonogram może przed każdym kwadransem dostarczyć pakiety redakcyjne zamkniętych wydań do
 prywatnego folderu na dysku. Używa tych samych narzędzi co chmura (`Build-CloudGiPackage.py`, `Deliver-GiDrive.py`);
 zmieniają się tylko dwa końce: baza z katalogu harmonogramu (`--local-data`) i folder zamiast Drive (`--folder`).
 
 ```sh
-mkdir -m 700 /private/gi-dostawy      # folder musi istnieć; np. niepodłączony dysk nie zostanie utworzony po cichu
+mkdir -m 700 /private/gi-dostawy      # folder musi istnieć; podaj podfolder dysku, a nie sam punkt montowania
 python -m runner.local_runtime --data-dir /private/gi-local --deliver-to /private/gi-dostawy watch
 # Jednorazowo, bez harmonogramu (można powtarzać; gotowa dostawa jest tylko potwierdzana):
 python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private/gi-dostawy
 ```
 
-- Wynik to jeden wiersz: `DELIVERED`, `READY` (już gotowa, sumy sprawdzone), `WAITING` (jeszcze nie pora) albo `FAILED`.
+- Wynik to jeden wiersz na wydanie: `DELIVERED`, `READY` (już gotowe, sumy sprawdzone), `WAITING` (trwa jeszcze przebieg
+  zaczęty przed 20:45), `EMPTY` (przez całe okno komputer niczego nie pobrał, więc nie ma czego dostarczyć), `UNFINISHED`
+  (dostawę zaczęto z innej bazy i ta nie ma z czego jej dokończyć), `NO_RIGHTS_CATALOG` (zaległe wydanie 13–22 XII bez
+  katalogu praw) albo `FAILED`.
+- Pakiet powstaje z bazy dokładnie z chwili zamknięcia, bo dostawa rusza przed pierwszym pobraniem po 20:45: wieczorem, a po
+  nocy z wyłączonym komputerem rano. Gdy ta próba się nie uda (np. pełny dysk), następna niesie te same wydarzenia i dane, ale
+  terminy skreślone przez źródło po zamknięciu i odłożone szczegóły są według nowszej bazy; pakiet to podaje
+  (`read_after_cutoff`).
+- Okresy bez odczytów są wymienione w pakiecie (`collection_breaks`): komputer nie pobierał danych (`NOT_RUNNING`) albo przez
+  godzinę lub dłużej nie odpowiedziało żadne źródło (`NO_ANSWER`, zwykle sieć tego komputera).
+- Wydanie pominięte przez dłuższą przerwę jest dostarczane po powrocie, od najstarszego: do miesiąca wstecz, licząc od
+  pierwszego kwadransa harmonogramu albo pierwszej dostawy w folderze. Nowy, pusty folder dostaje więc też te zaległe.
 - Każdy plik jest zapisywany raz, w całości i nigdy zastępowany, a `REDAKCJA_READY.json` powstaje na końcu. Przerwana
   dostawa kończy się przy następnym kwadransie z plików już zapisanych; zmieniony plik jest zgłaszany, nie poprawiany.
-- Dostawa czeka na przebieg po 20:45, w którym źródła odpowiadają i żadne nie zostało odłożone (komputer był wyłączony
-  albo bez sieci). Od 6:00 oddaje to, co jest; braki źródeł są wymienione w pakiecie.
-- Generacją jest numer kwadransa, więc zawsze rośnie i jest większa od generacji chmurowych.
+- Dwie dostawy uruchomione naraz nie przeszkadzają sobie: druga czeka i potwierdza komplet pierwszej. Blokada działa na
+  dysku tego komputera, nie na udziale sieciowym.
+- Folder kopiuj w całości, z ukrytymi plikami (trzymają sumy kontrolne). Folder wewnątrz repozytorium jest odrzucany.
+- Generacją jest numer kwadransa ostatniego odczytu w bazie; jest większa od generacji chmurowych, a zaległe wydania oddane
+  razem mają ten sam numer.
+- Zatrzymanie harmonogramu w trakcie dostawy usuwa jej pliki tymczasowe (prywatną kopię bazy); po zaniku zasilania mogą
+  zostać w katalogu tymczasowym systemu.
 - Prawa bez zmian: wydania 13–22 XII 2026 wymagają przypiętego katalogu (`--rights-catalog`), rejestr praw
   (`--rights-ledger` z sumą) tylko zawęża dostawę. Projekcja publiczna nie powstaje z bazy lokalnej.
 - Odtworzenie bez Drive: `gi_local_handoff.py` kopiuje pokwitowany pakiet na inny nośnik i porównuje bajty,
   `gi_local_projection_input.py` robi to samo z zatwierdzonym wejściem projekcji.
 - Odbiór w chmurze: ta sama baza przez KV i z dysku daje identyczny pakiet poza numerem generacji (także na prywatnej
-  kopii prawdziwej bazy), 18 przerwań zapisu, 16 pełnych dysków. Brak odbioru na komputerze właściciela i naturalnej doby.
+  kopii prawdziwej bazy); przerwania zapisu, 16 pełnych dysków, dwie dostawy naraz, komputer bez sieci, wyłączony na noc i na
+  kilka zamknięć. Brak odbioru na komputerze właściciela i naturalnej doby.
 
 ### IND-009 — niezależna kopia lokalnej bazy i jej odtworzenie (kandydat, Linux)
 
