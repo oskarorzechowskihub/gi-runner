@@ -276,6 +276,52 @@ class DeadLeasesAfterTimeout(Base):
         self.assertEqual(self.cycle('xz-ab'), 0)
         self.assertNotIn('dead_leases_cleared', json.loads(self.kv.get('gi/meta.json'))['summary'])
 
+    def crashed_run(self, code, lease=True):
+        """Proces `run --due` kończy się kodem `code` bez zwolnienia blokady (zabity z braku pamięci, pełny dysk)."""
+        def run(*args, timeout=0):
+            if lease:
+                store = SourceStore(cycle.DB, data_nature="TEST_FIXTURE")
+                try:
+                    self.assertTrue(store.acquire_lease("source:worldbank-wdi-core", "dead-cycle", datetime.now(timezone.utc), 900))
+                    store.log_event(now="2026-12-22T00:00:00Z", log_class="operational", component="test", action="test.crash",
+                                    status=str(code), correlation_id="c", app_version="t")   # praca zatwierdzona przed awarią
+                finally:
+                    store.close()
+            return subprocess.CompletedProcess(args, code, stdout='', stderr='sqlite3.OperationalError: database or disk is full')
+        return mock.patch.dict(os.environ, {'GI_DB_LAYOUT': 'xz-ab'}), mock.patch.object(cycle, 'gi', side_effect=run)
+
+    def test_a_lease_left_by_any_crash_does_not_block_the_next_cycle(self):
+        for code in (1, -9):
+            with self.subTest(code=code):
+                env, run = self.crashed_run(code)
+                with env, run:
+                    self.assertEqual(cycle.main(), 1)
+                con = sqlite3.connect(self.saved_store())
+                try:     # przed poprawką: blokada zapisana w KV, źródło pomijane (SKIPPED_ALREADY_RUNNING) do jej wygaśnięcia
+                    self.assertEqual(con.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 0)
+                finally:
+                    con.close()
+                summary = json.loads(self.kv.get('gi/meta.json'))['summary']
+                self.assertEqual((summary['exit'], summary['dead_leases_cleared']), (code, 1))
+
+    def test_a_failed_cycle_without_leases_leaves_the_store_untouched(self):
+        self.assertEqual(self.cycle('xz-ab'), 0)
+        before = self.snapshot()
+        env, run = self.crashed_run(1, lease=False)
+        with env, run:
+            self.assertEqual(cycle.main(), 1)
+        self.assertEqual(self.snapshot(), before)           # ta sama generacja: samo DELETE zmieniłoby bajty bazy
+
+    def test_a_lease_that_cannot_be_released_is_never_saved(self):
+        self.assertEqual(self.cycle('xz-ab'), 0)
+        before = self.snapshot()
+        env, run = self.crashed_run(1)
+        with env, run, mock.patch.object(cycle, 'clear_dead_leases', side_effect=sqlite3.OperationalError('database or disk is full')), \
+                mock.patch('builtins.print') as said:
+            self.assertEqual(cycle.main(), 5)
+        self.assertIn('nic nie zapisano', json.loads(said.call_args.args[0])['error'])
+        self.assertEqual(self.snapshot(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

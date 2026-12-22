@@ -1,0 +1,156 @@
+"""IND-008/010: codzienna dostawa redakcyjna na własnym komputerze — z bazy lokalnego harmonogramu do prywatnego folderu.
+
+Te same narzędzia i ta sama kolejność co w .github/workflows/gi-drive-daily.yml (potwierdź gotową, porównaj z poprzednią,
+zbuduj, dostarcz z odczytem zwrotnym, oceń jakość), bez GitHub Actions, KV i Google Drive. Można uruchamiać dowolnie często,
+także dwa razy naraz: gotowa dostawa jest tylko potwierdzana, a przerwana kończona z plików już zapisanych. Nie publikuje
+i nie nadaje praw: w zatwierdzonym oknie 13-22 XII 2026 obowiązuje ten sam przypięty katalog praw co w chmurze.
+
+Wydanie to stan bazy z chwili zamknięcia (20:45). Harmonogram uruchamia to narzędzie przed pierwszym pobraniem po zamknięciu,
+więc pakiet powstaje dokładnie z tego stanu, także rano po nocy z wyłączonym komputerem i dla wydań pominiętych przez dłuższą
+przerwę. Gdy ta próba się nie uda, a baza ma już późniejsze odczyty, wydarzenia i dane są te same, ale terminy skreślone przez
+źródło po zamknięciu i odłożone szczegóły są według nowszego stanu; pakiet mówi o tym wprost (read_after_cutoff).
+
+Wynik: jeden wiersz JSON na wydanie, od najstarszego. Kod 1 = błąd (tego wydania nie uznano za gotowe), 3 = któreś wydanie nie
+jest gotowe z innego powodu: trwa przebieg sprzed zamknięcia (WAITING), brak odczytów w oknie (EMPTY), dostawa zaczęta z innej
+bazy (UNFINISHED) albo zaległe wydanie 13-22 XII bez katalogu praw (NO_RIGHTS_CATALOG), 0 = dostarczone albo już gotowe.
+"""
+from argparse import ArgumentParser
+from datetime import datetime, timedelta
+from functools import partial
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from CloudGiWindow import CUTOFF, WARSAW, planned_window
+from private_editorial_scope import CATALOG_SHA256, in_scope
+
+TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS.parent))
+from runner.local_runtime import LocalRuntime  # noqa: E402
+
+STEP_SECONDS = 300
+LOOKBACK_DAYS = 31
+LOCAL_NOTES = ('collection_breaks', 'read_after_cutoff')
+stopped, working = [], []       # kod wyjścia po sygnale zatrzymania; działające narzędzie
+
+
+class StepFailed(RuntimeError):
+    pass
+
+
+def clean_up_when_stopped():
+    """SIGTERM albo Ctrl+C kończy działające narzędzie, a potem to, po zwykłym sprzątaniu. Bez wyjątku z obsługi sygnału: sygnał
+    przychodzi nieraz dwa razy (do całej grupy procesów i od harmonogramu) i drugi przerywałby usuwanie prywatnej kopii bazy."""
+    def stop(number, _frame):
+        stopped.append(128 + number)
+        for process in working:
+            process.kill()
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, stop)
+
+
+def run_tool(temp, name, *args, accept=(0,)):
+    """Pliki tymczasowe narzędzi (kopia bazy, pakiet) leżą w jednym katalogu, który znika także po zatrzymaniu usługi."""
+    command = [sys.executable, str(TOOLS / name), *map(str, args)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+                          env={**os.environ, 'TMPDIR': temp}) as process:
+        working[:] = [process]
+        try:
+            if stopped:         # sygnał przyszedł przed uruchomieniem narzędzia albo w jego trakcie
+                process.kill()
+            output, errors = process.communicate(timeout=STEP_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise StepFailed(f'{name}: przekroczony limit {STEP_SECONDS} s') from None
+        finally:
+            working.clear()
+    if stopped:
+        raise SystemExit(stopped[0])
+    if process.returncode not in accept:
+        raise StepFailed(f'{name}: ' + ((errors.strip().splitlines() or [f'kod {process.returncode}'])[-1][:300]))
+    return subprocess.CompletedProcess(command, process.returncode, output, errors)
+
+
+def editions(folder, last, first):
+    """Od najstarszego: wydania bez pokwitowania od dnia pierwszego kwadransa harmonogramu albo pierwszej dostawy w folderze
+    (najwyżej z miesiąca) i ostatnie zamknięte. Bez folderu (np. odłączony dysk) tylko ostatnie, żeby błąd był jeden."""
+    if not folder.is_dir():
+        return [last]
+    started = {path.name: (path / 'REDAKCJA_READY.json').exists() for path in folder.glob('20??-??-??')}
+    days = [last - timedelta(days=back) for back in range(LOOKBACK_DAYS, 0, -1)]
+    return [day for day in days if min([*started, first.isoformat()]) <= day.isoformat() and not started.get(day.isoformat())] + [last]
+
+
+def deliver(args, edition, last, temp):
+    """Raport o wydaniu albo None: wcześniejsze wydanie, w którego oknie komputer nie pracował, nie ma czego oddać."""
+    tool, report = partial(run_tool, temp), {'edition': edition.isoformat()}
+    if TOOLS.parent in (folder := args.folder.resolve(), *folder.parents):
+        raise StepFailed('Folder dostaw musi leżeć poza repozytorium: pakiet jest prywatny.')
+    since, cutoff = planned_window(edition)
+    collected = LocalRuntime.answered(args.data_dir, since, cutoff)
+    if edition != last and not collected:
+        return {**report, 'delivery': 'UNFINISHED'} if (folder / edition.isoformat()).exists() else None
+    build_rights, expected = [], []
+    if in_scope(edition):
+        if args.rights_catalog is None:
+            if edition != last:     # błąd zgłoszono, gdy było ostatnie; powtarzany co kwadrans zasłaniałby nowe
+                return {**report, 'delivery': 'NO_RIGHTS_CATALOG'}
+            raise StepFailed('Wydania 13-22 XII 2026 wymagają przypiętego katalogu praw (--rights-catalog).')
+        build_rights = ['--rights-catalog', args.rights_catalog, '--rights-catalog-sha256', CATALOG_SHA256]
+        expected = ['--expected-rights-catalog-sha256', CATALOG_SHA256]
+    if args.rights_ledger is not None:
+        build_rights += ['--rights-ledger', args.rights_ledger, '--rights-ledger-sha256', args.rights_ledger_sha256]
+    target = ['--date', edition, '--folder', args.folder]
+    if tool('Deliver-GiDrive.py', *target, '--check-existing', *expected, accept=(0, 3)).returncode == 0:
+        return {**report, 'delivery': 'READY'}
+    if LocalRuntime.collecting(args.data_dir, cutoff):
+        return {**report, 'delivery': 'WAITING'}
+    if not collected:
+        return {**report, 'delivery': 'EMPTY'}
+    package, before = Path(temp) / 'package', Path(temp) / 'GI_PAKIET.json'
+    status = json.loads(tool('Deliver-GiDrive.py', *target, '--fetch-previous', before).stdout)['status']
+    previous = ['--previous-package', before] if status == 'PREVIOUS_VERIFIED' else ['--previous-status', status]
+    tool('Build-CloudGiPackage.py', '--date', edition, '--planned-window', '--repo', TOOLS.parent, '--tools', TOOLS,
+         '--local-data', args.data_dir, '--out', package, *build_rights, *previous)
+    tool('Deliver-GiDrive.py', *target, '--package', package, *expected)
+    built = json.loads((package / 'GI_PAKIET.json').read_bytes())
+    quality = json.loads(tool('gi_package_quality.py', '--dir', package, '--previous', before).stdout.splitlines()[0])
+    return {**report, 'delivery': 'DELIVERED', 'previous': status, **{key: built[key] for key in LOCAL_NOTES if key in built}, **quality}
+
+
+def main(argv=None):
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('--data-dir', required=True, type=Path, help='prywatny katalog runner.local_runtime')
+    parser.add_argument('--folder', required=True, type=Path, help='istniejący prywatny folder dostaw (datowane podfoldery)')
+    parser.add_argument('--rights-catalog', type=Path)
+    parser.add_argument('--rights-ledger', type=Path)
+    parser.add_argument('--rights-ledger-sha256')
+    args = parser.parse_args(argv)
+    if bool(args.rights_ledger) != bool(args.rights_ledger_sha256):
+        parser.error('Rejestr praw i jego dokładna suma SHA-256 są wymagane razem.')
+    now, codes = datetime.now(WARSAW), []
+    last = now.date() if now.time() > CUTOFF else now.date() - timedelta(days=1)
+    try:
+        first = LocalRuntime.first_slot(args.data_dir)
+    except (OSError, RuntimeError, sqlite3.Error):
+        first = None        # powód poda próba ostatniego wydania
+    for edition in editions(args.folder, last, first.astimezone(WARSAW).date() if first else last):
+        try:
+            with TemporaryDirectory() as temp:
+                report = deliver(args, edition, last, temp)
+        except (StepFailed, OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as error:
+            report = {'edition': edition.isoformat(), 'delivery': 'FAILED', 'error': str(error) or type(error).__name__}
+        if report is not None:
+            print(json.dumps(report, ensure_ascii=False), flush=True)
+            codes.append({'FAILED': 1, 'DELIVERED': 0, 'READY': 0}.get(report['delivery'], 3))
+    return 1 if 1 in codes else max(codes)
+
+
+if __name__ == '__main__':
+    clean_up_when_stopped()
+    raise SystemExit(main())

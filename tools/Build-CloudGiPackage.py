@@ -56,6 +56,20 @@ def load_consistent(kv, cutoff):
     raise ValueError(reason)
 
 
+def load_local(directory, since, cutoff):
+    """IND-008: spójna migawka bazy lokalnego harmonogramu (runner.local_runtime) zamiast KV. Okno jest domknięte, gdy nie trwa
+    przebieg rozpoczęty przed zamknięciem; na następny nie trzeba czekać. Generacją jest numer kwadransa ostatniego odczytu."""
+    from runner.local_runtime import LocalRuntime, SLOT_SECONDS, slot_for
+    if LocalRuntime.collecting(directory, cutoff):
+        raise ValueError('Trwa jeszcze przebieg lokalnego harmonogramu rozpoczęty przed zamknięciem wydania.')
+    raw, read_at = LocalRuntime.snapshot(directory)
+    if read_at is None:
+        raise ValueError('Baza lokalnego harmonogramu nie ma jeszcze żadnego odczytu.')
+    read_at = datetime.fromisoformat(read_at)
+    return {'generation': slot_for(read_at) // SLOT_SECONDS, 'breaks': LocalRuntime.breaks(directory, since, cutoff),
+            'later': read_at.isoformat().replace('+00:00', 'Z') if read_at > cutoff else None}, raw
+
+
 def is_source_gap(last, status, backoff, cutoff, freshness_seconds):
     """Last OK/OK_NO_CHANGE is evidence; failures at cutoff never disappear because old OK is still recent."""
     stale = last is None or (cutoff - datetime.fromisoformat(last)).total_seconds() > freshness_seconds
@@ -98,6 +112,8 @@ def main():
                         help='Eksport do pustego katalogu z tej samej zweryfikowanej generacji. Bez wysyłania.')
     parser.add_argument('--acceptance', action='store_true',
                         help='Dopuszcza odtworzenie wczorajszego okna wyłącznie do próby dostawy.')
+    parser.add_argument('--local-data', type=Path,
+                        help='IND-008: katalog lokalnego harmonogramu (runner.local_runtime) jako źródło bazy zamiast KV.')
     parser.add_argument('--rights-catalog', type=Path)
     parser.add_argument('--previous-package', type=Path,
                         help='Zweryfikowany GI_PAKIET.json poprzedniego wydania (Deliver-GiDrive.py --fetch-previous); tylko do porównania.')
@@ -109,6 +125,8 @@ def main():
                              'zbieranie i prywatne użycie w dniu wydania i podaje alarmy wygasania. Nigdy nie poszerza filtra.')
     parser.add_argument('--rights-ledger-sha256')
     args = parser.parse_args()
+    if args.local_data and args.public_out:
+        parser.error('Projekcja publiczna powstaje tylko z zatwierdzonej generacji KV.')
     if bool(args.rights_ledger) != bool(args.rights_ledger_sha256):
         parser.error('Rejestr praw i jego dokładna suma SHA-256 są wymagane razem.')
     ledger = load_ledger(args.rights_ledger.read_bytes(), args.rights_ledger_sha256) if args.rights_ledger else None
@@ -128,6 +146,8 @@ def main():
     local_day = now.astimezone(WARSAW).date()
     if args.acceptance:
         eligible = args.date in {local_day, local_day - timedelta(days=1)}
+    elif args.local_data:
+        eligible = True     # treść to stan bazy z chwili zamknięcia; komputer mógł być wyłączony przez następne zamknięcie
     else:
         eligible = edition_is_open(now, args.date)
     if not eligible:
@@ -163,7 +183,7 @@ def main():
         withheld_after_close = [sid for sid in narrowed if sid in withheld]
         policy = {sid: {**rule, 'public': rule['public'] and sid in permitted} for sid, rule in policy.items()}
     try:
-        meta, raw = load_consistent(KV.from_env(), cutoff)
+        meta, raw = load_local(args.local_data, since, cutoff) if args.local_data else load_consistent(KV.from_env(), cutoff)
     except KVError as error:   # GI-026: typowany błąd magazynu — komunikat i kod 1 jak dawny SystemExit z runner.kv
         raise SystemExit(f'magazyn KV: {error}') from None
     public_result = None
@@ -212,6 +232,10 @@ def main():
                          'last_status': status, 'in_backoff': held,
                          **({'state_missing': True} if source not in at_cutoff else {})})
     package['source_gaps'] = gaps
+    if args.local_data and meta['breaks']:
+        package['collection_breaks'] = meta['breaks']
+    if args.local_data and meta['later']:
+        package['read_after_cutoff'] = meta['later']
     package['unrecovered_details'] = unrecovered
     if unrecovered_error:
         package['unrecovered_details_error'] = unrecovered_error
