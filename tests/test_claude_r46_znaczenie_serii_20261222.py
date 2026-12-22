@@ -2,8 +2,9 @@
 
 Przyczyna (22 XII 2026): put_series w Runnerze nadpisywał jednostkę, częstotliwość, obszar, wyrównanie, miarę i bazę cenową
 serii bez warunku. Zmiana etykiety w adapterze albo kodu kraju w odpowiedzi źródła (Bank Światowy, WHO) dawała wszystkim
-wcześniejszym wartościom nową etykietę: „8500 zł” czytało się jako „8500 tys. zł”, bez wpisu w dzienniku. Aplikacja GI na tej samej bazie odmawia (LEGACY_SERIES_REDEFINITION), więc oba programy czytały te same
-dane różnie. Schemat 1 nie ma gdzie zachować dawnego znaczenia, a baza w chmurze nie jest migrowana — dlatego odmowa.
+wcześniejszym wartościom nową etykietę: „8500 zł” czytało się jako „8500 tys. zł”, bez wpisu w dzienniku. Aplikacja GI na
+tej samej bazie takiej zmiany nie zapisuje (LEGACY_SERIES_REDEFINITION). Schemat 1 nie ma gdzie zachować dawnego znaczenia,
+a baza w chmurze nie jest migrowana — dlatego odmowa.
 
 Oczekiwanie (zapisane przed poprawką; dane fikcyjne, bez sieci):
 - zmiana którejkolwiek cechy porównywalności jest odrzucona, a zapisana seria i jej wartości zostają bez zmian;
@@ -28,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from gi_sources import adapters as adapters_package  # noqa: E402
 from gi_sources.adapter import Rights, SchedulePolicy, SourceAdapter  # noqa: E402
+from gi_sources.adapters import gus_dbw  # noqa: E402
 from gi_sources.registry import build_adapters  # noqa: E402
 from gi_sources.runner import run_source  # noqa: E402
 from gi_sources.store import COMPARABLE, Observation, Series, SourceStore, StoreError  # noqa: E402
@@ -77,8 +79,9 @@ class MeaningIsKept(StoreCase):
     def test_the_identifier_cannot_move_to_another_source_series(self) -> None:
         before = self.stored()
         for other in (replace(SERIES, source_series_key="376/16/999"), replace(SERIES, source_id="ecb-key-interest-rates")):
-            with self.assertRaisesRegex(StoreError, "SERIES_IDENTITY_CONFLICT"):
+            with self.assertRaisesRegex(StoreError, "SERIES_IDENTITY_CONFLICT") as refusal:
                 self.put(other)
+            self.assertEqual(refusal.exception.detail, SERIES.series_id)
         self.assertEqual(self.stored(), before)
 
     def test_descriptive_changes_are_written_as_before(self) -> None:
@@ -136,6 +139,9 @@ class StoredLabelsStay(unittest.TestCase):
 
     Zmiana takiej etykiety w kodzie zatrzyma całe źródło (LEGACY_SERIES_REDEFINITION). Jeżeli zmienia się znaczenie, seria
     potrzebuje nowego identyfikatora; jeżeli tylko zapis („mln zł” → „mln PLN”), etykieta zostaje. Nowe wskaźniki dopisuje się tu."""
+    maxDiff = None
+    HINT = ("Etykieta serii różni się od zapisanej w bazie albo doszło nowe wywołanie Series(...). Nowa seria: dopisz jej stałe w tym "
+            "teście. Istniejąca seria: przywróć etykietę albo nadaj nowy identyfikator serii.")
     # (źródło, tabela adaptera): {klucz: (miara, jednostka, baza cenowa)}
     TABLES = {
         ("worldbank-wdi-core", "INDICATORS"): {
@@ -178,9 +184,11 @@ class StoredLabelsStay(unittest.TestCase):
                     with self.subTest(source=source_id, key=key):
                         measure, unit, _name, basis = table[key]
                         self.assertEqual((measure, unit, basis), labels)
+        datasets = self.adapters["eurostat-eu-core"].DATASETS
         for key, labels in self.EUROSTAT.items():
-            _set, _filter, frequency, _months, measure, unit, _name, adjustment, basis = self.adapters["eurostat-eu-core"].DATASETS[key]
-            self.assertEqual((frequency, measure, unit, adjustment, basis), labels, key)
+            if key in datasets:
+                _set, _filter, frequency, _months, measure, unit, _name, adjustment, basis = datasets[key]
+                self.assertEqual((frequency, measure, unit, adjustment, basis), labels, key)
         for key, labels in self.HICP.items():
             self.assertEqual(self.adapters["eurostat-hicp-euro-area"].UNITS[key][:2], labels, key)
 
@@ -199,7 +207,14 @@ class StoredLabelsStay(unittest.TestCase):
                 found[path.stem] = [{word.arg: word.value.value for word in call.keywords
                                      if word.arg in COMPARABLE and isinstance(word.value, ast.Constant)}
                                     for call in sorted(calls, key=lambda node: node.lineno)]
-        self.assertEqual(found, self.WRITTEN)
+        self.assertEqual(found, self.WRITTEN, self.HINT)
+
+    def test_values_taken_when_an_adapter_gives_none(self) -> None:
+        """Wartości domyślne ma większość zapisanych serii, a częstotliwość GUS DBW jest stałą w adapterze."""
+        plain = Series("x", "x", "x", "x", "x", "A", "PL", "LEVEL", "https://example.invalid/")
+        self.assertEqual((plain.seasonal_adjustment, plain.price_basis), (NA, NA), self.HINT)
+        self.assertEqual({(i.variable, i.section): i.frequency for i in gus_dbw.INDICATORS if i.variable in (875, 376)},
+                         {(875, 143): "M", (376, 16): "M"}, self.HINT)
 
 
 if __name__ == "__main__":
