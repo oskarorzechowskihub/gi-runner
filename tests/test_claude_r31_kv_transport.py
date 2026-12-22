@@ -187,13 +187,16 @@ class TransportMatrix(unittest.TestCase):
         self.assertEqual(len(server.requests), 1)
 
     def test_deadline_bounds_attempts_and_wait(self):
-        server, kv = self.run_get([drop], deadline=time.monotonic() + 0.3)
-        kv.sleep = time.sleep
-        started = time.monotonic()
+        clock, sleeps = [1000.0], []
+
+        def drop_near_the_deadline(conn, *_):
+            clock[0] += 96                            # do terminu zostają 4 s
+
+        server, kv = self.run_get([drop_near_the_deadline], deadline=1100.0, monotonic=lambda: clock[0])
+        kv.sleep = sleeps.append
         with self.assertRaises(KVTimeout):
             kv.get('k')
-        self.assertLess(time.monotonic() - started, 2.0)
-        self.assertEqual(len(server.requests), 1)     # czekanie 5 s nie mieści się w terminie: bez kolejnej próby
+        self.assertEqual((server.requests, sleeps), (['GET'], []))     # czekanie 5 s się nie mieści: bez snu i bez kolejnej próby
 
 
 class ConditionalWrite(unittest.TestCase):
