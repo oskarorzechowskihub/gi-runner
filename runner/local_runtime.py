@@ -454,7 +454,7 @@ def main(argv=None):
                 try:
                     report[part] = read()
                     code |= part == "copies" and any(state != "OK" for state in report[part].values())
-                except (LocalRuntimeError, OSError, sqlite3.Error) as error:
+                except (LocalRuntimeError, ValueError, OSError, sqlite3.Error) as error:
                     if len(parts) == 1:
                         raise
                     report[part], code = {"error": str(error) if isinstance(error, LocalRuntimeError) else type(error).__name__}, 1
