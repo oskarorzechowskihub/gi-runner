@@ -936,18 +936,37 @@ class SourceStore:
             (series_id, period, revision - 1, revision))}
         return flags.get(revision - 1), flags.get(revision)
 
-    def latest_observations(self, series_id: str, count: int = 2, *, until: str | None = None) -> list[dict[str, Any]]:
+    def unannounced(self, at: str) -> dict[str, str]:
+        """{series_id: run_id} of the runs that by the moment `at` had started but not announced their new readings.
+
+        A reading is stored when the source gives it; its OBSERVATION_NEW entry is written once, when the run ends, or after
+        an interruption when the next run of the source starts (add_series_changes). An edition is made of entries, so a
+        reading stored before the cutoff by a run that crosses it belongs to the next edition and is not known before. Runs
+        of a source follow one another: one run at most per series. A run still open (RUNNING, or ended without its entries:
+        series_changes_pending) has no entry yet; CROSS JOIN = from those runs, usually none, to their series."""
+        return dict(self.db.execute(
+            "SELECT c.entity_id, r.run_id FROM changes c JOIN runs r ON r.run_id=c.run_id "
+            "WHERE c.detected_at>:at AND c.kind='OBSERVATION_NEW' AND r.started_at<=:at "
+            "UNION ALL SELECT s.series_id, r.run_id FROM source_state t CROSS JOIN runs r ON r.run_id=t.last_run_id "
+            "CROSS JOIN series s ON s.source_id=t.source_id WHERE r.started_at<=:at "
+            "AND (r.status='RUNNING' OR json_extract(r.notes_json,'$.series_changes_pending')) "
+            "AND NOT EXISTS (SELECT 1 FROM changes WHERE run_id=r.run_id AND kind='OBSERVATION_NEW')", {"at": at}))
+
+    def latest_observations(self, series_id: str, count: int = 2, *, until: str | None = None,
+                            unannounced: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+        """`until`: as known at that moment — without a period that only a run which had not announced it yet has stored (its
+        revision of an announced period stays). `unannounced` = unannounced(until), read once by a caller with many series."""
         if until is not None:
+            run_id = (self.unannounced(until) if unannounced is None else unannounced).get(series_id)
+            announced = ("AND EXISTS (SELECT 1 FROM known earlier WHERE earlier.period=o.period AND earlier.run_id<>:run_id)"
+                         if run_id else "")
             return self._first_seen([dict(row) for row in self.db.execute(
-                """SELECT o.* FROM observations o
-                   WHERE o.series_id=? AND o.recorded_at<=?
-                     AND NOT EXISTS (
-                       SELECT 1 FROM observations newer
-                       WHERE newer.series_id=o.series_id AND newer.period=o.period
-                         AND newer.revision>o.revision AND newer.recorded_at<=?
-                     )
-                   ORDER BY o.period_start DESC, o.period DESC LIMIT ?""",
-                (series_id, until, until, count))])
+                """WITH known AS (SELECT * FROM observations WHERE series_id=:series_id AND recorded_at<=:until)
+                   SELECT o.* FROM known o
+                   WHERE NOT EXISTS (SELECT 1 FROM known newer WHERE newer.period=o.period AND newer.revision>o.revision)
+                   """ + announced + """
+                   ORDER BY o.period_start DESC, o.period DESC LIMIT :count""",
+                {"series_id": series_id, "until": until, "run_id": run_id, "count": count})])
         return self._first_seen([dict(row) for row in self.db.execute(
             "SELECT * FROM observations WHERE series_id=? AND is_current=1 ORDER BY period_start DESC LIMIT ?",
             (series_id, count))])
