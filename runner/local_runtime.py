@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 import math
@@ -16,7 +16,9 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import time
 
 from gi_sources.registry import DB_NAME, build_adapters, data_dir
@@ -32,6 +34,7 @@ FULL = frozenset(("OK", "OK_NO_CHANGE"))
 PARTIAL = frozenset(("PARTIAL", DEFERRED_STATUS))
 DEFAULT_BUDGET = 750
 MAX_BUDGET = 780  # reserve time before the next 15-minute boundary
+DELIVERY_RIGHTS = ("rights-catalog", "rights-ledger", "rights-ledger-sha256")
 
 
 class LocalRuntimeError(RuntimeError):
@@ -280,12 +283,53 @@ class LocalRuntime:
             con.close()
 
 
+    @staticmethod
+    def last_run(directory, *, settled=False):
+        """Ostatni kwadrans z ostatniej doby, w którym próbowano czytać źródła albo żadne nie było należne; przebieg
+        przerwany, zablokowany albo bez czasu na pracę nie mówi nic o aktualności bazy. `settled`: ponadto choć jedno
+        źródło odpowiedziało i żadnego nie odłożono (komputer nie był bez sieci i nadrobił przerwę w pracy)."""
+        for row in LocalRuntime.status(directory, limit=86400 // SLOT_SECONDS):
+            tried = set(row["counts"]) - {DEFERRED_STATUS}
+            if row["finished_at"] and (row["status"] == "IDLE" or (
+                    tried & FULL and DEFERRED_STATUS not in row["counts"] if settled else tried)):
+                return row
+        return None
+
+    @staticmethod
+    def snapshot(directory):
+        """Bajty bazy w jednym zatwierdzonym stanie, także gdy harmonogram właśnie zapisuje (kopia zapasowa SQLite)."""
+        with tempfile.TemporaryDirectory() as temp:
+            copy = Path(temp) / DB_NAME
+            with closing(sqlite3.connect((data_dir(str(directory)) / DB_NAME).as_uri() + "?mode=ro", uri=True)) as live, \
+                    closing(sqlite3.connect(copy)) as target:
+                live.backup(target)
+            return copy.read_bytes()
+
+
+def deliver(args):
+    """Po kwadransie: dostawa ostatniego zamkniętego wydania (tools/gi_local_delivery.py) w osobnym procesie, wynik w jednym
+    wierszu. Błąd dostawy nie zatrzymuje pobierania; następny kwadrans próbuje ponownie i kończy to, co już zapisano."""
+    command = [sys.executable, str(Path(__file__).resolve().parents[1] / "tools" / "gi_local_delivery.py"),
+               "--data-dir", args.data_dir, "--folder", args.deliver_to]
+    for name in DELIVERY_RIGHTS:
+        value = getattr(args, name.replace("-", "_"))
+        if value:
+            command += ["--" + name, value]
+    done = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+    print(done.stdout.strip() or json.dumps({"delivery": "FAILED", "error": f"exit {done.returncode}"}), flush=True)
+    return done.returncode
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", required=True, help="dedicated private local directory, outside checkout")
     parser.add_argument("--initialize", action="store_true", help="explicitly create a new store/ledger or adopt validated existing store")
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET)
     parser.add_argument("--poll", type=float, default=10)
+    parser.add_argument("--deliver-to", metavar="FOLDER",
+                        help="existing private folder: after each slot deliver the last closed edition's editorial package there")
+    for name in DELIVERY_RIGHTS:
+        parser.add_argument("--" + name, help="passed to tools/gi_local_delivery.py")
     parser.add_argument("command", choices=("once", "watch", "status"))
     args = parser.parse_args(argv)
     # Private artifacts on the owner's Linux host. Never write production
@@ -300,15 +344,17 @@ def main(argv=None):
             print(json.dumps({"slots": LocalRuntime.status(args.data_dir)}, ensure_ascii=False))
             return 0
         with LocalRuntime(args.data_dir, initialize=args.initialize, budget=args.budget) as runtime:
-            previous = None
+            previous, delivered = None, 0
             while True:
                 result = runtime.run_slot()
                 if result != previous:
                     print(json.dumps(result, ensure_ascii=False), flush=True)
+                    if args.deliver_to:
+                        delivered = deliver(args)
                 previous = result
                 if args.command == "once":
                     effective_status = result.get("last_status") if result["status"] == "NOT_DUE" else result["status"]
-                    return 1 if effective_status in ("FAILED", "BLOCKED", "INTERRUPTED") else 0
+                    return 1 if effective_status in ("FAILED", "BLOCKED", "INTERRUPTED") or delivered not in (0, 3) else 0
                 time.sleep(args.poll)
     except KeyboardInterrupt:
         return 0
