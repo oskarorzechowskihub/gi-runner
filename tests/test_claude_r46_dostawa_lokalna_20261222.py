@@ -8,6 +8,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -163,6 +165,14 @@ OK = [RunResult("ec-press-corner", "OK")]
 OFFLINE = [RunResult("ec-press-corner", "FAILED_SOURCE_UNAVAILABLE")]
 
 
+def in_a_terminal():
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)        # środowisko testów może go ignorować, a to przechodzi na procesy potomne
+
+
+def under_nohup():
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+
 class FakeScheduler:
     """Zapisuje jeden komunikat, wykryty w podanej chwili; reszta (baza, rejestr kwadransów, blokada) jest prawdziwa."""
     results, moment, name = OK, None, "lokalny"
@@ -232,11 +242,13 @@ class FromLocalDatabase(Case):
     def test_from_the_scheduler_database_to_a_receipted_package(self):
         self.assertEqual(self.slot(self.cutoff - timedelta(minutes=11))["status"], "SUCCESS")
         self.ledger("UPDATE slots SET status='RUNNING', finished_at=NULL")
+        working = local_runtime.process_lock(self.data)
+        working.__enter__()
         code, report = self.deliver()
         self.assertEqual((code, report["delivery"]), (3, "WAITING"))      # przebieg zaczęty przed zamknięciem jeszcze trwa
         self.assertEqual(list(self.root.iterdir()), [])
-        self.ledger("UPDATE slots SET status='SUCCESS', finished_at=started_at")
-        code, report = self.deliver()                                     # na przebieg po zamknięciu nie trzeba czekać
+        working.__exit__(None, None, None)                                # harmonogram zginął: na przerwany przebieg nie ma co czekać
+        code, report = self.deliver()
         self.assertEqual((code, report["delivery"], report["previous"]), (0, "DELIVERED", "NO_PREVIOUS_DELIVERY"), report)
         folder = self.root / self.edition.isoformat()
         package = json.loads((folder / "GI_PAKIET.json").read_bytes())
@@ -290,13 +302,25 @@ class FromLocalDatabase(Case):
         self.assertFalse((self.root / self.edition.isoformat()).exists())
         self.assertEqual(self.deliveries(), (3, [last]))                       # zaległe już pokwitowane
 
-    def test_an_interrupted_delivery_that_this_store_cannot_finish_is_reported(self):
+    def test_a_delivery_started_from_a_store_that_is_gone(self):
+        """Komplet plików bez pokwitowania kończy się także z nową bazą, niepełny jest zgłaszany, a cudze pliki o nazwie daty pomijane."""
+        whole, partial, foreign, note = (self.edition - timedelta(days=back) for back in (2, 3, 4, 5))
+        earlier = self.cutoff - timedelta(days=2, hours=1)
+        self.slot(earlier, found=earlier)
+        self.assertEqual([r["delivery"] for r in self.deliveries()[1]], ["DELIVERED", "EMPTY"])
+        for name in ("REDAKCJA_READY.json", ".REDAKCJA_READY.json.sha256"):
+            (self.root / whole.isoformat() / name).unlink()
+        delivery.Folder(self.root).mkdir(partial.isoformat())
+        (self.root / foreign.isoformat()).mkdir()
+        (self.root / note.isoformat()).write_text("notatka")
+        shutil.rmtree(self.data)
         self.slot(self.cutoff - timedelta(hours=1))
-        started = self.edition - timedelta(days=3)
-        (self.root / started.isoformat()).mkdir()                              # zaczęta z bazy, której już nie ma
-        code, (old, last) = self.deliveries()
-        self.assertEqual((code, old, last["delivery"]), (3, {"edition": started.isoformat(), "delivery": "UNFINISHED"}, "DELIVERED"))
-        self.assertEqual(list((self.root / started.isoformat()).iterdir()), [])
+        code, reports = self.deliveries()
+        self.assertEqual((code, {r["edition"]: r["delivery"] for r in reports}),
+                         (3, {partial.isoformat(): "UNFINISHED", whole.isoformat(): "READY", self.edition.isoformat(): "DELIVERED"}))
+        self.assertTrue((self.root / whole.isoformat() / "REDAKCJA_READY.json").is_file())
+        self.assertEqual([p.name for p in (self.root / partial.isoformat()).iterdir()], [local.WRITER])
+        self.assertEqual((list((self.root / foreign.isoformat()).iterdir()), (self.root / note.isoformat()).read_text()), ([], "notatka"))
 
     def test_which_editions_are_due(self):
         day = datetime(2027, 1, 16).date()
@@ -380,8 +404,8 @@ class FromLocalDatabase(Case):
                 "def run(temp, name, *args, **more):\n    return tool(temp, %r if name.startswith('Build') else name, *args, **more)\n"
                 "shutil.rmtree, local.run_tool, local.in_scope = again, run, lambda day: False\n"
                 "local.clean_up_when_stopped(); sys.exit(local.main(sys.argv[1:]))") % str(build)
-        for stop, result in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
-            process = subprocess.Popen([sys.executable, "-c", code, "--data-dir", str(self.data), "--folder", str(self.root)],
+        for stop, result in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
+            process = subprocess.Popen([sys.executable, "-c", code, "--data-dir", str(self.data), "--folder", str(self.root)], preexec_fn=in_a_terminal,
                                        env={**os.environ, "TMPDIR": str(temp), "PYTHONPATH": str(ROOT / "tools")}, stdout=subprocess.DEVNULL)
             while process.poll() is None and not list(temp.glob("*/*/prywatna-kopia")):
                 time.sleep(0.005)
@@ -476,12 +500,20 @@ class SchedulerDelivers(Case):
                          "def stop(*_):\n    time.sleep(1)\n    copy.unlink()\n    sys.exit(143)\n"
                          "signal.signal(signal.SIGTERM, stop)\ncopy.write_text('x')\ntime.sleep(60)\n")
         code = "import sys; from pathlib import Path; from runner import local_runtime as r; r.DELIVERY_TOOL = Path(sys.argv[1]); sys.exit(r.main(sys.argv[2:]))"
-        process = subprocess.Popen([sys.executable, "-c", code, str(tool), "--data-dir", str(self.root / "dane"), "--initialize",
-                                    "--deliver-to", str(self.root), "watch"], cwd=ROOT, stdout=subprocess.DEVNULL)
-        while process.poll() is None and not copy.exists():
-            time.sleep(0.01)
-        process.terminate()
-        self.assertEqual((process.wait(30), copy.exists()), (0, False))
+        for stop, start in ((signal.SIGTERM, in_a_terminal), (signal.SIGHUP, in_a_terminal), (signal.SIGTERM, under_nohup)):
+            process = subprocess.Popen([sys.executable, "-c", code, str(tool), "--data-dir", str(self.root / "dane"), "--initialize",
+                                        "--deliver-to", str(self.root), "watch"], cwd=ROOT, stdout=subprocess.DEVNULL, preexec_fn=start)
+            while process.poll() is None and not copy.exists():
+                time.sleep(0.01)
+            ignored = int(re.search(r"SigIgn:\s*(\w+)", Path(f"/proc/{process.pid}/status").read_text())[1], 16) >> signal.SIGHUP - 1 & 1
+            process.send_signal(stop)
+            self.assertEqual((process.wait(30), copy.exists(), ignored), (0, False, int(start is under_nohup)))
+
+    def test_under_nohup_the_delivery_outlives_the_terminal(self):
+        code = "import signal, gi_local_delivery as local; local.clean_up_when_stopped(); print(signal.getsignal(signal.SIGHUP) == signal.SIG_IGN)"
+        for start, expected in ((in_a_terminal, "False"), (under_nohup, "True")):
+            done = subprocess.run([sys.executable, "-c", code], cwd=ROOT / "tools", preexec_fn=start, capture_output=True, text=True, check=True)
+            self.assertEqual(done.stdout.strip(), expected)
 
 
 if __name__ == "__main__":

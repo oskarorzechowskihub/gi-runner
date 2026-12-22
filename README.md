@@ -51,8 +51,8 @@ python -m runner.local_runtime --data-dir /private/gi-local status
 - Odbiór lokalny: syntetyczne odpowiedzi + rzeczywiste SQLite, doba 96 slotów
   w kontrolowanym zegarze, restart i zabicie osobnego procesu także podczas
   trwającej transakcji; brak rzeczywistej 24-godzinnej pracy na serwerze,
-  potwierdzenia kosztu utrzymania, migracji produkcyjnej bazy i odtworzenia
-  z niezależnej kopii. Nadal wymagana decyzja właściciela przed aktywacją.
+  potwierdzenia kosztu utrzymania i migracji produkcyjnej bazy. Nadal
+  wymagana decyzja właściciela przed aktywacją.
 
 ```sh
 python -m unittest discover -s tests -p test_codex_local_runtime.py -v
@@ -83,6 +83,7 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
   godzinę lub dłużej nie odpowiedziało żadne źródło (`NO_ANSWER`, zwykle sieć tego komputera).
 - Wydanie pominięte przez dłuższą przerwę jest dostarczane po powrocie, od najstarszego: do miesiąca wstecz, licząc od
   pierwszego kwadransa harmonogramu albo pierwszej dostawy w folderze. Nowy, pusty folder dostaje więc też te zaległe.
+  Wydania do archiwum kopiuj, nie przenoś: przeniesione wróci przy następnej dostawie, zbudowane z nowszej bazy.
 - Każdy plik jest zapisywany raz, w całości i nigdy zastępowany, a `REDAKCJA_READY.json` powstaje na końcu. Przerwana
   dostawa kończy się przy następnym kwadransie z plików już zapisanych; zmieniony plik jest zgłaszany, nie poprawiany.
 - Dwie dostawy uruchomione naraz nie przeszkadzają sobie: druga czeka i potwierdza komplet pierwszej. Blokada działa na
@@ -90,8 +91,8 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
 - Folder kopiuj w całości, z ukrytymi plikami (trzymają sumy kontrolne). Folder wewnątrz repozytorium jest odrzucany.
 - Generacją jest numer kwadransa ostatniego odczytu w bazie; jest większa od generacji chmurowych, a zaległe wydania oddane
   razem mają ten sam numer.
-- Zatrzymanie harmonogramu w trakcie dostawy usuwa jej pliki tymczasowe (prywatną kopię bazy); po zaniku zasilania mogą
-  zostać w katalogu tymczasowym systemu.
+- Zatrzymanie harmonogramu w trakcie dostawy, także przez zamknięcie okna terminala, usuwa jej pliki tymczasowe (prywatną
+  kopię bazy); po zaniku zasilania mogą zostać w katalogu tymczasowym systemu.
 - Prawa bez zmian: wydania 13–22 XII 2026 wymagają przypiętego katalogu (`--rights-catalog`), rejestr praw
   (`--rights-ledger` z sumą) tylko zawęża dostawę. Projekcja publiczna nie powstaje z bazy lokalnej.
 - Odtworzenie bez Drive: `gi_local_handoff.py` kopiuje pokwitowany pakiet na inny nośnik i porównuje bajty,

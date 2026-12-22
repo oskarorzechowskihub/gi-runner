@@ -49,7 +49,7 @@ class RuntimeBusy(LocalRuntimeError):
 
 
 class StopRequested(KeyboardInterrupt):
-    """Routine SIGTERM stop (systemd stop, host shutdown, timeout) handled like Ctrl+C."""
+    """Routine stop (systemd stop, host shutdown, timeout, closed terminal) handled like Ctrl+C."""
 
 
 def _stop_requested(signum, _frame):
@@ -61,8 +61,11 @@ def install_stop_signal():
     # scheduler lease (30 min) and the source lease stay in the store and the next
     # slots report BLOCKED until they expire. As with Ctrl+C, the source unit rolls
     # back (BaseException) and both leases are released; the RUNNING slot becomes
-    # INTERRUPTED on the next start, never SUCCESS.
+    # INTERRUPTED on the next start, never SUCCESS. A closed terminal (SIGHUP) is
+    # the same stop, unless the process was started to outlive it (nohup).
     signal.signal(signal.SIGTERM, _stop_requested)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, _stop_requested)
 
 
 def now_utc():
@@ -308,8 +311,15 @@ class LocalRuntime:
 
     @staticmethod
     def collecting(directory, until):
-        """Czy trwa jeszcze przebieg rozpoczęty najpóźniej o `until`: jego odczyty mogą należeć do okna, które się wtedy zamknęło."""
-        return any(row["status"] == "RUNNING" and row["started_at"] <= utc_text(until) for row in LocalRuntime.status(directory, limit=1))
+        """Czy trwa jeszcze przebieg rozpoczęty najpóźniej o `until`: jego odczyty mogą należeć do okna, które się wtedy zamknęło.
+        Wpis RUNNING bez działającego harmonogramu to przebieg przerwany (np. zanik zasilania), na który nie ma co czekać."""
+        if not any(row["status"] == "RUNNING" and row["started_at"] <= utc_text(until) for row in LocalRuntime.status(directory, limit=1)):
+            return False
+        try:
+            with process_lock(data_dir(str(directory))):
+                return False
+        except RuntimeBusy:
+            return True
 
     @staticmethod
     def breaks(directory, since, until):
