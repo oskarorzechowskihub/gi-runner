@@ -1,19 +1,21 @@
 """R46: baza w schemacie 1 nie zmienia po cichu znaczenia zapisanych wartości serii (parytet z APP-R3-01 w aplikacji GI).
 
 Przyczyna (22 XII 2026): put_series w Runnerze nadpisywał jednostkę, częstotliwość, obszar, wyrównanie, miarę i bazę cenową
-serii bez warunku. Gdy źródło zmieniło np. jednostkę (cechy GUS DBW pochodzą ze słownika źródła, kody krajów z odpowiedzi
-Banku Światowego), wszystkie wcześniejsze wartości dostawały nową etykietę: „8500 zł” czytało się jako „8500 tys. zł”, bez
-wpisu w dzienniku. Aplikacja GI na tej samej bazie odmawia (LEGACY_SERIES_REDEFINITION), więc oba programy czytały te same
+serii bez warunku. Zmiana etykiety w adapterze albo kodu kraju w odpowiedzi źródła (Bank Światowy, WHO) dawała wszystkim
+wcześniejszym wartościom nową etykietę: „8500 zł” czytało się jako „8500 tys. zł”, bez wpisu w dzienniku. Aplikacja GI na tej samej bazie odmawia (LEGACY_SERIES_REDEFINITION), więc oba programy czytały te same
 dane różnie. Schemat 1 nie ma gdzie zachować dawnego znaczenia, a baza w chmurze nie jest migrowana — dlatego odmowa.
 
 Oczekiwanie (zapisane przed poprawką; dane fikcyjne, bez sieci):
 - zmiana którejkolwiek cechy porównywalności jest odrzucona, a zapisana seria i jej wartości zostają bez zmian;
 - ten sam identyfikator z innym kluczem źródłowym albo innym źródłem jest odrzucony;
 - nowa nazwa, opis, adres, metadane, wersja parsera i data zbioru zapisują się jak dotąd;
-- przebieg źródła kończy się jawną porażką z tym kodem, a wartości zapisane wcześniej w przebiegu zostają.
+- przebieg źródła kończy się jawną porażką z tym kodem, a wartości zapisane wcześniej w przebiegu zostają; zapis przebiegu
+  podaje serię i zmienioną cechę;
+- zmiana etykiety w kodzie adaptera, z którą w bazie leżą już wartości, wychodzi w tym teście, nie dopiero w produkcji.
 python -m unittest discover -s tests -p test_claude_r46_znaczenie_serii_20261222.py -v"""
 from __future__ import annotations
 
+import ast
 import shutil
 import sys
 import tempfile
@@ -24,9 +26,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from gi_sources import adapters as adapters_package  # noqa: E402
 from gi_sources.adapter import Rights, SchedulePolicy, SourceAdapter  # noqa: E402
+from gi_sources.registry import build_adapters  # noqa: E402
 from gi_sources.runner import run_source  # noqa: E402
-from gi_sources.store import Observation, Series, SourceStore, StoreError  # noqa: E402
+from gi_sources.store import COMPARABLE, Observation, Series, SourceStore, StoreError  # noqa: E402
 
 SOURCE = "gus-dbw-indicators"
 FIRST, LATER = "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"
@@ -120,6 +124,82 @@ class RunReportsTheRefusal(StoreCase):
         self.assertEqual(self.store.series(SERIES.series_id)["unit"], "zł")
         self.assertEqual(self.store.latest_observations("gus:other", 1)[0]["value_text"], "9")   # poprawna część zostaje
         self.assertTrue(self.store.source_state(SOURCE)["last_status"].startswith("FAILED"))
+        detail = self.store.db.execute("SELECT error_detail FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+        self.assertTrue(detail.endswith(" gus:probe unit"), detail)
+
+
+NA = "NOT_APPLICABLE"
+
+
+class StoredLabelsStay(unittest.TestCase):
+    """Etykiety, z którymi w bazie w chmurze leżą już wartości (porównane z rzeczywistą generacją z 10 XII 2026).
+
+    Zmiana takiej etykiety w kodzie zatrzyma całe źródło (LEGACY_SERIES_REDEFINITION). Jeżeli zmienia się znaczenie, seria
+    potrzebuje nowego identyfikatora; jeżeli tylko zapis („mln zł” → „mln PLN”), etykieta zostaje. Nowe wskaźniki dopisuje się tu."""
+    # (źródło, tabela adaptera): {klucz: (miara, jednostka, baza cenowa)}
+    TABLES = {
+        ("worldbank-wdi-core", "INDICATORS"): {
+            "SP.POP.TOTL": ("LEVEL", "osoby", NA), "NY.GDP.MKTP.CD": ("LEVEL", "USD (ceny bieżące)", "NOMINAL"),
+            "NY.GDP.MKTP.KD.ZG": ("YOY_CHANGE_PCT", "% r/r", "REAL"), "NY.GDP.PCAP.CD": ("LEVEL", "USD na mieszkańca", "NOMINAL"),
+            "NY.GNP.PCAP.CD": ("LEVEL", "USD na mieszkańca", "NOMINAL"), "NE.TRD.GNFS.ZS": ("SHARE_OF_GDP_PCT", "% PKB", NA),
+            "EG.ELC.ACCS.ZS": ("SHARE_OF_POPULATION_PCT", "% ludności", NA), "SI.POV.DDAY": ("SHARE_OF_POPULATION_PCT", "% ludności", NA)},
+        ("worldbank-renewable-energy", "INDICATORS"): {"EG.FEC.RNEW.ZS": ("LEVEL", "%", NA)},
+        ("worldbank-historical-logistics", "INDICATORS"): {"LP.LPI.OVRL.XQ": ("LEVEL", "pkt (1–5)", NA)},
+        ("worldbank-science-rd", "INDICATORS"): {"GB.XPD.RSDV.GD.ZS": ("SHARE_OF_GDP_PCT", "% PKB", NA),
+                                                 "SP.POP.SCIE.RD.P6": ("LEVEL", "na mln mieszkańców", NA)},
+        ("gus-bdl-statistics", "VARIABLES"): {72305: ("LEVEL", "osoby", NA), 60270: ("RATE_PCT", "%", NA),
+                                              64428: ("LEVEL", "zł", "NOMINAL"), 458271: ("LEVEL", "mln zł", "NOMINAL")},
+    }
+    EUROSTAT = {   # klucz: (częstotliwość, miara, jednostka, wyrównanie, baza cenowa)
+        "hicp": ("M", "YOY_CHANGE_PCT", "% r/r", "NSA", NA), "unemployment": ("M", "RATE_PCT", "% aktywnych zawodowo", "SA", NA),
+        "gdp": ("Q", "QOQ_CHANGE_PCT", "% kw/kw", "SCA", "REAL"), "population": ("A", "LEVEL", "osoby", NA, NA)}
+    HICP = {"I25": ("INDEX", "indeks, 2025=100"), "RCH_A": ("YOY_CHANGE_PCT", "% r/r"), "RCH_M": ("MOM_CHANGE_PCT", "% m/m")}
+    # moduł adaptera: stałe wpisane wprost w kolejnych wywołaniach Series(...)
+    WRITTEN = {
+        "europe": [{"unit": "% rocznie", "frequency": "D", "geo": "EA", "measure": "LEVEL"},
+                   {"frequency": "M", "geo": "EA20", "seasonal_adjustment": "NSA", "price_basis": NA}, {}],
+        "gleif": [{"unit": "identyfikatory", "frequency": "D", "measure": "LEVEL"}],
+        "gus_bdl": [{"frequency": "A"}],
+        "gus_dbw": [{"geo": "PL"}],
+        "nbp": [{"geo": "PL"}, {"unit": "PLN za 1 g", "frequency": "D", "geo": "PL", "measure": "REFERENCE_PRICE"}],
+        "usa": [{"unit": "USD", "frequency": "D", "geo": "US", "measure": "LEVEL", "price_basis": "NOMINAL"}],
+        "who_hale": [{"unit": "lata", "frequency": "A", "measure": "LEVEL"}],
+        "worldbank": [{"frequency": "A"}],
+    }
+
+    def setUp(self) -> None:
+        self.adapters = build_adapters()
+
+    def test_tables(self) -> None:
+        for (source_id, name), stored in self.TABLES.items():
+            table = getattr(self.adapters[source_id], name)
+            for key, labels in stored.items():
+                if key in table:
+                    with self.subTest(source=source_id, key=key):
+                        measure, unit, _name, basis = table[key]
+                        self.assertEqual((measure, unit, basis), labels)
+        for key, labels in self.EUROSTAT.items():
+            _set, _filter, frequency, _months, measure, unit, _name, adjustment, basis = self.adapters["eurostat-eu-core"].DATASETS[key]
+            self.assertEqual((frequency, measure, unit, adjustment, basis), labels, key)
+        for key, labels in self.HICP.items():
+            self.assertEqual(self.adapters["eurostat-hicp-euro-area"].UNITS[key][:2], labels, key)
+
+    def test_exchange_rates(self) -> None:
+        for table, kind, frequency, measure in (("A", "mid", "D", "MID"), ("B", "mid", "W", "MID"), ("C", "bid", "D", "BID"), ("C", "ask", "D", "ASK")):
+            series = self.adapters["nbp-exchange-rates"]._series("nbp:x", table, "EUR", "euro", kind)
+            self.assertEqual((series.unit, series.frequency, series.geo, series.measure),
+                             ("PLN za 1 EUR", frequency, "PL", "REFERENCE_RATE_" + measure))
+
+    def test_constants_written_in_the_adapters(self) -> None:
+        folder, found = Path(adapters_package.__file__).parent, {}
+        for path in sorted(folder.glob("*.py")):
+            calls = [node for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+                     if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "Series"]
+            if calls:
+                found[path.stem] = [{word.arg: word.value.value for word in call.keywords
+                                     if word.arg in COMPARABLE and isinstance(word.value, ast.Constant)}
+                                    for call in sorted(calls, key=lambda node: node.lineno)]
+        self.assertEqual(found, self.WRITTEN)
 
 
 if __name__ == "__main__":

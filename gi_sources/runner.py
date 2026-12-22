@@ -107,10 +107,11 @@ def utc_now() -> datetime:
 
 
 def _failure_detail(error: BaseException) -> str:
-    """Exception class and code location only: no payload, URL parameters or source text."""
+    """Exception class, code location and, for a store refusal, what it concerns: no payload, URL parameters or source text."""
     frames = traceback.extract_tb(error.__traceback__)[-3:]
     places = ["%s:%d" % (os.path.basename(frame.filename), frame.lineno) for frame in frames]
-    return "%s@%s" % (type(error).__name__, ">".join(places))
+    detail = getattr(error, "detail", "")
+    return "%s@%s" % (type(error).__name__, ">".join(places)) + (" " + detail if isinstance(detail, str) and detail else "")
 
 
 def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,

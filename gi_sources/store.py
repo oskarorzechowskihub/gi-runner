@@ -264,9 +264,9 @@ class Link:
 
 
 class StoreError(RuntimeError):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, detail: str = "") -> None:
         super().__init__(code)
-        self.code = code
+        self.code, self.detail = code, detail      # detail: identifiers and field names only, for the run record
 
 
 # The traits that decide whether two values of a series can be compared (the app's APP-R3-01 list, gi_sources/store.py there).
@@ -702,12 +702,13 @@ class SourceStore:
             previous = self.db.execute("SELECT * FROM series WHERE series_id=?", (series.series_id,)).fetchone()
             if previous:
                 if (previous["source_id"], previous["source_series_key"]) != (series.source_id, series.source_series_key):
-                    raise StoreError("SERIES_IDENTITY_CONFLICT")
+                    raise StoreError("SERIES_IDENTITY_CONFLICT", series.series_id)
                 # This schema has nowhere to keep the former meaning, so a change that would relabel the values already
                 # stored is refused, as in the app reading the same store. A new dataset date, name, address, wording or
                 # parser version changes no value and is written as before.
-                if any(previous[name] != getattr(series, name) for name in COMPARABLE):
-                    raise StoreError("LEGACY_SERIES_REDEFINITION")
+                changed = [name for name in COMPARABLE if previous[name] != getattr(series, name)]
+                if changed:
+                    raise StoreError("LEGACY_SERIES_REDEFINITION", "%s %s" % (series.series_id, ",".join(changed)))
             self.db.execute(
                 "INSERT INTO series VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(series_id) DO UPDATE SET "
                 "name=excluded.name,definition=excluded.definition,unit=excluded.unit,frequency=excluded.frequency,"
