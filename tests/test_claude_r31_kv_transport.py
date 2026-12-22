@@ -43,19 +43,19 @@ class Server:
 
     def __init__(self, script, store=None):
         self.script, self.requests, self.store = list(script), [], dict(store or {})
-        self.lock = threading.Lock()
+        self.lock, self.closing = threading.Lock(), False
         self.sock = socket.socket()
         self.sock.bind(('127.0.0.1', 0))
         self.sock.listen(16)
         self.url = f'http://127.0.0.1:{self.sock.getsockname()[1]}'
-        threading.Thread(target=self._serve, daemon=True).start()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
 
     def _serve(self):
         while True:
-            try:
-                conn, _ = self.sock.accept()
-            except OSError:
-                return
+            conn, _ = self.sock.accept()
+            if self.closing:
+                return conn.close()
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()   # każde połączenie osobno
 
     def _handle(self, conn):
@@ -72,6 +72,11 @@ class Server:
                 pass
 
     def close(self):
+        """Najpierw koniec wątku, potem gniazdo. Samo zamknięcie zostawiało spóźnione accept(), które trafiało w ten sam numer
+        deskryptora, czyli w serwer następnego testu, i odbierało mu połączenie."""
+        self.closing = True
+        socket.create_connection(self.sock.getsockname()).close()
+        self.thread.join()
         self.sock.close()
 
 

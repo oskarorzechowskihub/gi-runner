@@ -15,26 +15,30 @@ class _Server:
     """Każde połączenie dostaje kolejną surową odpowiedź z listy, potem gniazdo jest zamykane."""
 
     def __init__(self, replies):
-        self.replies, self.requests = list(replies), 0
+        self.replies, self.requests, self.closing = list(replies), 0, False
         self.sock = socket.socket()
         self.sock.bind(('127.0.0.1', 0))
         self.sock.listen(8)
         self.url = f'http://127.0.0.1:{self.sock.getsockname()[1]}'
-        threading.Thread(target=self._serve, daemon=True).start()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
 
     def _serve(self):
         while True:
-            try:
-                conn, _ = self.sock.accept()
-            except OSError:
-                return
+            conn, _ = self.sock.accept()
             with conn:
+                if self.closing:
+                    return
                 conn.recv(65536)
                 reply = self.replies[min(self.requests, len(self.replies) - 1)]
                 self.requests += 1
                 conn.sendall(reply)
 
     def close(self):
+        """Najpierw koniec wątku, potem gniazdo: spóźnione accept() odbierało połączenie serwerowi następnego testu."""
+        self.closing = True
+        socket.create_connection(self.sock.getsockname()).close()
+        self.thread.join()
         self.sock.close()
 
 
