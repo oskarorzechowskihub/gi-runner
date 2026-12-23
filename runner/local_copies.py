@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 import glob
 import hashlib
+from itertools import takewhile
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,14 @@ def no_access(error):
     """Czy system nie daje temu kontu pliku albo katalogu. Zwykle założyło go inne konto (poprzedni komputer, system od nowa), a na
     Windows może go też trzymać inny program. Sam PermissionError nie wystarcza: Windows zgłasza tak również błąd odczytu sektora."""
     return isinstance(error, PermissionError) and getattr(error, "winerror", None) in (None, 5, 32)
+
+
+def not_read(error):
+    """Czy system nie oddał bajtów (nośnik, sieć), więc nic o nich nie wiadomo. Brak pliku to wiadomość, a nie błąd odczytu; Windows nazywa
+    tak jednak także dysk albo udział, który właśnie zniknął."""
+    if isinstance(error, FileNotFoundError):
+        return getattr(error, "winerror", None) not in (None, 2, 3)
+    return isinstance(error, (OSError, sqlite3.OperationalError))
 
 
 @contextmanager
@@ -96,6 +105,15 @@ def _history(db):
     return db.execute("SELECT slot, started_at, finished_at, status, missed_slots, counts, error FROM slots WHERE status<>'RUNNING' ORDER BY slot").fetchall()
 
 
+def _known(db, folder):
+    """Kopie, które ta baza sama zapisała w tym folderze albo już pominęła jako uszkodzone. Mówi o nich ostatni wynik w jej dzienniku."""
+    with suppress(*UNREADABLE):                                  # bez harmonogramu nie ma takiego wpisu
+        last = json.loads(db.execute("SELECT result FROM last_results WHERE what='copy'").fetchone()[0])
+        if Path(last["copies_to"]).resolve() == folder:
+            return {last.get("name"), *last.get("damaged", ())}
+    return set()
+
+
 def _manifest(copy):
     """Spis kopii. O kopii decydują sumy obu plików; liczby są tylko do pokazania po odtworzeniu, więc nie mają własnej sumy."""
     manifest = json.loads((copy / MANIFEST).read_text(encoding="utf-8"))
@@ -118,25 +136,25 @@ def _ours(copy, history):
     return bool(own) and own == history[:len(own)]
 
 
-def _state(copy, history):
+def _state(copy, history, unread="DAMAGED"):
     """OK: wcześniejszy stan tej bazy. OTHER_STORE: dobra kopia z inną historią. Pozostałe jak verdict(). Dziennik dobrej kopii jest
     czytany drugi raz, zanim będzie uznana za obcą: jeden nieudany odczyt nie świadczy o innej historii."""
     if _ours(copy, history):
         return "OK"
-    state = verdict(copy)
+    state = verdict(copy, unread)
     return "OTHER_STORE" if state == "OK" and not _ours(copy, history) else state
 
 
 def _refuse_foreign(present, history, code):
     """Dobra kopia z inną historią zatrzymuje pracę, zamiast po cichu zniknąć albo zostać odtworzona za właściwą; tak samo ta, która
-    zamknęła się przed tym kontem dopiero teraz. Uszkodzona nie zatrzymuje: po odtworzeniu ze starszej zostaje w folderze."""
-    state = {copy: _state(copy, history) for copy in present}
+    zamknęła się przed tym kontem dopiero teraz. Uszkodzona nie zatrzymuje: po odtworzeniu ze starszej zostaje w folderze. Zwraca stan
+    każdej; UNREADABLE to ta, której bajtów system nie oddał: może być dobra i cudza."""
+    state = {copy: _state(copy, history, "UNREADABLE") for copy in present}
     if closed := [copy.name for copy in present if state[copy] == "NO_ACCESS"]:
         raise CopyError("LOCAL_COPY_NO_ACCESS", closed)
-    foreign = [copy for copy in present if state[copy] != "OK"]
     if "OTHER_STORE" in state.values():
-        raise CopyError(code, [copy.name for copy in foreign])
-    return foreign
+        raise CopyError(code, [copy.name for copy in present if state[copy] != "OK"])
+    return state
 
 
 def _closed(copy):
@@ -207,12 +225,13 @@ def check(copy):
     return manifest
 
 
-def verdict(copy):
-    """OK, DAMAGED albo NO_ACCESS: zamknięta przed tym kontem."""
+def verdict(copy, unread="DAMAGED"):
+    """OK, DAMAGED albo NO_ACCESS: zamknięta przed tym kontem. `unread`: jak nazwać tę, której bajtów system nie oddał."""
     try:
         check(copy)
     except CopyError as error:
-        return str(error).removeprefix("LOCAL_COPY_")
+        state = str(error).removeprefix("LOCAL_COPY_")
+        return unread if state == "DAMAGED" and not_read(error.__cause__) else state
     return "OK"
 
 
@@ -261,10 +280,16 @@ def make(directory, folder, *, hours, keep):
     if folder.is_relative_to(source):
         raise CopyError("LOCAL_COPY_FOLDER_INSIDE_DATA")
     with closing(sqlite3.connect((source / LEDGER).as_uri() + "?mode=ro", uri=True)) as db:
-        history = _history(db)
+        history, known = _history(db), _known(db, folder)
     if not history:
         return {"copy": "WAITING"}                               # żaden kwadrans się jeszcze nie zakończył
-    damaged = _refuse_foreign(present, history, "LOCAL_COPY_FOLDER_OF_ANOTHER_STORE")
+    state = _refuse_foreign(present, history, "LOCAL_COPY_FOLDER_OF_ANOTHER_STORE")
+    # Nieczytelna może być dobrą kopią innej bazy, więc nowa nie powstaje obok niej. Nie zatrzymuje, gdy ta baza ją zna albo gdy jest już
+    # nowsza własna: przy dobrej cudzej by nie powstała.
+    if unread := [copy.name for copy in takewhile(lambda copy: state[copy] != "OK", present)
+                  if state[copy] == "UNREADABLE" and copy.name not in known]:
+        raise CopyError("LOCAL_COPY_UNREADABLE", unread)
+    damaged = [copy for copy in present if state[copy] != "OK"]
     moment, earlier = datetime.fromtimestamp(history[-1][0], timezone.utc), [copy for copy in present if copy not in damaged]
     final = folder / moment.strftime("gi-%Y%m%dT%H%MZ")
     if final in damaged:

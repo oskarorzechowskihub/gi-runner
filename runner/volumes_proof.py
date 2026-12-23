@@ -37,7 +37,7 @@ def sha(value):
 
 def answers(path, editions, history):
     """{nazwa wyniku: skrót} wszystkiego, co czytelnicy mówią o tej bazie. Zegar stały: koniec danych bazy."""
-    adapters, out = build_adapters(), {}
+    path, adapters, out = Path(path).resolve(), build_adapters(), {}        # magazyn i API otwierają bazę tylko pełną ścieżką
     public = {sid for sid, adapter in adapters.items() if adapter.rights.public_projection == 'ALLOW'}
     with SourceStore(path, readonly=True) as store:
         now = parse_utc(store.db.execute('SELECT MAX(finished_at) FROM runs').fetchone()[0])

@@ -203,6 +203,10 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   nie da się sprawdzić, nie znika sama: każda nowa kopia wymienia ją w `damaged` z kodem 1. Usuń ją dopiero, gdy `status` mówi przy
   niej `DAMAGED`, a przy nowszej `OK`. `NO_ACCESS` to nie uszkodzenie, tylko brak prawa odczytu (niżej: „Nowy komputer albo Windows
   od nowa”), i takiej kopii nie usuwaj: może być dobra i jedyna.
+- Kopia, której bajtów system nie oddaje (zły sektor, zerwany udział sieciowy), mogłaby być dobrą kopią innej bazy, więc nowa nie powstaje
+  obok niej: `LOCAL_COPY_UNREADABLE` z nazwą w `copies`, a następny kwadrans próbuje od nowa. Jeśli to się powtarza, podłącz dysk
+  ponownie, a gdy to nie pomaga, zabierz tę kopię z folderu. Nie zatrzymuje pracy ta, którą według dziennika zapisała ta sama baza albo
+  pominęło `restore`, ani starsza od czytelnej kopii tej bazy: jest wymieniana w `damaged`.
 - Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który przestał odpowiadać i nie zgłasza błędu,
   zatrzymuje też pobieranie.
 - `restore` bierze najnowszą dobrą kopię, wymienia nowsze uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
@@ -296,7 +300,7 @@ archiwum nie powstaje i nic nie jest usuwane.
 #### Pojemność na lata: tomy historii (propozycja, nic jej nie używa; włączenie = decyzja właściciela)
 
 Stan z 22 XII 2026: 109,5 MB rozpakowanej bazy, 8,1 MB po kompresji, przyrost 2,2–2,9 MB na dobę. Limit 512 MiB wypada między
-**18 V a 4 VII 2027** (90 % od 29 IV, 75 % od 2 IV), limit 60 MiB po kompresji ok. X 2027. Co zajmuje miejsce (kopia z 10 XII, 84,7 MB):
+**18 V a 4 VII 2027** (90 % od 29 IV, 75 % od 2 IV), limit 60 MiB po kompresji ok. IX 2027. Co zajmuje miejsce (kopia z 10 XII, 84,7 MB):
 
 | Tabela | Udział z indeksami | Przyrost MB/dobę | Udział po xz | Powtórzenia |
 |---|---|---|---|---|
@@ -326,24 +330,28 @@ python -m runner.volumes merge --from podzial --out zlozona.sqlite3  # cofnięci
 python -m runner.volumes_proof kopia.sqlite3 zlozona.sqlite3 --edition 2026-12-01 --history 0   # wiersze, schemat i czytelnicy
 ```
 
+Miesiąc zamyka się dopiero 35 dni po swoim końcu, a baza zaczyna się w listopadzie 2026, więc przed **5 I 2027** `split` odmówi
+(„żaden cały miesiąc nie jest jeszcze dość stary; nic nie zapisano”, kod 1). Do wcześniejszej próby na kopii: `--today 2027-01-05`.
+
 Sprawdzone na kopii prawdziwej bazy: 338 957 wierszy, schemat i 79 wyników czytelników (pakiet dnia, plan redakcji, eksport
 portalu v1 i v2, dziennik audytu, wszystkie ścieżki API; 5 wydań) identyczne po podziale i złożeniu; po `VACUUM` także bajt
 w bajt. Zabicie w połowie i pełny dysk zostawiają oryginał nietknięty i żadnego wyniku. Dowód porównuje wiersze (z rowid)
-i schemat, nie sumę pliku, bo układ stron zależy od kolejności zapisów.
+i schemat, nie sumę pliku, bo układ stron zależy od kolejności zapisów. `tomy.json` ma skrót całej bazy sprzed podziału: gdy
+złożona różni się od niego (np. ze spisu zniknął tom) albo skrótu brakuje, `merge` kończy się kodem 1 i nic nie zapisuje.
 
 | | po roku | po 3 latach | po 5 latach |
 |---|---|---|---|
-| cała baza: rozpakowana / po xz | 0,96 GB / 76 MB | 2,7 GB / 211 MB | 4,5 GB / 346 MB |
+| cała baza: rozpakowana / po xz | 0,96 GB / 80 MB | 2,7 GB / 227 MB | 4,5 GB / 375 MB |
 | część gorąca: rozpakowana / po xz | 0,39 GB / 33 MB | 0,68 GB / 57 MB | 0,98 GB / 83 MB |
 | tomy po xz (jedna kopia) | 47 MB | 142 MB | 237 MB |
-| zapisy KV na dobę przy 96 cyklach (limit 1000): całość / z tomami | 576 / 384 | 1248 / 480 | 1824 / 576 |
+| zapisy KV na dobę przy 96 cyklach (limit 1000): całość / z tomami | 576 / 384 | 1248 / 480 | 1920 / 576 |
 | magazyn KV z tomami: gorąca ×2, tomy ×2 (limit konta 1 GB) | 160 MB | 400 MB | 640 MB |
 | złożenie całej bazy | 11 s, 0,24 GB pamięci | ok. 35 s | ok. 1 min |
 
 Zmierzone: przyrost 1–10 XII, podział i złożenie prawdziwej kopii oraz 27 miesięcy tego przyrostu powielonego na kopii (po 12
 miesiącach 5,2 mln wierszy, złożona baza identyczna z niedzieloną), a przy 12 miesiącach także czas, pamięć i rozmiar po xz.
-Wartości po 3 i 5 latach to prognoza liniowa: zmieni je nowe źródło albo gęstszy kalendarz Sejmu. Czasy pochodzą z obciążonego
-komputera prób, nie z GitHuba.
+Cała baza ma po xz 5,9 MB na początku i 78,7 MB po 360 dniach przyrostu (rozpakowana: 84,7 i 940 MB). Wartości po 3 i 5 latach to
+prognoza liniowa: zmieni je nowe źródło albo gęstszy kalendarz Sejmu. Czasy pochodzą z obciążonego komputera prób, nie z GitHuba.
 
 **Kto musiałby umieć czytać tomy:** `runner/dbstore.py` (manifest, odczyt całości, `restore-prev`) i `runner/cycle.py` (zapis
 części gorącej, zamykanie miesiąca, pakiet dnia z całości). Dostawa (`tools/Build-CloudGiPackage.py`) czyta przez `dbstore`,
@@ -358,10 +366,18 @@ zostaje rezerwa: limit 1 GiB.
 **Zatrzymać, gdy** złożona baza różni się choćby jednym wierszem, odczyt zwrotny którejś kopii tomu się nie zgadza, dostawa
 nie złoży pakietu albo część gorąca nie maleje po zamknięciu miesiąca. Miesiąc zostaje wtedy niezamknięty, a baza niepodzielona.
 
-**Cofnięcie:** złożyć bazę (`merge`) i zapisać ją jak dotąd; tomy zostają nietknięte. Dopóki całość mieści się w limicie odczytu
-(bez zmiany limitu do V–VII 2027, z limitem 1 GiB do VIII–X 2027), wraca się jednym zapisem; później tylko do bazy lokalnej,
-której limity magazynu nie dotyczą. Utrata obu kopii jednego tomu to utrata historii tego miesiąca: rekordy i serie zostają,
-głosy można pobrać ponownie, wcześniejszych wersji treści nie.
+**Cofnięcie:** złożyć bazę poleceniem `merge` z przykładu wyżej i zapisać ją w magazynie; tomy zostają nietknięte. Jak zatrzymać
+i wznowić cykl oraz jaką datę wpisać po `--not-before`, mówi punkt 5 rozdziału „Baza z chmury” niżej. Bez `--apply` pierwsze
+polecenie niczego nie zapisuje.
+
+```sh
+python -m runner.dbstore restore-file zlozona.sqlite3 --not-before 2026-12-05T19:45:00Z --apply
+python -m runner.dbstore check-all
+```
+
+Dopóki całość mieści się w limicie odczytu (bez zmiany limitu do V–VII 2027, z limitem 1 GiB do VIII–X 2027), wraca się jednym
+zapisem; później tylko do bazy lokalnej, której limity magazynu nie dotyczą. Utrata obu kopii jednego tomu to utrata historii
+tego miesiąca: rekordy i serie zostają, głosy można pobrać ponownie, wcześniejszych wersji treści nie.
 
 ### GI-015 / GI-016 — niezmienne generacje bazy w chmurze (przygotowane, wyłączone)
 
@@ -510,18 +526,19 @@ sekretu już nie pokaże.
    python -m runner.dbstore restore-meta B
    ```
 
-   Wybierz to, przy którym `newer` jest puste (`{}`): program nie widzi nowszej całej bazy. Potem, przy cyklu zatrzymanym jak
-   w punkcie 5, zapisz. Zamiast `MIEJSCE` wpisz wybrane, zamiast `KONIEC_OKNA` koniec okna ostatniego dostarczonego wydania
-   (w postaci jak w punkcie 5), bo nowa meta go nie zna, a zamiast `NUMER` to samo co w punkcie 6:
+   Wybierz to z najpóźniejszym `data_at` (z równych dowolne). `newer` wymienia całe bazy nowsze od sprawdzanej: puste (`{}`) znaczy,
+   że takiej nie ma, a `null` (tylko w układzie generacji), że program nie zna nazw wszystkich i rozstrzyga samo `data_at`. Potem,
+   przy cyklu zatrzymanym jak w punkcie 5, zapisz. Zamiast `MIEJSCE` wpisz wybrane, zamiast `KONIEC_OKNA` koniec okna ostatniego
+   dostarczonego wydania (w postaci jak w punkcie 5), bo nowa meta go nie zna, a zamiast `NUMER` to samo co w punkcie 6:
 
    ```sh
    python -m runner.dbstore restore-meta MIEJSCE --not-before KONIEC_OKNA --last-generation NUMER --apply
    ```
 
-   Polecenie sprawdza całą bazę i zapisuje samą metę, więc żadnej bazy nie nadpisuje. Starszą bazę przyjmie tylko z dopisanym
-   `--take-older`, bo następne cykle zastąpią wtedy nowszą. Dalej jak w punkcie 6: cykl wznów od razu, a wieczorem uruchom jeden
-   z `GI_BRIEF_SINCE`. W układzie generacji niewybrana najnowsza znika sama po ponad godzinie pracy cyklu, a starsze niewybrane
-   zostają i zajmują miejsce, bo program ich już nie zna.
+   Polecenie sprawdza całą bazę i zapisuje samą metę, więc żadnej bazy nie nadpisuje. Starszą bazę, a przy `null` każdą,
+   przyjmie tylko z dopisanym `--take-older`, bo następne cykle zastąpią wtedy nowszą. Dalej jak w punkcie 6: cykl wznów od razu,
+   a wieczorem uruchom jeden z `GI_BRIEF_SINCE`. W układzie generacji niewybrana najnowsza znika sama po ponad godzinie pracy cyklu,
+   a starsze niewybrane zostają i zajmują miejsce, bo program ich już nie zna.
 
 #### Generacje: kolejność włączenia i powrót do A/B
 
