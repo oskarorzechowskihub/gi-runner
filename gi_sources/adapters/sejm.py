@@ -224,9 +224,11 @@ def voting_record(term: int, item: Any, response_sha256: str, where: str) -> Rec
         "voting_number": number, "date_local": local, "kind": kind[:30],
         "title": clean_text(item.get("title"), 500), "topic": clean_text(item.get("topic"), 500),
         "description": clean_text(item.get("description"), 300),
-        "yes": non_negative(item, "yes", where, 0), "no": non_negative(item, "no", where, 0),
-        "abstain": non_negative(item, "abstain", where, 0), "present": non_negative(item, "present", where, 0),
-        "not_participating": non_negative(item, "notParticipating", where, 0),
+        # The API gives a zero as 0 (also in a quorum check and a vote on a list), so a missing number is unknown: without
+        # yes/no/abstain there is no result to store, without the number of absentees only that number is unknown.
+        "yes": non_negative(item, "yes", where), "no": non_negative(item, "no", where),
+        "abstain": non_negative(item, "abstain", where), "present": non_negative(item, "present", where, 0),
+        "not_participating": non_negative(item, "notParticipating", where) if item.get("notParticipating") is not None else None,
         "total_voted": non_negative(item, "totalVoted", where, 0),
         "majority_type": clean_text(item.get("majorityType"), 40),
         "majority_votes": non_negative(item, "majorityVotes", where, 0),
@@ -626,8 +628,8 @@ def flatten_stages(term: int, stages: Any, where: str, depth: int = 0, out: list
                     "canonical_id": tid(term, "voting", sitting, number), "sitting": sitting, "voting_number": number,
                     "date_local": voting.get("date") if isinstance(voting.get("date"), str) else None,
                     "topic": clean_text(voting.get("topic"), 300),
-                    "yes": non_negative(voting, "yes", spot, 0), "no": non_negative(voting, "no", spot, 0),
-                    "abstain": non_negative(voting, "abstain", spot, 0),
+                    "yes": non_negative(voting, "yes", spot), "no": non_negative(voting, "no", spot),
+                    "abstain": non_negative(voting, "abstain", spot),
                     "majority_votes": non_negative(voting, "majorityVotes", spot, 0)}
             except SchemaError:
                 entry["voting"] = None
@@ -644,7 +646,8 @@ def process_record(term: int, item: Any, response_sha256: str, where: str, *,
     title = clean_text(require(item, "title", str, where), 600)
     passed = item.get("passed") if isinstance(item.get("passed"), bool) else None
     closure = date_text(item.get("closureDate"), where + ".closureDate")
-    status = "PASSED" if passed else ("CLOSED_WITHOUT_ADOPTION" if closure else "IN_PROGRESS")
+    # Closed without a word on `passed`: how it ended is not known, and "not adopted" would be a claim of our own.
+    status = "PASSED" if passed else "IN_PROGRESS" if not closure else "CLOSED_WITHOUT_ADOPTION" if passed is False else "UNKNOWN"
     eli = item.get("ELI") if isinstance(item.get("ELI"), str) and _ELI.match(item["ELI"]) else None
     stages = flatten_stages(term, item.get("stages"), where + ".stages")
     rcl_number = clean_text(item.get("rclNum"), 40)
@@ -977,7 +980,9 @@ class SejmMembers(_SejmBase):
                     # Data minimisation: public mandate facts only (no birth data, e-mail, profession).
                     payload = {"term": term, "id": mp_id, "name": name,
                                "last_first_name": clean_text(item.get("lastFirstName"), 120),
-                               "club": clean_text(item.get("club"), 40), "active": item.get("active") is True,
+                               "club": clean_text(item.get("club"), 40),
+                               # None = the source does not say; only an explicit false means that the mandate has expired
+                               "active": item.get("active") if isinstance(item.get("active"), bool) else None,
                                "district_number": item.get("districtNum") if isinstance(item.get("districtNum"), int) else None,
                                "district_name": clean_text(item.get("districtName"), 80),
                                "voivodeship": clean_text(item.get("voivodeship"), 60),
@@ -990,7 +995,7 @@ class SejmMembers(_SejmBase):
                     canonical_id=tid(term, "mp", mp_id), record_type="sejm_mp", source_id=self.source_id,
                     source_record_id="%d/%d" % (term, mp_id), payload=payload, response_sha256=response.sha256,
                     title=name, document_url=api_url, api_url=api_url,
-                    status="ACTIVE" if payload["active"] else "INACTIVE"))
+                    status={True: "ACTIVE", False: "INACTIVE"}.get(payload["active"], "UNKNOWN")))
                 if payload["club"]:
                     ctx.put_link(Link(tid(term, "mp", mp_id), "MEMBER_OF_CLUB", tid(term, "club", payload["club"]),
                                       {"basis": "club field of the MP record", "value": payload["club"]}))
