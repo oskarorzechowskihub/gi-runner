@@ -29,7 +29,7 @@ from .adapter import WARSAW, SourceAdapter
 from .api import process_lifecycle
 from .coverage import AREAS, country
 from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT
-from .newsroom import build_feed, event_time, portal_projection
+from .newsroom import build_feed, portal_projection, shown_time
 from .runner import coverage, freshness
 from .store import SourceStore, utc_text
 
@@ -106,7 +106,7 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
             event = events.get(item_id)
             if event:
                 countries.setdefault(geo, {"indicators": [], "regions": {}, "events": []})["events"].append(
-                    {"id": item_id, "title": event["title"], "kind": event["event_kind"], "topic": event["topic"], "when": event_time(event),
+                    {"id": item_id, "title": event["title"], "kind": event["event_kind"], "topic": event["topic"], "when": shown_time(event),
                      "fact": event["draft_sentence"], "url": event.get("official_url"), "source_id": event["source_id"],
                      "attribution": sources[event["source_id"]]["attribution"], "terms_url": sources[event["source_id"]]["terms_url"]})
     # Kept in `window`: readers accept no other top-level field of index.json and no additional field in a country file.

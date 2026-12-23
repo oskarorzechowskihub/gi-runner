@@ -90,6 +90,17 @@ def event_time(record: Mapping[str, Any]) -> str | None:
     return record.get("occurred_at") or record.get("published_at")
 
 
+def shown_time(record: Mapping[str, Any]) -> str | None:
+    """`event_time` as a reader may see it. The Commission's feed gives part of its releases without an hour, as midnight in Brussels
+    (the same clock as Warsaw); nothing was published at that hour, so the reader gets the day alone."""
+    when = event_time(record)
+    if when and record.get("source_id") == "ec-press-corner" and len(when) > 10:
+        local = parse_utc(when).astimezone(WARSAW)
+        if (local.hour, local.minute, local.second) == (0, 0, 0):
+            return local.date().isoformat()
+    return when
+
+
 def days_before(since: str, days: int) -> str:
     """`since` minus `days` as a UTC stamp; `since` itself when that would leave four-digit years (nothing that old exists)."""
     try:
@@ -758,7 +769,7 @@ def portal_projection(cases: list[dict[str, Any]], events: list[dict[str, Any]],
     times = {e["canonical_id"]: _moment(e) for e in ok_events} | {s["series_id"]: _moment(s) for s in ok_releases}
     overview = _leading(public, "case_id", lambda c: max((times.get(item, "") for item in c["items"]), default=""))
     # The date a reader sees is the event's own. A statistics release has none (its period is in the facts), and when GI detected it is not one.
-    dated = {e["canonical_id"]: event_time(e) or "" for e in ok_events}
+    dated = {e["canonical_id"]: shown_time(e) or "" for e in ok_events}
     return {"overview": [{"case_id": c["case_id"], "title": c["title"], "topic": c["topic"], "geo": c["geo"], "facts": c["draft"]["facts"][:3],
                           "links": c["draft"]["links"][:3], "sources": c["draft"]["sources"],
                           "when": max((dated.get(item, "") for item in c["items"]), default="") or None} for c in overview[:OVERVIEW_LIMIT]],
