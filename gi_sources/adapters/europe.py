@@ -191,7 +191,7 @@ class EurostatHicpEuroArea(SourceAdapter):
     allowed_hosts = ("ec.europa.eu",)
     parser_version = "eurostat-hicp/1"
     domain = "economy"
-    rights = Rights(ref=CATALOG + "eurostat-hicp-euro-area", attribution="Źródło: Eurostat, zbiór prc_hicp_minr; data pobrania zapisana przy wartości",
+    rights = Rights(ref=CATALOG + "eurostat-hicp-euro-area", attribution="Źródło: Eurostat, zbiór prc_hicp_minr. Przy liczbie podany jest dzień, od którego GI ją ma.",
                     terms_url="https://ec.europa.eu/eurostat/help/copyright-notice", public_projection="ALLOW",
                     note="Catalog V4: ALLOW for EA20/TOTAL HICP only; structured values, raw bodies not stored.")
     schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=5 * 86400)
@@ -299,7 +299,7 @@ class EurostatEuCore(SourceAdapter):
     allowed_hosts = ("ec.europa.eu",)
     parser_version = "eurostat-eu/1"
     domain = "economy"
-    rights = Rights(ref=SUPPLEMENT + "eurostat-eu-core", attribution="Źródło: Eurostat (zbiory prc_hicp_minr, une_rt_m, namq_10_gdp, demo_pjan); data pobrania zapisana przy wartości",
+    rights = Rights(ref=SUPPLEMENT + "eurostat-eu-core", attribution="Źródło: Eurostat (zbiory prc_hicp_minr, une_rt_m, namq_10_gdp, demo_pjan). Przy liczbie podany jest dzień, od którego GI ją ma.",
                     terms_url="https://ec.europa.eu/eurostat/help/copyright-notice", public_projection="ALLOW",
                     note="Eurostat copyright notice: statistical data reusable, also commercially, with source acknowledgement.")
     schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=5 * 86400)

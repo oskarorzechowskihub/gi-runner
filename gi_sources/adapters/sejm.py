@@ -43,7 +43,8 @@ PROCESS_RIGHTS = Rights(
     note="Official material and public-sector information. Metadata, dates, identifiers and link-outs only.")
 EXTENDED_RIGHTS = Rights(
     ref=_CATALOG + "+scope-extension:owner-order-2026-11-25",
-    attribution="Źródło: Kancelaria Sejmu, API Sejmu RP", terms_url="https://api.sejm.gov.pl/",
+    attribution="Źródło: Kancelaria Sejmu, API Sejmu RP. Informacja sektora publicznego (ustawa o otwartych danych, Dz.U. 2023 poz. 1524).",
+    terms_url="https://api.sejm.gov.pl/",
     public_projection="ALLOW",
     note=("Same legal basis as the reviewed catalog entry (official material, public-sector information). "
           "The pinned entry lists process metadata only; votings, sittings, members, committees and "

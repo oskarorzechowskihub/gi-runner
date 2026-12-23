@@ -26,7 +26,7 @@ WB_RIGHTS = Rights(
     attribution="Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Dostawcy danych: krajowe urzędy statystyczne i banki centralne, OECD, ONZ, Eurostat i Bank Światowy. Bank Światowy nie popiera tego zastosowania.",
     terms_url="https://datacatalog.worldbank.org/public-licenses#cc-by",
     public_projection="ALLOW",
-    note="CC BY 4.0 default for World Bank datasets; no endorsement may be implied; only WB-produced national accounts and population.",
+    note="CC BY 4.0 default for World Bank datasets; no endorsement may be implied; national accounts and population only, with the WDI data providers named in the attribution.",
 )
 
 

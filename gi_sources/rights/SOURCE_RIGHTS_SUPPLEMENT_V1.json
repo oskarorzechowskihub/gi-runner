@@ -103,7 +103,7 @@
       "rawBodyStorageDecision": "DENY",
       "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
       "scopeRestrictions": [
-        "Only the eight listed WB-produced indicators; aggregates excluded.",
+        "Only the eight listed indicators; aggregates excluded.",
         "Attribution with licence on every public display; no implied endorsement, no World Bank logo.",
         "Raw responses are not stored; only SHA-256 receipts and normalised facts."
       ],
@@ -177,7 +177,7 @@
       "attribution": {
         "licenseUrl": "https://ec.europa.eu/eurostat/help/copyright-notice",
         "required": true,
-        "text": "Źródło: Eurostat (zbiory prc_hicp_minr, une_rt_m, namq_10_gdp, demo_pjan); data pobrania zapisana przy wartości"
+        "text": "Źródło: Eurostat (zbiory prc_hicp_minr, une_rt_m, namq_10_gdp, demo_pjan). Przy liczbie podany jest dzień, od którego GI ją ma."
       },
       "checkedAt": "2026-11-25T14:20:00+01:00",
       "coverageDomains": [

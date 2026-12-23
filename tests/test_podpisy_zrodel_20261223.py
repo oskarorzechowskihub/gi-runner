@@ -19,6 +19,9 @@ REQUIRED = {
     "gleif-issued-lei-counts": "Źródło: GLEIF, Global LEI Index (CC0 1.0). Agregacja GI.",   # liczby krajów to nie publikacja GLEIF
     "sejm-eli-legal-acts": OPEN_DATA,                                                # strona Sejmu nie podaje licencji, więc podstawą jest ustawa
     "sejm-legislative-processes": OPEN_DATA,
+    "sejm-votings": OPEN_DATA,
+    "eurostat-hicp-euro-area": "Przy liczbie podany jest dzień, od którego GI ją ma.",
+    "eurostat-eu-core": "Przy liczbie podany jest dzień, od którego GI ją ma.",
 }
 
 
