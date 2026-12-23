@@ -7,7 +7,10 @@ import io
 import itertools
 import json
 import lzma
+import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -489,10 +492,22 @@ class Unused(unittest.TestCase):
 
 
 class Tool(Case):
-    def run_tool(self, *args, code=0, module='runner.volumes'):
-        done = subprocess.run([sys.executable, '-m', module, *map(str, args)], cwd=ROOT, capture_output=True, text=True, encoding='utf-8')
+    def run_tool(self, *args, code=0, module='runner.volumes', cwd=ROOT):
+        done = subprocess.run([sys.executable, '-m', module, *map(str, args)], cwd=cwd, env={**os.environ, 'PYTHONPATH': str(ROOT)},
+                              capture_output=True, text=True, encoding='utf-8')
         self.assertEqual(done.returncode, code, done.stderr)
         return done
+
+    def test_the_commands_from_the_readme_work_as_written(self):
+        """Ścieżki w README są względne. Dopisana jest tylko data: bez niej podział zależałby od dnia testu."""
+        chapter = (ROOT / 'README.md').read_text(encoding='utf-8').split('\n#### Pojemność na lata')[1].split('\n### ')[0]
+        commands = [shlex.split(line, comments=True)[2:] for line in re.findall(r'^python -m runner.*$', chapter, re.M)]
+        self.assertEqual([command[:2] for command in commands],
+                         [['runner.volumes', 'split'], ['runner.volumes', 'merge'], ['runner.volumes_proof', 'kopia.sqlite3']])
+        shutil.copyfile(self.base, self.dir / 'kopia.sqlite3')
+        for module, *args in commands:
+            told = self.run_tool(*args, *(('--today', '2027-02-08') if args[0] == 'split' else ()), module=module, cwd=self.dir).stdout
+        self.assertTrue(json.loads(told)['identical'])
 
     def test_there_and_back(self):
         out, back = self.dir / 'podzial', self.dir / 'z powrotem.sqlite3'
