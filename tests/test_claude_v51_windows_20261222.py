@@ -148,6 +148,31 @@ class Copies(Store):
                 code, told = self.copy(hours=0, keep=2)
                 self.assertEqual((code, "not_removed" in told, len(self.names()), list(self.folder.glob(".*"))), (0, False, 2, []))
 
+    def test_every_old_copy_that_cannot_be_removed_is_named(self):
+        self.three_copies()
+        self.slot()
+        self.make()
+        old, renamed = self.names()[1:], local_copies._rename
+
+        def rename(source, target):
+            if source.name in old:
+                raise PermissionError(errno.EACCES, "zajęty")
+            renamed(source, target)
+        self.slot()
+        with mock.patch.object(local_copies, "_rename", rename):
+            code, told = self.copy(hours=0, keep=2)
+        self.assertEqual((code, told["copy"], told["not_removed"]), (1, "SAVED", old))
+        self.assertEqual(self.names()[2:], old)
+
+    def test_the_rest_of_an_interrupted_restore_vanishes_whatever_the_name_of_the_folder(self):
+        """`[1]` w nazwie folderu (np. pobranego drugi raz) to nie wzorzec: znikają tylko resztki po tym folderze."""
+        self.make()
+        own, other = (self.base / f".dane {name}-0123456789abcdef.czesc" for name in ("[1]", "1"))
+        for rest in (own, other):
+            rest.mkdir()
+        self.assertEqual(restore(self.folder, self.base / "dane [1]")["restore"], "RESTORED")
+        self.assertEqual((own.exists(), other.exists()), (False, True))
+
     def test_a_rest_of_an_interrupted_restore_that_cannot_be_removed_is_named(self):
         self.make()
         rest = self.base / ".nowa-0123456789abcdef.czesc"
@@ -346,6 +371,18 @@ class AnotherAccount(Store):
         with closed(self.folder / names[0]):
             self.assertEqual(states(self.data, self.folder), {names[0]: "NO_ACCESS", names[1]: "DAMAGED", names[2]: "OK"})
         self.assertEqual((self.make()["copy"], restore(self.folder, new)["restore"]), ("SAVED", "RESTORED"))
+
+    def test_a_copy_with_only_its_list_closed_is_not_damaged_either(self):
+        self.make()
+        self.slot()
+        name, = self.names()
+        with closed(self.folder / name / local_copies.MANIFEST):
+            self.assertEqual(states(self.data, self.folder), {name: "NO_ACCESS"})
+            for work in (self.make, lambda: restore(self.folder, self.base / "nowa")):
+                with self.assertRaisesRegex(CopyError, "^LOCAL_COPY_NO_ACCESS$") as refused:
+                    work()
+                self.assertEqual(refused.exception.names, [name])
+        self.assertEqual(states(self.data, self.folder), {name: "OK"})
 
     def test_a_copy_that_closes_in_the_middle_of_the_work_is_not_damaged(self):
         """Np. inny program otworzył ją na wyłączność. Zamyka się przy każdym kolejnym wywołaniu w module, na Windows przy co jedenastym."""

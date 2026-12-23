@@ -197,6 +197,8 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
 - Zostaje 8 kopii (`--copies-keep`, najmniej 2); na dysku potrzebne jest miejsce na jedną więcej. Znika tylko wcześniejszy
   stan tej samej bazy, i to wtedy, gdy dwie najnowsze kopie są dobre. Stara kopia, której system nie pozwala usunąć (np. jest
   otwarta w innym programie), zostaje do następnego razu: nowe powstają dalej, a wynik wymienia ją w `not_removed` z kodem 1.
+  Gdy ta sama nazwa wraca po każdej kopii, prawdopodobnie założyło ją inne konto: nadaj sobie prawa do folderu kopii (niżej:
+  „Nowy komputer albo Windows od nowa”, krok 2).
 - Uszkodzona kopia, która nie jest wcześniejszym stanem tej bazy (np. nowsza od tej, z której odtworzono) albo której dziennika
   nie da się sprawdzić, nie znika sama: każda nowa kopia wymienia ją w `damaged` z kodem 1. Usuń ją dopiero, gdy `status` mówi przy
   niej `DAMAGED`, a przy nowszej `OK`. `NO_ACCESS` to nie uszkodzenie, tylko brak prawa odczytu (niżej: „Nowy komputer albo Windows
