@@ -3,7 +3,7 @@
 Próg świeżości porównuje się z czasem od ostatniego udanego sprawdzenia, a GUS BDL (500 dni), WDI (400), Eurostat (120)
 i HICP strefy euro (40) miały go ustawiony według tego, jak rzadko wychodzą dane. Gdy nikt źródła nie sprawdzał
 (komputer albo harmonogram wyłączony, przebiegi przerywane), przez miesiące było „Aktualne”.
-Każdy test pada na 657c90d."""
+Testy padają na 657c90d poza `test_the_default_interval_leaves_the_threshold_of_the_source`, który pilnuje progów źródeł."""
 from __future__ import annotations
 
 import unittest
@@ -49,8 +49,17 @@ class ThresholdsFollowTheCadence(unittest.TestCase):
         self.assertEqual(freshness(state(adapter, timedelta(seconds=week), interval=week), adapter, NOW), "FRESH")
         self.assertEqual(freshness(state(adapter, timedelta(seconds=week + MAX_FAILURE_BACKOFF_SECONDS), interval=week), adapter, NOW), "FRESH")
         self.assertEqual(freshness(state(adapter, timedelta(seconds=week + MAX_FAILURE_BACKOFF_SECONDS + 1), interval=week), adapter, NOW), "STALE")
-        # Krótszy odstęp nie skraca progu: to próg źródła, nie częstotliwość wybrana w ustawieniach.
-        self.assertEqual(freshness(state(adapter, timedelta(days=4), interval=900), adapter, NOW), "FRESH")
+        # Krótszy odstęp nie skraca progu: to próg źródła, nie częstotliwość wybrana w ustawieniach. Wydłużony, ale z zapasem
+        # w progu (doba przy progu 5 dni), też go nie skraca.
+        for interval in (900, 86400):
+            self.assertEqual(freshness(state(adapter, timedelta(days=4), interval=interval), adapter, NOW), "FRESH", interval)
+
+    def test_the_default_interval_leaves_the_threshold_of_the_source(self) -> None:
+        for source_id, adapter in ADAPTERS.items():
+            limit = adapter.schedule.freshness_seconds
+            with self.subTest(source=source_id):
+                self.assertEqual([freshness(state(adapter, timedelta(seconds=age)), adapter, NOW) for age in (limit, limit + 1)],
+                                 ["FRESH", "STALE"])
 
 
 if __name__ == "__main__":
