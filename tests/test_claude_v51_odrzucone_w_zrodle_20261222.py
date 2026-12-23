@@ -38,7 +38,10 @@ class RejectedInTheSourceBlock(Base):
     def block(self, source_id: str = "src-a") -> dict:
         status, body = Api(self.path, self.adapters, now=lambda: NOW + timedelta(hours=1)).get(PREFIX + "/status", {})
         self.assertEqual(status, 200, body)
-        return next(block for block in body["sources"] if block["source_id"] == source_id)
+        block, row = (next(one for one in part if one["source_id"] == source_id) for part in (body["sources"], body["data"]["sources"]))
+        # Tabela źródeł w Centrum mówi to samo co „Skąd są te dane”, także po nieudanej próbie z własną liczbą.
+        self.assertEqual(row["last_success_rejected"], block["last_success_rejected"])
+        return block
 
     def test_the_number_belongs_to_the_last_successful_run(self) -> None:
         self.assertEqual(self.run_with(1, 3, partial=True), "PARTIAL")
