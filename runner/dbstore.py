@@ -20,7 +20,7 @@ MIB = 1024 * 1024
 PART_BYTES = 20 * MIB          # zapas poniżej limitu 25 MiB na wartość KV
 MAX_PARTS = 3                   # budżet zapisów konta (GI_MAGAZYN_KROKI_0_1_04XII.md §2): (N + 2) × 96 + briefy ≤ ~500/dobę
 WARN_BYTES, ALARM_BYTES = 15 * MIB, 20 * MIB   # gzip-legacy: próg na jedyną wartość bazy (limit KV 25 MiB) — alarm w chmurze
-CAP_WARN, CAP_ALARM = 0.75, 0.9                 # xz-ab: zajętość pułapu MAX_PARTS × PART_BYTES — alarm w chmurze
+CAP_WARN, CAP_ALARM = 0.75, 0.9                 # zajętość pułapu części xz-ab albo limitu odczytu, co bliżej (size_alarm)
 KV_VALUE_LIMIT = 25 * MIB                       # twardy limit wartości Workers KV (jak runner/kv.py): gzip-legacy powyżej = odmowa przed zapisem
 # Read-side safety budgets, separate from the writer's three-part budget. The
 # 64-part ceiling preserves historical small-part fixtures; byte total stays at
@@ -35,6 +35,11 @@ STORED_READ_LIMIT = MAX_PARTS * PART_BYTES
 READ_VALUE_LIMIT = 25 * MIB   # read protocol ceiling; writer policy is KV_VALUE_LIMIT
 XZ_MEMORY_LIMIT = 128 * MIB  # supports the existing preset 9 / 64 MiB dictionary
 GH_ACTIVE = ('queued', 'in_progress', 'waiting', 'requested', 'pending')
+REFUSAL = 'save_refused'       # pole w podsumowaniu cyklu i w raportach: notatka o bazie, która nie zmieściła się w magazynie
+# Notatka leży osobno, a nie w meta: przy opóźnionej widoczności KV meta z notatką mogłaby cofnąć nowszy zapis. Pośrednik
+# dopuszcza tylko nazwy ze swojej listy, a z tej nikt inny nie korzysta.
+REFUSAL_KEY = 'gi/lease.json'
+REFUSAL_RETRY = 30 * 60, 6 * 3600    # s: przerwa po pierwszej odmowie i najdłuższa; podwajana jak przerwa źródła po błędach
 
 
 class Inconsistent(Exception):
@@ -224,19 +229,85 @@ def stage_xz(raw, meta, part_bytes=PART_BYTES, max_parts=MAX_PARTS, preset=6):
     return store, parts
 
 
+LIMITS = {'raw': 'limitu odczytu rozpakowanej bazy', 'parts': 'pułapu części', 'value': 'limitu wartości KV'}
+
+
+def size_used(largest_value, total_stored, kind='gzip-legacy', max_parts=None, part_bytes=None, raw_bytes=0):
+    """(zajęta część najbliższego limitu, który to limit — klucz LIMITS)."""
+    stored = (total_stored / ((max_parts or MAX_PARTS) * (part_bytes or PART_BYTES)), 'parts') if kind != 'gzip-legacy' \
+        else (largest_value / KV_VALUE_LIMIT, 'value')
+    return max(stored, (raw_bytes / RAW_READ_LIMIT, 'raw'))
+
+
 def size_alarm(largest_value, total_stored, kind='gzip-legacy', max_parts=None, part_bytes=None, raw_bytes=0):
-    """'ok' | 'warn' | 'alarm'.
+    """'ok' | 'warn' | 'alarm'. W obu układach liczy się też zajętość limitu odczytu RAW_READ_LIMIT przez rozpakowaną bazę
+    (`raw_bytes`), z progami CAP_WARN / CAP_ALARM: większej bazy nikt nie odczyta, więc cykl jej nie zapisze.
     gzip-legacy: jedyna wartość bazy względem progów WARN_BYTES / ALARM_BYTES (limit KV 25 MiB na wartość).
     xz-ab: każda część ma z konstrukcji ≤ PART_BYTES (< 25 MiB), więc pełna część przy ≥ 2 częściach to stan normalny —
-    liczy się zajętość pułapu MAX_PARTS × PART_BYTES i limitu odczytu RAW_READ_LIMIT przez rozpakowaną bazę (`raw_bytes`),
-    ta większa (CAP_WARN / CAP_ALARM); po przekroczeniu któregokolwiek stage_xz → TooLarge. Limit odczytu kończy się
-    pierwszy: baza 512 MiB zajmuje po xz ok. 74 % pułapu części (pomiar na powiększonej kopii, 22 XII 2026)."""
-    if kind == 'xz-ab':
-        used = max(total_stored / ((max_parts or MAX_PARTS) * (part_bytes or PART_BYTES)), raw_bytes / RAW_READ_LIMIT)
-        return 'alarm' if used >= CAP_ALARM else 'warn' if used >= CAP_WARN else 'ok'
-    if largest_value >= ALARM_BYTES:
-        return 'alarm'
-    return 'warn' if largest_value >= WARN_BYTES else 'ok'
+    liczy się zajętość pułapu MAX_PARTS × PART_BYTES; po przekroczeniu któregokolwiek stage_xz → TooLarge. Limit odczytu
+    kończy się pierwszy: baza 512 MiB zajmuje po xz ok. 74 % pułapu części (pomiar na powiększonej kopii, 22 XII 2026)."""
+    used = raw_bytes / RAW_READ_LIMIT
+    if kind != 'gzip-legacy':
+        used = max(used, total_stored / ((max_parts or MAX_PARTS) * (part_bytes or PART_BYTES)))
+    else:
+        used = max(used, CAP_ALARM if largest_value >= ALARM_BYTES else CAP_WARN if largest_value >= WARN_BYTES else 0)
+    return 'alarm' if used >= CAP_ALARM else 'warn' if used >= CAP_WARN else 'ok'
+
+
+def _moment(text):
+    """Chwila ze strefą albo None (pole notatki może być uszkodzone)."""
+    try:
+        moment = _when(text)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo else None
+
+
+def refusal(meta, old, conditions, reason, now):
+    """Notatka o bazie, która nie zmieściła się w magazynie: przy której generacji, od kiedy (pierwsza odmowa po ostatnim
+    zapisie), kiedy była ostatnia próba i która to, dlaczego i w jakich warunkach (kod, układ, limity, przełączniki). Bez niej
+    następny cykl nie wie o odmowie i co 15 min pyta te same źródła o dane, których i tak nie zapisze. `old`: poprzednia notatka."""
+    since = old['since'] if old and _when(old['since']) <= _when(now) else now
+    return {'generation': meta.get('generation', 0), 'since': since, 'at': now, 'tries': old['tries'] + 1 if old else 1,
+            'reason': reason, 'conditions': conditions}
+
+
+def read_refusal(kv_get, meta):
+    """Notatka o odmowie dotycząca zapisanej generacji `meta` albo None. Każdy zapis i każde przywrócenie unieważnia ją samo, bo
+    zmienia generację. Uszkodzona albo niedostępna = brak notatki: zbieranie nigdy nie staje przez zły zapis."""
+    from .kv import KVError
+    try:
+        note = json.loads(kv_get(REFUSAL_KEY) or b'null')
+    except (KVError, OSError, ValueError):
+        return None
+    good = isinstance(note, dict) and note.get('generation') == meta.get('generation', 0) and _count(note.get('tries')) \
+        and _moment(note.get('since')) and _moment(note.get('at'))
+    return note if good else None
+
+
+def _refused_until(note):
+    from datetime import timedelta
+    first, longest = REFUSAL_RETRY
+    return _when(note['at']) + timedelta(seconds=min(first * 2 ** min(note['tries'] - 1, 10), longest))
+
+
+def refusal_next(note):
+    """Kiedy cykl spróbuje znowu bez zmiany warunków: szybko, bo nadmiar bywa jednorazowy, potem coraz rzadziej."""
+    from datetime import timezone
+    return _refused_until(note).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def held_refusal(note, conditions, now):
+    """Czy cykl ma czekać: warunki są te same i nie minęła przerwa refusal_next. Notatka z przyszłości nie zatrzymuje cyklu."""
+    return bool(note) and note.get('conditions') == conditions and _when(note['at']) <= _when(now) < _refused_until(note)
+
+
+def refusal_text(meta, note):
+    """Odmowa jednym zdaniem (dla cyklu, dostawy i kontroli) albo '' — bez odmowy."""
+    if not note:
+        return ''
+    saved = f'ostatnia zapisana generacja {meta["generation"]} z {meta.get("at")}' if meta.get('generation') else 'magazyn jest pusty'
+    return f'zapis bazy niemożliwy od {note.get("since")} ({note.get("reason")}); {saved}'
 
 
 def data_time(raw):
@@ -459,10 +530,10 @@ def main(argv=None):
     kv = KV.from_env()
     if args[0] == 'check':
         meta, raw = load_consistent(kv.get)
-        store = meta.get('store') or {}
+        store, refused = meta.get('store') or {}, read_refusal(kv.get, meta)
         report = {'generation': meta.get('generation'), 'layout': layout(meta), 'db_bytes': len(raw) if raw else 0,
                   'stored_bytes': store.get('stored_bytes'), 'parts': len(store.get('parts', [])) or 1, 'consistent': True,
-                  'data_at': meta.get('data_at') or meta.get('at')}
+                  'data_at': meta.get('data_at') or meta.get('at'), **({REFUSAL: {**refused, 'next_try': refusal_next(refused)}} if refused else {})}
         if raw:  # powrót do gzip-legacy tylko gdy baza nadal mieści się w limicie wartości KV (cykl i tak odmówi powyżej)
             gz = len(compress(raw, 'gzip'))
             report['legacy_gzip_bytes'] = gz
@@ -511,9 +582,20 @@ def main(argv=None):
                       'older_than_not_before': older, 'parts': len(puts), 'schema': report, 'applied': apply}))
 
 
-if __name__ == '__main__':
-    from .kv import KVError
+def cli():
+    """Granica CLI (GI-026): błąd magazynu albo kopii kończy proces jednym zdaniem i kodem 1, bez śladu Pythona. Inconsistent
+    i TooLarge powstają przed pierwszym zapisem, Conflict — dopiero przy meta."""
+    from .kv import Conflict, KVError
     try:
         main()
-    except KVError as e:       # GI-026: granica CLI — komunikat i kod 1 jak dawny SystemExit z runner.kv
+    except KVError as e:
         raise SystemExit(f'magazyn KV: {e}') from None
+    except Conflict:
+        raise SystemExit('ktoś zapisał magazyn w trakcie przywracania — meta bez zmian, przywrócenie nie obowiązuje; '
+                         'sprawdź stan: python -m runner.dbstore check') from None
+    except (Inconsistent, TooLarge) as e:
+        raise SystemExit(f'{e} — nic nie zapisano') from None
+
+
+if __name__ == '__main__':
+    cli()

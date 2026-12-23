@@ -272,6 +272,27 @@ Gdy nowa, pusta baza już powstała, najpierw zatrzymaj zadanie i zmień nazwę 
 danych. Dysk exFAT (zwykle pendrive) nie ma list dostępu, więc krok 2 jest tam zbędny. Na Linuksie zastępuje go
 `sudo chown -R "$USER" /private/gi-kopie`.
 
+### Magazyn bazy w chmurze: ile miejsca zostało i co się dzieje, gdy się skończy
+
+Zajętość liczy się od bliższego z dwóch limitów: 512 MiB rozpakowanej bazy albo 60 MiB po kompresji (układ `xz-ab`).
+
+| Stan | Co robi cykl | Co widać |
+|---|---|---|
+| `ok`, poniżej 75 % | zbiera i zapisuje | |
+| `warn`, od 75 % | zbiera i zapisuje | ostrzeżenie w przebiegu, zgłoszenie STORAGE_SIZE |
+| `alarm`, od 90 % | zbiera i zapisuje; program kończy się kodem 6, ale przebieg jest udany, więc wieczorna dostawa rusza | błąd w przebiegu, nowy komentarz w zgłoszeniu |
+| `refused`, baza ponad limitem | nic nowego nie zapisuje i nie pyta źródeł (kod 7, przebieg nieudany) | błąd w przebiegu, nowy komentarz w zgłoszeniu; dostawa mówi, dlaczego nie ma nowych danych |
+
+Po odmowie ostatnia zapisana generacja zostaje nietknięta, a obok niej jest notatka o odmowie (`gi/lease.json`). Cykl próbuje
+znowu najwcześniej po 30 min, potem coraz rzadziej, aż do 6 h, i od razu po zmianie kodu, limitu albo przełącznika
+(`GI_DB_COMPACT`, `GI_DB_RETENTION`, `GI_DB_LAYOUT`). Pierwszy udany zapis kończy odmowę, a zgłoszenie zamyka się samo, gdy
+zajętość spadnie poniżej 75 %. Źródła nadrabiają przerwę, ale nie wróci to, co źródło zdążyło usunąć ze swojej listy.
+Stan magazynu bez zapisywania: `python -m runner.dbstore check`.
+
+`GI_DB_COMPACT=1` zmniejsza rozpakowaną bazę o ok. 10 % (kopia prawdziwej bazy z grudnia 2026: 84,7 → 76,4 MB), czyli daje kilka
+tygodni. `GI_DB_RETENTION=apply` zwolni miejsce dopiero, gdy bramka magazynu przyjmie nazwy `gi/archive/…`: do tego czasu
+archiwum nie powstaje i nic nie jest usuwane.
+
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 
 `tools/gi_source_rights.py` prowadzi ewidencję warunków i decyzji dla każdego źródła jako dopisywany łańcuch zdarzeń JSONL. Każde zdarzenie jest zapisane kanonicznie i wskazuje SHA-256 poprzedniego wiersza. Nowa wersja rejestru musi bajt w bajt zawierać poprzednią (`check --previous`), więc historii decyzji, dowodów i zmian warunków nie da się usunąć ani przepisać. Dane rejestru leżą prywatnie, obok katalogu praw. To repozytorium zawiera tylko kod i dane syntetyczne w testach.

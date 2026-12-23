@@ -35,11 +35,11 @@ Drugie, osobne zgłoszenie dotyczy dostawy redakcyjnej (gi-drive-daily.yml):
 
 Trzecie zgłoszenie dotyczy magazynu bazy (DEC-17):
 
-- STORAGE_SIZE: wiersz podsumowania najnowszego zakończonego cyklu (log joba `cycle`) ma `size_state` `warn` albo
-  `alarm`. Progi liczy sam cykl (runner/dbstore.size_alarm: xz-ab 75 % / 90 % pułapu części albo limitu odczytu
-  rozpakowanej bazy), więc alarm ich nie powiela. Przy `warn` cykl kończy się sukcesem, a ostrzeżenie trafiało tylko
-  do logu; przy `alarm` cykl kończy się kodem 6. Zgłoszenie przy `warn` daje wyprzedzenie na decyzję właściciela
-  o kroku 2 DEC-17, zanim cykle zaczną kończyć się kodem 6.
+- STORAGE_SIZE: wiersz podsumowania najnowszego zakończonego cyklu (log joba `cycle`) ma `size_state` `warn`, `alarm`
+  albo `refused`. Progi liczy sam cykl (runner/dbstore.size_alarm: xz-ab 75 % / 90 % pułapu części albo limitu odczytu
+  rozpakowanej bazy), więc alarm ich nie powiela. Przy `warn` i `alarm` dane są zapisane, a przebieg jest udany (kod 6
+  przepuszcza gi.yml), więc zgłoszenie jest jedynym powiadomieniem i daje czas na decyzję właściciela o kroku 2 DEC-17.
+  `refused` = baza nie zmieściła się w magazynie: nic nowego nie jest zapisywane, a cykle (kod 7) nie pytają źródeł.
 
 Czwarte zgłoszenie dotyczy jakości pakietu redakcyjnego:
 
@@ -66,6 +66,7 @@ import argparse
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import os
+import re
 import sys
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -87,8 +88,9 @@ CUTOFF = time(20, 45)          # CloudGiWindow.CUTOFF
 DELIVERY_DUE = time(22, 30)    # po przebiegu zapasowym 22:12 (timeout-minutes 18 joba drive)
 MAX_JOB_LOOKUPS = 12           # limit zapytań: zadanie ma 2 min, niepominiętych przebiegów dostawy w oknie jest zwykle 5–8
 MAX_RUN_PAGES = 5              # okno wydania (ok. 25 h) to zwykle 2 strony po 100 przebiegów
-STORAGE_TITLE = 'Alarm: magazyn bazy GI zbliża się do pułapu (DEC-17)'
-STORAGE_STATES = ('warn', 'alarm')      # runner/dbstore.size_alarm: 'ok' | 'warn' | 'alarm'
+STORAGE_TITLE = 'Alarm: miejsce w magazynie bazy GI (DEC-17)'
+STORAGE_STATES = ('warn', 'alarm', 'refused')     # coraz gorzej: runner/dbstore.size_alarm i odmowa zapisu (kod 7)
+STORAGE_LIMITS = {'raw': 'limitu odczytu rozpakowanej bazy', 'parts': 'pułapu części', 'value': 'limitu wartości KV'}
 MAX_LOG_LOOKUPS = 3                     # cykl przerwany przed zapisem nie ma wiersza podsumowania — wtedy poprzedni
 QUALITY_TITLE = 'Alarm: jakość pakietu redakcyjnego GI'
 QUALITY_STEP = 'Samokontrola jakości pakietu'    # prefiks nazwy kroku w gi-drive-daily.yml
@@ -330,10 +332,21 @@ def evaluate_storage(github, runs, now):
         state.update(checked=True, run=run.get('id'), generation=summary.get('generation'), layout=summary.get('layout'),
                      stored_bytes=summary.get('stored_bytes'), largest_value=summary.get('largest_value'),
                      db_bytes=summary.get('db_bytes'), size_state=summary.get('size_state'))
-        if state['size_state'] in STORAGE_STATES:
+        if state['size_state'] == 'refused':
+            note = summary.get('save_refused') or {}
+            waiting = (f'nie pytają źródeł do {note["next_try"]}, chyba że zmieni się kod, limit albo przełącznik'
+                       if note.get('next_try') else 'mogą pytać źródła na darmo, bo zapis notatki o odmowie nie jest potwierdzony')
+            saved = f'ostatnia zapisana generacja {state["generation"]} jest cała' if state['generation'] else 'magazyn jest pusty'
+            state['alarms'].append({'code': 'STORAGE_SIZE',
+                                    'detail': f'baza nie mieści się w magazynie i nie jest zapisywana od {note.get("since")} '
+                                              f'({note.get("reason")}); {saved}. Nowych danych nie ma, a dostawy staną, gdy skończą '
+                                              f'się dane zapisane wcześniej. Cykle (ostatni: {run.get("id")}) {waiting}'})
+        elif state['size_state'] in STORAGE_STATES:
+            used = (f'zajęte {summary["size_used_pct"]} % {STORAGE_LIMITS.get(summary.get("size_limit"), "limitu")}, '
+                    if 'size_used_pct' in summary else '')
             state['alarms'].append({'code': 'STORAGE_SIZE',
                                     'detail': f'size_state {state["size_state"]} w cyklu {run.get("id")} '
-                                              f'(generacja {state["generation"]}, {state["layout"]}, razem '
+                                              f'({used}generacja {state["generation"]}, {state["layout"]}, razem '
                                               f'{state["stored_bytes"]} B, największa wartość {state["largest_value"]} B, '
                                               f'rozpakowana baza {state["db_bytes"]} B)'})
         return state
@@ -345,11 +358,22 @@ def storage_issue_body(state):
     for alarm in state['alarms']:
         lines.append(f'- **{alarm["code"]}**: {alarm["detail"]}')
     lines += ['', 'Progi liczy cykl (runner/dbstore.size_alarm): xz-ab — warn od 75 %, alarm od 90 % pułapu części albo limitu '
-                  'odczytu rozpakowanej bazy; przy alarmie cykl kończy się kodem 6.', '',
-              'Decyzja właściciela (DEC-17 krok 2, opis w gi-runner #33): najpierw zmienna repozytorium GI_DB_COMPACT=1 '
-              'i obserwacja stored_bytes i db_bytes, potem GI_DB_RETENTION=plan, potem apply. Zgłoszenie zamknie się samo, gdy '
-              'size_state wróci do ok.']
+                  'odczytu rozpakowanej bazy; do pełnego limitu dane są zapisywane jak zwykle, ponad nim nic nowego (refused).', '',
+              'Decyzja właściciela (DEC-17 krok 2, opis w gi-runner #33): najpierw zmienna repozytorium GI_DB_COMPACT=1 (ok. 10 % '
+              'miejsca, czyli kilka tygodni) i obserwacja stored_bytes i db_bytes, potem GI_DB_RETENTION=plan. Wartość apply zwolni '
+              'miejsce dopiero, gdy bramka magazynu przyjmie nazwy gi/archive/. Zgłoszenie zamknie się samo, gdy size_state '
+              'wróci do ok.', '', f'<!-- zgłoszono: {state.get("told", state["size_state"])} -->']     # czyta told()
     return '\n'.join(lines)
+
+
+def told(issue, state):
+    """(czy powiadomić o pogorszeniu, stan do zapamiętania w zgłoszeniu). GitHub powiadamia o nowym komentarzu, a o zmianie treści
+    nie: bez komentarza między ostrzeżeniem (75 %) a odmową zapisu właściciel nie dostałby żadnej wiadomości. Wahanie wokół
+    progu 90 % nie powiadamia drugi raz, a każda nowa odmowa tak. Zgłoszenie bez znacznika (sprzed R50): tylko zapamiętać."""
+    found, now, level = re.search(r'<!-- zgłoszono: (\w+) -->', issue.get('body') or ''), state['size_state'], STORAGE_STATES.index
+    if not found or found[1] not in STORAGE_STATES:
+        return False, now
+    return level(now) > level(found[1]), now if found[1] == 'refused' else max(now, found[1], key=level)
 
 
 def delivery_issue_body(state):
@@ -440,8 +464,11 @@ class GitHub:
     def update(self, number, body):
         return self.call('PATCH', f'/repos/{self.repo}/issues/{number}', {'body': body})
 
+    def comment(self, number, text):
+        return self.call('POST', f'/repos/{self.repo}/issues/{number}/comments', {'body': text})
+
     def resolve(self, number, text):
-        self.call('POST', f'/repos/{self.repo}/issues/{number}/comments', {'body': text})
+        self.comment(number, text)
         return self.call('PATCH', f'/repos/{self.repo}/issues/{number}', {'state': 'closed', 'state_reason': 'completed'})
 
 
@@ -474,6 +501,11 @@ def act(state, github, dry_run=False, title=TITLE):
         else:
             action = 'updated'
             if not dry_run:
+                if title == STORAGE_TITLE:
+                    worse, known = told(current, state)
+                    state = {**state, 'told': known}
+                    if worse:                                    # przed zmianą treści: lepiej dwa razy niż wcale
+                        github.comment(current['number'], f'Magazyn GI: {state["alarms"][0]["detail"]}.')
                 github.update(current['number'], body(state))
     elif current is not None:
         action = 'resolved'
