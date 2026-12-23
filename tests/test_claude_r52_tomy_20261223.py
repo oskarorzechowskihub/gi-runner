@@ -582,10 +582,13 @@ class Tool(Case):
         for changed, reason in (({'volumes': manifest['volumes'][:1]}, 'changes, event_log, fetch_receipts'),
                                 ({'volumes': manifest['volumes'][1:]}, 'changes, event_log, fetch_receipts'),
                                 ({'volumes': []}, 'changes, event_log, fetch_receipts'), ({'whole': less}, ': series;'),
-                                ({'whole': None}, 'brak skrótu całości')):
+                                *(({'whole': bad}, 'brak skrótu całości') for bad in (
+                                    None, 'napis', {}, {'tables': {}}, {**manifest['whole'], 'tables': []}))):
             wrong = {key: value for key, value in {**manifest, **changed}.items() if value is not None}
             (out / 'tomy.json').write_text(json.dumps(wrong), encoding='utf-8')
-            self.assertIn(reason, self.run_tool('merge', '--from', out, '--out', back, code=1).stderr)
+            said = self.run_tool('merge', '--from', out, '--out', back, code=1).stderr
+            self.assertIn(reason, said)
+            self.assertEqual(len(said.splitlines()), 1, said)                    # zdanie, a nie ślad Pythona
             self.assertFalse(back.exists())
         (out / 'tomy.json').write_text(json.dumps(manifest), encoding='utf-8')
         self.run_tool('merge', '--from', out, '--out', back)
