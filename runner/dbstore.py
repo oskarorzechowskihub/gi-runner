@@ -604,20 +604,25 @@ def restore_meta_plan(get, slot, now, nature=GI_NATURE):
 
 def newer_slots(get, slot, data_at, now):
     """Całe bazy z danymi nowszymi niż wybrana: {slot: czas danych}. Bez mety da się znaleźć tylko A, B i wpisy spisu PENDING
-    (ostatni zapis xz-gen)."""
+    (ostatni zapis xz-gen). Pusty wynik znaczy, że nowszej nie ma: w g/ mówi to dopiero cały zapis o najwyższym numerze, bo reszta
+    jest od niego starsza. Bez niego None: mogą być nowsze, których nazw program nie zna."""
+    blob = get(PENDING)
     try:
-        listed = [e['slot'] for e in strict_json_loads(get(PENDING) or b'{}')['writes'] if is_entry(e)]
+        listed = {e['slot']: int(e['slot'][2:].split('-')[0]) for e in strict_json_loads(blob or b'{}')['writes'] if is_entry(e)}
     except (ValueError, TypeError, KeyError, RecursionError):
-        listed = []
-    found = {}
+        listed = {}
+    found, whole = {}, {slot}
     for other in dict.fromkeys(('A', 'B', *listed)):
         try:
             at = None if other == slot else restore_meta_plan(get, other, now)[0]['data_at']
         except Inconsistent:
             continue            # pusty, niepełny albo uszkodzony: nie ma czego wybrać
+        whole.add(other)
         if at and (not data_at or _when(at) > _when(data_at)):
             found[other] = at
-    return found
+    if found or (blob is None and slot in ('A', 'B')) or any(listed[other] == max(listed.values()) for other in whole & listed.keys()):
+        return found
+    return None
 
 
 def check_all(get, tries=3):
@@ -658,8 +663,9 @@ def main(argv=None):
        python -m runner.dbstore restore-meta <slot> [--apply …]   → gdy zginęła albo zepsuła się sama gi/meta.json: nowa meta dla bazy
                                                                     leżącej w slocie A, B albo g/… (nazwy: `generations.slots`
                                                                     w podsumowaniu cyklu); zapisuje tylko metę. O pakiecie dnia niżej.
-                                                                    `newer` to całe bazy nowsze od wybranej: wtedy --apply wymaga
-                                                                    świadomego --take-older, bo następne cykle by je zastąpiły
+                                                                    `newer` to całe bazy nowsze od wybranej (null: mogą być, ale program
+                                                                    nie zna ich nazw, więc rozstrzyga `data_at` każdej): wtedy --apply
+                                                                    wymaga świadomego --take-older, bo następne cykle by je zastąpiły
          … --last-generation <numer>: przy restore-meta i --empty-store numeracja idzie dalej od `generation` z ostatniego udanego
            cyklu; bez tego od 1, a projekcja publiczna odmawia numerów nie wyższych niż ostatni opublikowany
          … --empty-store: do magazynu bez meta i bez śladów bazy (nowa generacja 1). Próba poza produkcją: KV_MOCK_DIR=<pusty
@@ -776,6 +782,9 @@ def main(argv=None):
         if older and not allow_older:
             raise SystemExit(f"przywracane dane sięgają {new.get('data_at')} — wcześniej niż próg ciągłości {effective}: fakty z "
                              'dostarczonego wydania wróciłyby jako nowe; potrzebna decyzja właściciela (--allow-older) — nic nie zapisano')
+        if newer is None and '--take-older' not in args:
+            raise SystemExit(f"w {args[1]} dane sięgają {new.get('data_at')}, a program nie zna nazw wszystkich generacji — porównaj "
+                             '`data_at` każdej i potwierdź wybór (--take-older); nic nie zapisano')
         if newer and '--take-older' not in args:
             raise SystemExit(f"w {args[1]} dane sięgają {new.get('data_at')}, a nowsza cała baza leży w: "
                              + ', '.join(f'{slot} ({at})' for slot, at in newer.items()) + ' — wybierz ją albo świadomie starszą '

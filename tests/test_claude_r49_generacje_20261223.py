@@ -1223,6 +1223,34 @@ class Odzyskanie(Magazyn):
                 self.assertEqual(('retired' in self.meta(), zostaly),
                                  (uklad == 'xz-gen', {*nazwy[1:], nazwa} if uklad == 'xz-gen' else {*nazwy[1:]} - {nazwa}))
 
+    def test_newer_nie_jest_puste_gdy_program_nie_zna_wszystkich_generacji(self):
+        """Bez mety program zna tylko A, B i spis zapisów. Gdy ostatni zapis ze spisu nie jest cały, `{}` przy kilku generacjach naraz
+        kazałoby wybrać dowolną z nich, także trzecią. Rozstrzyga wtedy `data_at`, tak jak każe README."""
+        nazwy, start = self.dobre(1)['generations']['slots'], self.stan()
+
+        def zepsuta():                                   # w spisie jest też cała, ale starsza sierota: o najnowszej nic nie mówi
+            spis = json.loads(self.bramka.store[SPIS])
+            spis['writes'].append({**spis['writes'][0], 'slot': nazwy[2]})
+            self.bramka.store.update({SPIS: json.dumps(spis).encode(), dbstore.part_key(nazwy[0], 0): b'x'})
+
+        def przerwany_zapis(): self.przerwany()          # następny cykl zastąpił spis swoim wpisem i zniknął w połowie części
+        def bez_spisu(): del self.bramka.store[SPIS]
+        def nieczytelny_spis(): self.bramka.store[SPIS] = b'{'
+        for awaria in (zepsuta, przerwany_zapis, bez_spisu, nieczytelny_spis):
+            with self.subTest(awaria.__name__):
+                self.wroc(start)
+                awaria()
+                del self.bramka.store[META]
+                przed = dict(self.bramka.store)
+                wyniki = {nazwa: self.polecenie('restore-meta', nazwa)[0] for nazwa in nazwy[awaria is zepsuta:]}
+                self.assertEqual([w['newer'] for w in wyniki.values()], [None] * len(wyniki))
+                najnowsza = max(wyniki, key=lambda nazwa: wyniki[nazwa]['data_at'])
+                self.assertEqual(najnowsza, nazwy[awaria is zepsuta])
+                self.assertIn('nie zna nazw wszystkich generacji', self.polecenie('restore-meta', najnowsza, '--apply', '--allow-older')[1])
+                self.assertEqual(self.bramka.store, przed)
+                self.assertIsNone(self.polecenie('restore-meta', najnowsza, '--apply', '--allow-older', '--take-older')[1])
+                self.assertEqual(self.meta()['store']['slot'], najnowsza)
+
     def test_utrata_mety_w_dzisiejszym_ukladzie(self):
         """W A/B dalszy klucz slotu może być resztką większej bazy. Slot zapisany do połowy, pusty i obcy nie dają mety."""
         self.bramka.store.clear()

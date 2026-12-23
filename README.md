@@ -514,18 +514,19 @@ sekretu już nie pokaże.
    python -m runner.dbstore restore-meta B
    ```
 
-   Wybierz to, przy którym `newer` jest puste (`{}`): program nie widzi nowszej całej bazy. Potem, przy cyklu zatrzymanym jak
-   w punkcie 5, zapisz. Zamiast `MIEJSCE` wpisz wybrane, zamiast `KONIEC_OKNA` koniec okna ostatniego dostarczonego wydania
-   (w postaci jak w punkcie 5), bo nowa meta go nie zna, a zamiast `NUMER` to samo co w punkcie 6:
+   Wybierz to z najpóźniejszym `data_at` (z równych dowolne). `newer` wymienia całe bazy nowsze od sprawdzanej: puste (`{}`) znaczy,
+   że takiej nie ma, a `null` (tylko w układzie generacji), że program nie zna nazw wszystkich i rozstrzyga samo `data_at`. Potem,
+   przy cyklu zatrzymanym jak w punkcie 5, zapisz. Zamiast `MIEJSCE` wpisz wybrane, zamiast `KONIEC_OKNA` koniec okna ostatniego
+   dostarczonego wydania (w postaci jak w punkcie 5), bo nowa meta go nie zna, a zamiast `NUMER` to samo co w punkcie 6:
 
    ```sh
    python -m runner.dbstore restore-meta MIEJSCE --not-before KONIEC_OKNA --last-generation NUMER --apply
    ```
 
-   Polecenie sprawdza całą bazę i zapisuje samą metę, więc żadnej bazy nie nadpisuje. Starszą bazę przyjmie tylko z dopisanym
-   `--take-older`, bo następne cykle zastąpią wtedy nowszą. Dalej jak w punkcie 6: cykl wznów od razu, a wieczorem uruchom jeden
-   z `GI_BRIEF_SINCE`. W układzie generacji niewybrana najnowsza znika sama po ponad godzinie pracy cyklu, a starsze niewybrane
-   zostają i zajmują miejsce, bo program ich już nie zna.
+   Polecenie sprawdza całą bazę i zapisuje samą metę, więc żadnej bazy nie nadpisuje. Starszą bazę, a przy `null` każdą,
+   przyjmie tylko z dopisanym `--take-older`, bo następne cykle zastąpią wtedy nowszą. Dalej jak w punkcie 6: cykl wznów od razu,
+   a wieczorem uruchom jeden z `GI_BRIEF_SINCE`. W układzie generacji niewybrana najnowsza znika sama po ponad godzinie pracy cyklu,
+   a starsze niewybrane zostają i zajmują miejsce, bo program ich już nie zna.
 
 #### Generacje: kolejność włączenia i powrót do A/B
 
