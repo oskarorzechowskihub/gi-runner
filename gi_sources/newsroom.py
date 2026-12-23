@@ -29,7 +29,7 @@ from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_UP, Context, Decimal
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlsplit
 
 from . import comparison, country_names
@@ -62,6 +62,7 @@ POLICY_RATES = {"ecb:KR:DFR", "ecb:KR:MRR_FR", "ecb:KR:MLFR"}
 # Dz.U./M.P. notices that republish or correct existing law without changing it (title wording of the ELI record).
 _NO_NEW_LAW = re.compile(r"\bo\s+sprostowaniu\s+błęd|\bw\s+sprawie\s+ogłoszenia\s+jednolitego\s+tekstu\b", re.IGNORECASE)
 EKSPRES_MIN, KONESER_MIN = 2, 1          # importance thresholds; below KONESER_MIN = application/portal only
+OVERVIEW_LIMIT, COUNTRY_LIMIT = 40, 50   # portal lists: cases of the overview; events and releases (each) of one country
 CASE_RELATIONS = ("DECIDED_IN_VOTING", "INITIATED_BY_PRINT", "PART_OF_PROCESS", "PUBLISHED_AS", "HAS_GOVERNMENT_STAGE", "SAME_EVENT_AS")
 
 
@@ -719,29 +720,47 @@ def build_feed(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, edi
     }
 
 
+def _moment(item: Mapping[str, Any]) -> str:
+    """Time of an item of the portal lists; a statistics release has no time of its own, so when GI detected it."""
+    return event_time(item) or item.get("detected_at") or ""
+
+
+def _leading(items: Iterable[Mapping[str, Any]], key: str, moment: Callable[[Mapping[str, Any]], str] = _moment) -> list[Mapping[str, Any]]:
+    """Order of a portal list before its limit: the most important first, equally important ones from the newest, then by
+    id. Cut in the order of ids the list lost whatever sorts last, also the newest and the most important items."""
+    by_id = sorted(items, key=lambda item: item[key])
+    return sorted(by_id, key=lambda item: (item.get("importance") or 0, moment(item)), reverse=True)
+
+
+def _ids_by_country(items: list[dict[str, Any]], key: str) -> dict[str, list[str]]:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        if item.get("geo"):
+            groups.setdefault(item["geo"], []).append(item)
+    return {geo: list(dict.fromkeys(item[key] for item in _leading(members, key))) for geo, members in groups.items()}
+
+
 def portal_projection(cases: list[dict[str, Any]], events: list[dict[str, Any]], releases: list[dict[str, Any]]) -> dict[str, Any]:
-    """What the portal may show as current information — only VERIFIED items with public rights."""
+    """What the portal may show as current information — only VERIFIED items with public rights. The overview and the lists
+    of a country are limited; `totals` gives the number of items before the limit, so a reader can say what was left out."""
     ok_events = [e for e in events if e["verification"]["status"].startswith("VERIFIED")]
-    by_country: dict[str, list[str]] = {}
-    for e in ok_events:
-        if e.get("geo"):
-            by_country.setdefault(e["geo"], []).append(e["canonical_id"])
-    # GI-I05: a verified release must not push an event out of the per-country limit (series ids sort before event ids and
-    # portal_export picks the country's events from this list), so events and releases each keep their own 50.
-    series_by_country: dict[str, list[str]] = {}
-    for s in releases:
-        if s["verification"]["status"].startswith("VERIFIED"):
-            series_by_country.setdefault(s["geo"], []).append(s["series_id"])
-    countries = {k: sorted(set(by_country.get(k, ())))[:50] + sorted(set(series_by_country.get(k, ())))[:50]
-                 for k in sorted(set(by_country) | set(series_by_country))}
+    ok_releases = [s for s in releases if s["verification"]["status"].startswith("VERIFIED")]
+    # GI-I05: a verified release must not push an event out of the per-country limit (portal_export picks the country's
+    # events from this list), so events and releases each keep their own limit.
+    event_ids, series_ids = _ids_by_country(ok_events, "canonical_id"), _ids_by_country(ok_releases, "series_id")
+    codes = sorted(set(event_ids) | set(series_ids))
     by_topic: dict[str, list[str]] = {}
     public = [c for c in cases if c["verification"] == "VERIFIED" and c.get("anchor_public", True)]   # GI-I07
     for c in public:
         by_topic.setdefault(c["topic"], []).append(c["case_id"])
+    times = {e["canonical_id"]: _moment(e) for e in ok_events} | {s["series_id"]: _moment(s) for s in ok_releases}
+    overview = _leading(public, "case_id", lambda c: max((times.get(item, "") for item in c["items"]), default=""))
     return {"overview": [{"case_id": c["case_id"], "title": c["title"], "topic": c["topic"], "geo": c["geo"], "facts": c["draft"]["facts"][:3],
-                          "links": c["draft"]["links"][:3], "sources": c["draft"]["sources"]} for c in public][:40],
-            "countries": countries,
+                          "links": c["draft"]["links"][:3], "sources": c["draft"]["sources"]} for c in overview[:OVERVIEW_LIMIT]],
+            "countries": {k: event_ids.get(k, [])[:COUNTRY_LIMIT] + series_ids.get(k, [])[:COUNTRY_LIMIT] for k in codes},
             "topics": {k: v for k, v in sorted(by_topic.items())},
+            "totals": {"overview": len(public),
+                       "countries": {k: {"events": len(event_ids.get(k, ())), "releases": len(series_ids.get(k, ()))} for k in codes}},
             "companies": [], "companies_note": "Brak źródła komunikatów spółek z prawami do automatycznego pobierania (ESPI/EBI bez API; SEC EDGAR wymaga deklarowanego kontaktu)."}
 
 
