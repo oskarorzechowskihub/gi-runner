@@ -251,6 +251,10 @@ class FromLocalDatabase(Case):
         super().setUp()
         self.data = self.root.parent / "dane"
         now = datetime.now(WARSAW)
+        # 20:45 może wypaść w trakcie testu, a dostawa ma pytać o to samo ostatnie zamknięte wydanie co on.
+        clock = mock.patch.object(local, "datetime", mock.Mock(wraps=datetime, now=lambda _zone: now))
+        clock.start()
+        self.addCleanup(clock.stop)
         self.edition = now.date() if now.time() > CUTOFF else now.date() - timedelta(days=1)
         self.cutoff = planned_window(self.edition)[1]
 
