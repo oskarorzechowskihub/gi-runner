@@ -428,16 +428,16 @@ class BoundedDns(unittest.TestCase):
             looking.release()
             release.wait(10)
             return [(2, 1, 6, '', ('93.184.216.34', 443))]
-        t0 = time.monotonic()
         for _ in range(transport.DNS_WORKERS):
-            with self.assertRaises(TransportError) as e:
+            with self.assertRaises(TransportError) as e:       # czekanie bez limitu oddałoby po 10 s adresy, a nie błąd
                 transport._getaddrinfo_bounded('api.example.gov.pl', 0.05, stuck)
             self.assertEqual(e.exception.code, 'DNS_TIMEOUT')
             self.assertTrue(looking.acquire(timeout=10))       # limit 0,05 s mija też, zanim wątek zdąży zapytać
-        with self.assertRaises(TransportError):                # wszystkie miejsca zajęte: bez nowego wątku
-            transport._getaddrinfo_bounded('api.example.gov.pl', 5, stuck)
-        self.assertEqual(len(calls), transport.DNS_WORKERS)
-        self.assertLess(time.monotonic() - t0, 2)
+        t0 = time.monotonic()
+        with self.assertRaises(TransportError) as e:           # wszystkie miejsca zajęte: bez nowego wątku i bez czekania do limitu
+            transport._getaddrinfo_bounded('api.example.gov.pl', 60, stuck)
+        self.assertLess(time.monotonic() - t0, 30)
+        self.assertEqual((e.exception.code, len(calls)), ('DNS_TIMEOUT', transport.DNS_WORKERS))
         release.set()
         for thread in threading.enumerate():                   # koniec zapytań oddaje miejsca
             if thread.name == 'gi-dns':
