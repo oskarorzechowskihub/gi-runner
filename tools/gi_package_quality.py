@@ -406,4 +406,5 @@ def main(argv=None, out=None) -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")      # zachodnia strona kodowa Windows nie ma polskich liter
     sys.exit(main())

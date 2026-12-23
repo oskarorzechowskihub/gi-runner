@@ -745,6 +745,13 @@ class DeliveryTool(unittest.TestCase):
             with self.assertRaisesRegex(delivery.StepFailed, "nie da się: ł$"):
                 delivery.run_tool(root, tool, "błąd")
 
+    def test_help_is_readable_whatever_the_code_page(self):
+        for words, tool in (("źródeł", ("tools/gi_source_rights.py",)), ("usage", ("-m", "gi_sources.portal_export")), ("usage", ("tools/gi_package_quality.py",))):
+            done = subprocess.run([sys.executable, "-B", *tool, "--help"], cwd=ROOT, env={**os.environ, "PYTHONPATH": str(ROOT), "PYTHONIOENCODING": "cp1252"},
+                                  capture_output=True, timeout=60)
+            self.assertEqual((done.returncode, done.stderr), (0, b""), tool)
+            self.assertIn(words, done.stdout.decode("utf-8"), tool)
+
     def test_a_tool_over_the_limit_is_stopped_and_its_private_files_vanish(self):
         with tempfile.TemporaryDirectory() as root:
             tool = Path(root) / "wolne.py"
