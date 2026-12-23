@@ -23,8 +23,9 @@ Kroki i zabezpieczenia:
   sprawdzany i zapisywany (kod 1);
 - zapis do prawdziwego KV poza GitHub Actions tylko z GI_CYCLE_LOCAL_WRITER=1 (przy wstrzymanym harmonogramie): dwóch
   zapisujących współdzieli klucze danych, a CAS chroni wyłącznie meta;
-Format bazy w KV (DEC-17): runner.dbstore. Odczyt rozpoznaje układ po meta (gzip-legacy albo xz-ab). Zapis wg GI_DB_LAYOUT:
-`gzip-legacy` (domyślnie — zachowanie sprzed DEC-17) albo `xz-ab` (części xz w slocie A/B, meta jako manifest zapisywany na końcu).
+Format bazy w KV (DEC-17): runner.dbstore. Odczyt rozpoznaje układ po meta (gzip-legacy, xz-ab albo xz-gen). Zapis wg GI_DB_LAYOUT:
+`gzip-legacy` (domyślnie — zachowanie sprzed DEC-17), `xz-ab` (części xz w slocie A/B, meta jako manifest zapisywany na końcu)
+albo `xz-gen` (runner.generations; przygotowany, nigdzie nie włączony: niezmienne klucze generacji, trzy generacje w mecie).
 Powrót: GI_DB_LAYOUT=gzip-legacy — następny cykl czyta bazę z xz i zapisuje ją znów jako gi/db.sqlite3.gz — tylko gdy gzip
 (i odtwarzany prev) mieści się w limicie wartości KV; inaczej baza zostaje w xz-ab (kod 7).
 Zwykła generacja usuwa z meta pola przywrócenia (restored_generation, restored_from, data_at).
@@ -59,7 +60,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import dbstore, retention
+from . import dbstore, generations, retention
 from .kv import KV, KVError, Conflict
 
 # gi_sources odmawia katalogu danych wewnątrz swojego kodu — domyślnie katalog tymczasowy poza repozytorium
@@ -355,12 +356,14 @@ def main() -> int:
                                    'wstrzymaj workflow „GI — cykl źródeł” i ustaw GI_CYCLE_LOCAL_WRITER=1; nic nie zapisuję'}))
         return 2
     want_layout = os.environ.get('GI_DB_LAYOUT') or 'gzip-legacy'   # pusta zmienna = domyślnie
-    if want_layout not in ('gzip-legacy', 'xz-ab'):
+    if want_layout not in ('gzip-legacy', 'xz-ab', 'xz-gen'):
         print(json.dumps({'error': f'nieznany GI_DB_LAYOUT={want_layout}'})); return 2
     try:
         # pusty start tylko jawnie (GI_BOOTSTRAP=1) i tylko przy magazynie bez śladów historii; brak meta = HOLD (GI-007)
         meta, prev_raw = dbstore.load_consistent(kv.get, wait=float(os.environ.get('GI_CONSISTENCY_WAIT', '20')),
                                                  bootstrap=os.environ.get('GI_BOOTSTRAP') == '1')
+        if not meta and want_layout == 'xz-gen' and kv.get(dbstore.PENDING) is not None:
+            raise dbstore.Inconsistent('brak gi/meta.json przy śladach istniejącej bazy')
     except dbstore.Inconsistent as e:
         print(json.dumps({'error': f'baza w KV niespójna z meta ({e}) — nic nie zapisuję'})); return 3
     gen = int(meta.get('generation', 0))
@@ -583,7 +586,7 @@ def main() -> int:
     if current_generation(kv) != gen:
         print(json.dumps({**summary, 'error': nothing_written('ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'),
                           **effects()})); return 4
-    if compact and want_layout == 'xz-ab':   # po sprawdzeniu „bez zmian” (porównuje bajty bazy, nie kopii po VACUUM)
+    if compact and want_layout != 'gzip-legacy':   # po sprawdzeniu „bez zmian” (porównuje bajty bazy, nie kopii po VACUUM)
         try:
             raw = retention.compact(DB)
             summary['compacted'] = True
@@ -601,13 +604,34 @@ def main() -> int:
                 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'run': os.environ.get('GITHUB_RUN_ID', 'local'), 'summary': summary}
     for k in ('restored_generation', 'restored_from', 'data_at', 'restored_replaced_summary'):   # zwykła generacja = dane bieżące, nie przywrócone
         new_meta.pop(k, None)
-    if want_layout == 'xz-ab':
+    layout, entry, pending = want_layout, None, None    # układ faktycznego zapisu; xz-gen: własny wpis i spis zapisów w toku
+
+    def read_pending():     # tuż przed użyciem: drugi piszący mógł w trakcie cyklu dopisać swój wpis
+        found = generations.Pending(kv, lambda key, data: put(key, data, report_failure=False), meta)
+        if found.stored is None:
+            print('::warning::Magazyn GI: spis zapisów w toku nieczytelny — sierot po wcześniejszych przerwaniach nie da się wskazać')
+        return found
+    if want_layout != 'gzip-legacy':
         try:
             store, parts = dbstore.stage_xz(raw, meta, preset=retention.COMPACT_PRESET if summary.get('compacted') else 6)
         except dbstore.TooLarge as e:
             return refuse(str(e))
-        for key, data in parts:          # części najpierw, do slotu, na który nie wskazuje bieżąca meta
-            put(key, data)
+        if want_layout == 'xz-gen':
+            try:
+                pending = read_pending()
+                store, entry = generations.write(kv, pending, meta, new_meta, [data for _key, data in parts])
+            except generations.Unavailable as e:
+                layout, summary['generations_hold'] = 'xz-ab', str(e)
+                print(f'::warning::Magazyn GI: niezmienne generacje niedostępne ({e}) — ten cykl zapisuje w A/B jak dotąd')
+            except generations.NotConfirmed as e:
+                print(json.dumps({**summary, 'error': f'nowa generacja nie potwierdzona odczytem zwrotnym ({e}) — meta bez zmian',
+                                  **effects()})); return 5
+            except KVError as e:
+                print(json.dumps({'error': f'zapis nowej generacji nieudany ({e})', **effects()}))
+                raise
+        if layout == 'xz-ab':
+            for key, data in parts:          # części najpierw, do slotu, na który nie wskazuje bieżąca meta
+                put(key, data)
         new_meta['store'] = store
         new_meta.pop('prev', None)      # w xz-ab proweniencję poprzedniej generacji niesie prev_store
         if meta.get('store'):
@@ -652,10 +676,21 @@ def main() -> int:
             new_meta['last_brief_date'], new_meta['last_brief_until'] = today, pending_brief['until']
             new_meta['brief_refs'] = keep_brief_refs(meta.get('brief_refs'), today, ref)
             summary['brief'] = pending_brief['counts']
-    new_meta['size_state'] = state = dbstore.size_alarm(largest, total, want_layout, raw_bytes=len(raw))
-    share, limit = dbstore.size_used(largest, total, want_layout, raw_bytes=len(raw))
+    new_meta['size_state'] = state = dbstore.size_alarm(largest, total, layout, raw_bytes=len(raw))
+    share, limit = dbstore.size_used(largest, total, layout, raw_bytes=len(raw))
     try:
-        put(KEY_META, json.dumps(new_meta).encode(), if_generation=gen)
+        if pending is not None or 'retired' in meta:    # także po wyłączeniu xz-gen, dopóki zostały jego generacje
+            try:
+                pending = pending or read_pending()
+                summary['generations'] = generations.settle(kv, pending, meta, new_meta, want_layout == 'xz-gen')
+            except KVError as e:
+                print(json.dumps({'error': f'sprawdzenie magazynu tuż przed zapisem mety nieudane ({e})', **effects()}))
+                raise
+            if 'clean_error' in summary['generations']:
+                print(f"::warning::Magazyn GI: zbędnych generacji nie udało się usunąć ({summary['generations']['clean_error']}) — "
+                      'następny cykl')
+        pointer = json.dumps(new_meta).encode()
+        put(KEY_META, pointer, if_generation=gen)
     except Conflict:
         try:
             current = dbstore.parse_meta(kv.get(KEY_META) or b'{}')
@@ -666,20 +701,29 @@ def main() -> int:
         # (w xz-ab części w drugim slocie nie są przez nikogo wskazane)
         if want_layout == 'gzip-legacy' and blob is not None and current.get('sha256') == meta.get('sha256'):
             put(KEY_DB, blob)
+        if entry is not None:
+            summary['pending_listed'] = pending.remember(entry)
         # GI-014: brak promocji ≠ brak zapisów — lista kluczy zapisanych przed konfliktem (części, pakiet, archiwum)
         print(json.dumps({**summary, 'error': 'konflikt generacji przy zapisie meta — meta nie zmieniona przez ten cykl, '
                                               'wskazywana baza nienaruszona', **effects()})); return 4
+    if entry is not None:
+        shown = generations.visible(kv.get, pointer, new_meta)
+        if shown is False:
+            summary['pending_listed'] = pending.remember(entry)
+            print(json.dumps({**summary, 'error': 'drugi zapisujący zastąpił metę tuż po tym cyklu — obowiązuje jego generacja, cała '
+                                                  'i sprawdzona; dane tego cyklu zbierze następny', **effects()})); return 4
+        summary['meta_visible'] = shown is True
     if pending_brief is not None and 'brief' in summary and brief_layout == 'generation':
         try:   # kopia zgodności pod kluczem daty — po zatwierdzeniu; odnośnik w meta wskazuje klucze generacji
             for key, data in zip(brief_keys(today, gen + 1), (pending_brief['json'], pending_brief['md'])):
                 put(key, data)
         except (KVError, SystemExit) as e:
             summary['brief_compat_error'] = str(e)[:120]
-    print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw), 'layout': want_layout, 'stored_bytes': total,
+    print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw), 'layout': layout, 'stored_bytes': total,
                       'largest_value': largest, 'kv_writes': len(written), 'size_state': state,
                       'size_used_pct': int(100 * share), 'size_limit': limit}))
     if state != 'ok':
-        print(f'::{"error" if state == "alarm" else "warning"}::Magazyn GI ({want_layout}): zajęte {int(100 * share)} % '
+        print(f'::{"error" if state == "alarm" else "warning"}::Magazyn GI ({layout}): zajęte {int(100 * share)} % '
               f'{dbstore.LIMITS[limit]}; największa wartość {largest} B, razem {total} B, rozpakowana baza {len(raw)} B — '
               + ('próg alarmu (DEC-17); dane zapisane, wymagany następny krok' if state == 'alarm' else
                  'próg ostrzeżenia (gzip-legacy: 15 MiB na wartość; xz-ab: 75 % pułapu części albo limitu odczytu) (DEC-17)'))

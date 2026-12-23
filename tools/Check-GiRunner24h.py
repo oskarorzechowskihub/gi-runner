@@ -283,7 +283,7 @@ def main():
                 raise ValueError('No matching stable KV snapshot') from error
             if raw is None:
                 raise ValueError('No GI database in KV')
-            stored = (meta.get('store') or {}).get('stored_bytes') if layout(meta) == 'xz-ab' else len(get('gi/db.sqlite3.gz'))
+            stored = len(get('gi/db.sqlite3.gz')) if layout(meta) == 'gzip-legacy' else meta['store']['stored_bytes']
             refused = read_refusal(get_db, meta)            # baza nie mieści się w magazynie
             output['kv'] = {'ok': True, 'generation': meta['generation'], 'at': meta['at'], 'sha256': meta['sha256'],
                             'compressed_bytes': stored, 'db_bytes': len(raw), 'run': meta.get('run'), 'layout': layout(meta),

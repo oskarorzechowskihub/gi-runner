@@ -362,7 +362,7 @@ def run(db_path, mode, *, compact_enabled, layout, now, put, get, generation, la
                 con.close()
         except (OSError, sqlite3.Error, ValueError) as error:
             return {'status': 'HOLD_PLAN_FAILED', 'reason': type(error).__name__, 'date': today}
-    if not compact_enabled or layout != 'xz-ab':
+    if not compact_enabled or layout == 'gzip-legacy':
         return {'status': 'HOLD_REQUIRES_COMPACT', 'date': None}
     try:
         return {'date': today, **apply(db_path, now, put=put, get=get, generation=generation, sleep=sleep)}
