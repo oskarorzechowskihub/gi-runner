@@ -1,7 +1,7 @@
 """R50 (23 XII 2026): co robi GI Runner, gdy baza nie mieści się w magazynie albo jest blisko pułapu.
 
 1. Po odmowie zapisu (kod 7) nic nie zostawało w magazynie, więc każdy następny cykl, co 15 min, pytał od nowa te same źródła
-   i wyrzucał odpowiedzi: ok. 8,2 tys. żądań na dobę zamiast 520, GUS DBW ponad własny limit. Teraz odmowa zostawia w meta
+   i wyrzucał odpowiedzi: ok. 8 tys. żądań na dobę zamiast 520, GUS DBW ponad własny limit. Teraz odmowa zostawia obok bazy
    notatkę, a cykle czekają: próba po 30 min, potem coraz rzadziej, najrzadziej co 6 h, i od razu po zmianie kodu, limitu
    lub przełącznika magazynu.
 2. Od 90 % pułapu cykl zapisuje dane i kończy się kodem 6. Przebieg był nieudany, a wieczorna dostawa rusza tylko po udanym.
@@ -12,6 +12,7 @@ import io, json, os, shutil, subprocess, sys, tempfile, unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 import yaml
 
@@ -47,16 +48,20 @@ class Magazyn(Base):
         return {p.name: p.read_bytes() for p in self.kvdir.iterdir()}
 
     def dane(self):
-        """Wszystko poza notatką o odmowie: części bazy i meta bez niej."""
-        return {**{k: v for k, v in self.pliki().items() if k != 'gi__meta.json'},
-                'meta': {k: v for k, v in self.meta().items() if k != 'save_refused'}}
+        """Wszystko poza notatką o odmowie: meta i części bazy, bajt w bajt."""
+        return {k: v for k, v in self.pliki().items() if k != 'gi__lease.json'}
+
+    def notatka(self):
+        plik = self.kvdir / 'gi__lease.json'
+        return json.loads(plik.read_bytes()) if plik.exists() else None
+
+    def zapisz_notatke(self, tresc):
+        (self.kvdir / 'gi__lease.json').write_bytes(tresc if isinstance(tresc, bytes) else json.dumps(tresc).encode())
 
     def postarz(self, godziny):
         """Ostatnia próba zapisu przesunięta wstecz: następny cykl odbywa się `godziny` po niej."""
-        meta = self.meta()
-        chwila = utc(meta['save_refused']['at']) - timedelta(hours=godziny)
-        meta['save_refused']['at'] = chwila.strftime('%Y-%m-%dT%H:%M:%SZ')
-        (self.kvdir / 'gi__meta.json').write_text(json.dumps(meta), encoding='utf-8')
+        notatka = self.notatka()
+        self.zapisz_notatke({**notatka, 'at': (utc(notatka['at']) - timedelta(hours=godziny)).strftime('%Y-%m-%dT%H:%M:%SZ')})
 
     def za_maly(self):
         """Limit, w którym mieści się bieżąca generacja, a następna już nie."""
@@ -72,21 +77,21 @@ class PoOdmowie(Magazyn):
         przed, limit = self.dane(), self.za_maly()
         kod, wydruk, polecenia = self.cykl(RAW_READ_LIMIT=limit)
         self.assertEqual((kod, polecenia), (7, ['run']), 'pierwsza odmowa: o niej wiadomo dopiero po zebraniu danych')
-        notatka = self.meta()['save_refused']
+        notatka = self.notatka()
         self.assertIn(str(limit), notatka['reason'])
-        self.assertEqual((notatka['since'], notatka['tries']), (notatka['at'], 1))
+        self.assertEqual((notatka['generation'], notatka['since'], notatka['tries']), (2, notatka['at'], 1))
         for _ in range(3):
             kod, wydruk, polecenia = self.cykl(RAW_READ_LIMIT=limit)
             self.assertEqual((kod, polecenia), (7, []), 'kod bez zmian, żadnego zapytania do źródeł')
-            self.assertEqual(self.meta()['save_refused'], notatka, 'czekający cykl niczego nie zapisuje')
-        self.assertEqual(self.dane(), przed, 'baza i opis ostatniej generacji bajt w bajt bez zmian')
+            self.assertEqual(self.notatka(), notatka, 'czekający cykl niczego nie zapisuje')
+        self.assertEqual(self.dane(), przed, 'meta i baza ostatniej generacji bajt w bajt bez zmian')
         self.assertEqual(dbstore.load_consistent(self.kv.get, wait=0)[0]['generation'], 2, 'ostatnia generacja nadal czytelna')
 
     def test_komunikat_mowi_od_kiedy_dlaczego_i_kiedy_nastepna_proba(self):
         limit = self.za_maly()
         self.cykl(RAW_READ_LIMIT=limit)
         self.postarz(0.2)
-        notatka = self.meta()['save_refused']
+        notatka = self.notatka()
         _, wydruk, _ = self.cykl(RAW_READ_LIMIT=limit)
         blad = next(x for x in wydruk if x.startswith('::error::'))
         nastepna = (utc(notatka['at']) + timedelta(minutes=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -95,12 +100,18 @@ class PoOdmowie(Magazyn):
         wiersz = json.loads(wydruk[-1])
         self.assertEqual((wiersz['size_state'], wiersz['generation'], wiersz['kv_written']), ('refused', 2, 0))
         self.assertEqual(wiersz['save_refused'], {**notatka, 'next_try': nastepna})
-        self.assertEqual(wiersz['run_skipped']['reason'], 'STORE_REFUSED')
+        self.assertEqual((wiersz['run_skipped']['reason'], wiersz['exit']), ('STORE_REFUSED', 1))
+
+    def test_rada_tylko_wtedy_gdy_cos_da(self):
+        for layout, env, rada in (('xz-ab', {}, True), ('xz-ab', {'GI_DB_COMPACT': '1'}, False), ('gzip-legacy', {}, False)):
+            with self.subTest(layout, env=env):
+                _, wydruk, _ = self.cykl(layout, env=env, RAW_READ_LIMIT=self.za_maly())
+                self.assertEqual('GI_DB_COMPACT=1' in wydruk[0], rada, wydruk[0])
 
     def test_kolejne_proby_coraz_rzadziej_najrzadziej_co_szesc_godzin(self):
         limit = self.za_maly()
         self.cykl(RAW_READ_LIMIT=limit)
-        poczatek = self.meta()['save_refused']['since']
+        poczatek = self.notatka()['since']
         for proba, przerwa in enumerate((0.5, 1, 2, 4, 6, 6, 6), 1):
             with self.subTest(proba):
                 self.postarz(przerwa - 0.1)
@@ -108,19 +119,19 @@ class PoOdmowie(Magazyn):
                 self.postarz(0.2)
                 kod, _, polecenia = self.cykl(RAW_READ_LIMIT=limit)
                 self.assertEqual((kod, polecenia), (7, ['run']))
-                notatka = self.meta()['save_refused']
+                notatka = self.notatka()
                 self.assertEqual((notatka['since'], notatka['tries']), (poczatek, proba + 1), 'początek odmowy zostaje')
                 self.assertGreaterEqual(notatka['at'], poczatek)
 
     def test_jednorazowy_nadmiar_mija_sam(self):
-        """Źródło raz oddało za dużo: po pół godziny zwykła próba, zapis, notatka znika."""
+        """Źródło raz oddało za dużo: po pół godziny zwykła próba i zapis, a dawna notatka już nikogo nie zatrzymuje."""
         limit = self.za_maly() + 200_000
         self.assertEqual(self.cykl(RAW_READ_LIMIT=limit, payload=20_000)[0], 7)
         self.postarz(0.5)
         kod, _, polecenia = self.cykl(RAW_READ_LIMIT=limit)
         self.assertEqual((kod in (0, 6), polecenia), (True, ['run']))
-        self.assertEqual(self.meta()['generation'], 3)
-        self.assertNotIn('save_refused', self.meta())
+        self.assertEqual((self.meta()['generation'], self.notatka()['generation']), (3, 2))
+        self.assertEqual(self.cykl(RAW_READ_LIMIT=limit)[2], ['run'])
 
     def test_zmiana_kodu_limitu_albo_przelacznika_to_proba_od_razu(self):
         limit = self.za_maly()
@@ -144,8 +155,16 @@ class PoOdmowie(Magazyn):
         self.assertEqual((kod, polecenia), (0, ['run']))
         meta = self.meta()
         self.assertEqual((meta['generation'], meta['prev_store']['generation']), (3, 2))
-        self.assertNotIn('save_refused', meta)
         self.assertEqual(self.cykl()[2], ['run'])
+
+    def test_odmowa_przy_nastepnej_generacji_liczy_sie_od_nowa(self):
+        self.cykl(RAW_READ_LIMIT=self.za_maly())
+        self.postarz(5)
+        self.zapisz_notatke({**self.notatka(), 'tries': 6})
+        self.assertEqual(self.cykl()[0], 0)
+        self.assertEqual(self.cykl(RAW_READ_LIMIT=self.za_maly())[::2], (7, ['run']))
+        notatka = self.notatka()
+        self.assertEqual((notatka['generation'], notatka['since'], notatka['tries']), (3, notatka['at'], 1))
 
     def test_za_duzo_czesci_i_starszy_uklad_tak_samo(self):
         for nazwa, layout, limity in (('części', 'xz-ab', {'PART_BYTES': 100, 'MAX_PARTS': 3}),
@@ -164,61 +183,86 @@ class PoOdmowie(Magazyn):
         with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {'KV_MOCK_DIR': t}):
             self.kvdir, self.kv = Path(t), KV(mock=t)
             self.assertEqual((self.cycle(), self.cycle()), (0, 0))
-            limit = self.za_maly()
+            limit, przed = self.za_maly(), self.dane()
             self.assertEqual([self.cykl('gzip-legacy', RAW_READ_LIMIT=limit)[2] for _ in range(2)], [['run'], []])
-            self.assertNotIn('store', self.meta())
-            self.assertEqual(self.cykl('gzip-legacy')[0], 0)
-            self.assertNotIn('save_refused', self.meta())
+            self.assertEqual(self.dane(), przed, 'także kopia poprzedniej generacji')
+            self.assertEqual([self.cykl('gzip-legacy')[0] for _ in range(2)], [0, 0])
 
     def test_nieudana_notatka_nie_zaslania_odmowy(self):
+        """Pośrednik nie zna tej nazwy (404), odmawia albo nie odpowiada: cykle zachowują się jak przed R50."""
         limit = self.za_maly()
         przed = self.pliki()
-        with mock.patch.object(KV, 'put', side_effect=KVError('zapis gi/meta.json: HTTP 503', 503)):
-            kod, wydruk, _ = self.cykl(RAW_READ_LIMIT=limit)
-        self.assertEqual(kod, 7)
-        self.assertTrue(any(x.startswith('::error::') and str(limit) in x for x in wydruk), wydruk)
-        wiersz = json.loads(wydruk[-1])
-        self.assertEqual((wiersz['size_state'], wiersz['refusal_note_error'], wiersz['kv_written']), ('refused', 'KVError', 0))
-        self.assertIsNone(wiersz['save_refused']['next_try'])
-        self.assertIn('następny cykl zapyta źródła', wydruk[0])
-        self.assertEqual(self.pliki(), przed)
-        self.assertEqual(self.cykl(RAW_READ_LIMIT=limit)[2], ['run'], 'bez notatki następny cykl próbuje jak dotąd')
+        for blad in (KVError('zapis gi/lease.json: HTTP 503', 503), KVError('zapis gi/lease.json: HTTP 404', 404), Conflict('gi/lease.json')):
+            with self.subTest(str(blad)):
+                with mock.patch.object(KV, 'put', side_effect=blad):
+                    kod, wydruk, polecenia = self.cykl(RAW_READ_LIMIT=limit)
+                self.assertEqual((kod, polecenia), (7, ['run']))
+                self.assertTrue(any(x.startswith('::error::') and str(limit) in x for x in wydruk), wydruk)
+                wiersz = json.loads(wydruk[-1])
+                self.assertEqual((wiersz['size_state'], wiersz['refusal_note_error'], wiersz['kv_written']), ('refused', type(blad).__name__, 0))
+                self.assertIsNone(wiersz['save_refused']['next_try'])
+                self.assertIn('nie jest potwierdzony, więc następny cykl może zapytać źródła', wydruk[0])
+                self.assertEqual(self.pliki(), przed)
 
-    def test_notatka_nie_nadpisuje_nowszego_zapisu_innego_cyklu(self):
-        pakowanie = dbstore.stage_xz
+    def test_nieczytelna_notatka_nie_zatrzymuje_zbierania(self):
+        limit, odczyt = self.za_maly(), KV.get
+        self.cykl(RAW_READ_LIMIT=limit)
+        for blad in (KVError('odczyt gi/lease.json: HTTP 403', 403), OSError('przerwane połączenie')):
+            def get(kv, key, blad=blad):
+                if key == 'gi/lease.json':
+                    raise blad
+                return odczyt(kv, key)
+            with self.subTest(str(blad)), mock.patch.object(KV, 'get', get):
+                self.assertEqual(self.cykl(RAW_READ_LIMIT=limit)[::2], (7, ['run']))
+        for tresc in (b'', b'{', b'\xff\xfe', b'null', b'[]', b'7', b'{}'):
+            with self.subTest(tresc):
+                self.zapisz_notatke(tresc)
+                self.assertEqual(self.cykl(RAW_READ_LIMIT=limit)[::2], (7, ['run']))
 
-        def inny_cykl_zapisal(*args, **kw):       # już po sprawdzeniu, czy nikt nie zapisał bazy w trakcie cyklu
-            (self.kvdir / 'gi__meta.json').write_text(json.dumps({**self.meta(), 'generation': 3}), encoding='utf-8')
-            return pakowanie(*args, **kw)
-        with mock.patch.object(dbstore, 'stage_xz', inny_cykl_zapisal):
-            kod, wydruk, _ = self.cykl(RAW_READ_LIMIT=self.za_maly())
-        wiersz = json.loads(wydruk[-1])
-        self.assertEqual((kod, wiersz['refusal_note_error'], wiersz['save_refused']['next_try']), (7, 'Conflict', None))
-        self.assertEqual((self.meta()['generation'], 'save_refused' in self.meta()), (3, False))
+    def test_spozniony_odczyt_nie_cofa_nowszego_zapisu(self):
+        """Magazyn bywa widoczny z opóźnieniem. Cykl, który widzi jeszcze stan sprzed dwóch zapisów, dostaje odmowę: nowszej bazy
+        ani jej opisu nie rusza, a jego notatka nikogo nie zatrzymuje. Warunek zapisu też widzi wtedy stary numer generacji."""
+        stare, limit = self.pliki(), self.za_maly()
+        self.assertEqual((self.cycle('xz-ab'), self.cycle('xz-ab')), (0, 0))
+        nowe = self.pliki()
+        with mock.patch.object(KV, 'get', lambda kv, key: stare.get(key.replace('/', '__'))):
+            self.assertEqual(self.cykl(RAW_READ_LIMIT=limit)[::2], (7, ['run']))
+        self.assertEqual(self.dane(), nowe)
+        self.assertEqual(self.notatka()['generation'], 2)
+        self.assertEqual(self.cykl()[::2], (0, ['run']))
+        self.assertEqual(self.meta()['generation'], 5)
 
     def test_uszkodzona_notatka_i_zegar_wstecz_nie_zatrzymuja_zbierania(self):
         limit = self.za_maly()
         self.cykl(RAW_READ_LIMIT=limit)
-        dobra = self.meta()['save_refused']
+        dobra = self.notatka()
         for psuj in ({'at': None}, {'at': 'wczoraj'}, {'at': 5}, {'conditions': None}, None, [], 'tak',
                      {'tries': 0}, {'tries': -3}, {'tries': '2'}, {'tries': None}, {'since': None},
                      {'at': '2099-01-01T00:00:00Z'}, {'at': '2099-01-01T00:00:00Z', 'since': '2099-01-01T00:00:00Z'},
-                     {'at': dobra['at'].rstrip('Z')}):
+                     {'at': dobra['at'].rstrip('Z')}, {'at': '0999-01-01T00:00:00Z'}, {'generation': 1}, {'generation': None}):
             with self.subTest(psuj):
-                meta = self.meta()
-                meta['save_refused'] = {**dobra, **psuj} if isinstance(psuj, dict) else psuj
-                (self.kvdir / 'gi__meta.json').write_text(json.dumps(meta), encoding='utf-8')
+                self.zapisz_notatke({**dobra, **psuj} if isinstance(psuj, dict) else psuj)
                 kod, _, polecenia = self.cykl(RAW_READ_LIMIT=limit)
                 self.assertEqual((kod, polecenia), (7, ['run']))
-                notatka = self.meta()['save_refused']
+                notatka = self.notatka()
                 self.assertLessEqual(abs((datetime.now(timezone.utc) - utc(notatka['at'])).total_seconds()), 60)
                 self.assertLessEqual(utc(notatka['since']), utc(notatka['at']))
+
+    def test_przerwa_liczy_sie_tak_samo_w_kazdej_strefie(self):
+        limit = self.za_maly()
+        self.cykl(RAW_READ_LIMIT=limit)
+        chwila = utc(self.notatka()['at']).astimezone(timezone(timedelta(hours=5)))
+        for minuty, czeka in ((25, True), (35, False)):
+            self.zapisz_notatke({**self.notatka(), 'at': (chwila - timedelta(minutes=minuty)).isoformat()})
+            _, wydruk, polecenia = self.cykl(RAW_READ_LIMIT=limit)
+            self.assertEqual(polecenia, [] if czeka else ['run'])
+            if czeka:
+                self.assertIn((chwila + timedelta(minutes=5)).astimezone(timezone.utc).strftime('Do %Y-%m-%dT%H:%M:%SZ cykle'), wydruk[0])
 
     def test_retencja_odrzuconego_zapisu_zostaje_do_powtorzenia(self):
         """Data retencji z odrzuconej próby nie trafia do meta: inaczej następna próba tej doby pominęłaby zwolnienie miejsca."""
         with mock.patch.object(cycle.retention, 'run', return_value={'status': 'APPLIED', 'date': '2026-12-23'}):
             self.assertEqual(self.cykl(RAW_READ_LIMIT=self.za_maly())[0], 7)
-        self.assertIn('save_refused', self.meta())
         self.assertNotIn('last_retention_date', self.meta())
 
     def test_dziennik_dnia_czeka_na_zapis(self):
@@ -234,25 +278,31 @@ class PoOdmowie(Magazyn):
         self.assertFalse(any('brief' in x for x in self.pliki()))
         self.assertEqual(self.cykl(env=wieczor)[2], ['run', 'brief'])
 
-    def test_pusty_magazyn_nie_dostaje_samej_notatki(self):
-        """Pierwszy zapis w ogóle: meta bez bazy byłaby śladem historii, której nie ma."""
+    def test_notatka_w_pustym_magazynie_nie_udaje_historii(self):
+        """Pierwszy zapis w ogóle: odmowa nie zostawia śladu bazy, więc pusty start po zmianie limitu działa."""
         with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {'KV_MOCK_DIR': t}):
             shutil.rmtree(self.data)
-            kod, wydruk, _ = self.cykl(RAW_READ_LIMIT=1000)
-            self.assertEqual((kod, list(Path(t).iterdir())), (7, []), wydruk)
+            self.assertEqual([self.cykl(RAW_READ_LIMIT=1000)[::2] for _ in range(2)], [(7, ['run']), (7, [])])
+            self.assertEqual([p.name for p in Path(t).iterdir()], ['gi__lease.json'])
+            blad = self.cykl(RAW_READ_LIMIT=1000)[1][0]
+            self.assertIn('magazyn jest pusty', blad)
+            self.assertNotIn('dane są całe', blad)
+            self.assertEqual(self.cykl()[::2], (0, ['run']))
 
-    def test_przywrocenie_usuwa_notatke(self):
-        self.cykl(RAW_READ_LIMIT=self.za_maly())
+    def test_po_przywroceniu_cykl_probuje_od_razu(self):
+        limit = self.za_maly()
+        self.cykl(RAW_READ_LIMIT=limit)
         kopia = Path(self.tmp.name) / 'kopia.sqlite3'
         kopia.write_bytes(dbstore.load_consistent(self.kv.get, wait=0)[1])
         stan = self.pliki()
         for polecenie in (['restore-prev'], ['restore-file', str(kopia)]):
-            with self.subTest(polecenie[0]), mock.patch('builtins.print'):
+            with self.subTest(polecenie[0]):
                 for nazwa, tresc in stan.items():
                     (self.kvdir / nazwa).write_bytes(tresc)
-                self.assertIn('save_refused', self.meta())
-                dbstore.main([*polecenie, '--apply', '--allow-older'])
-                self.assertNotIn('save_refused', self.meta())
+                self.assertEqual(self.cykl(RAW_READ_LIMIT=limit)[2], [])
+                with mock.patch('builtins.print'):
+                    dbstore.main([*polecenie, '--apply', '--allow-older'])
+                self.assertEqual(self.cykl(RAW_READ_LIMIT=limit)[2], ['run'])
 
 
 class BliskoPulapu(Magazyn):
@@ -328,17 +378,45 @@ class CoWidziWlasciciel(Magazyn):
             self.assertEqual((stan['checked'], stan['size_state'], [a['code'] for a in stan['alarms']]),
                              (True, 'refused', ['STORAGE_SIZE']), etap)
             tresc = watch.storage_issue_body(stan)
-            for fragment in (self.meta()['save_refused']['since'], str(limit), 'generacja 2', 'nie pytają źródeł do 20', 'GI_DB_COMPACT=1'):
+            for fragment in (self.notatka()['since'], str(limit), 'generacja 2', 'nie pytają źródeł do 20', 'GI_DB_COMPACT=1'):
                 self.assertIn(fragment, tresc, etap)
             for zakazane in ('http', 'workers.dev', '@', 'token:'):
                 self.assertNotIn(zakazane, tresc.lower())
 
     def test_zgloszenie_bez_notatki_nie_obiecuje_przerwy(self):
-        with mock.patch.object(KV, 'put', side_effect=KVError('zapis gi/meta.json: HTTP 503', 503)):
+        with mock.patch.object(KV, 'put', side_effect=KVError('zapis gi/lease.json: HTTP 503', 503)):
             _, wydruk, _ = self.cykl(RAW_READ_LIMIT=self.za_maly())
         tresc = watch.storage_issue_body(self.stan(wydruk))
-        self.assertIn('pytają źródła na darmo', tresc)
+        self.assertIn('mogą pytać źródła na darmo', tresc)
         self.assertNotIn('nie pytają', tresc)
+
+    def test_powiadomienie_przy_kazdym_nowym_pogorszeniu(self):
+        """O nowym komentarzu GitHub powiadamia, o zmianie treści zgłoszenia nie. Wahanie wokół progu 90 % nie powiadamia drugi raz."""
+        stany = {s['size_state']: s for s in (self.stan(self.cykl(RAW_READ_LIMIT=limit())[1]) for limit in
+                                              (lambda: self.limit_dla(0.8), lambda: self.limit_dla(0.95), self.za_maly))}
+        self.assertEqual(list(stany), ['warn', 'alarm', 'refused'])
+        zgloszenie, komentarze = {'number': 5, 'body': 'treść sprzed R50'}, []
+        github = mock.Mock(open_alarm=lambda title: dict(zgloszenie), update=lambda nr, body: zgloszenie.update(body=body),
+                           comment=lambda nr, tresc: komentarze.append(tresc))
+        for nazwa, ile in (('warn', 0), ('warn', 0), ('alarm', 1), ('warn', 1), ('alarm', 1), ('refused', 2), ('refused', 2),
+                           ('alarm', 2), ('refused', 3), ('warn', 3), ('alarm', 4)):
+            self.assertEqual(watch.act(stany[nazwa], github, title=watch.STORAGE_TITLE), 'updated')
+            self.assertEqual(len(komentarze), ile, nazwa)
+            self.assertIn(stany[nazwa]['alarms'][0]['detail'], zgloszenie['body'])
+        self.assertEqual(komentarze[-1], f'Magazyn GI: {stany["alarm"]["alarms"][0]["detail"]}.')
+        przed, github.comment = dict(zgloszenie), mock.Mock(side_effect=OSError('przerwane połączenie'))
+        with self.assertRaises(OSError):
+            watch.act(stany['refused'], github, title=watch.STORAGE_TITLE)
+        self.assertEqual(zgloszenie, przed, 'bez wysłanego powiadomienia następne sprawdzenie spróbuje znowu')
+        watch.act(stany['refused'], github, dry_run=True, title=watch.STORAGE_TITLE)
+        self.assertEqual((zgloszenie, github.comment.call_count), (przed, 1))
+
+    def test_zgloszenie_przy_pustym_magazynie(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {'KV_MOCK_DIR': t}):
+            shutil.rmtree(self.data)
+            tresc = watch.storage_issue_body(self.stan(self.cykl(RAW_READ_LIMIT=1000)[1]))
+        self.assertIn('magazyn jest pusty', tresc)
+        self.assertNotIn('generacja', tresc)
 
     def test_sprawdzenie_magazynu_pokazuje_odmowe(self):
         for odmowa in (False, True):
@@ -347,8 +425,19 @@ class CoWidziWlasciciel(Magazyn):
             with mock.patch('builtins.print') as p:
                 dbstore.main(['check'])
             raport = json.loads(p.call_args.args[0])
-            self.assertEqual(raport.get('save_refused'), self.meta().get('save_refused'))
+            self.assertEqual(raport.get('save_refused'), self.z_nastepna_proba())
             self.assertEqual('save_refused' in raport, odmowa)
+
+    def z_nastepna_proba(self):
+        notatka = self.notatka()
+        return notatka and {**notatka, 'next_try': (utc(notatka['at']) + timedelta(minutes=30)).strftime('%Y-%m-%dT%H:%M:%SZ')}
+
+    def przez_siec(self, url, token=None):
+        """Odpowiedź pośrednika: brak klucza to HTTP 404."""
+        tresc = self.kv.get(url.split('/v/', 1)[1])
+        if tresc is None:
+            raise HTTPError(url, 404, 'Not Found', None, None)
+        return tresc
 
     def test_kontrola_dobowa_pokazuje_odmowe(self):
         tool, tmp = load_tool('Check-GiRunner24h'), Path(self.tmp.name)
@@ -358,14 +447,14 @@ class CoWidziWlasciciel(Magazyn):
         for odmowa in (False, True):
             if odmowa:
                 self.cykl(RAW_READ_LIMIT=self.za_maly())
-            with mock.patch.object(tool, 'request', lambda url, token=None: self.kv.get(url.split('/v/', 1)[1])), \
+            with mock.patch.object(tool, 'request', self.przez_siec), \
                     mock.patch.object(tool, 'database_report', return_value={'integrity_ok': True, 'all_active_sources_ok': True}), \
                     mock.patch.object(tool, 'check_briefs', return_value={}), mock.patch.object(sys, 'argv', argv), \
                     mock.patch.dict(os.environ, {'GI_STORE_TOKEN': 'test'}), mock.patch('builtins.print'):
                 tool.main()
             kv = json.loads((tmp / 'raport.json').read_text(encoding='utf-8'))['kv']
             self.assertEqual((kv['ok'], kv.get('save_refused'), 'save_refused' in kv),
-                             (True, self.meta().get('save_refused'), odmowa))
+                             (True, self.z_nastepna_proba(), odmowa))
 
     def test_zgloszenie_zamyka_pierwszy_dobry_zapis(self):
         self.cykl(RAW_READ_LIMIT=self.za_maly())
@@ -387,10 +476,8 @@ class CoWidziWlasciciel(Magazyn):
         with mock.patch.object(build, 'sleep'), self.assertRaises(ValueError) as e:
             build.load_consistent(self.kv, cutoff)
         self.assertRegex(str(e.exception), r'^Ostatnia widoczna generacja GI poprzedza cutoff: zapis bazy niemożliwy od '
-                         + self.meta()['save_refused']['since'] + r' \(\d+ B rozpakowanej bazy > .*; ostatnia zapisana generacja 2 z .*\.$')
-        meta = self.meta()
-        del meta['save_refused']
-        (self.kvdir / 'gi__meta.json').write_text(json.dumps(meta), encoding='utf-8')
+                         + self.notatka()['since'] + r' \(\d+ B rozpakowanej bazy > .*; ostatnia zapisana generacja 2 z .*\.$')
+        (self.kvdir / 'gi__lease.json').unlink()
         with mock.patch.object(build, 'sleep'), self.assertRaises(ValueError) as e:
             build.load_consistent(self.kv, cutoff)
         self.assertEqual(str(e.exception), 'Ostatnia widoczna generacja GI poprzedza cutoff.')

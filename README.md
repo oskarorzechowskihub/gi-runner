@@ -278,13 +278,18 @@ Zajętość liczy się od bliższego z dwóch limitów: 512 MiB rozpakowanej baz
 |---|---|---|
 | `ok`, poniżej 75 % | zbiera i zapisuje | |
 | `warn`, od 75 % | zbiera i zapisuje | ostrzeżenie w przebiegu, zgłoszenie STORAGE_SIZE |
-| `alarm`, od 90 % | zbiera i zapisuje; program kończy się kodem 6, ale przebieg jest udany, więc wieczorna dostawa rusza | błąd w przebiegu, to samo zgłoszenie |
-| `refused`, baza ponad limitem | nic nowego nie zapisuje i nie pyta źródeł (kod 7, przebieg nieudany) | błąd w przebiegu, to samo zgłoszenie; dostawa mówi, dlaczego nie ma nowych danych |
+| `alarm`, od 90 % | zbiera i zapisuje; program kończy się kodem 6, ale przebieg jest udany, więc wieczorna dostawa rusza | błąd w przebiegu, nowy komentarz w zgłoszeniu |
+| `refused`, baza ponad limitem | nic nowego nie zapisuje i nie pyta źródeł (kod 7, przebieg nieudany) | błąd w przebiegu, nowy komentarz w zgłoszeniu; dostawa mówi, dlaczego nie ma nowych danych |
 
-Po odmowie ostatnia zapisana generacja zostaje nietknięta. Cykl próbuje znowu po 30 min, potem coraz rzadziej, najrzadziej
-co 6 h, i od razu po zmianie kodu, limitu albo przełącznika (`GI_DB_COMPACT`, `GI_DB_RETENTION`, `GI_DB_LAYOUT`).
-Pierwszy udany zapis kończy odmowę, a zgłoszenie zamyka się samo. Źródła nadrabiają przerwę, ale nie wróci to, co źródło zdążyło usunąć ze swojej listy.
+Po odmowie ostatnia zapisana generacja zostaje nietknięta, a obok niej jest notatka o odmowie (`gi/lease.json`). Cykl próbuje
+znowu najwcześniej po 30 min, potem coraz rzadziej, aż do 6 h, i od razu po zmianie kodu, limitu albo przełącznika
+(`GI_DB_COMPACT`, `GI_DB_RETENTION`, `GI_DB_LAYOUT`). Pierwszy udany zapis kończy odmowę, a zgłoszenie zamyka się samo, gdy
+zajętość spadnie poniżej 75 %. Źródła nadrabiają przerwę, ale nie wróci to, co źródło zdążyło usunąć ze swojej listy.
 Stan magazynu bez zapisywania: `python -m runner.dbstore check`.
+
+`GI_DB_COMPACT=1` zmniejsza rozpakowaną bazę o ok. 10 % (kopia prawdziwej bazy z grudnia 2026: 84,7 → 76,4 MB), czyli daje kilka
+tygodni. `GI_DB_RETENTION=apply` zwolni miejsce dopiero, gdy bramka magazynu przyjmie nazwy `gi/archive/…`: do tego czasu
+archiwum nie powstaje i nic nie jest usuwane.
 
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 

@@ -157,9 +157,7 @@ class MultiPart(Base):
         tiny = functools.partial(dbstore.stage_xz, part_bytes=1024, max_parts=2)
         with mock.patch.object(cycle.dbstore, 'stage_xz', tiny):
             self.assertEqual(self.cycle('xz-ab', payload=8000), 7)
-        after = self.meta()
-        self.assertTrue(after.pop(dbstore.REFUSAL), 'jedyny zapis: notatka o odmowie (R50)')
-        self.assertEqual(after, before)
+        self.assertEqual(self.meta(), before)
         self.assertFalse(any(p.name.startswith('gi__db__') for p in self.kvdir.iterdir()))
 
     def test_full_parts_are_not_an_alarm(self):
@@ -346,10 +344,8 @@ class Failures(Base):
         with mock.patch.object(dbstore, 'KV_VALUE_LIMIT', 1000), mock.patch('builtins.print') as p:
             self.assertEqual(self.cycle('gzip-legacy'), 7)
         self.assertTrue(any('::error::' in str(c.args[0]) for c in p.call_args_list))
-        after = self.meta()
-        self.assertTrue(after.pop(dbstore.REFUSAL), 'jedyny zapis: notatka o odmowie (R50)')
-        self.assertEqual(after, before, 'meta zostaje na xz-ab')
-        self.assertEqual(sorted(p.name for p in self.kvdir.iterdir()), files, 'odmowa przed pierwszym zapisem')
+        self.assertEqual(self.meta(), before, 'meta zostaje na xz-ab')
+        self.assertEqual(sorted(p.name for p in self.kvdir.iterdir()), sorted([*files, 'gi__lease.json']), 'jedyny zapis: notatka o odmowie (R50)')
         self.assertEqual(self.cycle('gzip-legacy'), 0, 'w limicie powrót działa')
 
     def test_apply_requires_github_confirmation(self):

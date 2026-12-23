@@ -35,7 +35,10 @@ STORED_READ_LIMIT = MAX_PARTS * PART_BYTES
 READ_VALUE_LIMIT = 25 * MIB   # read protocol ceiling; writer policy is KV_VALUE_LIMIT
 XZ_MEMORY_LIMIT = 128 * MIB  # supports the existing preset 9 / 64 MiB dictionary
 GH_ACTIVE = ('queued', 'in_progress', 'waiting', 'requested', 'pending')
-REFUSAL = 'save_refused'       # meta: notatka o bazie, która nie zmieściła się w magazynie; znika z następną generacją
+REFUSAL = 'save_refused'       # pole w podsumowaniu cyklu i w raportach: notatka o bazie, która nie zmieściła się w magazynie
+# Notatka leży osobno, a nie w meta: przy opóźnionej widoczności KV meta z notatką mogłaby cofnąć nowszy zapis. Pośrednik
+# dopuszcza tylko nazwy ze swojej listy, a z tej nikt inny nie korzysta.
+REFUSAL_KEY = 'gi/lease.json'
 REFUSAL_RETRY = 30 * 60, 6 * 3600    # s: przerwa po pierwszej odmowie i najdłuższa; podwajana jak przerwa źródła po błędach
 
 
@@ -231,7 +234,7 @@ LIMITS = {'raw': 'limitu odczytu rozpakowanej bazy', 'parts': 'pułapu części'
 
 def size_used(largest_value, total_stored, kind='gzip-legacy', max_parts=None, part_bytes=None, raw_bytes=0):
     """(zajęta część najbliższego limitu, który to limit — klucz LIMITS)."""
-    stored = (total_stored / ((max_parts or MAX_PARTS) * (part_bytes or PART_BYTES)), 'parts') if kind == 'xz-ab' \
+    stored = (total_stored / ((max_parts or MAX_PARTS) * (part_bytes or PART_BYTES)), 'parts') if kind != 'gzip-legacy' \
         else (largest_value / KV_VALUE_LIMIT, 'value')
     return max(stored, (raw_bytes / RAW_READ_LIMIT, 'raw'))
 
@@ -244,7 +247,7 @@ def size_alarm(largest_value, total_stored, kind='gzip-legacy', max_parts=None, 
     liczy się zajętość pułapu MAX_PARTS × PART_BYTES; po przekroczeniu któregokolwiek stage_xz → TooLarge. Limit odczytu
     kończy się pierwszy: baza 512 MiB zajmuje po xz ok. 74 % pułapu części (pomiar na powiększonej kopii, 22 XII 2026)."""
     used = raw_bytes / RAW_READ_LIMIT
-    if kind == 'xz-ab':
+    if kind != 'gzip-legacy':
         used = max(used, total_stored / ((max_parts or MAX_PARTS) * (part_bytes or PART_BYTES)))
     else:
         used = max(used, CAP_ALARM if largest_value >= ALARM_BYTES else CAP_WARN if largest_value >= WARN_BYTES else 0)
@@ -260,38 +263,48 @@ def _moment(text):
     return moment if moment.tzinfo else None
 
 
-def refusal(meta, conditions, reason, now):
-    """Notatka do meta o bazie, która nie zmieściła się w magazynie: od kiedy (pierwsza odmowa po ostatnim zapisie), kiedy była
-    ostatnia próba i która to, dlaczego i w jakich warunkach (kod, układ, limity, przełączniki). Bez niej następny cykl nie wie
-    o odmowie i co 15 min pyta te same źródła o dane, których i tak nie zapisze."""
-    old = meta.get(REFUSAL) if isinstance(meta.get(REFUSAL), dict) else {}
-    since = old.get('since') if _moment(old.get('since')) and _moment(old['since']) <= _when(now) else now
-    return {'since': since, 'at': now, 'tries': old['tries'] + 1 if _count(old.get('tries')) else 1, 'reason': reason,
-            'conditions': conditions}
+def refusal(meta, old, conditions, reason, now):
+    """Notatka o bazie, która nie zmieściła się w magazynie: przy której generacji, od kiedy (pierwsza odmowa po ostatnim
+    zapisie), kiedy była ostatnia próba i która to, dlaczego i w jakich warunkach (kod, układ, limity, przełączniki). Bez niej
+    następny cykl nie wie o odmowie i co 15 min pyta te same źródła o dane, których i tak nie zapisze. `old`: poprzednia notatka."""
+    since = old['since'] if old and _when(old['since']) <= _when(now) else now
+    return {'generation': meta.get('generation', 0), 'since': since, 'at': now, 'tries': old['tries'] + 1 if old else 1,
+            'reason': reason, 'conditions': conditions}
+
+
+def read_refusal(kv_get, meta):
+    """Notatka o odmowie dotycząca zapisanej generacji `meta` albo None. Każdy zapis i każde przywrócenie unieważnia ją samo, bo
+    zmienia generację. Uszkodzona albo niedostępna = brak notatki: zbieranie nigdy nie staje przez zły zapis."""
+    from .kv import KVError
+    try:
+        note = json.loads(kv_get(REFUSAL_KEY) or b'null')
+    except (KVError, OSError, ValueError):
+        return None
+    good = isinstance(note, dict) and note.get('generation') == meta.get('generation', 0) and _count(note.get('tries')) \
+        and _moment(note.get('since')) and _moment(note.get('at'))
+    return note if good else None
+
+
+def _refused_until(note):
+    from datetime import timedelta
+    first, longest = REFUSAL_RETRY
+    return _when(note['at']) + timedelta(seconds=min(first * 2 ** min(note['tries'] - 1, 10), longest))
 
 
 def refusal_next(note):
     """Kiedy cykl spróbuje znowu bez zmiany warunków: szybko, bo nadmiar bywa jednorazowy, potem coraz rzadziej."""
-    from datetime import timedelta
-    first, longest = REFUSAL_RETRY
-    wait = min(first * 2 ** min(note['tries'] - 1, 10), longest)
-    return (_when(note['at']) + timedelta(seconds=wait)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    from datetime import timezone
+    return _refused_until(note).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def held_refusal(meta, conditions, now):
-    """Obowiązująca notatka o odmowie albo None. Obowiązuje, gdy warunki są te same i nie minęła przerwa refusal_next; brak
-    notatki, nieczytelna albo z przyszłości = zwykły cykl (zbieranie nigdy nie staje przez zły zapis)."""
-    note = meta.get(REFUSAL)
-    if not isinstance(note, dict) or note.get('conditions') != conditions or not _count(note.get('tries')) \
-            or not _moment(note.get('since')) or not _moment(note.get('at')):
-        return None
-    return note if _when(note['at']) <= _when(now) < _when(refusal_next(note)) else None
+def held_refusal(note, conditions, now):
+    """Czy cykl ma czekać: warunki są te same i nie minęła przerwa refusal_next. Notatka z przyszłości nie zatrzymuje cyklu."""
+    return bool(note) and note.get('conditions') == conditions and _when(note['at']) <= _when(now) < _refused_until(note)
 
 
-def refusal_text(meta, note=None):
+def refusal_text(meta, note):
     """Odmowa jednym zdaniem (dla cyklu, dostawy i kontroli) albo '' — bez odmowy."""
-    note = note or meta.get(REFUSAL)
-    if not isinstance(note, dict):
+    if not note:
         return ''
     saved = f'ostatnia zapisana generacja {meta["generation"]} z {meta.get("at")}' if meta.get('generation') else 'magazyn jest pusty'
     return f'zapis bazy niemożliwy od {note.get("since")} ({note.get("reason")}); {saved}'
@@ -429,7 +442,7 @@ def _restored(meta, now, run, store, prev_store, sha256, nbytes, data_at, cursor
     dziennika są już opublikowane; dane starsze od niego blokuje main() (próg ciągłości) bez decyzji właściciela."""
     new = {**meta, 'generation': meta['generation'] + 1 if meta.get('generation') else 1, 'sha256': sha256, 'bytes': nbytes,
            'at': now, 'run': run, 'store': store, 'data_at': data_at, 'restored_replaced_summary': meta.get('summary')}
-    new.pop('summary', None); new.pop('size_state', None); new.pop(REFUSAL, None)
+    new.pop('summary', None); new.pop('size_state', None)
     if cursors.get('last_retention_date'):
         new['last_retention_date'] = cursors['last_retention_date']
     else:
@@ -517,10 +530,10 @@ def main(argv=None):
     kv = KV.from_env()
     if args[0] == 'check':
         meta, raw = load_consistent(kv.get)
-        store = meta.get('store') or {}
+        store, refused = meta.get('store') or {}, read_refusal(kv.get, meta)
         report = {'generation': meta.get('generation'), 'layout': layout(meta), 'db_bytes': len(raw) if raw else 0,
                   'stored_bytes': store.get('stored_bytes'), 'parts': len(store.get('parts', [])) or 1, 'consistent': True,
-                  'data_at': meta.get('data_at') or meta.get('at'), **({REFUSAL: meta[REFUSAL]} if REFUSAL in meta else {})}
+                  'data_at': meta.get('data_at') or meta.get('at'), **({REFUSAL: {**refused, 'next_try': refusal_next(refused)}} if refused else {})}
         if raw:  # powrót do gzip-legacy tylko gdy baza nadal mieści się w limicie wartości KV (cykl i tak odmówi powyżej)
             gz = len(compress(raw, 'gzip'))
             report['legacy_gzip_bytes'] = gz

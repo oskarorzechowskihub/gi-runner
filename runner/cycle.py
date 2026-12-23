@@ -34,11 +34,12 @@ skompresowana presetem 9 (te same dane, mniej bajtów); GI_DB_RETENTION=plan —
 archiwizacji, bez zmian; GI_DB_RETENTION=apply (tylko z GI_DB_COMPACT=1) — raz na dobę archiwum w KV, odczyt zwrotny, DELETE.
 Alarm rozmiaru w chmurze (po udanym zapisie — dane są bezpieczne): gzip-legacy — ::warning:: od 15 MiB, ::error:: i kod 6 od 20 MiB;
 xz-ab — ::warning:: od 75 %, ::error:: i kod 6 od 90 % pułapu MAX_PARTS × PART_BYTES albo limitu odczytu rozpakowanej bazy
-(RAW_READ_LIMIT), zależnie od tego, co bliżej. W gi.yml kod 6 nie psuje przebiegu: dostawa rusza tylko po udanym cyklu.
-Baza ponad którykolwiek limit nie jest zapisywana (kod 7), a do meta tej samej generacji trafia tylko notatka (save_refused).
+(RAW_READ_LIMIT), zależnie od tego, co bliżej. W gi.yml kod 6 nie psuje przebiegu: wieczorna dostawa rusza od razu tylko po
+udanym cyklu, a bez niego czeka na własny harmonogram, który GitHub uruchamia z opóźnieniem.
+Baza ponad którykolwiek limit nie jest zapisywana (kod 7); zostaje po niej tylko notatka pod osobnym kluczem (dbstore.REFUSAL_KEY).
 Dopóki obowiązuje, cykle kończą się od razu kodem 7 i nie pytają źródeł o dane, których nie da się zapisać. Zwykła próba
-wraca po 30 min, potem coraz rzadziej, najrzadziej co 6 h (dbstore.REFUSAL_RETRY), i od razu po zmianie kodu, limitu albo
-przełącznika. Udany zapis usuwa notatkę.
+wraca najwcześniej po 30 min, potem coraz rzadziej, aż do 6 h (dbstore.REFUSAL_RETRY), i od razu po zmianie kodu, limitu albo
+przełącznika. Notatka dotyczy jednej generacji, więc udany zapis ją unieważnia.
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
 Porażka źródła w podsumowaniu (`failed_detail`): ostatnie próby z dziennika pobrań (numer, wynik, status HTTP, ms) i dobowy
 profil czasu odpowiedzi tego źródła — bez adresów; sam kod TIMEOUT nie odróżnia zawieszenia od zbyt wolnej odpowiedzi.
@@ -363,35 +364,34 @@ def main() -> int:
     except dbstore.Inconsistent as e:
         print(json.dumps({'error': f'baza w KV niespójna z meta ({e}) — nic nie zapisuję'})); return 3
     gen = int(meta.get('generation', 0))
-    saved_meta, conditions = dict(meta), save_conditions(want_layout)    # meta jak w magazynie: retencja dopisuje do `meta`
+    conditions, last_refusal = save_conditions(want_layout), dbstore.read_refusal(kv.get, meta)
 
     def refused(summary, note, next_try):
         """Kod 7: ::error:: dla człowieka, wiersz podsumowania z size_state dla alarmu magazynu (tools/gi_dispatcher_watch.py)."""
         whole = 'Zapisane dane są całe. ' if gen else ''        # load_consistent przeczytał je wyżej razem z sumami
         then = (f'Do {next_try} cykle nie pytają źródeł, chyba że zmieni się kod, limit albo przełącznik' if next_try else
-                'Notatki o tym nie ma w magazynie, więc następny cykl zapyta źródła od nowa')
-        print(f'::error::Magazyn GI: {dbstore.refusal_text(saved_meta, note)}. {whole}{then}. Miejsce zwalnia np. '
-              'GI_DB_COMPACT=1 (DEC-17 krok 2, decyzja właściciela)')
+                'Zapis notatki o tym nie jest potwierdzony, więc następny cykl może zapytać źródła od nowa')
+        room = ('' if conditions['compact'] or want_layout == 'gzip-legacy' else
+                ' Ok. 10 % miejsca zwalnia GI_DB_COMPACT=1 (DEC-17 krok 2, decyzja właściciela).')
+        print(f'::error::Magazyn GI: {dbstore.refusal_text(meta, note)}. {whole}{then}.{room}')
         print(json.dumps({**summary, 'size_state': 'refused', 'save_refused': {**note, 'next_try': next_try}, 'generation': gen,
                           'layout': want_layout, **effects()}))
         return 7
 
     def refuse(reason):
-        note = dbstore.refusal(saved_meta, conditions, reason, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+        note = dbstore.refusal(meta, last_refusal, conditions, reason, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
         summary['error'], next_try = nothing_written('baza za duża na magazyn'), None
-        if gen:         # w pustym magazynie sama notatka wyglądałaby jak ślad istniejącej bazy
-            try:
-                put(KEY_META, json.dumps({**saved_meta, dbstore.REFUSAL: note}).encode(), report_failure=False, if_generation=gen)
-            except (KVError, Conflict) as e:
-                summary['refusal_note_error'] = type(e).__name__
-            else:
-                summary['error'] = 'baza za duża na magazyn — baza bez zmian, do meta dopisana tylko notatka o odmowie'
-                next_try = dbstore.refusal_next(note)
+        try:
+            put(dbstore.REFUSAL_KEY, json.dumps(note).encode(), report_failure=False)
+        except (KVError, Conflict) as e:
+            summary['refusal_note_error'] = type(e).__name__
+        else:
+            summary['error'] = 'baza za duża na magazyn — baza i meta bez zmian, zapisana notatka o odmowie (kv_written_keys)'
+            next_try = dbstore.refusal_next(note)
         return refused(summary, note, next_try)
-    held = dbstore.held_refusal(meta, conditions, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
-    if held:
+    if dbstore.held_refusal(last_refusal, conditions, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())):
         return refused({'exit': 1, 'seconds': 0, 'run_skipped': {'reason': 'STORE_REFUSED'},
-                        'error': nothing_written('baza za duża na magazyn, cykl czeka')}, held, dbstore.refusal_next(held))
+                        'error': nothing_written('baza za duża na magazyn, cykl czeka')}, last_refusal, dbstore.refusal_next(last_refusal))
     DATA.mkdir(parents=True, exist_ok=True)
     blob = kv.get(KEY_DB) if dbstore.layout(meta) == 'gzip-legacy' else None  # tylko do kopii prev i przywrócenia przy konflikcie
     if blob is not None and prev_raw is not None and meta.get('sha256'):
@@ -599,8 +599,7 @@ def main() -> int:
         return 5
     new_meta = {**meta, 'generation': gen + 1, 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
                 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'run': os.environ.get('GITHUB_RUN_ID', 'local'), 'summary': summary}
-    # zwykła generacja = dane bieżące, nie przywrócone, i zapisane: bez notatki o odmowie
-    for k in ('restored_generation', 'restored_from', 'data_at', 'restored_replaced_summary', dbstore.REFUSAL):
+    for k in ('restored_generation', 'restored_from', 'data_at', 'restored_replaced_summary'):   # zwykła generacja = dane bieżące, nie przywrócone
         new_meta.pop(k, None)
     if want_layout == 'xz-ab':
         try:
