@@ -1,7 +1,7 @@
 """Tomy historii bazy GI (runner/volumes.py): podział kopii bez straty. Dane syntetyczne, bez sieci. python -m unittest tests.test_claude_r52_tomy_20261223 -v"""
 from __future__ import annotations
 
-from contextlib import ExitStack, closing, redirect_stdout
+from contextlib import ExitStack, chdir, closing, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 import io
 import itertools
@@ -27,6 +27,8 @@ from gi_sources.api import PREFIX, Api  # noqa: E402
 from gi_sources.runner import BACKOFF_RELEASE_ACTION, Scheduler  # noqa: E402
 from gi_sources.store import Link, Observation, Record, Series, SourceStore, utc_text  # noqa: E402
 from runner import dbstore, volumes, volumes_proof  # noqa: E402
+from runner.dbstore import PART_BYTES, STORED_READ_LIMIT  # noqa: E402
+from runner.kv import KV  # noqa: E402
 from test_claude_backoff_host_20261219 import feed, timed_out  # noqa: E402
 from test_claude_review_sources_20261218 import Clock, FakeSource, reply  # noqa: E402
 
@@ -499,15 +501,55 @@ class Tool(Case):
         return done
 
     def test_the_commands_from_the_readme_work_as_written(self):
-        """Ścieżki w README są względne. Dopisana jest tylko data: bez niej podział zależałby od dnia testu."""
-        chapter = (ROOT / 'README.md').read_text(encoding='utf-8').split('\n#### Pojemność na lata')[1].split('\n### ')[0]
-        commands = [shlex.split(line, comments=True)[2:] for line in re.findall(r'^python -m runner.*$', chapter, re.M)]
+        """Ścieżki w README są względne. Dopisana jest tylko data: bez niej podział zależałby od dnia testu. Cofnięcie zapisuje
+        złożoną bazę w magazynie (tu: katalog), w którym leży już inna."""
+        commands = [shlex.split(line, comments=True)[2:] for line in re.findall(r'^python -m runner.*$', self.chapter(), re.M)]
         self.assertEqual([command[:2] for command in commands],
-                         [['runner.volumes', 'split'], ['runner.volumes', 'merge'], ['runner.volumes_proof', 'kopia.sqlite3']])
+                         [['runner.volumes', 'split'], ['runner.volumes', 'merge'], ['runner.volumes_proof', 'kopia.sqlite3'],
+                          ['runner.dbstore', 'restore-file'], ['runner.dbstore', 'check-all']])
         shutil.copyfile(self.base, self.dir / 'kopia.sqlite3')
-        for module, *args in commands:
+        collect(self.dir / 'inna.sqlite3', FIRST, 20)
+        for name in ('kopia.sqlite3', 'inna.sqlite3'):                           # magazyn przyjmuje tylko bazy z tą nazwą danych
+            with closing(sqlite3.connect(self.dir / name)) as con, con:
+                con.execute("UPDATE meta SET value='REAL_PUBLIC_SOURCES' WHERE key='data_nature'")
+        for module, *args in commands[:3]:
             told = self.run_tool(*args, *(('--today', '2027-02-08') if args[0] == 'split' else ()), module=module, cwd=self.dir).stdout
         self.assertTrue(json.loads(told)['identical'])
+        store = {'KV_MOCK_DIR': str(self.dir / 'magazyn'), 'GI_CYCLE_PAUSED': '1'}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, store), chdir(self.dir), redirect_stdout(out), \
+                mock.patch.object(dbstore, 'writers_stopped', return_value=(True, {})):
+            dbstore.main(['restore-file', 'inna.sqlite3', '--empty-store', '--apply'])
+            for _module, *args in commands[3:]:
+                dbstore.main(args)
+            _meta, raw = dbstore.load_consistent(KV.from_env().get)
+        (self.dir / 'z magazynu.sqlite3').write_bytes(raw)
+        self.same(self.dir / 'kopia.sqlite3', self.dir / 'z magazynu.sqlite3')
+
+    def chapter(self):
+        return (ROOT / 'README.md').read_text(encoding='utf-8').split('\n#### Pojemność na lata')[1].split('\n### ')[0]
+
+    def test_the_readme_says_from_which_day_a_split_is_possible(self):
+        told = re.search(r'przed \*\*(\d+) I (\d{4})\*\* `split` odmówi \(„(.+?)”', self.chapter().replace('\n', ' '))
+        first = date(int(told[2]), 1, int(told[1]))
+        args = ('split', '--db', self.db, '--out', self.dir / 'podzial', '--today')
+        self.assertIn(told[3], self.run_tool(*args, first - timedelta(days=1), code=1).stderr)
+        self.assertFalse((self.dir / 'podzial').exists())
+        self.assertEqual(len(json.loads(self.run_tool(*args, first).stdout)['volumes']), 1)
+
+    def test_the_sizes_in_the_readme_follow_from_what_was_measured(self):
+        """Rozmiar po xz to zmierzony początek i zmierzony stan po 360 dniach przyrostu, dalej w linii prostej; zapisy KV to
+        (części po PART_BYTES + 2) w każdym z 96 cykli, jak przy MAX_PARTS w dbstore.py."""
+        text = self.chapter().replace('\n', ' ')
+        start, end = (float(x.replace(',', '.')) for x in re.search(r'po xz ([\d,]+) MB na początku i ([\d,]+) MB po 360 dniach', text).groups())
+        whole = [int(x) for x in re.findall(r'/ (\d+) MB', re.search(r'\| cała baza: rozpakowana / po xz \|(.+)', self.chapter())[1])]
+        for size, years in zip(whole, (1, 3, 5), strict=True):
+            self.assertAlmostEqual(size, start + (end - start) / 360 * 365.25 * years, delta=1)
+        writes = [int(x) for x in re.findall(r'(\d+) / \d+', re.search(r'\| zapisy KV na dobę .+?\|(.+)', self.chapter())[1])]
+        self.assertEqual(writes, [96 * (-(-size * 10**6 // PART_BYTES) + 2) for size in whole])
+        full = date(2026, 12, 10) + timedelta(days=(STORED_READ_LIMIT / 10**6 - start) / (end - start) * 360)
+        self.assertEqual((full.month, full.year), (9, 2027))
+        self.assertIn('limit 60 MiB po kompresji ok. IX 2027', text)
 
     def test_there_and_back(self):
         out, back = self.dir / 'podzial', self.dir / 'z powrotem.sqlite3'
