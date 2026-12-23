@@ -145,8 +145,11 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         windows = ([(limits.window_seconds, limits.window_max_requests)] if limits.window_seconds and limits.window_max_requests else [])
         windows += [w for w in limits.extra_windows if w[0] > 0 and w[1] > 0]
         window_room: int | None = None     # requests left in the tightest rolling window (fetch receipts count every retry)
+        # GI-I43: a receipt dated later than this comes from a clock that ran ahead; it is in no window that ends now, and
+        # counting it would keep the source waiting until that date.
+        until = utc_text(started + timedelta(seconds=FUTURE_TOLERANCE_SECONDS))
         for seconds, ceiling in windows:
-            used = store.requests_since(source_id, utc_text(started - timedelta(seconds=seconds)))
+            used = store.requests_since(source_id, utc_text(started - timedelta(seconds=seconds)), until)
             if used >= ceiling:
                 store.release_lease(lease_name, holder)
                 return RunResult(source_id, "SKIPPED_REQUEST_WINDOW")

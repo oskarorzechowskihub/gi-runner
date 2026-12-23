@@ -549,9 +549,9 @@ class SourceStore:
         return self.db.execute("SELECT 1 FROM fetch_receipts WHERE source_id=? AND response_sha256=? AND requested_at<=? "
                                "ORDER BY requested_at DESC LIMIT 1", (source_id, response_sha256, until)).fetchone() is not None
 
-    def requests_since(self, source_id: str, since: str) -> int:
-        return self.db.execute("SELECT COUNT(*) FROM fetch_receipts WHERE source_id=? AND requested_at>=?",
-                               (source_id, since)).fetchone()[0]
+    def requests_since(self, source_id: str, since: str, until: str) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM fetch_receipts WHERE source_id=? AND requested_at BETWEEN ? AND ?",
+                               (source_id, since, until)).fetchone()[0]
 
     def add_change(self, *, now: str, run_id: str, source_id: str, kind: str, entity_kind: str, entity_id: str,
                    record_type: str | None, title: str | None, detail: Mapping[str, Any]) -> None:
