@@ -577,6 +577,31 @@ def restore_file_plan(raw, meta, now, nature=GI_NATURE):
     return new, parts, report
 
 
+def restore_meta_plan(get, slot, now, nature=GI_NATURE):
+    """Zginęła albo zepsuła się sama gi/meta.json: (nowa meta, surowa baza, raport zgodności) dla bazy, która leży w całości w `slot`
+    (A, B albo g/… z xz-gen). Sum bez mety nie ma, więc bazę potwierdza suma strumienia xz i check_gi_db. Czyta części do końca
+    strumienia: dalsze klucze slotu A/B mogą być resztką większej bazy. Zapisana ma być sama meta, więc żadne dane nie giną."""
+    if slot not in ('A', 'B') and not GEN_SLOT.fullmatch(slot):
+        raise Inconsistent(f'nieznana nazwa slotu {slot!r}')
+    decoder, chunks, raw = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_MEMORY_LIMIT), [], b''
+    try:
+        while not decoder.eof:
+            data = get(part_key(slot, len(chunks))) if len(chunks) < MAX_PARTS else None
+            if data is None:
+                raise Inconsistent(f'baza w slocie {slot} jest niepełna (części: {len(chunks)})')
+            chunks.append(data)
+            raw += decoder.decompress(data)
+    except lzma.LZMAError as e:
+        raise Inconsistent(f'uszkodzony strumień xz w slocie {slot}') from e
+    report, store, data_at = check_gi_db(raw, nature), manifest(slot, chunks)[0], data_time(raw)
+    # `retired` każe cyklom sprzątać g/ także wtedy, gdy układ xz-gen zostanie zaraz wyłączony
+    new = _restored({'retired': []} if store['format'] == FORMAT_GEN else {}, now, 'restore-meta', store, None, sha(raw), len(raw),
+                    data_at, {})
+    new.update(restored_from=slot, summary=restore_summary('restore-meta', raw, store, report, data_at, now),
+               size_state=size_alarm(max(p['bytes'] for p in store['parts']), store['stored_bytes'], 'xz-ab', raw_bytes=len(raw)))
+    return new, read_db(get, new), report       # jeszcze raz tak, jak odczyta to każdy czytelnik
+
+
 def check_all(get, tries=3):
     """Każda generacja wskazana przez meta z osobna: pełny odczyt, sumy, schemat i integralność bazy. Zwraca (raport, czy wszystkie
     dobre) przy tej samej mecie przed odczytem i po nim. W xz-ab cykl w toku nadpisuje slot prev, zanim zmieni metę — poprzednia
@@ -612,6 +637,9 @@ def main(argv=None):
        python -m runner.dbstore restore-prev [--apply …]          → powrót do poprzedniej generacji xz z drugiego slotu
        python -m runner.dbstore restore-third [--apply …]         → powrót do trzeciej, starszej generacji (tylko xz-gen)
        python -m runner.dbstore restore-file <plik> [--apply …]   → odtworzenie z kopii niezależnej (.sqlite3/.xz/.gz)
+       python -m runner.dbstore restore-meta <slot> [--apply …]   → gdy zginęła albo zepsuła się sama gi/meta.json: nowa meta dla bazy
+                                                                    leżącej w slocie A, B albo g/… (nazwy: `generations.slots`
+                                                                    w podsumowaniu cyklu); zapisuje tylko metę. O pakiecie dnia niżej
          … --empty-store: do magazynu bez meta i bez śladów bazy (nowa generacja 1). Próba poza produkcją: KV_MOCK_DIR=<pusty
            katalog> — wtedy --apply nie wymaga warunków 1–3, bo nie ma tam cyklu ani dostaw. Nowa meta nie zna końca
            okna ostatniego wydania (last_brief_until): bez jednego cyklu z GI_BRIEF_SINCE pakiet dnia nie powstanie.
@@ -627,9 +655,10 @@ def main(argv=None):
     from pathlib import Path
     from .kv import KV
     args = argv if argv is not None else sys.argv[1:]
-    empty = '--empty-store' in args
-    if not args or args[0] not in ('check', 'check-all', 'export', 'restore-prev', 'restore-third', 'restore-file') \
-            or (args[0] == 'restore-file' and len(args) < 2) or (args[0] == 'export' and (len(args) < 3 or args[1] not in POINTED)) \
+    empty, lost = '--empty-store' in args, args[:1] == ['restore-meta']
+    if not args or args[0] not in ('check', 'check-all', 'export', 'restore-prev', 'restore-third', 'restore-file', 'restore-meta') \
+            or (args[0] in ('restore-file', 'restore-meta') and len(args) < 2) \
+            or (args[0] == 'export' and (len(args) < 3 or args[1] not in POINTED)) \
             or (empty and args[0] != 'restore-file'):
         raise SystemExit(main.__doc__)
     apply, allow_older = '--apply' in args, '--allow-older' in args
@@ -670,12 +699,16 @@ def main(argv=None):
         meta = {}
     else:
         blob = kv.get(META)  # bieżąca generacja może być uszkodzona (dane) — właśnie dlatego przywracamy; meta musi być czytelna (CAS)
-        if blob is None:
-            raise SystemExit('brak gi/meta.json — przywrócenie wymaga bieżącej meta (warunkowy zapis po generacji); nic nie zapisano')
+        if blob is None and not lost:
+            raise SystemExit('brak gi/meta.json — przywrócenie wymaga bieżącej meta (gdy zginęła: restore-meta); nic nie zapisano')
         try:
-            meta = parse_meta(blob)
+            meta = parse_meta(blob or b'')
         except Inconsistent as e:
-            raise SystemExit(f'gi/meta.json nieczytelna ({e}) — potrzebna procedura odzyskania meta; nic nie zapisano') from e
+            if not lost:
+                raise SystemExit(f'gi/meta.json nieczytelna ({e}) — odzyskuje ją restore-meta; nic nie zapisano') from e
+            meta = {}
+        if lost and meta:
+            raise SystemExit('gi/meta.json jest i daje się odczytać — restore-meta tylko ją odzyskuje; nic nie zapisano')
     if args[0] == 'export':
         p, path = pointed(meta, args[1]), Path(args[2])
         if path.exists():
@@ -689,7 +722,9 @@ def main(argv=None):
                           'file_bytes': len(data), 'file_sha256': sha(data), 'schema': report}))
         return
     now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-    if args[0] != 'restore-file':
+    if lost:
+        (new, raw, report), puts = restore_meta_plan(kv.get, args[1], now), []
+    elif args[0] != 'restore-file':
         new, puts = restore_prev_meta(meta, now, args[0].removeprefix('restore-')), []
         raw = read_db(kv.get, new)  # poprzednia generacja musi być w całości czytelna i zgodna, zanim meta na nią wskaże
         report = check_gi_db(raw)   # i być bazą GI o obsługiwanym schemacie, bez naruszeń kluczy obcych
@@ -716,14 +751,15 @@ def main(argv=None):
                              'dostarczonego wydania wróciłyby jako nowe; potrzebna decyzja właściciela (--allow-older) — nic nie zapisano')
         for key, data in puts:
             kv.put(key, data)
-        kv.put(META, json.dumps(new).encode(), if_generation=meta.get('generation', 0))
+        # nieczytelnej mety bramka nie umie porównać z numerem: jej warunkowy zapis zawsze by odmówił, a nie ma w niej czego chronić
+        kv.put(META, json.dumps(new).encode(), if_generation=None if lost and blob else meta.get('generation', 0))
     print(json.dumps({'mode': args[0], 'from_generation': meta.get('generation'), 'new_generation': new['generation'],
                       'restored_generation': new.get('restored_generation'), 'data_at': new.get('data_at'), 'not_before': floor,
                       'brief_until': meta.get('last_brief_until'), 'continuity_floor': effective,
                       'older_than_not_before': older, 'parts': len(puts), 'schema': report, 'applied': apply,
                       **({'brief': 'pakiet dnia nie powstanie, a cykl tego nie zgłosi: nowa meta nie ma last_brief_until. Najbliższe '
                                    f'wydanie wymaga jednego cyklu po 20:45 z GI_BRIEF_SINCE={floor or "<koniec okna ostatniego wydania>"} '
-                                   '(gi.yml tej zmiennej nie przekazuje)'} if empty else {})}))
+                                   '(gi.yml tej zmiennej nie przekazuje)'} if not meta else {})}))
 
 
 def cli():

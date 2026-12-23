@@ -424,17 +424,20 @@ sekretu już nie pokaże.
 
    Robocza kopia bazy zostaje potem w folderze `gi-runner-data` w katalogu tymczasowym systemu. Usuń ją.
 
-7. Gdy zginęła sama meta („brak gi/meta.json”), części bazy nadal leżą w magazynie. Ich nazwy podaje ostatni udany cykl
-   (`generations.slots`), a w układzie A/B to `A` i `B`. To polecenie składa jedną wersję w plik, który trzeba wypróbować jak
-   w punkcie 4:
+7. Gdy zginęła albo zepsuła się sama meta („brak gi/meta.json”, „gi/meta.json nieczytelna”), bazy nadal leżą w magazynie i nie
+   trzeba pliku. Miejsca baz to `A` i `B`, a w układzie generacji nazwy z `generations.slots` ostatniego udanego cyklu. Wypróbuj
+   każde bez zapisu i wybierz to z najnowszym `data_at`. Potem, przy cyklu zatrzymanym jak w punkcie 5, zapisz. Po `--not-before`
+   wpisz koniec okna ostatniego dostarczonego wydania, bo nowa meta go nie zna.
 
    ```sh
-   python -c "import sys, itertools, pathlib; from runner.kv import KV; kv = KV.from_env(); pathlib.Path(sys.argv[2]).write_bytes(b''.join(itertools.takewhile(bool, (kv.get(f'gi/db/{sys.argv[1]}/{i}.xz') for i in itertools.count()))))" A "$HOME/gi-chmura/bez-mety.xz"
+   python -m runner.dbstore restore-meta A
+   python -m runner.dbstore restore-meta B
+   python -m runner.dbstore restore-meta B --not-before 2026-12-05T19:45:00Z --apply
    ```
 
-   Samo odtworzenie w chmurze wtedy odmówi, także z `--empty-store`, bo widzi ślady bazy. Usunięcie ich w panelu Cloudflare
-   (`gi/db/A/0.xz`, `gi/db/B/0.xz`, `gi/db.sqlite3.gz`, `gi/db.prev.sqlite3.gz`, `gi/db/g/pending.json`) to osobna decyzja
-   właściciela, nie wcześniej niż po udanej próbie pliku.
+   Polecenie sprawdza całą bazę i zapisuje samą metę, więc żadnej bazy nie nadpisuje. Przed wznowieniem potrzebny jest jeden cykl
+   z `GI_BRIEF_SINCE`, jak w punkcie 6. W układzie generacji dwie niewybrane zostają w magazynie i zajmują miejsce: program ich już
+   nie zna, więc sam ich nie usunie.
 
 #### Generacje: kolejność włączenia i powrót do A/B
 

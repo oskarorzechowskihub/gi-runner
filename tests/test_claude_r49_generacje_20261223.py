@@ -62,14 +62,20 @@ class Bramka(Server):
         if metoda == 'GET':
             dane = next(self.widok.get(klucz, iter(())), self.store.get(klucz))
             return (404, b'') if dane is None else (200, dane)
-        meta = json.loads(self.store.get(META, b'{}'))
+        try:
+            meta = json.loads(self.store.get(META, b'{}'))
+        except ValueError:
+            meta = None
         if metoda == 'DELETE':
             if klucz in wymieniane(meta) or not klucz.startswith('gi/db/g/'):
                 self.bledy.append(f'usunięte z tego, co obowiązuje: {klucz}')
             self.store.pop(klucz, None)
             return 204, b''
+        if warunek is not None and meta is None:            # warunku nie da się policzyć z nieczytelnej mety
+            return 500, b''
         if warunek is not None and warunek != str(meta.get('generation', 0)) and not self.zgoda:
             return 409, b''
+        meta = meta or {}
         if klucz in wymieniane(meta, ('store',)):
             self.bledy.append(f'nadpisana część bieżącej generacji: {klucz}')
         if klucz.startswith('gi/db/g/') and klucz != SPIS and self.nazwy.setdefault(klucz, dane) != dane:
@@ -1187,6 +1193,55 @@ class Odzyskanie(Magazyn):
             self.dobre(1, minuty=1440, GI_BRIEF='1', GI_BRIEF_AFTER_LOCAL='00:00', **env)
             self.assertEqual(len(self.meta().get('brief_refs', ())), ile)
 
+    def test_utrata_samej_mety(self):
+        """Meta zginęła albo zepsuła się, a bazy leżą całe: restore-meta zapisuje samą metę i cykle idą dalej, z włączonym układem
+        i zaraz po wyłączeniu. Wcześniej nie działało nic: restore-file wymaga mety, a --empty-store pustego magazynu."""
+        nazwy, bazy, start = self.dobre(1)['generations']['slots'], [self.baza(k) for k in dbstore.POINTED], self.stan()
+        for zepsuta, uklad, (nazwa, raw) in itertools.product((None, b'{"generation": 9, '), ('xz-gen', 'xz-ab'), zip(nazwy, bazy, strict=True)):
+            with self.subTest(meta=zepsuta, uklad=uklad, nazwa=nazwa):
+                self.wroc(start)
+                del self.bramka.store[META]
+                if zepsuta:
+                    self.bramka.store[META] = zepsuta
+                przed = dict(self.bramka.store)
+                self.assertEqual(self.cykl(uklad)[0], 3)
+                wynik, odmowa = self.polecenie('restore-meta', nazwa)
+                self.assertEqual((odmowa, wynik['applied'], self.bramka.store), (None, False, przed))
+                self.assertIn('--not-before', self.polecenie('restore-meta', nazwa, '--apply')[1])
+                wynik, odmowa = self.polecenie('restore-meta', nazwa, '--not-before', '2026-12-05T19:45:00Z', '--apply')
+                self.assertEqual((odmowa, self.baza()), (None, raw))
+                self.assertIn('nowa meta nie ma last_brief_until', wynik['brief'])
+                self.assertEqual({k: v for k, v in self.bramka.store.items() if k != META}, {k: v for k, v in przed.items() if k != META})
+                self.assertIsNone(self.polecenie('check-all')[1])
+                self.assertIn('daje się odczytać', self.polecenie('restore-meta', nazwa, '--apply', '--allow-older')[1])
+                self.dobre(2, uklad); self.dobre(1, uklad, minuty=120); self.dobre(2, uklad)      # po godzinie znika też wpis nowszej generacji
+                self.assertLess(przebiegi(raw), przebiegi(self.baza()))
+                self.assertEqual(('retired' in self.meta(), nazwa in str(sorted(self.bramka.store))), (uklad == 'xz-gen', uklad == 'xz-gen'))
+
+    def test_utrata_mety_w_dzisiejszym_ukladzie(self):
+        """W A/B dalszy klucz slotu może być resztką większej bazy. Slot zapisany do połowy, pusty i obcy nie dają mety."""
+        self.bramka.store.clear()
+        self.dobre(3, 'xz-ab')
+        bazy = {self.meta()[pole]['slot']: self.baza(k) for k, pole in (('current', 'store'), ('prev', 'prev_store'))}
+        del self.bramka.store[META]
+        start = {**self.bramka.store, 'gi/db/A/2.xz': b'resztka'}
+        for slot, raw in bazy.items():
+            self.bramka.store = dict(start)
+            self.assertIsNone(self.polecenie('restore-meta', slot, '--apply', '--allow-older')[1])
+            self.assertEqual((self.baza(), self.meta()['store']['slot'], len(self.meta()['store']['parts'])), (raw, slot, 2))
+            self.dobre(2, 'xz-ab')
+        self.bramka.store = dict(start)
+        punkt = (TESTY.parent / 'README.md').read_text(encoding='utf-8').split('\n7. Gdy zginęła')[1].split('\n#### ')[0]
+        zapisane = [self.polecenie(*shlex.split(w)[3:])[0]['applied'] for w in re.findall(r'^ +python -m runner.*$', punkt, re.M)]
+        self.assertEqual((zapisane, self.meta()['store']['slot']), ([False, False, True], 'B'))
+        polowa = {**start, 'gi/db/A/1.xz': start['gi/db/B/1.xz']}
+        for magazyn, slot, powod in ((polowa, 'A', 'uszkodzony strumień'), ({}, 'A', 'niepełna'), ({'gi/db/A/0.xz': start['gi/db/A/0.xz']}, 'A', 'niepełna'),
+                                     (start, 'C', 'nieznana nazwa'), (start, 'g/../../meta.json', 'nieznana nazwa')):
+            with self.subTest(slot=slot, powod=powod):
+                self.bramka.store = dict(magazyn)
+                self.assertIn(powod, self.polecenie('restore-meta', slot, '--apply', '--allow-older')[1])
+                self.assertEqual(self.bramka.store, magazyn)
+
     def test_polecenia_z_README_po_kolei(self):
         """Właściciel kopiuje polecenia z README. Tu idą w tej samej kolejności, razem z ustawianymi po drodze zmiennymi: sprawdzenie,
         eksport trzech generacji, próba w katalogu i odtworzenie trzeciej w magazynie."""
@@ -1237,7 +1292,7 @@ class Odzyskanie(Magazyn):
             self.assertEqual(self.bramka.store, magazyn)
         self.assertIn('--apply tylko przy wstrzymanym cyklu',
                       self.polecenie('restore-file', __file__, '--empty-store', '--apply', GI_CYCLE_PAUSED='0')[1])
-        for args in (('export', 'czwarta', 'plik'), ('export', 'third'), ('restore-third', '--empty-store')):
+        for args in (('export', 'czwarta', 'plik'), ('export', 'third'), ('restore-third', '--empty-store'), ('restore-meta',)):
             self.assertIn('python -m runner.dbstore check', self.polecenie(*args)[1])
         self.dobre(3, 'xz-ab')
         self.assertIn('nie wymienia trzeciej', self.polecenie('restore-third', '--apply', '--allow-older')[1])
