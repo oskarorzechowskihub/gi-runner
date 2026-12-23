@@ -12,25 +12,32 @@ zatwierdzoną, a po dwóch złych cyklach nie zostaje żadna dobra. Zasady xz-ge
 - `retired` w mecie to generacje, które z niej wypadły. Usuwa je dopiero następny cykl, z mety, którą sam wczytał razem z całą
   wskazaną przez nią bazą i która tuż przed usuwaniem nadal obowiązuje, cała, nie tylko jej numer (inaczej konflikt, kod 4) —
   nic nie znika, zanim nowsza generacja nie jest potwierdzona;
-- sierota (zapis przerwany przed metą albo przegrany z drugim piszącym) zostaje w spisie. Po ORPHAN_AFTER jej pisarz na pewno już
-  nie działa: przechodzi do `retired` i znika w następnym cyklu;
-- gdy bramka nie przyjmuje nazw g/, nie oddaje ich albo nie usuwa (potwierdzeniem jest tylko 204), albo znane generacje zajęłyby
-  ponad SPACE_LIMIT, cykl zapisuje w A/B jak dotąd i ostrzega. Gdy odczyt zwrotny zawiedzie już w tym układzie, cykl kończy się
-  kodem 5, a meta zostaje bez zmian.
-Koszt cyklu przy P częściach: P + 2 zapisy, P usunięć, 2P + 6 odczytów (xz-ab: P + 1, 0, P + 3); w KV leży najwyżej pięć generacji
-naraz, sloty A/B i ewentualne sieroty.
-Podsumowanie cyklu: `generations` {kept: numery trzech generacji, deleted: usunięte klucze, retired, pending}, `generations_hold`
-(powód zapisu w A/B), `meta_visible` (czy odczyt po zapisie pokazał nową metę).
+- sierota (zapis przerwany przed metą albo przegrany z drugim piszącym) zostaje w spisie. Po ORPHAN_AFTER, przy zegarze dobrym co do
+  godziny, jej pisarz na pewno już nie działa: przechodzi do `retired` i znika w następnym cyklu;
+- gdy bramka odmawia nazwom g/ przy odczycie, zapisie albo usuwaniu (`refused`: każda nieoczekiwana odpowiedź poza 429 i 5xx),
+  albo znane generacje zajęłyby ponad SPACE_LIMIT, cykl zapisuje w A/B jak dotąd i ostrzega. Bez bazy do pracy nie zapisuje nic:
+  gdy bramka nie oddaje części bieżącej generacji, kończy się kodem 1 albo 3. Gdy odczyt zwrotny zawiedzie już w tym układzie,
+  cykl kończy się kodem 5, a meta zostaje bez zmian.
+Koszt cyklu przy P częściach: P + 2 zapisy, P usunięć, 2P + 6 odczytów (xz-ab: P + 1, 0, P + 3). W KV leży najwyżej pięć generacji
+naraz i resztki przerwanych zapisów, razem do SPACE_LIMIT, a do tego dwa sloty A/B: najwyżej ok. 650 MB.
+Podsumowanie cyklu: `generations` {kept: numery trzech generacji, slots: ich nazwy, po których znajdzie się części, gdy zginie sama
+meta, deleted: usunięte klucze, retired, pending}, `generations_hold` (powód zapisu w A/B), `meta_visible` (czy odczyt po zapisie
+pokazał nową metę; `true` nie dowodzi, że chwilę później nie zastąpił jej drugi piszący, tak samo jak w xz-ab).
 
 Wyłączenie: GI_DB_LAYOUT=xz-ab. Następny cykl zapisuje najnowszą bazę w A/B, a prev_store wskazuje jeszcze ostatnią generację
 xz-gen; trzeci zostawia metę i magazyn w postaci xz-ab (później, gdy w spisie czeka młodsza niż godzina sierota). Kod sprzed
 xz-gen odmawia odczytu mety gi-db/3 (cykl: kod 3, nic nie zapisuje), a bramka sprzed zmiany nie odda nazw g/, więc przed ich
-cofnięciem trzeba układ wyłączyć i poczekać, aż z podsumowania cyklu zniknie `generations`.
+cofnięciem trzeba układ wyłączyć i poczekać, aż z podsumowania cyklu zniknie `generations`. Gdy pierwszy cykl po włączeniu
+zginął przed metą i układ od razu wyłączono, meta A/B o tej próbie nie wie: `generations` się nie pojawia, a jej części i spis
+leżą w KV do następnego włączenia.
 
 Czego klient sam nie zapewni: bramka sprawdza If-Generation odczytem przed zapisem, a KV pokazuje zmiany z opóźnieniem, więc dwaj
 piszący w tej samej chwili mogą oboje dostać zgodę. Zostaje wtedy jeden cały komplet (późniejszy), drugi staje się sierotą,
 a przegrany zwykle widzi to po odczycie mety. Wyłączność piszącego wymusi dopiero magazyn z atomowym warunkiem. Bez listy kluczy
-nie da się też znaleźć generacji, której wpis przepadł: pisarz zginął, a drugi zapisał spis odczytany przed jego wpisem.
+nie da się też znaleźć generacji, której wpis przepadł: drugi zapisał spis odczytany przed nim, a pisarz zginął albo zobaczył
+jeszcze własną metę i się nie dopisał.
+Trzecia generacja w slocie A/B (pierwsza doba po włączeniu) nie ma własnej nazwy: przerwany zapis zastępczy w A/B może ją zepsuć.
+Meta wskazuje ją wtedy do zmiany doby, a cykl tego nie zgłasza; pokaże to `dbstore check-all`. Dwie nowsze są całe.
 """
 import json, secrets, time
 from datetime import date, timezone
@@ -43,7 +50,13 @@ SCHEMA = 'gi-db-pending/1'
 ORPHAN_AFTER = 3600                       # s; cykl kończy operacje KV najpóźniej 28 min po starcie (cycle.CYCLE_BUDGET + KV_GRACE)
 SPACE_LIMIT = 500 * dbstore.MIB           # z 1 GB konta; pięć generacji po pełnym pułapie części to 300 MiB
 READBACK_WAITS = (5.0, 15.0, 45.0)        # s; razem ponad minutę, przez którą KV może pokazywać gdzie indziej dawny stan
-REFUSED = (400, 403, 404, 405, 501)       # bramka nie zna nazwy albo metody; 429, 5xx i sieć to awaria, nie odmowa
+
+
+def refused(error):
+    """Bramka nie przyjmuje nazwy albo metody: każda nieoczekiwana odpowiedź, także DELETE bez 204, poza awarią (429, 5xx, sieć).
+    501 to odmowa: metoda nieznana."""
+    code = error.http_status
+    return code is not None and code != 429 and (code < 500 or code == 501)
 
 
 class Unavailable(Exception):
@@ -56,13 +69,28 @@ class NotConfirmed(Exception):
 
 class Pending:
     """Spis zapisów w toku (PENDING): {slot, parts, bytes, run, at} każdej zaczętej generacji. `stored` — wpisy w KV ([] bez spisu,
-    None przy nieczytelnym), `open` — te, których wczytana meta nie rozlicza: ani ich nie wymienia, ani nie ma ich w `retired`.
+    None przy nieczytelnym), `open` — te, których wczytana meta nie rozlicza: ani ich nie wymienia, ani nie ma ich w `retired`,
+    `refusal` — odmowa odczytu spisu; mogą w nim być wpisy, więc nic go wtedy nie zastępuje ani nie usuwa.
     KV przez bramkę nie ma listy kluczy, więc to jedyny ślad po zapisie przerwanym przed metą."""
 
     def __init__(self, kv, put, meta):
-        self.kv, self.put, self.stored = kv, put, self._read(kv.get)
+        self.kv, self._put, self.stored, self.refusal = kv, put, [], None
+        try:
+            self.stored = self._read(kv.get)
+        except KVError as e:
+            if not refused(e):
+                raise
+            self.refusal = e
         known = {*dbstore.generation_refs(meta), *(e['slot'] for e in dbstore.retired(meta))}
-        self.open = [e for e in self.stored or [] if e['slot'] not in known]
+        # wpis z przyszłości (zły zegar piszącego) liczy się od teraz: zestarzeje się jak każdy inny, a żywy ma tę samą ochronę
+        now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        self.open = [{**e, 'at': min(e['at'], now, key=dbstore._when)} for e in self.stored or [] if e['slot'] not in known]
+
+    def put(self, key, data):
+        try:
+            self._put(key, data)
+        except Conflict:                     # części i spis nie mają warunku, więc 409 to odmowa, a nie cudza meta
+            raise KVError(f'zapis {key}: HTTP 409', 409) from None
 
     @staticmethod
     def _read(get):
@@ -78,6 +106,8 @@ class Pending:
 
     def save(self, *more):
         """W KV zostają wpisy nierozliczone i `more`; pusty spis znika."""
+        if self.refusal:
+            raise self.refusal
         entries = [*self.open, *more]
         if entries != self.stored:
             if entries:
@@ -128,7 +158,7 @@ def write(kv, pending, meta, new_meta, chunks):
             pending.put(key, data)
         problem = unreadable(kv.get, {**new_meta, 'store': store})
     except KVError as e:
-        if e.http_status in REFUSED:
+        if refused(e):
             raise Unavailable(str(e)) from None
         raise
     if problem:                              # w układzie, którego bazę ten cykl właśnie odczytał, to wada zapisu, a nie bramki
@@ -195,7 +225,8 @@ def settle(kv, pending, meta, new_meta, enabled):
         raise Conflict(META)
     left, deleted, problem = clean(kv, meta)
     refs = dbstore.generation_refs(new_meta)
-    if not own:                              # bez własnego zapisu w g/ nikt inny nie wykreśliłby wpisów już rozliczonych
+    if not own and not (enabled and pending.refusal):       # odmowę spisu przy włączonym układzie ogłosił już powód zapisu w A/B
+        # bez własnego zapisu w g/ nikt inny nie wykreśliłby wpisów już rozliczonych
         try:                                 # zostaje wpis generacji, którą meta A/B jeszcze wskazuje: dawny kod wypchnie ją bez śladu
             pending.save(*(e for e in pending.stored or () if e['slot'] in refs))
         except KVError as e:
@@ -204,9 +235,10 @@ def settle(kv, pending, meta, new_meta, enabled):
     orphans = [e for e in pending.open if (now - dbstore._when(e['at'])).total_seconds() > ORPHAN_AFTER]
     dbstore.retire({**meta, 'retired': left}, new_meta, orphans)
     waiting = [e for e in pending.open if e['slot'] not in refs and e not in orphans]
-    info = {'kept': [m['generation'] for m in (new_meta, new_meta.get('prev_store'), kept) if m], 'deleted': deleted,
+    info = {'kept': [m['generation'] for m in (new_meta, new_meta.get('prev_store'), kept) if m],
+            'slots': [new_meta[field]['slot'] for field in dbstore.POINTED.values() if field in new_meta], 'deleted': deleted,
             'retired': len(new_meta['retired']), 'pending': len(waiting), **({'clean_error': problem} if problem else {})}
-    if not (new_meta['retired'] or waiting or refs):
+    if not (new_meta['retired'] or waiting or refs or problem):
         del new_meta['retired']              # nic z xz-gen nie zostało: meta i magazyn jak w xz-ab
     return info
 

@@ -542,8 +542,10 @@ def main(argv=None):
        python -m runner.dbstore restore-third [--apply …]         → powrót do trzeciej, starszej generacji (tylko xz-gen)
        python -m runner.dbstore restore-file <plik> [--apply …]   → odtworzenie z kopii niezależnej (.sqlite3/.xz/.gz)
          … --empty-store: do magazynu bez meta i bez śladów bazy (nowa generacja 1). Próba poza produkcją: KV_MOCK_DIR=<pusty
-           katalog> — wtedy --apply nie wymaga warunków 1–3, bo nie ma tam cyklu ani dostaw.
-       Bez --apply: tylko sprawdzenie (nic nie zapisuje). Z --apply: części, potem meta warunkowo (If-Generation).
+           katalog> — wtedy --apply nie wymaga warunków 1–3, bo nie ma tam cyklu ani dostaw. Nowa meta nie zna końca
+           okna ostatniego wydania (last_brief_until): bez jednego cyklu z GI_BRIEF_SINCE pakiet dnia nie powstanie.
+       Bez --apply: tylko sprawdzenie (nic nie zapisuje). Z --apply: części, potem meta warunkowo (If-Generation). Cykl wznowić
+       kilka minut później: KV pokazuje nową metę z opóźnieniem, a do tego czasu cykl pracowałby na dawnej.
        --apply wymaga naraz:
        1) GI_CYCLE_PAUSED=1 — deklaracja operatora, że cykl wstrzymano (sama nie wystarcza);
        2) potwierdzenia w GitHub (gh, uruchamiać w klonie gi-runner): workflow gi.yml wyłączony i 0 przebiegów w kolejce
@@ -647,7 +649,10 @@ def main(argv=None):
     print(json.dumps({'mode': args[0], 'from_generation': meta.get('generation'), 'new_generation': new['generation'],
                       'restored_generation': new.get('restored_generation'), 'data_at': new.get('data_at'), 'not_before': floor,
                       'brief_until': meta.get('last_brief_until'), 'continuity_floor': effective,
-                      'older_than_not_before': older, 'parts': len(puts), 'schema': report, 'applied': apply}))
+                      'older_than_not_before': older, 'parts': len(puts), 'schema': report, 'applied': apply,
+                      **({'brief': 'pakiet dnia nie powstanie, a cykl tego nie zgłosi: nowa meta nie ma last_brief_until. Najbliższe '
+                                   f'wydanie wymaga jednego cyklu po 20:45 z GI_BRIEF_SINCE={floor or "<koniec okna ostatniego wydania>"} '
+                                   '(gi.yml tej zmiennej nie przekazuje)'} if empty else {})}))
 
 
 if __name__ == '__main__':

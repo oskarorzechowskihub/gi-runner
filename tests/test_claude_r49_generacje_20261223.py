@@ -435,35 +435,49 @@ class DwajPiszacy(Magazyn):
                 self.assertEqual(len(self.smieci()), 1 if zadanie == ('PUT', SPIS) else 0)
 
     def test_przegrany_wraca_do_spisu(self):
-        """Drugi odczytał spis przed wpisem pierwszego, a zapisał po nim, więc tego wpisu już nie ma. Przegrany dopisuje się z powrotem."""
+        """Drugi odczytał spis przed wpisem pierwszego, a zapisał po nim, więc tego wpisu już nie ma. Przegrany dopisuje się z powrotem
+        obok wpisu drugiego. Gdy spis jest akurat niedostępny, konflikt dalej jest zwykłym konfliktem."""
         self.dobre(3, 'xz-ab'); self.dobre(4)
+        start = self.stan()
+        for dostepny in (False, True):
+            with self.subTest(spis_dostepny=dostepny):
+                self.wroc(start)
 
-        def wtraca(chwila, *zadanie):
-            if (chwila, *zadanie) == ('przed', 'PUT', META):
-                self.wtraca = None
-                del self.bramka.store[SPIS]                 # spis taki, jaki widział drugi
-                self.dobre(1, minuty=0, komputer='b')
-        self.wtraca = wtraca
-        kod, out, tekst = self.cykl()
-        self.assertEqual((kod, out['pending_listed']), (4, True), tekst)
+                def wtraca(chwila, *zadanie):
+                    if (chwila, *zadanie) == ('przed', 'PUT', META):
+                        self.wtraca = None
+                        del self.bramka.store[SPIS]         # spis taki, jaki widział drugi
+                        self.dobre(1, minuty=0, komputer='b')
+                        self.bramka.odmawia = lambda *z: 503 if z == ('GET', SPIS) and not dostepny else None
+                self.wtraca = wtraca
+                kod, out, tekst = self.cykl()
+                self.bramka.odmawia = lambda *_: None
+                self.assertEqual((kod, out.get('pending_listed')), (4, dostepny), tekst)
+        self.assertEqual(len(json.loads(self.bramka.store[SPIS])['writes']), 2)
         self.dobre(1, minuty=120); self.dobre(2)
         self.assertEqual(self.smieci(), [])
 
     def test_powolny_piszacy_to_nie_sierota(self):
         """Pierwszy stoi tuż przed metą przez dwa pełne cykle drugiego, a potem i tak dostaje zgodę. Jego generacja musi być cała:
-        cykl trwa najwyżej 28 minut, a za porzucony uznaje się dopiero zapis sprzed godziny."""
+        cykl trwa najwyżej 28 minut, a za porzucony uznaje się dopiero zapis sprzed godziny. Także gdy jego zegar się spieszy."""
         self.dobre(3, 'xz-ab'); self.dobre(4)
+        start = self.stan()
+        for spieszy in (timedelta(0), timedelta(hours=2)):
+            with self.subTest(zegar_pierwszego=spieszy):
+                self.wroc(start)
+                self.teraz += spieszy
 
-        def wtraca(chwila, *zadanie):
-            if (chwila, *zadanie) == ('przed', 'PUT', META):
-                self.wtraca = None
-                for _ in range(2):
-                    self.dobre(1, minuty=13, komputer='b')
-                self.bramka.zgoda = True
-        self.wtraca = wtraca
-        self.assertEqual(self.cykl()[0], 0)
-        self.bramka.zgoda = False
-        self.baza()
+                def wtraca(chwila, *zadanie, spieszy=spieszy):
+                    if (chwila, *zadanie) == ('przed', 'PUT', META):
+                        self.wtraca = None
+                        self.teraz -= spieszy
+                        for _ in range(2):
+                            self.dobre(1, minuty=13, komputer='b')
+                        self.bramka.zgoda = True
+                self.wtraca = wtraca
+                self.assertEqual(self.cykl()[0], 0)
+                self.bramka.zgoda = False
+                self.baza()
 
     def test_dzisiejszy_uklad_tej_samej_proby_nie_przechodzi(self):
         """Kontrola samej próby: w xz-ab drugi piszący wtrącony przed pierwszą częścią traci świeżo zatwierdzoną bazę."""
@@ -564,17 +578,21 @@ class Widocznosc(Magazyn):
         self.assertNotIn(self.ostatni['a'], przebiegi(self.baza('prev')))
 
     def test_wlasna_meta_widoczna_po_czasie(self):
-        stara = self.bramka.store[META]
+        """Zaraz po zapisie widać jeszcze starą metę albo odczyt się nie udaje. Meta jest już zapisana, więc cykl jest udany."""
+        for awaria in (False, True):
+            with self.subTest(awaria=awaria):
+                stara = self.bramka.store[META]
 
-        def wtraca(*zadanie):
-            if zadanie == ('po', 'PUT', META):
-                self.bramka.widok[META] = itertools.repeat(stara)
-        self.wtraca = wtraca
-        kod, out, tekst = self.cykl()
-        self.assertEqual((kod, out['meta_visible']), (0, False), tekst)
-        self.wtraca = None
-        self.bramka.widok.clear()
-        self.assertTrue(self.dobre(1)['meta_visible'])
+                def wtraca(*zadanie):
+                    if zadanie == ('po', 'PUT', META):
+                        self.bramka.widok[META] = itertools.repeat(stara)
+                        self.bramka.odmawia = lambda *z: 503 if awaria and z == ('GET', META) else None
+                self.wtraca = wtraca
+                kod, out, tekst = self.cykl()
+                self.assertEqual((kod, out.get('meta_visible')), (0, False), tekst)
+                self.wtraca, self.bramka.odmawia = None, lambda *_: None
+                self.bramka.widok.clear()
+                self.assertTrue(self.dobre(1)['meta_visible'])
 
     def test_czesci_widoczne_po_czasie(self):
         przed, odpowiedzi = self.generacje(), [None, None]
@@ -630,14 +648,23 @@ class Uszkodzenia(Magazyn):
         self.assertEqual(self.smieci(), [])
 
     def test_uszkodzona_poprzednia_nie_zastepuje_trzeciej(self):
-        """Pierwsza doba się kończy: poprzednia (jej ostatnia generacja) miałaby zostać trzecią, ale nie da się jej odczytać."""
+        """Pierwsza doba się kończy: poprzednia (jej ostatnia generacja) miałaby zostać trzecią, ale nie da się jej odczytać,
+        w tej chwili albo w ogóle."""
         trzecia = self.meta()['third_store']
         self.teraz = self.teraz.replace(hour=23, minute=40)
         self.dobre(2)                                       # 23:53 i 00:06
-        self.zepsuj('prev')
-        self.dobre(1)
-        self.assertEqual(self.meta()['third_store'], trzecia)
-        self.baza('third')
+        start, klucz = self.stan(), self.meta()['prev_store']['parts'][0]['key']
+        for chwilowo in (True, False):
+            with self.subTest(chwilowo=chwilowo):
+                self.wroc(start)
+                if chwilowo:
+                    self.bramka.odmawia = lambda *z: 503 if z == ('GET', klucz) else None
+                else:
+                    self.zepsuj('prev')
+                self.dobre(1)
+                self.bramka.odmawia = lambda *_: None
+                self.assertEqual(self.meta().get('third_store'), trzecia)
+                self.baza('third')
 
     def test_zle_wpisy_na_liscie_do_usuniecia(self):
         """Ręcznie zepsuta meta: lista do usunięcia nie sięga slotów A/B ani tego, co meta wymienia, i nie zatrzymuje cyklu."""
@@ -744,6 +771,30 @@ class Przejscie(Magazyn):
         self.assertEqual([k for k in self.bramka.store if '/g/' in k], [])
         self.assertFalse({'retired', 'third_store'} & set(self.meta()))
 
+    def test_pole_generations_znika_dopiero_z_ostatnim_kluczem(self):
+        """Na zniknięcie `generations` z podsumowania czeka właściciel, zanim cofnie kod albo bramkę. Dopóki coś zostało w g/, pole
+        jest i sprzątanie trwa: po jednym cyklu xz-gen, przy sierocie (także z zegarem o 40 dni do przodu), przy kłopotach ze spisem."""
+        self.dobre(4, 'xz-ab')
+        start = self.stan()
+        for opis, cykle, zegar, odmowa in (('jeden cykl xz-gen', 1, None, None), ('sierota', 4, 0, None), ('sierota z przyszłości', 4, 40, None),
+                                           ('spis nie daje się usunąć', 1, None, ('DELETE', SPIS, 503)),
+                                           ('spis nie daje się odczytać', 1, None, ('GET', SPIS, 403))):
+            with self.subTest(opis):
+                self.wroc(start)
+                self.dobre(cykle)
+                if zegar is not None:
+                    self.teraz += timedelta(days=zegar)
+                    self.przerwany()
+                    self.teraz -= timedelta(days=zegar)
+                self.bramka.odmawia = lambda *z: odmowa[2] if odmowa and z == odmowa[:2] else None
+                for nr in range(9):
+                    if nr == 5:
+                        self.bramka.odmawia = lambda *_: None
+                    out = self.dobre(1, 'xz-ab')
+                    zostalo = [k for k in self.bramka.store if '/g/' in k]
+                    self.assertGreaterEqual('retired' in self.meta(), bool(zostalo), f'cykl {nr + 1}: {zostalo}')
+                self.assertEqual((zostalo, 'generations' in out, 'retired' in self.meta()), ([], False, False))
+
     def test_wylaczenie_wprost_do_gzip(self):
         self.dobre(3, 'xz-ab'); self.dobre(4)
         self.dobre(3, 'gzip-legacy')
@@ -764,10 +815,14 @@ class Przejscie(Magazyn):
 
     def test_nieczytelny_spis_nie_zatrzymuje_zapisu(self):
         self.dobre(3, 'xz-ab'); self.dobre(2)
-        self.bramka.store[SPIS] = b'{"schema": "gi-db-pending/1", "writes": [{"slot": "A"}]}'
-        kod, _, tekst = self.cykl()
-        self.assertEqual(kod, 0, tekst)
-        self.assertIn('spis zapisów w toku nieczytelny', tekst)
+        bez_strefy = {'slot': 'g/9-' + '0' * 16, 'parts': 1, 'bytes': 9, 'run': 'x', 'at': '2026-12-05T10:00:00'}
+        for spis in (b'{"schema": "gi-db-pending/1", "writes": [{"slot": "A"}]}', b'{"schema": "gi-db-pending/2", "writes": []}', b'[',
+                     json.dumps({'schema': 'gi-db-pending/1', 'writes': [bez_strefy]}).encode()):
+            with self.subTest(spis=spis):
+                self.bramka.store[SPIS] = spis
+                kod, _, tekst = self.cykl()
+                self.assertEqual(kod, 0, tekst)
+                self.assertIn('spis zapisów w toku nieczytelny', tekst)
         self.dobre(1)
         self.assertEqual(self.smieci(), [])
 
@@ -820,24 +875,26 @@ class Odmowa(Magazyn):
     """Bramka bez nowych nazw, bez usuwania albo za mało miejsca: cykl zapisuje w A/B jak dotąd i ostrzega."""
 
     def test_wlaczenie_przed_zmiana_bramki(self):
+        """Każda odmowa: całej przestrzeni g/, samego odczytu, zapisu albo usuwania, także DELETE z powodzeniem innym niż 204."""
         self.dobre(3, 'xz-ab')
         czysty = set(self.meta()), set(self.bramka.store)
-        for kod_bramki, odmawia in ((404, lambda _m, klucz: 404 if '/g/' in klucz else None),
-                                    (405, lambda metoda, _k: 405 if metoda == 'DELETE' else None)):
-            with self.subTest(kod=kod_bramki):
-                self.bramka.odmawia = odmawia
-                for _ in range(3):
+        for metody, kody in ((('GET', 'PUT', 'DELETE'), (404, 400, 401, 403, 405, 409, 410, 501)), (('GET',), (403,)),
+                             (('PUT',), (401, 409, 413, 422)), (('DELETE',), (405, 200, 202))):
+            for kod_bramki in kody:
+                with self.subTest(metody=metody, kod=kod_bramki):
+                    self.bramka.odmawia = lambda metoda, klucz: kod_bramki if metoda in metody and '/g/' in klucz else None
                     kod, out, tekst = self.cykl()
-                    self.assertEqual((kod, out['layout']), (0, 'xz-ab'), tekst)
+                    self.assertEqual((kod, out.get('layout')), (0, 'xz-ab'), tekst)
                     self.assertIn(f'HTTP {kod_bramki}', out['generations_hold'])
                     self.assertIn('::warning::Magazyn GI: niezmienne generacje niedostępne', tekst)
+                    self.assertEqual(tekst.count('::warning::'), 1, 'jedna przyczyna, jedno ostrzeżenie')
                     self.assertEqual((set(self.meta()), set(self.bramka.store)), czysty, 'ani jednej nazwy g/')
         self.bramka.odmawia = lambda *_: None
         self.assertEqual(self.dobre(1)['layout'], 'xz-gen', 'po zmianie bramki przechodzi sam')
 
     def test_odmowa_samych_czesci(self):
         """Spis przyjęty, a części odrzucone przy zapisie albo zapisane, ale nieoddawane: porzucona próba zostaje w spisie."""
-        for odmowa in (('PUT', 403), ('GET', 404), ('GET', 405)):
+        for odmowa in (('PUT', 403), ('PUT', 409), ('GET', 404), ('GET', 405)):
             with self.subTest(odmowa):
                 self.dobre(3, 'xz-ab')
                 self.bramka.odmawia = lambda metoda, klucz: \
@@ -850,21 +907,54 @@ class Odmowa(Magazyn):
                 self.dobre(1, minuty=120); self.dobre(2)
                 self.assertEqual((self.meta()['store']['format'], self.smieci()), ('gi-db/3', []))
 
+    def test_odmowa_w_dzialajacym_ukladzie(self):
+        """Bramka przestaje przyjmować części, a potem oddawać spis. Zapisy zastępcze w A/B zostawiają całe wszystko, co wymienia meta,
+        także gdy trzecia generacja leży jeszcze w slocie A/B."""
+        self.dobre(4, 'xz-ab'); self.dobre(2)
+        self.assertEqual(self.meta()['third_store']['format'], 'gi-db/2')
+        for odmowa in (('PUT', '.xz'), ('GET', SPIS)):
+            self.bramka.odmawia = lambda metoda, klucz: 403 if metoda == odmowa[0] and '/g/' in klucz and klucz.endswith(odmowa[1]) else None
+            for _ in range(2):
+                self.assertEqual(self.dobre(1)['layout'], 'xz-ab')
+                self.generacje()
+        self.bramka.odmawia = lambda *_: None
+        self.assertEqual(self.dobre(1)['layout'], 'xz-gen')
+        self.dobre(1, minuty=120); self.dobre(2)
+        self.assertEqual(self.smieci(), [])
+
+    def test_odmowa_po_wylaczeniu(self):
+        """Bramkę cofnięto za wcześnie, gdy w g/ leżą jeszcze generacje. Cykle zapisują w A/B i tylko to zgłaszają, a gdy bramka znów
+        usuwa, sprzątanie się kończy: 404 na DELETE nie jest potwierdzeniem."""
+        self.dobre(3, 'xz-ab'); self.dobre(4); self.dobre(1, 'xz-ab')
+        start = self.stan()
+        for kod_bramki in (400, 401, 403, 405, 409, 410, 501, 404):
+            with self.subTest(kod=kod_bramki):
+                self.wroc(start)
+                self.bramka.odmawia = lambda _m, klucz: kod_bramki if '/g/' in klucz else None
+                for _ in range(2):
+                    self.assertIn(f'HTTP {kod_bramki}', self.dobre(1, 'xz-ab')['generations'].get('clean_error', ''))
+        self.bramka.odmawia = lambda *_: None
+        self.assertNotIn('generations', self.dobre(3, 'xz-ab'))
+        self.assertEqual([k for k in self.bramka.store if '/g/' in k], [])
+
     def test_awaria_to_nie_odmowa(self):
-        """Błąd serwera nie zmienia układu: cykl kończy się błędem, wymienia zapisane klucze (GI-014), meta zostaje."""
+        """Błąd serwera, limit żądań i zerwane połączenie nie zmieniają układu: cykl kończy się błędem, wymienia zapisane klucze (GI-014),
+        meta zostaje."""
         self.dobre(3, 'xz-ab'); self.dobre(4)
-        for opis, zapisane, odmawia in (
-                ('druga część', 2, lambda metoda, klucz: 503 if metoda == 'PUT' and klucz.endswith('/1.xz') else None),
-                ('odczyt zwrotny', 3, lambda metoda, klucz: 503 if (metoda, klucz) == ('GET', self.swieza()) else None),
-                ('meta przed zapisem', 3, lambda metoda, klucz: 503 if (metoda, klucz) == ('GET', META) and self.swieza() else None)):
-            with self.subTest(opis):
+        for (opis, zapisane, trafia), (blad, kod_bramki) in itertools.product((
+                ('druga część', 2, lambda metoda, klucz: metoda == 'PUT' and klucz.endswith('/1.xz')),
+                ('odczyt zwrotny', 3, lambda metoda, klucz: (metoda, klucz) == ('GET', self.swieza())),
+                ('meta przed zapisem', 3, lambda metoda, klucz: (metoda, klucz) == ('GET', META) and self.swieza())),
+                (('HTTP 503', 503), ('HTTP 429', 429), ('błąd transportu', None))):
+            with self.subTest(opis, blad=blad):
                 przed = self.generacje()
                 self.bramka.zapisy.clear()
-                self.bramka.odmawia = odmawia
+                self.bramka.odmawia = lambda *zadanie: kod_bramki if trafia(*zadanie) else None
+                self.bramka.zrywa = lambda _chwila, *zadanie: kod_bramki is None and trafia(*zadanie)
                 kod, out, tekst = self.cykl()
-                self.bramka.odmawia = lambda *_: None
-                self.assertIn('HTTP 503', str(kod), tekst)
-                self.assertIn('HTTP 503', out['error'])
+                self.bramka.odmawia, self.bramka.zrywa = (lambda *_: None), (lambda *_: False)
+                self.assertIn(blad, str(kod), tekst)
+                self.assertIn(blad, out['error'])
                 self.assertEqual((out['kv_written'], out['kv_written_keys'][0], self.generacje()), (zapisane, SPIS, przed), tekst)
                 self.dobre(1)
         self.dobre(1, minuty=120); self.dobre(2)
@@ -873,6 +963,14 @@ class Odmowa(Magazyn):
     def swieza(self):
         """Pierwsza część generacji, którą zapisuje właśnie ten cykl; None przed jej zapisem."""
         return next((k for k, _, _ in self.bramka.zapisy if k.endswith('/0.xz')), None)
+
+    def test_sierota_liczy_sie_do_miejsca(self):
+        self.dobre(3, 'xz-ab'); self.dobre(2)
+        self.przerwany()                                    # w g/ leżą teraz dwie generacje i sierota; z nową byłyby cztery
+        with mock.patch.object(generations, 'SPACE_LIMIT', self.meta()['store']['stored_bytes'] * 7 // 2):
+            out = self.dobre(1)
+        self.assertEqual(out['layout'], 'xz-ab')
+        self.assertIn('generacje razem z nową zajęłyby', out['generations_hold'])
 
     def test_usuwanie_przestaje_dzialac(self):
         self.dobre(3, 'xz-ab'); self.dobre(4)
@@ -983,17 +1081,68 @@ class Odzyskanie(Magazyn):
         self.dobre(3)
         self.assertEqual((len(self.generacje()), self.baza('third'), self.smieci()), (3, trzecia, []), 'zepsute znikły, dobra została')
 
+    def test_przywrocona_trzecia_zostaje_trzecia(self):
+        """Dwie nowsze dają się odczytać, ale mają błędne dane. Wycofana nie może po przywróceniu zająć miejsca trzeciej."""
+        trzecia = self.baza('third')
+        self.assertIsNone(self.polecenie('restore-third', '--apply', '--allow-older')[1])
+        self.assertEqual((self.baza(), self.baza('third')), (trzecia, trzecia))
+        self.dobre(1)
+        self.assertEqual(self.baza('third'), trzecia)
+
+    def test_baza_zla_mimo_dobrych_sum(self):
+        """Wszystkie sumy się zgadzają, ale w bazie brakuje indeksu: check-all i export sprawdzają także schemat."""
+        plik = self.tmp / 'zla.sqlite3'
+        plik.write_bytes(self.baza())
+        with contextlib.closing(sqlite3.connect(plik)) as con, con:
+            indeks, = con.execute("SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL").fetchone()
+            con.execute(f'DROP INDEX {indeks}')
+        zla = plik.read_bytes()
+        store, czesci_zlej = dbstore.manifest('g/9-' + '0' * 16, [dbstore.compress(zla, 'xz')])
+        self.bramka.store.update(czesci_zlej)
+        self.bramka.store[META] = json.dumps({**self.meta(), 'store': store, 'sha256': dbstore.sha(zla), 'bytes': len(zla)}).encode()
+        self.assertEqual(self.baza(), zla)
+        raport, odmowa = self.polecenie('check-all')
+        self.assertEqual((odmowa, {k: x['ok'] for k, x in raport['generations'].items()}), ('1', {'current': False, 'prev': True, 'third': True}))
+        self.assertTrue(self.polecenie('export', 'current', self.tmp / 'x.sqlite3')[1])
+        self.assertFalse((self.tmp / 'x.sqlite3').exists())
+
+    def test_check_all_gdy_cykl_konczy_w_trakcie(self):
+        """Pierwszy odczyt daje metę sprzed czterech cykli, której części już nie ma: sprawdzenie zaczyna się od nowa z obowiązującą."""
+        dawna = self.bramka.store[META]
+        self.dobre(4)
+        self.bramka.widok[META] = iter([dawna])
+        raport, odmowa = self.polecenie('check-all')
+        self.assertEqual((odmowa, raport['generation']), (None, self.meta()['generation']))
+
+    def test_po_utracie_samej_mety(self):
+        """Nazwy trzech generacji zostają w wydruku ostatniego cyklu. Części czytane po kolei, aż zabraknie następnej, to plik .xz."""
+        nazwy, bazy = self.dobre(1)['generations']['slots'], [self.baza(k) for k in dbstore.POINTED]
+        del self.bramka.store[META]
+        for nazwa, raw in zip(nazwy, bazy, strict=True):
+            czesci_xz = itertools.takewhile(bool, (self.bramka.store.get(dbstore.part_key(nazwa, i)) for i in itertools.count()))
+            plik = self.tmp / 'zlozony.xz'
+            plik.write_bytes(b''.join(czesci_xz))
+            self.assertEqual(lzma.decompress(plik.read_bytes()), raw)
+        cel = {'KV_MOCK_DIR': str(self.tmp / 'pusty')}
+        self.assertIsNone(self.polecenie('restore-file', plik, '--empty-store', '--apply', **cel)[1])
+        self.assertEqual(dbstore.load_consistent(KV(mock=cel['KV_MOCK_DIR']).get, tries=1)[1], bazy[-1])
+
     def test_trzecia_po_utracie_calego_magazynu(self):
-        """Ten sam plik do pustego magazynu za bramką: tu obowiązują wszystkie warunki --apply (wstrzymany cykl, próg ciągłości)."""
+        """Ten sam plik do pustego magazynu za bramką: tu obowiązują wszystkie warunki --apply (wstrzymany cykl, próg ciągłości).
+        Polecenie samo mówi, że pakiet dnia wymaga jednego cyklu z GI_BRIEF_SINCE, i to wystarcza."""
         trzecia, plik = self.baza('third'), self.tmp / 'trzecia.xz'
         self.assertIsNone(self.polecenie('export', 'third', plik)[1])
         self.wroc(({}, {}, self.teraz))
         self.assertIn('--not-before', self.polecenie('restore-file', plik, '--empty-store', '--apply')[1])
         self.assertEqual(self.bramka.store, {})
-        self.assertIsNone(self.polecenie('restore-file', plik, '--empty-store', '--apply', '--allow-older')[1])
-        self.assertEqual((self.meta()['generation'], self.baza()), (1, trzecia))
+        wynik, odmowa = self.polecenie('restore-file', plik, '--empty-store', '--apply', '--allow-older')
+        self.assertEqual((odmowa, self.meta()['generation'], self.baza()), (None, 1, trzecia))
         self.dobre(3)
         self.assertEqual((self.generacje(), self.smieci()), ([4, 3, 1], []))
+        self.assertIn('nowa meta nie ma last_brief_until', wynik['brief'])
+        for ile, env in ((0, {}), (1, {'GI_BRIEF_SINCE': '2026-12-05T19:45:00Z'}), (2, {})):
+            self.dobre(1, minuty=1440, GI_BRIEF='1', GI_BRIEF_AFTER_LOCAL='00:00', **env)
+            self.assertEqual(len(self.meta().get('brief_refs', ())), ile)
 
     def test_przywrocenie_z_pliku_tuz_po_wlaczeniu(self):
         """Oba sloty A/B są jeszcze wskazane jako poprzednia i trzecia. Kopia z pliku zajmuje slot trzeciej, więc meta jej nie wymienia."""
@@ -1019,7 +1168,11 @@ class Odzyskanie(Magazyn):
         self.assertEqual(self.smieci(), [])
 
     def test_odmowy(self):
-        self.assertIn('nie jest pusty', self.polecenie('restore-file', __file__, '--empty-store', '--apply', '--allow-older')[1])
+        pelny = dict(self.bramka.store)
+        for magazyn in ({SPIS: pelny[SPIS]}, pelny):        # sam spis to też ślad bazy
+            self.bramka.store = dict(magazyn)
+            self.assertIn('nie jest pusty', self.polecenie('restore-file', __file__, '--empty-store', '--apply', '--allow-older')[1])
+            self.assertEqual(self.bramka.store, magazyn)
         self.assertIn('--apply tylko przy wstrzymanym cyklu',
                       self.polecenie('restore-file', __file__, '--empty-store', '--apply', GI_CYCLE_PAUSED='0')[1])
         for args in (('export', 'czwarta', 'plik'), ('export', 'third'), ('restore-third', '--empty-store')):
