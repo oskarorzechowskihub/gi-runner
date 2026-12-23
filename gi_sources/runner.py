@@ -128,7 +128,7 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
     stamp = utc_text(started)
     if trigger == "schedule" and not state.get("enabled", 1):
         return RunResult(source_id, "SKIPPED_DISABLED")
-    backoff_until = state.get("backoff_until")
+    _due, backoff_until = planned(store, state, started)
     if backoff_until and backoff_until > stamp and (trigger == "schedule" or state.get("last_status") == "FAILED_RATE_LIMITED"):
         return RunResult(source_id, "SKIPPED_BACKOFF")
     limits = adapter.limits
@@ -323,6 +323,27 @@ def quiet_delay(store: SourceStore, adapter: SourceAdapter, moment: datetime, de
 FUTURE_TOLERANCE_SECONDS = 60
 
 
+def planned(store: SourceStore, state: Mapping[str, Any], now: datetime) -> tuple[str | None, str | None]:
+    """next_due_at and backoff_until that hold now. GI-I43: when the run that set them ended later than now by more than
+    FUTURE_TOLERANCE_SECONDS, its clock ran ahead and the source would wait for that date, so it is due at once. Only a
+    pause the source asked for (429, Retry-After) keeps its length, counted from the first run of any source after the
+    clock was corrected; until there is one, it stays as stored."""
+    due, backoff = state.get("next_due_at"), state.get("backoff_until")
+    until = utc_text(now + timedelta(seconds=FUTURE_TOLERANCE_SECONDS))
+    if max(due or "", backoff or "") <= until:
+        return due, backoff
+    origin = store.schedule_set_by(state["source_id"])
+    if origin is None or origin["finished_at"] <= until:
+        return due, backoff
+    if origin["status"] != "FAILED_RATE_LIMITED" and not json.loads(origin["notes_json"]).get("retry_after_seconds"):
+        return None, None
+    corrected = store.first_start_after(origin["position"], until)
+    if not backoff or corrected is None:
+        return due, backoff
+    moved = utc_text(parse_utc(corrected) + (parse_utc(backoff) - parse_utc(origin["finished_at"])))
+    return moved, moved
+
+
 def freshness_limit(state: Mapping[str, Any], adapter: SourceAdapter) -> int:
     """Seconds after the last successful check in which the source counts as fresh. One rule for freshness() and for the
     lists of source gaps in the edition package (gi-runner: Build-CloudGiPackage.py, gi_editorial_handoff.py)."""
@@ -391,14 +412,15 @@ class Scheduler:
             adapter = self.adapters.get(state["source_id"])
             if adapter is None or not state["enabled"]:
                 continue
-            if state["backoff_until"] and state["backoff_until"] > stamp:
+            due_at, backoff_until = planned(store, state, now)
+            if backoff_until and backoff_until > stamp:
                 continue
             eligible = stamp
             grace = adapter.schedule.dispatch_grace_seconds
             if grace and state["last_status"] in ("OK", "OK_NO_CHANGE"):
                 eligible = utc_text(now + timedelta(seconds=min(grace, state["interval_seconds"] // 10)))
-            if state["next_due_at"] is None or state["next_due_at"] <= eligible:
-                result.append((state["next_due_at"] or "", state["source_id"]))
+            if due_at is None or due_at <= eligible:
+                result.append((due_at or "", state["source_id"]))
         return [source_id for _due, source_id in sorted(result)]
 
     def acquire(self, store: SourceStore) -> bool:

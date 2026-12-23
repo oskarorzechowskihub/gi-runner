@@ -1,8 +1,9 @@
-"""Zegar, który się spieszył: zapytania zapisane z datą z przyszłości nie zajmują limitu źródła — regresja 23 XII 2026.
+"""Zegar, który się spieszył: zapytania i terminy z datą z przyszłości nie zatrzymują źródła — regresja 23 XII 2026.
 
 Okno limitu dostawcy nie miało górnej granicy, więc po poprawieniu zegara dziennik pobrań z datą np. o 30 dni późniejszą
 wypełniał każde kolejne okno i źródło było pomijane (SKIPPED_REQUEST_WINDOW) aż do tamtej daty. Granica jest wspólną regułą
-zegara GI-I43: teraz + FUTURE_TOLERANCE_SECONDS. Źródło fikcyjne, kontrolowany zegar, bez sieci."""
+zegara GI-I43: teraz + FUTURE_TOLERANCE_SECONDS. Tak samo termin następnego pobrania i przerwa po porażce, zapisane przy takim
+zegarze, kazały harmonogramowi czekać do tamtej daty. Źródło fikcyjne, kontrolowany zegar, bez sieci."""
 from __future__ import annotations
 
 import sys
@@ -16,8 +17,10 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import test_claude_review_sources_20261218 as review  # noqa: E402
 from gi_sources.adapter import Limits  # noqa: E402
+from gi_sources.runner import Scheduler  # noqa: E402
 from gi_sources.store import utc_text  # noqa: E402
-from test_claude_backoff_host_20261219 import feed  # noqa: E402
+from gi_sources.transport import WireResponse  # noqa: E402
+from test_claude_backoff_host_20261219 import feed, timed_out  # noqa: E402
 
 SOURCE = "fikcyjna-lista"
 WINDOW = 3600
@@ -51,6 +54,81 @@ class RequestWindow(review.StoreCase):
                                             requested_at=utc_text(self.today + timedelta(seconds=seconds)), outcome="HTTP_200", byte_length=1,
                                             elapsed_ms=1, response_sha256=None, etag=None, last_modified=None)
                 self.assertEqual(self.statuses(1) == ["SKIPPED_REQUEST_WINDOW"], counted)
+
+
+class Schedule(review.StoreCase):
+    """Zegar +30 dni i powrót: harmonogram pracuje dalej od razu, a nie od tamtej daty."""
+
+    ANSWERS = {"zwykle": review.reply({"items": [1]}), "zawodzi": timed_out, "przerwane": review.reply({"items": [2]}),
+               "ograniczone": WireResponse(429, {"retry-after": "7200"}, b""), "zajete": WireResponse(503, {"retry-after": "7200"}, b"")}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.today = self.clock.moment
+
+    def schedule(self, *names: str) -> Scheduler:
+        adapters = {name: feed(name, host=name + ".example.gov.pl") for name in names}      # sukces na wspólnym hoście zwalnia przerwę
+        for name in names:
+            self.source.on("/%s$" % name, self.ANSWERS[name])
+        scheduler = Scheduler(self.path, adapters, sender=self.source, now=self.clock.now, sleeper=self.clock.sleep, monotonic=self.clock.monotonic)
+        scheduler.register(self.store)
+        return scheduler
+
+    def ahead(self, scheduler: Scheduler, **by: float) -> list[str]:
+        """Wszystkie źródła pobrane przy zegarze spieszącym się o `by`, potem zegar poprawiony."""
+        self.clock.moment = self.today + timedelta(**by)
+        statuses = [result.status for result in scheduler.run_due(self.store)]
+        self.clock.moment = self.today
+        return statuses
+
+    def test_the_schedule_goes_on_at_once_with_its_usual_interval(self) -> None:
+        scheduler = self.schedule("zwykle", "zawodzi")
+        self.assertEqual(self.ahead(scheduler, days=30), ["FAILED_SOURCE_UNAVAILABLE", "OK"])
+        self.assertEqual(scheduler.due(self.store), ["zawodzi", "zwykle"])      # przed poprawką: nic aż do tamtej daty
+        self.assertEqual([result.status for result in scheduler.run_due(self.store)], ["FAILED_SOURCE_UNAVAILABLE", "OK_NO_CHANGE"])
+        self.assertEqual(scheduler.due(self.store), [])                         # jedno pobranie, a dalej zwykły odstęp
+        self.assertLess(self.store.source_state("zwykle")["next_due_at"], utc_text(self.today + timedelta(hours=2)))
+        self.assertEqual(scheduler.run_one(self.store, "zawodzi", "schedule").status, "SKIPPED_BACKOFF")
+
+    def test_an_interrupted_run_after_the_correction_does_not_bring_the_wrong_date_back(self) -> None:
+        def stopped(_url, _match):
+            raise KeyboardInterrupt
+        scheduler = self.schedule("przerwane")
+        self.ahead(scheduler, days=30)
+        self.source.on("/przerwane$", stopped)
+        for _ in range(2):
+            with self.assertRaises(KeyboardInterrupt):
+                scheduler.run_due(self.store)
+            self.assertEqual(scheduler.due(self.store), ["przerwane"])
+
+    def test_up_to_the_tolerance_the_dates_hold(self) -> None:
+        for seconds, due in ((60, []), (61, ["zwykle"])):
+            with self.subTest(seconds=seconds):
+                scheduler = self.schedule("zwykle")
+                self.today += timedelta(days=1)
+                self.clock.moment = self.today + timedelta(seconds=seconds - 0.05)              # odpowiedź zajmuje 0,05 s
+                self.assertTrue(scheduler.run_one(self.store, "zwykle", "manual").ok)
+                self.clock.moment = self.today
+                self.assertEqual(scheduler.due(self.store), due)
+
+    def test_a_pause_the_source_asked_for_keeps_its_length(self) -> None:
+        """429 i Retry-After: ile czasu minęło przy złym zegarze, nie wiadomo, więc przerwa liczy się od pierwszego dobrego odczytu."""
+        for name in ("ograniczone", "zajete"):
+            with self.subTest(name):
+                alone = self.schedule(name)
+                self.ahead(alone, days=30)
+                self.assertEqual(alone.due(self.store), [])                     # nie ma jeszcze od czego liczyć
+                self.clock.moment = self.today + timedelta(hours=1)
+                both = self.schedule(name, "zwykle")
+                self.assertEqual([both.run_one(self.store, "zwykle", "manual").ok, both.due(self.store)], [True, []])
+                calls = len(self.source.calls)
+                for hours, due in ((2.99, False), (3, True)):
+                    self.clock.moment = self.today + timedelta(hours=hours)
+                    self.assertEqual(name in both.due(self.store), due, hours)
+                    if not due:
+                        self.assertEqual(both.run_one(self.store, name, "schedule").status, "SKIPPED_BACKOFF")
+                self.assertEqual(len(self.source.calls), calls)
+                self.today += timedelta(days=60)
 
 
 if __name__ == "__main__":

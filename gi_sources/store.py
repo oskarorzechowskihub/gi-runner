@@ -549,6 +549,17 @@ class SourceStore:
         return self.db.execute("SELECT 1 FROM fetch_receipts WHERE source_id=? AND response_sha256=? AND requested_at<=? "
                                "ORDER BY requested_at DESC LIMIT 1", (source_id, response_sha256, until)).fetchone() is not None
 
+    def schedule_set_by(self, source_id: str) -> dict[str, Any] | None:
+        """The run whose end set next_due_at and backoff_until: the last finished one in the order of writing, whatever its
+        dates say. An interrupted run sets neither."""
+        row = self.db.execute("SELECT rowid AS position, finished_at, status, notes_json FROM runs WHERE source_id=? "
+                              "AND status NOT IN ('RUNNING','INTERRUPTED') ORDER BY rowid DESC LIMIT 1", (source_id,)).fetchone()
+        return dict(row) if row else None
+
+    def first_start_after(self, position: int, until: str) -> str | None:
+        """The earliest start, dated by `until`, among the runs of all sources written after the one at `position`."""
+        return self.db.execute("SELECT MIN(started_at) FROM runs WHERE rowid>? AND started_at<=?", (position, until)).fetchone()[0]
+
     def requests_since(self, source_id: str, since: str, until: str) -> int:
         return self.db.execute("SELECT COUNT(*) FROM fetch_receipts WHERE source_id=? AND requested_at BETWEEN ? AND ?",
                                (source_id, since, until)).fetchone()[0]
