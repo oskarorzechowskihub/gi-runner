@@ -699,6 +699,7 @@ class LocalCopies(Store):
         with closing(sqlite3.connect(self.data / LEDGER)) as ledger, ledger:
             ledger.execute("DROP TABLE last_results")
         self.assertEqual(self.newest()[::2], (0, None))
+        self.assertNotIn("last", self.cli("--data-dir", self.data, "status")[1][0])        # bez kopii i dostaw nic nowego
         self.assertEqual(self.slot()["status"], "SUCCESS")
         (self.data / LEDGER).unlink()
         self.assertEqual((self.copy()[1]["copy"], (self.data / LEDGER).exists()), ("FAILED", False))
