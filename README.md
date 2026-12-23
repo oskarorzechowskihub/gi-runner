@@ -424,7 +424,7 @@ sekretu już nie pokaże.
 
    Robocza kopia bazy zostaje potem w folderze `gi-runner-data` w katalogu tymczasowym systemu. Usuń ją.
 
-7. Gdy zginęła albo zepsuła się sama meta („brak gi/meta.json”, „gi/meta.json nieczytelna”), bazy nadal leżą w magazynie i nie
+7. Gdy zginęła albo zepsuła się sama meta („brak gi/meta.json”, „meta nie jest poprawnym JSON”), bazy nadal leżą w magazynie i nie
    trzeba pliku. Miejsca baz to `A` i `B`, a w układzie generacji nazwy z `generations.slots` ostatniego udanego cyklu. Wypróbuj
    każde bez zapisu i wybierz to z najnowszym `data_at`. Potem, przy cyklu zatrzymanym jak w punkcie 5, zapisz. Po `--not-before`
    wpisz koniec okna ostatniego dostarczonego wydania, bo nowa meta go nie zna.
