@@ -139,6 +139,37 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   kopiowania, dysk po cichu zapisujący inne bajty, dwie bazy z jednej kopii w jednym folderze, dziewięć za małych dysków
   z prawdziwą bazą 85 MB (kopia ok. 1 s). Produkcyjny magazyn chmurowy bez zmian.
 
+### GI-015 / GI-016 — niezmienne generacje bazy w chmurze (przygotowane, wyłączone)
+
+```sh
+# Tylko odczyt; działa też w dzisiejszym układzie, w którym jest bieżąca i poprzednia generacja:
+python -m runner.dbstore check-all                    # sumy, schemat i integralność każdej, którą wskazuje meta
+python -m runner.dbstore export prev kopia.sqlite3    # current | prev | third do nowego pliku .sqlite3, .xz albo .gz
+# Próba odtworzenia poza produkcją: pusty magazyn w katalogu
+KV_MOCK_DIR=pusty python -m runner.dbstore restore-file kopia.sqlite3 --empty-store --apply
+KV_MOCK_DIR=pusty python -m runner.dbstore check-all
+```
+
+- Zmienna repozytorium `GI_DB_LAYOUT=xz-gen` zapisuje każdą generację pod własną nazwą, której nic nie nadpisuje. Meta
+  wskazuje nową dopiero wtedy, gdy cały zapis da się odczytać z powrotem, i wymienia trzy: bieżącą, poprzednią i trzecią,
+  ostatnią z wcześniejszej doby UTC. Bez tej zmiany zmiennej układ A/B działa bajt w bajt jak dotąd.
+- Generację, która wypadła z mety, usuwa dopiero następny cykl. Zapis przerwany przed metą zostaje w spisie
+  `gi/db/g/pending.json` i znika, gdy ma ponad godzinę.
+- Potrzebna jest bramka, która nazwy `gi/db/g/…` przyjmuje, oddaje i usuwa (`DELETE` z odpowiedzią 204). Bez niej cykl
+  zapisuje w A/B i ostrzega, więc zbyt wczesne włączenie niczego nie psuje.
+- Pierwszy cykl po włączeniu sam przechodzi z A/B. Wyłączenie to `GI_DB_LAYOUT=xz-ab`: najbliższy cykl zapisuje najnowszą bazę
+  w A/B, a trzeci zwykle zostawia sam ten układ. Kod albo bramkę wolno cofnąć dopiero, gdy z podsumowania cyklu zniknie pole
+  `generations`; dawny kod nie czyta nowych nazw i kończy się kodem 3.
+- `restore-prev`, `restore-third` i `restore-file` zmieniają metę dopiero po sprawdzeniu całej kopii, na warunkach opisanych
+  w `python -m runner.dbstore`.
+- Dwaj piszący naraz nie niszczą sobie danych, bo nie dzielą żadnej nazwy. Wyłączności piszącego klient sam nie zapewni: bramka
+  sprawdza numer generacji odczytem przed zapisem. Do tego potrzebny jest magazyn z atomowym warunkiem.
+- Doba 112 cykli po trzy części to 562 zapisy, 336 usunięć i 1349 odczytów (A/B: 450, 0 i 674) przy darmowych 1000, 1000
+  i 100 000. W magazynie leży najwyżej pięć generacji i dwa sloty A/B.
+- Odbiór na magazynie syntetycznym: proces przerwany po każdej zmianie w magazynie, dwaj piszący w każdym miejscu cyklu,
+  opóźniona widoczność, uszkodzone części, doba z licznikiem operacji, przejście A/B → generacje → A/B przy dawnym czytelniku
+  i odtworzenie trzeciej, gdy dwie nowsze są zepsute. Produkcyjny magazyn chmurowy bez zmian.
+
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 
 `tools/gi_source_rights.py` prowadzi ewidencję warunków i decyzji dla każdego źródła jako dopisywany łańcuch zdarzeń JSONL. Każde zdarzenie jest zapisane kanonicznie i wskazuje SHA-256 poprzedniego wiersza. Nowa wersja rejestru musi bajt w bajt zawierać poprzednią (`check --previous`), więc historii decyzji, dowodów i zmian warunków nie da się usunąć ani przepisać. Dane rejestru leżą prywatnie, obok katalogu praw. To repozytorium zawiera tylko kod i dane syntetyczne w testach.

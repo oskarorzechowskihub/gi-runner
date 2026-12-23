@@ -1,11 +1,14 @@
 """Format bazy GI w KV (DEC-17, wariant 1) — wspólny dla zapisującego (runner.cycle) i wszystkich czytelników.
 
-Dwa układy, rozpoznawane po `gi/meta.json`:
+Trzy układy, rozpoznawane po `gi/meta.json`:
 - `gzip-legacy` (dotychczasowy): meta bez pola `store`; baza = jedna wartość `gi/db.sqlite3.gz`, poprzednia = `gi/db.prev.sqlite3.gz`.
 - `xz-ab` (krok 0 przy 1 części, krok 1 przy N części): meta.store = {format: gi-db/2, encoding: xz, slot: A|B,
   parts: [{key, bytes, sha256}], stored_bytes}. Skompresowany strumień xz pocięty na części `gi/db/<slot>/<i>.xz` (≤ PART_BYTES).
   Zapis naprzemienny A/B: nowa generacja trafia do slotu, na który NIE wskazuje bieżąca meta, a meta (manifest) zapisywana jest
   na końcu, warunkowo (If-Generation). Poprzednia generacja zostaje nietknięta w drugim slocie (meta.prev_store) — bez kopii `prev`.
+- `xz-gen` (runner.generations; przygotowany, wyłączony): ten sam manifest w formacie gi-db/3, ale slot to niepowtarzalna nazwa
+  generacji `g/<numer>-<16 hex>`, której nic nie nadpisuje. Meta wymienia trzy generacje: store, prev_store i third_store,
+  a w `retired` te, które z niej wypadły i czekają na usunięcie.
 Czytelnik zawsze: meta → części → suma każdej części → złożenie → dekompresja → suma i rozmiar całości z meta. Każda
 niezgodność = `Inconsistent` (nic nie jest zwracane częściowo); `load_consistent` ponawia z odstępem (KV: spójność ostateczna).
 Generacja przywrócona (restore-prev / restore-file) ma w meta `data_at` = czas danych (nie przywrócenia); czytelnicy z cutoffem
@@ -16,6 +19,10 @@ import gzip, hashlib, io, json, lzma, re, time, zlib
 
 LEGACY_DB, LEGACY_PREV, META = 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/meta.json'
 FORMAT = 'gi-db/2'
+FORMAT_GEN = 'gi-db/3'         # xz-gen: osobny numer, żeby kod, który zna tylko sloty A/B, odmówił odczytu, zamiast zgadywać
+GEN_SLOT = re.compile(r'g/[1-9][0-9]{0,9}-[0-9a-f]{16}')
+PENDING = 'gi/db/g/pending.json'   # xz-gen: spis zapisów w toku (runner.generations)
+POINTED = {'current': 'store', 'prev': 'prev_store', 'third': 'third_store'}   # generacje wskazywane przez meta
 MIB = 1024 * 1024
 PART_BYTES = 20 * MIB          # zapas poniżej limitu 25 MiB na wartość KV
 MAX_PARTS = 3                   # budżet zapisów konta (GI_MAGAZYN_KROKI_0_1_04XII.md §2): (N + 2) × 96 + briefy ≤ ~500/dobę
@@ -95,12 +102,18 @@ def parse_meta(blob):
     return meta
 
 
+def _known_slot(store):
+    slot = store.get('slot')
+    if store.get('format') == FORMAT_GEN:
+        return isinstance(slot, str) and GEN_SLOT.fullmatch(slot) is not None
+    return store.get('format') == FORMAT and slot in ('A', 'B')
+
+
 def check_store(store):
-    """Manifest xz-ab (GI-003/004/005): obiekt w znanym formacie, części dokładnie gi/db/<slot>/0..n-1 w tej kolejności (bez luk,
+    """Manifest xz (GI-003/004/005): obiekt w znanym formacie, części dokładnie gi/db/<slot>/0..n-1 w tej kolejności (bez luk,
     duplikatów i kluczy spoza slotu), każda z dodatnim rozmiarem i SHA-256, stored_bytes = suma rozmiarów części.
     Sprawdzany przed pobraniem czegokolwiek — czytelnik nie sięga po klucze spoza przestrzeni manifestu."""
-    if not isinstance(store, dict) or store.get('format') != FORMAT or store.get('encoding') != 'xz' \
-            or store.get('slot') not in ('A', 'B'):
+    if not isinstance(store, dict) or store.get('encoding') != 'xz' or not _known_slot(store):
         raise Inconsistent('nieznany opis magazynu w meta')
     parts = store.get('parts')
     if not isinstance(parts, list) or not 1 <= len(parts) <= READ_PART_LIMIT:
@@ -122,11 +135,46 @@ def layout(meta):
     if 'store' not in meta:
         return 'gzip-legacy'
     check_store(meta['store'])
-    return 'xz-ab'
+    return 'xz-gen' if meta['store']['format'] == FORMAT_GEN else 'xz-ab'
 
 
 def part_key(slot, i):
     return f'gi/db/{slot}/{i}.xz'
+
+
+def generation_refs(meta):
+    """Generacje xz-gen wymienione w meta jako store, prev_store albo third_store: {slot: {slot, parts, bytes}}."""
+    refs = {}
+    for field in POINTED.values():
+        store = meta.get(field)
+        try:
+            check_store(store)
+        except Inconsistent:
+            continue
+        if store['format'] == FORMAT_GEN:
+            refs[store['slot']] = {'slot': store['slot'], 'parts': len(store['parts']), 'bytes': store['stored_bytes']}
+    return refs
+
+
+def is_entry(e):
+    """Czy to opis generacji xz-gen, po którym wolno usuwać: własna nazwa, liczba części i bajtów. Slotu A/B nie da się tak opisać."""
+    return (isinstance(e, dict) and isinstance(e.get('slot'), str) and GEN_SLOT.fullmatch(e['slot']) is not None
+            and _count(e.get('parts')) and e['parts'] <= READ_PART_LIMIT and _count(e.get('bytes')))
+
+
+def retired(meta):
+    """Generacje xz-gen, które wypadły z mety i czekają na usunięcie."""
+    entries = meta.get('retired')
+    return [e for e in entries if is_entry(e)] if isinstance(entries, list) else []
+
+
+def retire(meta, new, orphans=()):
+    """new['retired']: generacje xz-gen, których nowa meta już nie wymienia — dotychczasowe zbędne, te, które właśnie z niej
+    wypadły, i `orphans`. Lista trafia do KV razem z nową metą, więc przerwane sprzątanie zawsze da się dokończyć."""
+    known, refs = {}, generation_refs(new)
+    for entry in (*retired(meta), *generation_refs(meta).values(), *orphans):
+        known[entry['slot']] = {k: entry[k] for k in ('slot', 'parts', 'bytes')}
+    new['retired'] = [entry for slot, entry in known.items() if slot not in refs]
 
 
 def read_db(get, meta):
@@ -215,11 +263,24 @@ def stage_xz(raw, meta, part_bytes=PART_BYTES, max_parts=MAX_PARTS, preset=6):
     n = max(1, -(-len(comp) // part_bytes))
     if n > max_parts:
         raise TooLarge(f'{len(comp)} B po xz = {n} części > {max_parts}')
-    cur = (meta.get('store') or {}).get('slot')
-    slot = 'B' if cur == 'A' else 'A'
-    chunks = [comp[i * part_bytes:(i + 1) * part_bytes] for i in range(n)]
+    return manifest(free_slot(meta), [comp[i * part_bytes:(i + 1) * part_bytes] for i in range(n)])
+
+
+def free_slot(meta):
+    """Slot A/B następnego zapisu: ten, na który nie wskazuje bieżąca meta. Bieżąca w xz-gen nie zajmuje żadnego — wtedy inny niż
+    slot prev_store, a potem third_store (tuż po włączeniu xz-gen oba są zajęte i ustępuje najstarsza generacja)."""
+    for field in POINTED.values():
+        slot = (meta.get(field) or {}).get('slot')
+        if slot in ('A', 'B'):
+            return 'B' if slot == 'A' else 'A'
+    return 'A'
+
+
+def manifest(slot, chunks):
+    """(store, [(klucz, dane)]) skompresowanego strumienia pociętego na `chunks`, w slocie A/B albo pod nazwą generacji xz-gen."""
     parts = [(part_key(slot, i), c) for i, c in enumerate(chunks)]
-    store = {'format': FORMAT, 'encoding': 'xz', 'slot': slot, 'stored_bytes': len(comp),
+    store = {'format': FORMAT if slot in ('A', 'B') else FORMAT_GEN, 'encoding': 'xz', 'slot': slot,
+             'stored_bytes': sum(len(c) for c in chunks),
              'parts': [{'key': k, 'bytes': len(c), 'sha256': sha(c)} for k, c in parts]}
     return store, parts
 
@@ -230,8 +291,9 @@ def size_alarm(largest_value, total_stored, kind='gzip-legacy', max_parts=None, 
     xz-ab: każda część ma z konstrukcji ≤ PART_BYTES (< 25 MiB), więc pełna część przy ≥ 2 częściach to stan normalny —
     liczy się zajętość pułapu MAX_PARTS × PART_BYTES i limitu odczytu RAW_READ_LIMIT przez rozpakowaną bazę (`raw_bytes`),
     ta większa (CAP_WARN / CAP_ALARM); po przekroczeniu któregokolwiek stage_xz → TooLarge. Limit odczytu kończy się
-    pierwszy: baza 512 MiB zajmuje po xz ok. 74 % pułapu części (pomiar na powiększonej kopii, 22 XII 2026)."""
-    if kind == 'xz-ab':
+    pierwszy: baza 512 MiB zajmuje po xz ok. 74 % pułapu części (pomiar na powiększonej kopii, 22 XII 2026).
+    xz-gen: te same progi (pułap dotyczy jednej generacji; łącznego miejsca pilnuje runner.generations)."""
+    if kind != 'gzip-legacy':
         used = max(total_stored / ((max_parts or MAX_PARTS) * (part_bytes or PART_BYTES)), raw_bytes / RAW_READ_LIMIT)
         return 'alarm' if used >= CAP_ALARM else 'warn' if used >= CAP_WARN else 'ok'
     if largest_value >= ALARM_BYTES:
@@ -380,12 +442,17 @@ def _restored(meta, now, run, store, prev_store, sha256, nbytes, data_at, cursor
         new.pop('prev_store', None)
     else:
         new['prev_store'] = prev_store
+    third = new.get('third_store') or {}
+    if third.get('slot') == store['slot'] and third.get('parts') != store['parts']:
+        del new['third_store']      # jej slot A/B zajmuje właśnie odtwarzana kopia
+    if 'retired' in meta:
+        retire(meta, new)
     return new
 
 
 def _current_as_prev(meta):
     try:
-        ok = layout(meta) == 'xz-ab' and _hex64(meta.get('sha256')) and _count(meta.get('bytes'))
+        ok = layout(meta) != 'gzip-legacy' and _hex64(meta.get('sha256')) and _count(meta.get('bytes'))
     except Inconsistent:
         ok = False
     if not ok:
@@ -394,17 +461,31 @@ def _current_as_prev(meta):
             'data_at': meta.get('data_at') or meta.get('at'), 'cursors': generation_cursors(meta)}
 
 
-def restore_prev_meta(meta, now):
-    """Meta przywracająca poprzednią generację z drugiego slotu (xz-ab). Nowa generacja = bieżąca + 1 (CAS jak przy zwykłym zapisie);
-    bieżąca (wycofywana) zostaje w prev_store, więc przywrócenie też da się cofnąć. Nic nie zapisuje."""
-    p = meta.get('prev_store')
-    if layout(meta) != 'xz-ab' or not isinstance(p, dict) or not _hex64(p.get('sha256')) or not _count(p.get('bytes')) \
-            or type(p.get('generation')) is not int:
-        raise Inconsistent('brak poprzedniej generacji xz w drugim slocie')
-    store = {k: p.get(k) for k in ('format', 'encoding', 'slot', 'stored_bytes', 'parts')}
-    check_store(store)
-    new = _restored(meta, now, 'restore-prev', store, _current_as_prev(meta), p['sha256'], p['bytes'], p.get('data_at'),
-                    p.get('cursors') or {})
+def pointed(meta, which):
+    """Generacja wskazana przez meta ('current' | 'prev' | 'third') jako osobna meta dla read_db: generation, sha256, bytes,
+    data_at, cursors i store. Inconsistent, gdy meta jej nie wymienia albo opis jest niepełny (sumy sprawdza dopiero odczyt)."""
+    legacy = layout(meta) == 'gzip-legacy'
+    if which == 'current':
+        p = {**meta, **meta.get('store', {}), 'data_at': meta.get('data_at') or meta.get('at'), 'cursors': generation_cursors(meta)}
+    else:
+        p = meta.get(POINTED[which])
+        if legacy or not isinstance(p, dict) or not _hex64(p.get('sha256')) or not _count(p.get('bytes')) \
+                or type(p.get('generation')) is not int:
+            raise Inconsistent('brak poprzedniej generacji xz w drugim slocie' if which == 'prev' else 'meta nie wymienia trzeciej generacji')
+    out = {**{k: p.get(k) for k in ('generation', 'sha256', 'bytes', 'data_at')}, 'cursors': p.get('cursors') or {}}
+    if not legacy:
+        out['store'] = {k: p.get(k) for k in ('format', 'encoding', 'slot', 'stored_bytes', 'parts')}
+        check_store(out['store'])
+    return out
+
+
+def restore_prev_meta(meta, now, which='prev'):
+    """Meta przywracająca poprzednią generację z drugiego slotu (xz-ab, xz-gen) albo trzecią (xz-gen). Nowa generacja = bieżąca + 1
+    (CAS jak przy zwykłym zapisie); bieżąca (wycofywana) zostaje w prev_store, więc przywrócenie też da się cofnąć. Trzecia
+    zostaje trzecią także po przywróceniu; wypada wtedy dotychczasowa poprzednia. Nic nie zapisuje."""
+    p = pointed(meta, which)
+    new = _restored(meta, now, f'restore-{which}', p['store'], _current_as_prev(meta), p['sha256'], p['bytes'], p['data_at'],
+                    p['cursors'])
     new['restored_generation'] = p['generation']
     new.pop('restored_from', None)
     return new
@@ -425,11 +506,43 @@ def restore_file_plan(raw, meta, now, nature=GI_NATURE):
     return new, parts, report
 
 
+def check_all(get, tries=3):
+    """Każda generacja wskazana przez meta z osobna: pełny odczyt, sumy, schemat i integralność bazy. Zwraca (raport, czy wszystkie
+    dobre) przy tej samej mecie przed odczytem i po nim. W xz-ab cykl w toku nadpisuje slot prev, zanim zmieni metę — poprzednia
+    może wtedy wyjść jako niedostępna i naprawdę taka jest."""
+    for _attempt in range(tries):
+        blob = get(META)
+        if blob is None:
+            raise Inconsistent('brak gi/meta.json')
+        meta, report = parse_meta(blob), {}
+        for which, field in POINTED.items():
+            if which != 'current' and field not in meta:
+                continue
+            item = report[which] = {'ok': False}
+            try:
+                p = pointed(meta, which)
+                item.update({k: p[k] for k in ('generation', 'data_at', 'sha256', 'bytes')}, slot=p.get('store', {}).get('slot'))
+                check_gi_db(read_db(get, p))
+                item['ok'] = True
+            except Inconsistent as e:
+                item['reason'] = str(e)
+        if get(META) == blob:
+            return {'generation': meta['generation'], 'layout': layout(meta), 'generations': report}, all(x['ok'] for x in report.values())
+    raise Inconsistent('meta zmieniała się w trakcie sprawdzania — powtórz po zakończeniu cyklu')
+
+
 def main(argv=None):
     """python -m runner.dbstore check                             → (tylko odczyt) generacja, układ, rozmiary, zgodność sum, czas danych
                                                                     i czy powrót do gzip-legacy zmieści się w limicie wartości KV
+       python -m runner.dbstore check-all                         → (tylko odczyt) bieżąca, poprzednia i trzecia (xz-gen), każda sprawdzona
+                                                                    w całości; kod 1, gdy którejś nie da się odczytać
+       python -m runner.dbstore export <current|prev|third> <plik> → sprawdzona generacja do nowego pliku (.sqlite3/.xz/.gz); magazyn
+                                                                    tylko do odczytu, istniejący plik nie jest zastępowany
        python -m runner.dbstore restore-prev [--apply …]          → powrót do poprzedniej generacji xz z drugiego slotu
+       python -m runner.dbstore restore-third [--apply …]         → powrót do trzeciej, starszej generacji (tylko xz-gen)
        python -m runner.dbstore restore-file <plik> [--apply …]   → odtworzenie z kopii niezależnej (.sqlite3/.xz/.gz)
+         … --empty-store: do magazynu bez meta i bez śladów bazy (nowa generacja 1). Próba poza produkcją: KV_MOCK_DIR=<pusty
+           katalog> — wtedy --apply nie wymaga warunków 1–3, bo nie ma tam cyklu ani dostaw.
        Bez --apply: tylko sprawdzenie (nic nie zapisuje). Z --apply: części, potem meta warunkowo (If-Generation).
        --apply wymaga naraz:
        1) GI_CYCLE_PAUSED=1 — deklaracja operatora, że cykl wstrzymano (sama nie wystarcza);
@@ -441,12 +554,15 @@ def main(argv=None):
     from pathlib import Path
     from .kv import KV
     args = argv if argv is not None else sys.argv[1:]
-    if not args or args[0] not in ('check', 'restore-prev', 'restore-file') or (args[0] == 'restore-file' and len(args) < 2):
+    empty = '--empty-store' in args
+    if not args or args[0] not in ('check', 'check-all', 'export', 'restore-prev', 'restore-third', 'restore-file') \
+            or (args[0] == 'restore-file' and len(args) < 2) or (args[0] == 'export' and (len(args) < 3 or args[1] not in POINTED)) \
+            or (empty and args[0] != 'restore-file'):
         raise SystemExit(main.__doc__)
     apply, allow_older = '--apply' in args, '--allow-older' in args
     at = args.index('--not-before') + 1 if '--not-before' in args else 0
     floor = args[at] if 0 < at < len(args) else None
-    if apply:
+    if apply and not (empty and os.environ.get('KV_MOCK_DIR')):
         if os.environ.get('GI_CYCLE_PAUSED') != '1':
             raise SystemExit('--apply tylko przy wstrzymanym cyklu: `gh workflow disable gi.yml`, poczekać na koniec bieżącego '
                              'przebiegu, potem GI_CYCLE_PAUSED=1; po sprawdzeniu (`check`) `gh workflow enable gi.yml`.')
@@ -469,20 +585,43 @@ def main(argv=None):
             report['legacy_rollback'] = 'over-kv-limit' if gz > KV_VALUE_LIMIT else size_alarm(gz, gz)
         print(json.dumps(report))
         return
-    blob = kv.get(META)  # bieżąca generacja może być uszkodzona (dane) — właśnie dlatego przywracamy; meta musi być czytelna (CAS)
-    if blob is None:
-        raise SystemExit('brak gi/meta.json — przywrócenie wymaga bieżącej meta (warunkowy zapis po generacji); nic nie zapisano')
-    try:
-        meta = parse_meta(blob)
-    except Inconsistent as e:
-        raise SystemExit(f'gi/meta.json nieczytelna ({e}) — potrzebna procedura odzyskania meta; nic nie zapisano') from e
+    if args[0] == 'check-all':
+        report, good = check_all(kv.get)
+        print(json.dumps(report))
+        if not good:
+            raise SystemExit(1)
+        return
+    if empty:
+        if history(kv.get) or kv.get(PENDING) is not None:
+            raise SystemExit('magazyn nie jest pusty (meta albo ślady bazy) — --empty-store niczego nie zastępuje; nic nie zapisano')
+        meta = {}
+    else:
+        blob = kv.get(META)  # bieżąca generacja może być uszkodzona (dane) — właśnie dlatego przywracamy; meta musi być czytelna (CAS)
+        if blob is None:
+            raise SystemExit('brak gi/meta.json — przywrócenie wymaga bieżącej meta (warunkowy zapis po generacji); nic nie zapisano')
+        try:
+            meta = parse_meta(blob)
+        except Inconsistent as e:
+            raise SystemExit(f'gi/meta.json nieczytelna ({e}) — potrzebna procedura odzyskania meta; nic nie zapisano') from e
+    if args[0] == 'export':
+        p, path = pointed(meta, args[1]), Path(args[2])
+        if path.exists():
+            raise SystemExit(f'{path} już istnieje — kopia trafia tylko do nowego pliku')
+        raw = read_db(kv.get, p)
+        report = check_gi_db(raw)
+        data = compress(raw, 'xz') if path.suffix == '.xz' else compress(raw, 'gzip') if path.suffix == '.gz' else raw
+        with open(path, 'xb') as file:
+            file.write(data)
+        print(json.dumps({'mode': 'export', 'which': args[1], **{k: p[k] for k in ('generation', 'data_at', 'sha256', 'bytes', 'cursors')},
+                          'file_bytes': len(data), 'file_sha256': sha(data), 'schema': report}))
+        return
     now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-    if args[0] == 'restore-prev':
-        new, puts = restore_prev_meta(meta, now), []
+    if args[0] != 'restore-file':
+        new, puts = restore_prev_meta(meta, now, args[0].removeprefix('restore-')), []
         raw = read_db(kv.get, new)  # poprzednia generacja musi być w całości czytelna i zgodna, zanim meta na nią wskaże
         report = check_gi_db(raw)   # i być bazą GI o obsługiwanym schemacie, bez naruszeń kluczy obcych
         new['data_at'] = new.get('data_at') or data_time(raw)  # prev_store sprzed tej zmiany nie ma data_at
-        new['summary'] = restore_summary('restore-prev', raw, new['store'], report, new['data_at'], now)
+        new['summary'] = restore_summary(args[0], raw, new['store'], report, new['data_at'], now)
         new['size_state'] = size_alarm(max(p['bytes'] for p in new['store']['parts']), new['store']['stored_bytes'], 'xz-ab',
                                        raw_bytes=len(raw))
     else:
@@ -504,7 +643,7 @@ def main(argv=None):
                              'dostarczonego wydania wróciłyby jako nowe; potrzebna decyzja właściciela (--allow-older) — nic nie zapisano')
         for key, data in puts:
             kv.put(key, data)
-        kv.put(META, json.dumps(new).encode(), if_generation=meta['generation'])
+        kv.put(META, json.dumps(new).encode(), if_generation=meta.get('generation', 0))
     print(json.dumps({'mode': args[0], 'from_generation': meta.get('generation'), 'new_generation': new['generation'],
                       'restored_generation': new.get('restored_generation'), 'data_at': new.get('data_at'), 'not_before': floor,
                       'brief_until': meta.get('last_brief_until'), 'continuity_floor': effective,
@@ -517,3 +656,5 @@ if __name__ == '__main__':
         main()
     except KVError as e:       # GI-026: granica CLI — komunikat i kod 1 jak dawny SystemExit z runner.kv
         raise SystemExit(f'magazyn KV: {e}') from None
+    except Inconsistent as e:  # sprawdzane przed pierwszym zapisem
+        raise SystemExit(f'{e} — nic nie zapisano') from None
