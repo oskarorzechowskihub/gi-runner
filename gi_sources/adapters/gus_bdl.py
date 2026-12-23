@@ -67,7 +67,7 @@ class GusBdlRegional(SourceAdapter):
     parser_version = "gus-bdl/1"
     domain = "poland-regions"
     rights = BDL_RIGHTS
-    schedule = SchedulePolicy(interval_seconds=24 * 3600, freshness_seconds=500 * 86400)
+    schedule = SchedulePolicy(interval_seconds=24 * 3600, freshness_seconds=7 * 86400)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=30.0, max_requests_per_run=9, max_response_bytes=2_000_000)
     # variable id → (measure, unit, name, price basis); meanings verified via /variables/{id} and /subjects/{subjectId} on 2026-11-25
     VARIABLES = {

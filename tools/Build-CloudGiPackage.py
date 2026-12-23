@@ -25,8 +25,8 @@ def load_consistent(kv, cutoff):
     # DEC-17 + PR #5: układ bazy (gzip-legacy albo części xz A/B) rozpoznaje runner.dbstore po meta; sumy części i całości sprawdzane tam.
     # KV buforuje meta i dane osobno: przy rolloverze gzip-legacy poprzednia wartość może jeszcze odpowiadać zatwierdzonej meta.
     # Generacja przywrócona ma data_at (czas danych): cutoff porównywany z nim, nie z czasem przywrócenia.
-    from runner.dbstore import LEGACY_DB, LEGACY_PREV, META, Inconsistent, parse_meta, read_db
-    reason = 'Brak metadanych generacji GI.'
+    from runner.dbstore import LEGACY_DB, LEGACY_PREV, META, Inconsistent, parse_meta, read_db, read_refusal, refusal_text
+    reason, early = 'Brak metadanych generacji GI.', 'Ostatnia widoczna generacja GI poprzedza cutoff.'
     for delay in READ_DELAYS:
         if delay:
             sleep(delay)
@@ -40,7 +40,7 @@ def load_consistent(kv, cutoff):
             reason = 'Metadane generacji GI nieczytelne po ponowieniu.'
             continue
         if data_at < cutoff:
-            reason = 'Ostatnia widoczna generacja GI poprzedza cutoff.'
+            reason = early
             continue
         reason = 'Brak spójnej pary metadanych i bazy GI po ponowieniu.'
         if not manifest.get('sha256'):
@@ -53,7 +53,9 @@ def load_consistent(kv, cutoff):
             except Inconsistent:
                 if manifest.get('store'):
                     break  # xz-ab: tylko części ze slotu wskazanego przez meta
-    raise ValueError(reason)
+    # Baza, która nie mieści się w magazynie: nowszej generacji na razie nie będzie.
+    refused = refusal_text(manifest, read_refusal(kv.get, manifest)) if reason == early else ''
+    raise ValueError(f'{early[:-1]}: {refused}.' if refused else reason)
 
 
 def load_local(directory, since, cutoff):
@@ -156,6 +158,7 @@ def main():
     from runner.kv import KV, KVError
     from gi_sources.newsroom import build_feed
     from gi_sources.registry import build_adapters
+    from gi_sources.runner import freshness_limit
     from gi_sources.store import SourceStore
     from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render
 
@@ -226,7 +229,7 @@ def main():
         if state and not state['enabled']:
             continue
         last, status, backoff = state.get('last_full_success_at'), state.get('last_status'), state.get('backoff_until')
-        gap, held = is_source_gap(last, status, backoff, cutoff, adapters[source].schedule.freshness_seconds)
+        gap, held = is_source_gap(last, status, backoff, cutoff, freshness_limit(state, adapters[source]))
         if gap:
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,
                          'last_status': status, 'in_backoff': held,

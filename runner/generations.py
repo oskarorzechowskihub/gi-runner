@@ -18,7 +18,7 @@ zatwierdzoną, a po dwóch złych cyklach nie zostaje żadna dobra. Zasady xz-ge
   albo znane generacje zajęłyby ponad SPACE_LIMIT, cykl zapisuje w A/B jak dotąd i ostrzega. Bez bazy do pracy nie zapisuje nic:
   gdy bramka nie oddaje części bieżącej generacji, kończy się kodem 1 albo 3. Gdy odczyt zwrotny zawiedzie już w tym układzie,
   cykl kończy się kodem 5, a meta zostaje bez zmian.
-Koszt cyklu przy P częściach: P + 2 zapisy, P usunięć, 2P + 6 odczytów (xz-ab: P + 1, 0, P + 3). W KV leży najwyżej pięć generacji
+Koszt cyklu przy P częściach: P + 2 zapisy, P usunięć, 2P + 7 odczytów (xz-ab: P + 1, 0, P + 4). W KV leży najwyżej pięć generacji
 naraz i resztki przerwanych zapisów, razem do SPACE_LIMIT, a do tego dwa sloty A/B: najwyżej ok. 650 MB.
 Podsumowanie cyklu: `generations` {kept: numery trzech generacji, slots: ich nazwy, po których znajdzie się części, gdy zginie sama
 meta, deleted: usunięte klucze, retired, pending}, `generations_hold` (powód zapisu w A/B), `meta_visible` (czy odczyt po zapisie
@@ -27,7 +27,8 @@ pokazał nową metę; `true` nie dowodzi, że chwilę później nie zastąpił j
 Wyłączenie: GI_DB_LAYOUT=xz-ab. Następny cykl zapisuje najnowszą bazę w A/B, a prev_store wskazuje jeszcze ostatnią generację
 xz-gen; trzeci zostawia metę i magazyn w postaci xz-ab (później, gdy w spisie czeka młodsza niż godzina sierota). Kod sprzed
 xz-gen odmawia odczytu mety gi-db/3 (cykl: kod 3, nic nie zapisuje), a bramka sprzed zmiany nie odda nazw g/, więc przed ich
-cofnięciem trzeba układ wyłączyć i poczekać, aż z podsumowania cyklu zniknie `generations`. Gdy pierwszy cykl po włączeniu
+cofnięciem trzeba układ wyłączyć i poczekać, aż z podsumowania udanego cyklu zniknie `generations` (nieudany też go nie ma, a baza
+za duża na magazyn zatrzymuje sprzątanie: cykl kończy się przed pierwszym zapisem w g/). Gdy pierwszy cykl po włączeniu
 zginął przed metą i układ od razu wyłączono, meta A/B o tej próbie nie wie: `generations` się nie pojawia, a jej części i spis
 leżą w KV do następnego włączenia.
 

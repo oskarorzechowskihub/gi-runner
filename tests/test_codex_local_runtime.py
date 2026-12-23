@@ -19,7 +19,7 @@ from test_claude_review_sources_20261218 import Clock, FakeSource, reply
 from test_claude_backoff_host_20261219 import feed
 
 
-@unittest.skipUnless(sys.platform == "linux", "the isolated runtime uses Linux flock")
+@unittest.skipUnless(sys.platform in ("linux", "win32"), "the local runtime supports Linux and Windows")
 class LocalRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="gi-local-runtime-test-")
@@ -153,6 +153,8 @@ class LocalRuntimeTests(unittest.TestCase):
     def test_shared_directory_is_not_accepted_for_private_runtime(self):
         self.directory.mkdir(mode=0o755)
         self.directory.chmod(0o755)
+        if os.name == "nt":                 # there the access list decides, not the mode
+            subprocess.run(["icacls", str(self.directory), "/grant", "*S-1-1-0:(OI)(CI)R"], check=True, capture_output=True)
         with self.assertRaisesRegex(LocalRuntimeError, "DIRECTORY_NOT_PRIVATE"):
             with self.runtime(initialize=True):
                 pass

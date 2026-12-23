@@ -164,6 +164,7 @@ class Api:
         state = store.source_state(source_id) or {}
         return {"source_id": source_id, "title": adapter.title, "publisher": adapter.publisher,
                 "freshness": freshness(state, adapter, now), "last_success_at": state.get("last_success_at"),
+                "last_success_rejected": last_success_rejected(store.db, state),
                 "coverage": coverage(state), "last_full_success_at": state.get("last_full_success_at"),
                 "last_attempt_at": state.get("last_attempt_at"), "last_status": state.get("last_status"),
                 "attribution": adapter.cite(state.get("last_success_at")), "terms_url": adapter.rights.terms_url,
@@ -244,6 +245,7 @@ class Api:
                             "last_status": state.get("last_status"), "last_change_at": state.get("last_change_at"),
                             "next_due_at": state.get("next_due_at"), "backoff_until": state.get("backoff_until"),
                             "consecutive_failures": state.get("consecutive_failures", 0),
+                            "last_success_rejected": last_success_rejected(store.db, state),
                             "last_run": _run(runs[0]) if runs else None})
         scheduler = store.lease("scheduler")
         return ({"sources": sources, "counts": store.counts(), "recent_runs": [_run(run) for run in store.runs(None, 15)],
@@ -995,6 +997,15 @@ class Api:
 
 def _parse(text: str) -> datetime:
     return parse_utc(text)
+
+
+def last_success_rejected(db: Any, state: Mapping[str, Any]) -> int | None:
+    """Records the source answered with but GI refused, in the run behind last_success_at. PARTIAL alone does not tell them from
+    records left for the next run, and a complete run may refuse some too. None = that run is not kept (retention removes an
+    old PARTIAL run and may leave an older successful one: its number is about other data)."""
+    run = db.execute("SELECT rejected FROM runs WHERE source_id=? AND finished_at=? AND status IN ('OK','OK_NO_CHANGE','PARTIAL') "
+                     "ORDER BY started_at DESC LIMIT 1", (state.get("source_id"), state.get("last_success_at"))).fetchone()
+    return run[0] if run else None
 
 
 def _run(run: Mapping[str, Any]) -> dict[str, Any]:

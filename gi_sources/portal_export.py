@@ -4,8 +4,11 @@ Only sources whose rights allow public projection (ALLOW) AND that an owner deci
 GI-I10: tools/Build-CloudGiPackage.py takes it from the rights ledger, use public_display) are exported — NBP, anything
 REVIEW_REQUIRED and every source without such a decision stay out, and without any permitted source there is no export. For every
 series only the latest value and the one before it are exported (not the history), so the file stays small; the portal links to
-the official source for more. Events and cases come from the newsroom feed (VERIFIED only). Nothing is published by this
-module: it writes one JSON file where the caller says (e.g. the private preview's public/gi/current.json).
+the official source for more. Events and cases come from the newsroom feed (VERIFIED only); the overview and the events of a
+country are limited (newsroom.portal_projection), and `window` of index.json gives the numbers before the limit: cases_total and
+events_total (by country or area code). `legislation` lists the most recently changed Sejm processes (LEGISLATION_LIMIT); its
+`total` is the number of all of them. Nothing is published by this module: it writes one JSON file where the caller says
+(e.g. the private preview's public/gi/current.json).
 
     python -m gi_sources.portal_export --data-dir DIR --out public/gi/current --rights-ledger FILE --rights-ledger-sha256 SHA
         [--public-sources ID[,ID...]] [--date YYYY-MM-DD]
@@ -25,7 +28,7 @@ from .adapter import WARSAW, SourceAdapter
 from .api import process_lifecycle
 from .coverage import AREAS, country
 from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT
-from .newsroom import build_feed, event_time
+from .newsroom import build_feed, event_time, portal_projection
 from .runner import coverage, freshness
 from .store import SourceStore, utc_text
 
@@ -79,18 +82,9 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
         else:
             target["indicators"].append(entry)
     feed = build_feed(store, public, edition=edition or now.astimezone(WARSAW).date(), now=now, since_at=since_at)
-    projection = feed["portal_projection"]
     # Only NEW events dated inside the edition window reach the portal; updates of older records stay in the editors' plan.
     events = {e["canonical_id"]: e for e in feed["events"] if e["verification"]["status"].startswith("VERIFIED") and e["source_id"] in public
               and e["change_kind"] == "NEW"}
-    for geo, ids in projection["countries"].items():
-        for item_id in ids:
-            event = events.get(item_id)
-            if event:
-                countries.setdefault(country(geo), {"indicators": [], "regions": {}, "events": []})["events"].append(
-                    {"id": item_id, "title": event["title"], "kind": event["event_kind"], "topic": event["topic"], "when": event_time(event),
-                     "fact": event["draft_sentence"], "url": event.get("official_url"), "source_id": event["source_id"],
-                     "attribution": sources[event["source_id"]]["attribution"]})
     public_cases = set()
     for case in feed["cases"]:
         if case["verification"] != "VERIFIED":
@@ -101,11 +95,25 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
             anchor = store.record(case["anchor"])
             if anchor is None or anchor["source_id"] in public:
                 public_cases.add(case["case_id"])
-    overview = [item for item in projection["overview"] if item["case_id"] in public_cases]
-    topics = {topic: [case_id for case_id in ids if case_id in public_cases]
-              for topic, ids in projection["topics"].items()}
-    legislation = []
+    # The limits and the totals count what this export may show. In the feed's own projection the lists were cut first and
+    # filtered here afterwards, so a corrected record or a case left out above used up a place.
+    projection = portal_projection([c for c in feed["cases"] if c["case_id"] in public_cases],
+                                   [dict(e, geo=country(e["geo"])) if e.get("geo") else e for e in events.values()],
+                                   feed["statistics"]["releases"])
+    for geo, ids in projection["countries"].items():
+        for item_id in ids:
+            event = events.get(item_id)
+            if event:
+                countries.setdefault(geo, {"indicators": [], "regions": {}, "events": []})["events"].append(
+                    {"id": item_id, "title": event["title"], "kind": event["event_kind"], "topic": event["topic"], "when": event_time(event),
+                     "fact": event["draft_sentence"], "url": event.get("official_url"), "source_id": event["source_id"],
+                     "attribution": sources[event["source_id"]]["attribution"]})
+    # Kept in `window`: readers accept no other top-level field of index.json and no additional field in a country file.
+    window = {**feed["window"], "cases_total": projection["totals"]["overview"],
+              "events_total": {geo: count["events"] for geo, count in projection["totals"]["countries"].items() if count["events"]}}
+    legislation, processes = [], 0
     if "sejm-legislative-processes" in public:
+        processes = store.count_records("sejm_process", where="source_id=?", params=("sejm-legislative-processes",))
         for row in store.records("sejm_process", order="COALESCE(source_updated_at, last_changed_at) DESC", limit=LEGISLATION_LIMIT):
             if row["source_id"] not in public:
                 continue
@@ -117,10 +125,10 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
                                 "url": row["document_url"], "updated_at": row["source_updated_at"] or row["last_changed_at"],
                                 **{k: cycle[k] for k in ("current_phase", "current_label", "current_state", "current_date")},
                                 "phases": [{k: p[k] for k in ("phase", "state", "date", "source_id")} for p in cycle["phases"]]})
-    return {"contract": CONTRACT, "generated_at": utc_text(now), "edition_date": feed["edition_date"], "window": feed["window"], "plan_status": feed["plan_status"],
+    return {"contract": CONTRACT, "generated_at": utc_text(now), "edition_date": feed["edition_date"], "window": window, "plan_status": feed["plan_status"],
             "notice": "Dane z oficjalnych źródeł publicznych zebrane przez GI. Wartości jak opublikowane; okresy i źródła podane przy każdej liczbie.",
-            "sources": sources, "overview": overview, "topics": {topic: ids for topic, ids in topics.items() if ids},
-            "legislation": {"contract": LIFECYCLE_CONTRACT, "items": legislation,
+            "sources": sources, "overview": projection["overview"], "topics": projection["topics"],
+            "legislation": {"contract": LIFECYCLE_CONTRACT, "total": processes, "items": legislation,
                             "rule": "Etapy z identyfikatorów Sejmu, wykazu RM i ELI; brak powiązania jest pokazany, nie zgadywany."},
             "countries": {k: v for k, v in sorted(countries.items()) if k not in AREAS},
             "areas": {k: v for k, v in sorted(countries.items()) if k in AREAS},

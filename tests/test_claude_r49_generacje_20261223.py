@@ -22,7 +22,7 @@ from gi_sources.store import SourceStore  # noqa: E402
 from test_claude_r31_kv_transport import Server, _response  # noqa: E402
 from test_dbstore import cli_run_output, load_tool  # noqa: E402
 
-META, SPIS, POLA = dbstore.META, dbstore.PENDING, tuple(dbstore.POINTED.values())
+META, SPIS, NOTATKA, POLA = dbstore.META, dbstore.PENDING, dbstore.REFUSAL_KEY, tuple(dbstore.POINTED.values())
 STAGE = dbstore.stage_xz
 
 
@@ -698,7 +698,7 @@ class Doba(Magazyn):
     def test_koszt_cyklu(self):
         for ile in (1, 2, 3):
             dbstore.stage_xz.side_effect = czesci(ile)
-            for uklad, koszt in (('xz-ab', (ile + 1, 0, ile + 3)), ('xz-gen', (ile + 2, ile, 2 * ile + 6))):
+            for uklad, koszt in (('xz-ab', (ile + 1, 0, ile + 4)), ('xz-gen', (ile + 2, ile, 2 * ile + 7))):
                 with self.subTest(czesci=ile, uklad=uklad):
                     self.dobre(5, uklad)
                     self.liczby()
@@ -724,7 +724,7 @@ class Doba(Magazyn):
             trzecie.append(self.meta()['third_store']['generation'])
         zapisy, usuniecia, odczyty = self.liczby()
         self.assertEqual(list(self.meta()['brief_refs']), ['2026-12-06'])
-        self.assertEqual((zapisy, usuniecia, odczyty), (112 * 5 + 2, 112 * 3, 112 * 12 + 2 + 3),
+        self.assertEqual((zapisy, usuniecia, odczyty), (112 * 5 + 2, 112 * 3, 112 * 13 + 2 + 3),
                          'poza cyklami: para pakietu z odczytem zwrotnym i jeden odczyt przy wyborze trzeciej')
         self.assertLess(zapisy + 96, 700, 'razem z biletami dostawy, które pisze sama bramka')
         self.assertEqual(max(naraz), 5, 'trzy wymienione, jedna do usunięcia i nowa')
@@ -856,7 +856,7 @@ class Wylaczony(Magazyn):
             meta = {**stara, 'generation': nr, 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
                     'at': self.teraz.strftime('%Y-%m-%dT%H:%M:%SZ'), 'run': os.environ.get('GITHUB_RUN_ID', 'local'),
                     'summary': {k: v for k, v in out.items() if k not in ('generation', 'db_bytes', 'layout', 'stored_bytes',
-                                                                         'largest_value', 'kv_writes', 'size_state')}}
+                                                                         'largest_value', 'kv_writes', 'size_state', 'size_used_pct', 'size_limit')}}
             meta['store'] = {'format': 'gi-db/2', 'encoding': 'xz', 'slot': slot, 'stored_bytes': len(xz),
                              'parts': [{'key': k, 'bytes': len(c), 'sha256': hashlib.sha256(c).hexdigest()} for k, c in zapis.items()]}
             if nr > 1:
@@ -865,8 +865,8 @@ class Wylaczony(Magazyn):
             meta['size_state'] = 'ok'
             self.assertEqual(self.bramka.zapisy, [*((k, None, c) for k, c in zapis.items()),
                                                   (META, str(nr - 1), json.dumps(meta).encode())])
-            wczytanie = [META, META, 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/db/A/0.xz', 'gi/db/B/0.xz', 'gi/db.sqlite3.gz'] \
-                if nr == 1 else [META, *(p['key'] for p in stara['store']['parts']), META]
+            wczytanie = [META, META, 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/db/A/0.xz', 'gi/db/B/0.xz', NOTATKA, 'gi/db.sqlite3.gz'] \
+                if nr == 1 else [META, *(p['key'] for p in stara['store']['parts']), META, NOTATKA]
             self.assertEqual([(m, k) for m, k, _ in self.bramka.zadania],
                              [('GET', k) for k in (*wczytanie, META)] + [('PUT', k) for k in (*zapis, META)])
             self.assertEqual(out['layout'], 'xz-ab')
@@ -990,6 +990,48 @@ class Odmowa(Magazyn):
             self.bramka.odmawia = lambda *_: None
             self.assertEqual([self.dobre(1)['layout'] for _ in range(3)], ['xz-ab', 'xz-gen', 'xz-gen'], 'sprząta i wraca')
         self.assertEqual(self.smieci(), [])
+
+
+class ZaDuzaBaza(Magazyn):
+    """Baza ponad limitem magazynu (kod 7, notatka gi/lease.json) i alarm miejsca (kod 6), gdy w g/ leżą generacje."""
+
+    def test_odmowa_zapisu_nie_rusza_generacji_ani_mety(self):
+        """Przy włączonym układzie i zaraz po wyłączeniu, gdy wypadłe generacje i sierota czekają jeszcze na usunięcie."""
+        self.dobre(3, 'xz-ab'); self.dobre(4); self.przerwany()
+        start, za_duza = self.stan(), lambda raw, meta, **kw: STAGE(raw, meta, **kw, part_bytes=100, max_parts=3)
+        for uklad in ('xz-gen', 'xz-ab'):
+            with self.subTest(uklad):
+                self.wroc(start)
+                przed, numery, zebrane = dict(self.bramka.store), self.generacje(), self.numer
+                with mock.patch.object(dbstore, 'stage_xz', side_effect=za_duza):
+                    for zapis, pytania in (([NOTATKA], 1), ([], 0)):        # następny cykl czeka: nie pyta źródeł i nic nie zapisuje
+                        self.bramka.zapisy.clear(); self.bramka.zadania.clear()
+                        kod, out, tekst = self.cykl(uklad)
+                        self.assertEqual((kod, out['size_state'], out['kv_written_keys']), (7, 'refused', zapis), tekst)
+                        self.assertEqual(([k for k, _, _ in self.bramka.zapisy], self.numer - zebrane), (zapis, pytania))
+                        self.assertNotIn('DELETE', {m for m, _, _ in self.bramka.zadania})
+                        zebrane = self.numer
+                        self.assertEqual({k: v for k, v in self.bramka.store.items() if k != NOTATKA}, przed)
+                self.assertEqual(self.generacje(), numery)
+                self.assertEqual(self.dobre(1, uklad, minuty=120)['layout'], uklad)
+                self.dobre(3, uklad)
+                self.assertEqual((self.meta()['generation'], self.smieci()), (numery[0] + 4, []))
+                self.assertEqual([k for k in self.bramka.store if '/g/' in k and uklad == 'xz-ab'], [])
+
+    def test_alarm_miejsca(self):
+        """Dane są zapisane w obu przypadkach: sam alarm to kod 6, a porażka źródła zostaje kodem 1. Komunikat podaje układ zapisu."""
+        self.dobre(3, 'xz-ab')
+        limit = self.meta()['bytes'] * 100 // 95
+        for odmowa, wynik, kod, uklad in ((None, 0, 6, 'xz-gen'), (None, 1, 1, 'xz-gen'), (403, 0, 6, 'xz-ab')):
+            with self.subTest(odmowa=odmowa, wynik=wynik), mock.patch.object(dbstore, 'RAW_READ_LIMIT', limit):
+                self.bramka.odmawia = lambda metoda, klucz: odmowa if metoda == 'PUT' and '/g/' in klucz else None
+                with mock.patch.object(cycle, 'gi', side_effect=lambda *a, **kw: subprocess.CompletedProcess(
+                        a, wynik, stdout=self.zbierz(*a, **kw).stdout, stderr='')):
+                    otrzymany, out, tekst = self.cykl()
+                self.assertEqual((otrzymany, out['layout'], out['size_state'], out['size_limit'], out['size_used_pct'] >= 90),
+                                 (kod, uklad, 'alarm', 'raw', True), tekst)
+                self.assertIn(f'::error::Magazyn GI ({uklad}): zajęte', tekst)
+                self.assertEqual(self.meta()['generation'], out['generation'])
 
 
 class Odzyskanie(Magazyn):

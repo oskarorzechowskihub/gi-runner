@@ -47,7 +47,10 @@ jobs:
           # DEC-17 krok 2 (runner/retention.py) — przygotowany, NIEAKTYWNY: aktywacja wyłącznie decyzją właściciela przez zmienne repozytorium
           GI_DB_COMPACT: ${{ vars.GI_DB_COMPACT || '0' }}        # 1 = baza po VACUUM INTO, xz preset 9 (te same dane, mniej bajtów)
           GI_DB_RETENTION: ${{ vars.GI_DB_RETENTION || 'off' }}  # off | plan (tylko liczby) | apply (archiwum w KV + odczyt zwrotny, potem DELETE; wymaga GI_DB_COMPACT=1)
-        run: python -m runner.cycle
+        # Kod 6 = alarm miejsca w magazynie po udanym zapisie. Dane są bezpieczne, więc przebieg jest udany: wieczorna dostawa
+        # (gi-drive-daily.yml) rusza od razu tylko po udanym cyklu, a bez niego czeka na własny, opóźniany harmonogram.
+        # Alarm zostaje jako ::error:: w przebiegu i zgłoszenie STORAGE_SIZE.
+        run: python -m runner.cycle || { kod=$?; [ "$kod" -eq 6 ] || exit "$kod"; }
   drive-acceptance:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/gi-drive-personal-20261202'
     concurrency:

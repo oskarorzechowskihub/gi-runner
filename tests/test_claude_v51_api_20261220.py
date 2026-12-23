@@ -408,14 +408,25 @@ class QueueSnapshot(unittest.TestCase):
     def test_snapshot_waits_for_a_change_in_progress(self) -> None:
         worker = self.worker()
         got: list[dict] = []
-        worker.lock.acquire()
+        lock, reached = worker.lock, threading.Event()
+
+        class Watched:                                    # ta sama blokada, która mówi, że czytelnik do niej doszedł
+            def __enter__(self) -> None:
+                reached.set()
+                lock.acquire()
+
+            def __exit__(self, *_: object) -> None:
+                lock.release()
+        worker.lock = Watched()
+        lock.acquire()
         reader = threading.Thread(target=lambda: got.append(worker.snapshot()))
         reader.start()
-        time.sleep(0.2)
-        self.assertEqual(got, [])                         # bariera: czytelnik czeka na zakończenie zmiany
+        while reader.is_alive() and not reached.wait(0.01):
+            pass
+        self.assertEqual((reached.is_set(), got), (True, []))     # bariera: czytelnik czeka na zakończenie zmiany
         worker.queued.add("a")
         worker.current = "b"
-        worker.lock.release()
+        lock.release()
         reader.join(5)
         self.assertEqual(got, [{"auto": False, "running": "b", "queued": ["a"]}])
 
