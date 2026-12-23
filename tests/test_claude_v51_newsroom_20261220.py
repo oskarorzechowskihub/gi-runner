@@ -252,6 +252,23 @@ class EventTimeHasAnUpperBound(Base):
         self.assertEqual(where["p:src-new:import"], "BACKFILL")
         self.assertNotIn("p:src-a:przyszle", [e["canonical_id"] for e in found["EVENT"] + found["EVENT_UPDATE"]])
 
+    def test_act_signed_in_the_future_stays_on_the_list_with_a_warning(self) -> None:
+        # DU/2026/1760 z 23 XII 2026: źródło podało podpisanie 2027-12-17, a pakiet wypisał akt jak zwykły termin
+        import gi_editorial_handoff as handoff
+        self.first_import_done("src-a")
+        self.put(self.press("p:src-a:przyszle", occurred="2026-12-20T09:00:00Z"))
+        self.put(Record("eli:src-a:rok", "legal_act", "src-a", "rok", {"display_address": "Dz.U. 2026 poz. 2"}, GOOD,
+                        title="Rozporządzenie z dnia 15 grudnia 2026 r.", occurred_at="2027-12-15", published_at="2027-12-17",
+                        document_url="https://src-a.gov.pl/rok"))
+        package = handoff.build(self.feed(), {"src-a": {"public": True, "attribution": "Fixture"}})
+        self.assertEqual([(a["canonical_id"], "date_note" in a) for a in package["dates_ahead"]],
+                         [("p:src-a:przyszle", False), ("eli:src-a:rok", True)])
+        self.assertEqual([line for line in handoff.render(package).splitlines() if line.startswith("- 202")],
+                         ["- 2027-12-15: Rozporządzenie z dnia 15 grudnia 2026 r. (**data podpisania ze źródła jest w przyszłości — "
+                          "błąd do sprawdzenia, nie termin**)", "- 2026-12-20T09:00:00Z: Komunikat p:src-a:przyszle"])
+        package["dates_ahead"] = package["dates_ahead"][:1] * 42 + package["dates_ahead"][1:]      # limit 30 wierszy: ostrzeżenie zostaje
+        self.assertIn("błąd do sprawdzenia, nie termin", handoff.render(package))
+
 
 class IndependentConfirmation(Base):
     """GI-062: CROSS_SOURCE tylko od niezależnego, sprawdzonego rekordu znanego na cutoff."""

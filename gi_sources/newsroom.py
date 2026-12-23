@@ -336,6 +336,8 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 if (record["occurred_at"] or "") > until:
                     if entity not in ahead_ids:
                         ahead_ids.add(entity)
+                        if record["record_type"] == "legal_act":     # DU/2026/1760 came from ELI signed on 2027-12-17 (23 XII 2026)
+                            item["date_note"] = "data podpisania ze źródła jest w przyszłości — błąd do sprawdzenia, nie termin"
                         ahead.append((record["occurred_at"], entity, item))
                 else:
                     out["BACKFILL"].append({**item, "reason": "data zdarzenia po zamknięciu wydania — do sprawdzenia, nie wydarzenie"})
