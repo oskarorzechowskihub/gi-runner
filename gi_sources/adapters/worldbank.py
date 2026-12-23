@@ -98,7 +98,7 @@ class WorldBankCoreIndicators(SourceAdapter):
     parser_version = "worldbank-wdi/1"
     domain = "economy"
     rights = WB_RIGHTS
-    schedule = SchedulePolicy(interval_seconds=24 * 3600, freshness_seconds=400 * 86400)
+    schedule = SchedulePolicy(interval_seconds=24 * 3600, freshness_seconds=7 * 86400)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=60.0, max_requests_per_run=9, max_response_bytes=8_000_000)
     INDICATORS = {
         "SP.POP.TOTL": ("LEVEL", "osoby", "Ludność ogółem", "NOT_APPLICABLE"),

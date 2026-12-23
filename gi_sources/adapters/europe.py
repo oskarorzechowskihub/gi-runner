@@ -194,7 +194,7 @@ class EurostatHicpEuroArea(SourceAdapter):
     rights = Rights(ref=CATALOG + "eurostat-hicp-euro-area", attribution="Źródło: Eurostat, zbiór prc_hicp_minr; data pobrania zapisana przy wartości",
                     terms_url="https://ec.europa.eu/eurostat/help/copyright-notice", public_projection="ALLOW",
                     note="Catalog V4: ALLOW for EA20/TOTAL HICP only; structured values, raw bodies not stored.")
-    schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=40 * 86400)
+    schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=5 * 86400)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=40.0, max_requests_per_run=2, max_response_bytes=2_000_000)
     UNITS = {
         "I25": ("INDEX", "indeks, 2025=100", "HICP strefy euro, indeks (2025=100)"),
@@ -302,7 +302,7 @@ class EurostatEuCore(SourceAdapter):
     rights = Rights(ref=SUPPLEMENT + "eurostat-eu-core", attribution="Źródło: Eurostat (zbiory prc_hicp_minr, une_rt_m, namq_10_gdp, demo_pjan); data pobrania zapisana przy wartości",
                     terms_url="https://ec.europa.eu/eurostat/help/copyright-notice", public_projection="ALLOW",
                     note="Eurostat copyright notice: statistical data reusable, also commercially, with source acknowledgement.")
-    schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=120 * 86400)
+    schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=5 * 86400)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=60.0, max_requests_per_run=4, max_response_bytes=4_000_000)
     observation_dates = "DATASET"          # GI-I36: `updated` dates the whole dataset, not each period's value
     # key → (dataset, filter, frequency, months/years of history, measure, unit, name, seasonal adjustment, price basis)
