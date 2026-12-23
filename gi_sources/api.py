@@ -163,9 +163,11 @@ class Api:
         adapter = self.adapters[source_id]
         state = store.source_state(source_id) or {}
         # Records the source answered with but GI refused, in the run behind last_success_at. PARTIAL alone does not tell
-        # them from records left for the next run, and a complete run may refuse some too; None = no such run is kept.
-        run = store.db.execute("SELECT rejected FROM runs WHERE source_id=? AND status IN ('OK','OK_NO_CHANGE','PARTIAL') "
-                               "ORDER BY started_at DESC LIMIT 1", (source_id,)).fetchone()
+        # them from records left for the next run, and a complete run may refuse some too; None = that run is not kept
+        # (retention removes an old PARTIAL run and may leave an older successful one: its number is about other data).
+        run = store.db.execute("SELECT rejected FROM runs WHERE source_id=? AND finished_at=? "
+                               "AND status IN ('OK','OK_NO_CHANGE','PARTIAL') ORDER BY started_at DESC LIMIT 1",
+                               (source_id, state.get("last_success_at"))).fetchone()
         return {"source_id": source_id, "title": adapter.title, "publisher": adapter.publisher,
                 "freshness": freshness(state, adapter, now), "last_success_at": state.get("last_success_at"),
                 "last_success_rejected": run["rejected"] if run else None,
