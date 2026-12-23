@@ -131,8 +131,9 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
 - `same_disk: true` ostrzega, że kopia nie przeżyje awarii dysku.
 - Dziennik wyprzedzający zegar (data komputera na chwilę skoczyła) to `CLOCK_INCONSISTENT` i kod 1: do tej daty nic nie jest
   pobierane. Przenieś z folderu kopie z przyszłą datą i odtwórz wcześniejszą do nowego katalogu.
-- `status` zwraca 1, gdy któraś kopia jest uszkodzona (`DAMAGED`), ma inną historię (`OTHER_STORE`, kopiowanie stoi) albo
-  brakuje bazy lub folderu, i pokazuje to, co zostało.
+- `status` zwraca 1, gdy któraś kopia jest uszkodzona (`DAMAGED`) albo ma inną historię (`OTHER_STORE`, kopiowanie stoi), gdy
+  dziennika bazy nie da się odczytać (`STORE_UNREADABLE` przy dobrych kopiach: nowe nie powstają) oraz gdy brakuje bazy lub
+  folderu, i pokazuje to, co zostało.
 - Zapisuje jeden proces naraz: blokada katalogu danych obejmuje kwadrans i kopię.
 - Odbiór w chmurze: zabicie procesu na każdej linii kopiowania i odtwarzania, wyścig sześciu procesów, zapis w trakcie
   kopiowania, dysk po cichu zapisujący inne bajty, dwie bazy z jednej kopii w jednym folderze, dziewięć za małych dysków

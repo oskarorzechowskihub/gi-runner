@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import errno
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ from gi_sources.registry import DB_NAME
 from gi_sources.runner import Scheduler
 from gi_sources.store import SourceStore
 from runner import local_copies, local_runtime
-from runner.local_copies import CopyError, LEDGER, MANIFEST, check, copies, make, restore
+from runner.local_copies import CopyError, LEDGER, MANIFEST, check, copies, make, restore, states
 from runner.local_runtime import LocalRuntime
 from test_claude_backoff_host_20261219 import feed
 from test_claude_review_sources_20261218 import Clock, FakeSource, reply
@@ -383,6 +384,56 @@ class LocalCopies(unittest.TestCase):
         shutil.rmtree(self.data)
         code, said = self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")
         self.assertEqual((code, said[0]["copies"]), (1, {newest: "OK", other: "OTHER_STORE", **dict.fromkeys(common, "OK")}))
+
+    def test_one_failed_read_never_makes_an_own_copy_foreign(self):
+        """Nośnik raz nie oddał pliku, a chwilę potem już tak: sprawdzone dla każdego odczytu kopii z osobna."""
+        self.three_copies()
+        real, targets = os.posix_fadvise, (self.base / f"nowa-{number}" for number in itertools.count())
+
+        def copied():
+            self.slot()
+            return self.make(keep=3)["copy"]
+
+        for work, undisturbed in ((copied, "SAVED"), (lambda: restore(self.folder, next(targets))["restore"], "RESTORED"),
+                                  (lambda: set(states(self.data, self.folder).values()), {"OK"})):
+            for failing in itertools.count(1):
+                reads = itertools.count(1)
+
+                def from_the_medium(*args):
+                    if next(reads) == failing:
+                        raise OSError(errno.EIO, "chwilowy błąd")
+                    return real(*args)
+
+                with mock.patch.object(local_copies.os, "posix_fadvise", from_the_medium):
+                    try:
+                        told = work()
+                    except (CopyError, OSError) as error:        # np. nie dało się odczytać właśnie zapisanej kopii
+                        told = str(error)
+                if next(reads) <= failing:                       # tylu odczytów już nie ma, więc żaden nie zawiódł
+                    break
+                self.assertNotRegex(str(told), "OTHER_STORE|SEVERAL_STORES", (undisturbed, failing))
+            self.assertEqual((told, failing > 6), (undisturbed, True))
+
+    def test_a_damaged_ledger_of_the_store_is_not_a_missing_one(self):
+        """Uszkodzona strona ze starszymi kwadransami, których `status` nie pokazuje: nowe kopie nie powstają, więc nic nie jest „OK”."""
+        self.slot(count=120)                                         # dziennik na kilku stronach
+        self.make()
+        self.slot()
+        self.make()
+        (newest, older), ledger = self.names(), self.data / LEDGER
+        self.damage(self.folder / older)
+        good = ledger.read_bytes()
+        rows = next(at for at in range(4096, len(good), 4096) if good[at] == 13 and b"2026-12-20T10:04" in good[at:at + 4096])   # 13: strona z wierszami
+        for at, bit, slots in ((rows, 0xFF, 20), (good.rindex(b"KEY", 0, 4096), 0x80, {"error": "UnicodeDecodeError"})):
+            ledger.write_bytes(good[:at] + bytes([good[at] ^ bit]) + good[at + 1:])
+            with self.subTest(slots=slots):
+                with self.assertRaises((sqlite3.DatabaseError, UnicodeDecodeError)):
+                    self.make()
+                code, said = self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")
+                shown = said[0]["slots"] if isinstance(slots, dict) else len(said[0]["slots"])
+                self.assertEqual((code, shown, said[0]["copies"]), (1, slots, {newest: "STORE_UNREADABLE", older: "DAMAGED"}))
+        ledger.unlink()                                              # dopiero bez dziennika porównanie jest z najnowszą dobrą kopią
+        self.assertEqual(states(self.data, self.folder), {newest: "OK", older: "DAMAGED"})
 
     def test_after_a_clock_jump_the_store_goes_on_from_a_copy_made_before_it(self):
         """Data na chwilę skoczyła o rok: dziennik i kopia mają kwadrans z przyszłości, więc baza czekałaby do tej daty."""
