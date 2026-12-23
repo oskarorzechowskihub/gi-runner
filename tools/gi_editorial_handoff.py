@@ -451,7 +451,7 @@ def render(pkg: dict) -> str:
                   + (f" (w tym {same} to tylko zmiana oznaczenia u źródła, wartość bez zmian)" if same else "") + ". "
                   f"Uzupełnione starsze okresy: {st['older_periods_backfilled']}.", "", "## Terminy w najbliższych dniach", ""]
     lines += [f"- {a.get('occurred_at', '?')}: {a['title']}" + (f" (**{a['date_note']}**)" if a.get("date_note") else "")
-              for a in pkg["dates_ahead"][:MD_DATES_AHEAD]] or ["- brak"]
+              for a in sorted(pkg["dates_ahead"], key=lambda a: "date_note" not in a)[:MD_DATES_AHEAD]] or ["- brak"]   # ostrzeżenia pierwsze: nie wypadną za limitem
     lines += omitted_line(len(pkg["dates_ahead"]), min(len(pkg["dates_ahead"]), MD_DATES_AHEAD), "dates_ahead")
     ex = pkg["excluded"]
     lines += ["", "## Wyłączone z pakietu", "",

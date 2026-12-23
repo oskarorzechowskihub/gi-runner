@@ -264,9 +264,10 @@ class EventTimeHasAnUpperBound(Base):
         self.assertEqual([(a["canonical_id"], "date_note" in a) for a in package["dates_ahead"]],
                          [("p:src-a:przyszle", False), ("eli:src-a:rok", True)])
         self.assertEqual([line for line in handoff.render(package).splitlines() if line.startswith("- 202")],
-                         ["- 2026-12-20T09:00:00Z: Komunikat p:src-a:przyszle",
-                          "- 2027-12-15: Rozporządzenie z dnia 15 grudnia 2026 r. (**data podpisania ze źródła jest w przyszłości — "
-                          "błąd do sprawdzenia, nie termin**)"])
+                         ["- 2027-12-15: Rozporządzenie z dnia 15 grudnia 2026 r. (**data podpisania ze źródła jest w przyszłości — "
+                          "błąd do sprawdzenia, nie termin**)", "- 2026-12-20T09:00:00Z: Komunikat p:src-a:przyszle"])
+        package["dates_ahead"] = package["dates_ahead"][:1] * 42 + package["dates_ahead"][1:]      # limit 30 wierszy: ostrzeżenie zostaje
+        self.assertIn("błąd do sprawdzenia, nie termin", handoff.render(package))
 
 
 class IndependentConfirmation(Base):
