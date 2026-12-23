@@ -1,8 +1,9 @@
 """Tomy historii bazy GI (runner/volumes.py): podział kopii bez straty. Dane syntetyczne, bez sieci. python -m unittest tests.test_claude_r52_tomy_20261223 -v"""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
+import io
 import itertools
 import json
 import lzma
@@ -32,19 +33,19 @@ WHEN = {'run_id': 'r', 'parser_version': 'p/1', 'rights_ref': 'rights:test'}
 
 
 def voting(store, number, votes, now, topic='pierwsza', occurred=None):
-    key = 'tst:voting:%d' % number
+    key, votes_key = 'sejm:10:voting:1:%d' % number, 'sejm:10:voting-votes:1:%d' % number
     common = {'source_id': 'sejm-votings', 'response_sha256': '%064x' % number, 'occurred_at': occurred or now, 'title': 'Głosowanie %d' % number}
     store.put_record(Record(key, 'sejm_voting', source_record_id=str(number),
-                            payload={'sitting': 1, 'voting_number': number, 'topic': topic, 'date_local': now[:10]}, **common),
+                            payload={'term': 10, 'sitting': 1, 'voting_number': number, 'topic': topic, 'date_local': now[:10]}, **common),
                      now=now, **WHEN)
     clubs = {}
     for _mp, _name, club, vote in votes:
         clubs.setdefault(club or '-', {}).setdefault(vote, 0)
         clubs[club or '-'][vote] += 1
-    store.put_record(Record(key + ':votes', 'sejm_voting_votes', source_record_id=str(number) + '/votes',
+    store.put_record(Record(votes_key, 'sejm_voting_votes', source_record_id=str(number) + '/votes',
                             payload={'votes_count': len(votes), 'clubs': clubs}, **common), now=now, **WHEN)
-    store.replace_votes(key + ':votes', votes)
-    store.put_link(Link(key, 'HAS_INDIVIDUAL_VOTES', key + ':votes', {'basis': 'test'}), source_id='sejm-votings', now=now)
+    store.replace_votes(votes_key, votes)
+    store.put_link(Link(key, 'HAS_INDIVIDUAL_VOTES', votes_key, {'basis': 'test'}), source_id='sejm-votings', now=now)
 
 
 def ballot(number, size=6):
@@ -60,8 +61,11 @@ def collect(path, first, days, start=0):
         store.put_series(Series('nbp:A:EUR', 'nbp-exchange-rates', 'A:EUR', 'EUR', 'PLN', 'D', 'PL', 'REFERENCE_RATE_MID',
                                 'https://api.nbp.pl/x'), now=utc_text(first), parser_version='p/1', rights_ref='rights:test')
         for key, kind in (('sejm:10:process:7', 'sejm_process'), ('eli:DU/2026/7', 'legal_act'), ('rm:agenda:UD7', 'government_project')):
-            store.put_record(Record(key, kind, source_id='sejm-votings', source_record_id=key, payload={'n': 7}, response_sha256='7' * 64),
+            store.put_record(Record(key, kind, source_id='sejm-votings', source_record_id=key, payload={'number': '7', 'stages': []}, response_sha256='7' * 64),
                              now=utc_text(first), **WHEN)
+        for mp, name, club, _vote in ballot(0):
+            store.put_record(Record('sejm:10:mp:%d' % mp, 'sejm_mp', source_id='sejm-members', source_record_id=str(mp), title=name,
+                                    payload={'term': 10, 'club': club}, response_sha256='8' * 64), now=utc_text(first), **WHEN)
         for day in range(start, start + days):
             now = utc_text(first + timedelta(days=day))
             for source in ('sejm-votings', 'nbp-exchange-rates'):
@@ -103,13 +107,15 @@ def counted_uuid(start=1):
 
 
 class Case(unittest.TestCase):
+    DAYS = 70
+
     @classmethod
     def setUpClass(cls):
         cls.shared = Path(tempfile.mkdtemp(prefix='gi-tomy-'))
         cls.addClassCleanup(shutil.rmtree, cls.shared, True)
         cls.base = cls.shared / 'baza.sqlite3'
         with counted_uuid():
-            collect(cls.base, FIRST, 70)
+            collect(cls.base, FIRST, cls.DAYS)
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix='gi-tomy-'))
@@ -152,7 +158,7 @@ class SplitAndBuild(Case):
 
     def test_the_proof_sees_any_difference(self):
         reference = volumes.digest(self.db)
-        for sql, table in (("UPDATE voting_votes SET vote='NOT_VOTED' WHERE canonical_id='tst:voting:1:votes' AND mp_id=2", 'voting_votes'),
+        for sql, table in (("UPDATE voting_votes SET vote='NOT_VOTED' WHERE canonical_id='sejm:10:voting-votes:1:1' AND mp_id=2", 'voting_votes'),
                            ("UPDATE runs SET rowid=rowid+1000 WHERE run_id='run-sejm-votings-3'", 'runs'),
                            ("DELETE FROM fetch_receipts WHERE fetch_id=5", 'fetch_receipts'),
                            ("UPDATE observations SET value=value+1e-9 WHERE period='2026-12-01'", 'observations'),
@@ -215,6 +221,135 @@ class SplitAndBuild(Case):
             volumes.build(hot, [tomes[0], *tomes], self.dir / 'pelna.sqlite3')
 
 
+class Readers(Case):
+    """Dowód o czytelnikach (runner/volumes_proof.py): każde pytanie jest zadane, a każda odpowiedź rozstrzyga o wyniku."""
+    DAYS = 5
+    NOW = datetime(2026, 11, 24, 6, 0, tzinfo=timezone.utc)                      # koniec danych: okno drugiego wydania jeszcze trwa
+    WINDOWS = {date(2026, 11, 23): ('2026-11-22T19:45:00Z', '2026-11-23T19:45:00Z', datetime(2026, 11, 23, 19, 45, tzinfo=timezone.utc)),
+               date(2026, 11, 24): ('2026-11-23T19:45:00Z', '2026-11-24T19:45:00Z', NOW)}
+
+    def proof(self, editions=tuple(WINDOWS), history=0, spoil=None):
+        """(wyniki dowodu, [(czytelnik, pytanie, odpowiedź)]). Odpowiedź numer `spoil` jest podmieniona na inną."""
+        calls = []
+
+        def watched(reader, real, spoiled):
+            def call(*args, **options):
+                if sys._getframe(1).f_globals['__name__'] != volumes_proof.__name__:
+                    return real(*args, **options)                                # czytelnicy pytają też siebie nawzajem
+                if reader == 'get':
+                    asked = (args[1].removeprefix(PREFIX), *sorted((key, value) for key, value in args[2].items()
+                                                                   if key != 'offset' and (key, value) != ('limit', '7')))
+                else:
+                    asked = (*(a for a in args if isinstance(a, (str, date))),
+                             *sorted((key, value) for key, value in options.items() if isinstance(value, (str, date, type(None)))))
+                number = len(calls)
+                calls.append(None)
+                answer = real(*args, **options)
+                calls[number] = reader, asked, answer
+                return spoiled(answer) if number == spoil else answer
+            return call
+        more_items, more_keys = lambda answer: [*answer, 'x'], lambda answer: {**answer, 'x': 1}  # noqa: E731
+        with ExitStack() as patches:
+            for place, reader, spoiled in (
+                    (volumes_proof.briefing, 'build_brief', more_keys), (volumes_proof.briefing, 'render_markdown', lambda text: text + 'x'),
+                    (volumes_proof, 'build_feed', more_keys), (SourceStore, 'source_states_at', more_items),
+                    (volumes_proof, 'unrecovered_details', more_items), (volumes_proof, 'build_export', more_keys),
+                    (volumes_proof.portal_contract_v2, 'upgrade', more_keys), (volumes_proof, 'coverage_matrix', more_keys),
+                    (volumes_proof, 'export_rows', more_items), (Api, 'get', lambda answer: (answer[0], more_keys(answer[1])))):
+                patches.enter_context(mock.patch.object(place, reader, watched(reader, getattr(place, reader), spoiled)))
+            patches.enter_context(mock.patch.object(volumes_proof, 'PAGE', 7))
+            return volumes_proof.answers(self.db, list(editions), history), calls
+
+    def test_every_reader_is_asked_about_everything(self):
+        _, calls = self.proof()
+        expected = [('coverage_matrix', (self.NOW,)), *(('export_rows', (('schema', schema), ('since', None))) for schema in ('sd-audit/1', 'sd-audit/2'))]
+        for day, (since, until, seen) in self.WINDOWS.items():
+            expected += [('build_brief', (('now', seen), ('since', since))), ('render_markdown', ()), ('source_states_at', (until,)),
+                         ('build_feed', (('edition', day), ('now', seen))), ('build_feed', (('edition', day), ('now', self.NOW))),
+                         ('unrecovered_details', (since, until)), ('build_export', (('edition', day), ('now', seen))), ('upgrade', (('now', seen),))]
+        self.assertCountEqual([call[:2] for call in calls if call[0] != 'get'], expected)
+        self.assertTrue(all('countries_available' in answer for reader, _, answer in calls if reader == 'upgrade'))
+
+        ids = {one for one, in rows(self.db, 'SELECT canonical_id FROM records')}
+        expected = {(path,) for path in ('/status', '/coverage', '/ecosystem/module-status', '/poland/sejm/overview', '/poland/sejm/sittings',
+                                         '/poland/sejm/mps', '/economy/poland', '/economy/series', '/changes', '/events', '/ecosystem/audit',
+                                         '/poland/government/projects', '/poland/sejm/votings', '/poland/sejm/processes', '/poland/law/acts',
+                                         '/poland/legislation/lifecycle', '/poland/sejm/interpellations', '/poland/sejm/processes/7',
+                                         '/poland/law/acts/DU/2026/7')}
+        expected |= {('/changes', ('all', '1')), ('/search', ('q', 'ustaw')), ('/poland/government/project', ('id', 'rm:agenda:UD7')),
+                     ('/economy/observations', ('id', 'nbp:A:EUR'), ('revisions', '1'))}
+        expected |= {('/records/history', ('id', one)) for one in ids} | {('/poland/sejm/mps/%d' % mp, ('limit', '200')) for mp in range(1, 7)}
+        expected |= {('/poland/sejm/votings/1/%d' % number,) for number in range(self.DAYS)}
+        for day, (since, until, _seen) in self.WINDOWS.items():
+            expected |= {(path, ('date', str(day))) for path in ('/editorial/newsroom', '/overview/current', '/poland/sejm/overview')}
+            expected |= {('/editorial/brief', ('since', since)), ('/calendar', ('from', str(day)), ('to', str(day + timedelta(days=30))))}
+            expected |= {('/editorial/brief/list', ('list', name), ('since', since), ('until', until)) for name in
+                         ('process_steps', 'sejm_sittings', 'acts_published', 'acts_ahead', 'sittings_ahead', 'committee_sittings_ahead', 'needs_validation')}
+        answered = {}                                                            # na każde pytanie: ostatnia strona
+        for reader, asked, answer in calls:
+            if reader == 'get':
+                self.assertEqual(answer[0], 200, asked)                          # dwie takie same odmowy niczego by nie dowodziły
+                answered[asked] = answer[1]
+        self.assertEqual(answered.keys(), expected)
+        self.assertEqual([asked for asked, body in answered.items() if (body['data'] or {}).get('next_offset') is not None], [])
+        pages = [asked for reader, asked, _ in calls if reader == 'get'].count(('/changes', ('all', '1')))
+        self.assertGreater(pages, 2)
+
+    def test_every_single_answer_counts(self):
+        day = date(2026, 11, 23)
+        reference, calls = self.proof([day])
+        self.assertEqual(self.proof([day])[0], reference)
+        named = {'build_brief': {'pakiet dnia'}, 'render_markdown': {'pakiet dnia (md)'}, 'source_states_at': {'stan źródeł'},
+                 'build_feed': {'plan 23.11 19:45', 'plan 24.11 06:00'}, 'unrecovered_details': {'porzucone szczegóły'},
+                 'build_export': {'portal v1', 'portal v2'}, 'upgrade': {'portal v2'}, 'coverage_matrix': {'pokrycie'},
+                 'export_rows': {'sd-audit/1', 'sd-audit/2'}}
+        touched = {}
+        for number, (reader, asked, _answer) in enumerate(calls):
+            spoiled = self.proof([day], spoil=number)[0]
+            self.assertEqual(spoiled.keys(), reference.keys())
+            changed = {name for name in reference if spoiled[name] != reference[name]}
+            self.assertTrue(changed, (reader, asked))
+            if reader == 'get':
+                self.assertEqual((len(changed), min(changed)[:4]), (1, 'API '), asked)
+            touched.setdefault(reader, set()).update(name.removeprefix(f'{day} ') for name in changed)
+        api = touched.pop('get')
+        self.assertEqual(touched, named)
+        self.assertEqual({name.removeprefix(f'{day} ') for name in reference}, api.union(*named.values()))
+
+    def test_a_sample_is_smaller_and_never_empty(self):
+        whole, sample = ([asked[0] for reader, asked, _ in self.proof(history=history)[1] if reader == 'get'] for history in (0, 2))
+        self.assertEqual(set(whole), {*sample, *(path for path in whole if path.startswith(('/poland/sejm/mps/', '/poland/sejm/votings/')))})
+        for path in ('/records/history', '/poland/sejm/mps/', '/poland/sejm/votings/'):
+            asked = [sum(one.startswith(path) for one in all_of) for all_of in (sample, whole)]
+            self.assertTrue(2 <= asked[0] < asked[1], (path, asked))
+        self.assertEqual(self.proof(history=10**6)[0], self.proof()[0])
+
+    def tell(self, *args, answers):
+        out = io.StringIO()
+        with mock.patch.object(volumes_proof, 'answers', side_effect=answers) as asked, redirect_stdout(out):
+            code = volumes_proof.main([str(arg) for arg in args])
+        return code, json.loads(out.getvalue()), asked
+
+    def test_one_difference_anywhere_is_code_1_and_has_a_name(self):
+        other = self.dir / 'inna.sqlite3'
+        shutil.copyfile(self.db, other)
+        days = ('--edition', '2026-11-23', '--edition', '2026-11-24')
+        good = {'pokrycie': 'a', 'API /status': 'b'}
+        code, told, asked = self.tell(self.db, other, *days, answers=[good, good])
+        counted = sum(rows(self.db, f'SELECT COUNT(*) FROM {table}')[0][0] for table in volumes.digest(self.db)['tables'])
+        self.assertEqual((code, told), (0, {'identical': True, 'rows': counted, 'tables': len(volumes.digest(self.db)['tables']),
+                                            'different_tables': [], 'answers': 2, 'different_answers': []}))
+        self.assertEqual([call.args for call in asked.call_args_list], [(path, list(self.WINDOWS), 200) for path in (self.db, other)])
+        self.assertEqual([call.args[2] for call in self.tell(self.db, other, *days, '--history', 0, answers=[good, good])[2].call_args_list], [0, 0])
+        for wrong, names in (({**good, 'pokrycie': 'c'}, ['pokrycie']), ({'pokrycie': 'a'}, ['API /status']), ({**good, 'nowa': 'd'}, ['nowa'])):
+            code, told, _ = self.tell(self.db, other, *days, answers=[good, wrong])
+            self.assertEqual((code, told['identical'], told['different_tables'], told['different_answers']), (1, False, [], names))
+        with closing(sqlite3.connect(other)) as con, con:
+            con.execute('DELETE FROM fetch_receipts WHERE fetch_id=2')
+        code, told, _ = self.tell(self.db, other, *days, answers=[good, good])
+        self.assertEqual((code, told['identical'], told['different_tables'], told['different_answers']), (1, False, ['fetch_receipts'], []))
+
+
 class CollectionGoesOn(Case):
     """Ta sama praca na pełnej bazie i na części gorącej daje po złożeniu tę samą bazę."""
 
@@ -228,7 +363,7 @@ class CollectionGoesOn(Case):
 
     def swap(self, store, number, now):
         """Zamiana głosów dwóch posłów tego samego klubu: podsumowanie klubów i skrót rekordu zostają te same."""
-        votes, key = ballot(number), 'tst:voting:%d:votes' % number
+        votes, key = ballot(number), 'sejm:10:voting-votes:1:%d' % number
         votes[0], votes[4] = (*votes[0][:3], votes[4][3]), (*votes[4][:3], votes[0][3])
         self.assertEqual(votes[0][2], votes[4][2])
         content = lambda: tuple(store.db.execute('SELECT content_sha256, occurred_at FROM records WHERE canonical_id=?', (key,)).fetchone())  # noqa: E731
@@ -249,7 +384,7 @@ class CollectionGoesOn(Case):
                 voting(store, 3, [], now)                                # już bez głosów imiennych
                 self.swap(store, 4, now)
         hot, _ = self.after(work)
-        self.assertEqual(rows(hot, "SELECT COUNT(*) FROM voting_votes WHERE canonical_id='tst:voting:3:votes'"), [(0,)])
+        self.assertEqual(rows(hot, "SELECT COUNT(*) FROM voting_votes WHERE canonical_id='sejm:10:voting-votes:1:3'"), [(0,)])
 
     def test_votes_closed_twice(self):
         hot, tomes, entries = self.parts()
@@ -266,7 +401,7 @@ class CollectionGoesOn(Case):
         last, blob, entry = volumes.close(later, *month, Path(tempfile.mkdtemp(dir=self.dir)))
         final = last.parent / 'tom-4.sqlite3'
         final.write_bytes(volumes.unpack(blob, entry))
-        self.assertIn(('tst:voting:1:votes',), rows(final, 'SELECT canonical_id FROM votes_of'))
+        self.assertIn(('sejm:10:voting-votes:1:1',), rows(final, 'SELECT canonical_id FROM votes_of'))
         self.same(self.db, volumes.build(last, [*tomes, again, final], self.dir / 'pelna.sqlite3'))
 
     def test_the_real_scheduler(self):
