@@ -485,8 +485,8 @@ def newest_copy(report, hours):
                  "state": "CLOCK_INCONSISTENT" if age * 3600 < -SLOT_SECONDS else "TOO_OLD" if age > limit else "OK"}
     finished = [row for row in report["slots"] if row["status"] != "RUNNING"] if isinstance(report["slots"], list) else []
     if finished and age > limit:
-        if name and finished[0]["slot"] - taken_at(name).timestamp() <= limit * 3600:
-            found["cause"] = "NOT_RUNNING"
+        if name and finished[0]["slot"] + SLOT_SECONDS - taken_at(name).timestamp() < limit * 3600:
+            found["cause"] = "NOT_RUNNING"                       # ostatni kwadrans skończył się, zanim kopia była za stara
         elif last.get("copy") == "FAILED":
             found["cause"] = "FAILED"
         elif last.get("at", "") < finished[0]["finished_at"]:

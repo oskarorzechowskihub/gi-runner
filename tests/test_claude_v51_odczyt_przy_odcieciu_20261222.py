@@ -147,6 +147,17 @@ class ReadingAcrossTheCutoff(CrossingBase):
         self.expect(D)
         self.expect(NEXT, **{"pierwszy import": 1})                     # przed poprawką: „uzupełnienie starego okresu”
 
+    def test_the_store_leaves_out_an_unannounced_reading_by_itself(self) -> None:
+        self.crawl(D, "19:40:00", ("19:43:00", reading("2026-10", "3")), end="19:47:00")
+        until = newsroom.edition_window(D)[1]
+        known = self.store.latest_observations(RATE, until=until)       # bez `unannounced` od wywołującego
+        self.assertEqual([(o["period"], o["value_text"]) for o in known], [("2026-09", "2"), ("2026-08", "1")])
+        self.assertEqual(known, self.store.latest_observations(RATE, until=until, unannounced=self.store.unannounced(until)))
+
+    def test_a_correction_after_the_cutoff_is_not_an_unannounced_reading(self) -> None:
+        self.crawl(D, "19:40:00", ("19:46:00", reading("2026-09", "2.5")), end="19:47:00")
+        self.assertEqual(self.store.unannounced(newsroom.edition_window(D)[1]), {})
+
 
 class RunWithoutItsEntryAtTheCutoff(CrossingBase):
     """Wpis powstaje później niż na końcu przebiegu: proces zabity albo nieudany zapis samego wpisu."""
@@ -173,6 +184,12 @@ class RunWithoutItsEntryAtTheCutoff(CrossingBase):
         with self.assertRaises(KeyboardInterrupt):
             self.crawl(D, "19:30:00", *self.EVENING, ("19:34:00", killed), end="19:35:00")
         self.check()
+
+    def test_interrupted_run_that_started_at_the_second_of_the_cutoff(self) -> None:
+        with self.assertRaises(KeyboardInterrupt):
+            self.crawl(D, "19:45:00", ("19:45:00", reading("2026-11", "4")), ("19:45:01", killed), end="19:45:02")
+        self.expect(D, nowe=self.OCTOBER)
+        self.assertEqual(self.package(D), self.OCTOBER)
 
     def test_failed_write_of_the_entry(self) -> None:
         original = self.store.add_change

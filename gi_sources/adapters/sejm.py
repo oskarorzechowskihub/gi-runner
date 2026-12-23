@@ -738,7 +738,9 @@ class SejmLegislation(_SejmBase):
 
     def run(self, ctx: RunContext) -> None:
         term = current_term(ctx)
-        since = ctx.checkpoint("modified_since") or local_stamp(ctx.now() - timedelta(days=self.initial_days))
+        since = ctx.checkpoint("modified_since")
+        if not since or since > wall_ceiling(ctx.now()):        # GI-I43: a cursor of a clock that ran ahead skips real changes
+            since = local_stamp(ctx.now() - timedelta(days=self.initial_days))
         # The list is ordered by print number whatever sort is requested (checked against the
         # live API), so the cursor is the start time of a complete pass, not a position in it.
         pass_started = local_stamp(ctx.now() - timedelta(minutes=10))
@@ -899,7 +901,7 @@ class SejmLegislation(_SejmBase):
     def _prints(self, ctx: RunContext, term: int) -> None:
         now = ctx.now()
         last = ctx.checkpoint("prints_fetched_at")
-        if last and (now - datetime.fromisoformat(last)).total_seconds() < self.prints_every_hours * 3600:
+        if last and 0 <= (now - datetime.fromisoformat(last)).total_seconds() < self.prints_every_hours * 3600:      # GI-I43
             return
         if not ctx.can_fetch():
             ctx.mark_partial("REQUEST_BUDGET")

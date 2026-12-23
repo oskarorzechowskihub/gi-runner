@@ -22,7 +22,7 @@ from urllib.parse import quote
 from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, capped, clean_text, date_text,
                        optional, require, warsaw_local_to_utc)
 from ..store import Link, Record
-from .sejm import asked_since, local_stamp, tid
+from .sejm import asked_since, local_stamp, tid, wall_ceiling
 
 API = "https://api.sejm.gov.pl/eli"
 PUBLISHERS = ("DU", "MP")
@@ -157,7 +157,7 @@ class EliLegalActs(SourceAdapter):
         for publisher in PUBLISHERS:
             key = "published_until." + publisher
             last = ctx.checkpoint(key)
-            start = (today - timedelta(days=self.initial_days)) if last is None else \
+            start = (today - timedelta(days=self.initial_days)) if last is None or _date(last) > today else \
                 max(today - timedelta(days=self.tracking_days), _date(last) - timedelta(days=self.overlap_days))
             offset = 0
             complete = True
@@ -194,6 +194,8 @@ class EliLegalActs(SourceAdapter):
             since, started, offset = unfinished["pass_since"], unfinished["pass_started"], unfinished["offset"]
         else:
             last = ctx.checkpoint("changes_since")
+            if last and last > wall_ceiling(ctx.now()):         # GI-I43: a cursor of a clock that ran ahead skips real changes
+                last = None
             if _valid_pass(unfinished):
                 # The floor overtook an unfinished pass: what it had not read before the floor is not read any more.
                 ctx.notes["changes_gap"] = {"pass_since": unfinished["pass_since"], "offset": unfinished["offset"],

@@ -412,6 +412,7 @@ class LocalCopies(Store):
         states = {store: self.cli("--data-dir", store, "--copies-to", self.folder, "status") for store in (self.data, trial)}
         self.assertEqual((states[self.data][0], states[self.data][1][0]["copies"]), (1, {other: "OTHER_STORE", **dict.fromkeys(common, "OK")}))
         self.assertEqual((states[trial][0], set(states[trial][1][0]["copies"].values())), (0, {"OK"}))
+        self.assertEqual([states[store][1][0]["newest_copy"]["name"] for store in (self.data, trial)], [common[0], other])     # tylko własna
         # Oba dyski z bazami przepadły, a w folderze są kopie obu gałęzi: odtwarzanie odmówi, więc status też nie mówi „OK”.
         os.rename(self.folder / other, self.base / other)
         self.together(trial, self.data)
@@ -680,6 +681,38 @@ class LocalCopies(Store):
         elsewhere = self.base / "inny folder"
         elsewhere.mkdir()
         self.assertEqual(self.newest(elsewhere)[:2], (1, {"state": "NONE"}))      # `last` mówi, w którym folderze kopie są
+
+    def test_the_cause_is_known_from_the_moment_the_copy_becomes_too_old(self):
+        """Granicą jest koniec ostatniego kwadransa: pracował do progu, więc winne są próby, albo skończył się wcześniej i stał."""
+        no_space = mock.patch.object(local_copies, "_workplace", side_effect=OSError(errno.ENOSPC, "No space left on device"))
+        # początek ostatniego kwadransa (godziny po kopii; próg: 13), czy próbował zrobić kopię, przyczyna
+        for last, tried, cause in ((12.5, True, "NOT_RUNNING"), (12.75, True, "FAILED"), (13, True, "FAILED"), (12.75, False, "NOT_ATTEMPTED")):
+            with self.subTest(last=last, tried=tried):
+                self.slot()
+                taken = taken_at(self.copy(hours=0)[1]["name"])
+                self.clock.moment = taken + timedelta(hours=last, seconds=30 - SLOT)
+                self.slot()
+                if tried:
+                    with no_space:
+                        self.assertEqual(self.copy()[1]["copy"], "FAILED")
+                self.clock.moment = taken + timedelta(hours=13, seconds=60)
+                self.assertEqual({key: self.newest()[1].get(key) for key in ("state", "cause")}, {"state": "TOO_OLD", "cause": cause})
+
+    def test_a_slot_that_is_still_running_is_not_the_last_one(self):
+        """Komputer włączony po przerwie: dopóki trwa pierwszy kwadrans, kopia jest stara dlatego, że harmonogram stał."""
+        self.copy()
+        with mock.patch.object(local_copies, "_workplace", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            self.slot()
+            self.copy(hours=0)
+        self.clock.advance(20 * 3600)
+        during, scheduler = [], self.scheduler
+
+        def begin(*args, **options):
+            during.append(self.newest()[1]["cause"])
+            return scheduler(*args, **options)
+        with mock.patch.object(self, "scheduler", begin):
+            self.slot()
+        self.assertEqual((during, self.newest()[1]["cause"]), (["NOT_RUNNING"], "FAILED"))
 
     def test_the_last_result_stays_in_the_ledger_until_the_next_copy(self):
         self.copy()
