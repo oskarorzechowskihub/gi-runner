@@ -90,6 +90,7 @@ MAX_JOB_LOOKUPS = 12           # limit zapytań: zadanie ma 2 min, niepominięty
 MAX_RUN_PAGES = 5              # okno wydania (ok. 25 h) to zwykle 2 strony po 100 przebiegów
 STORAGE_TITLE = 'Alarm: miejsce w magazynie bazy GI (DEC-17)'
 STORAGE_STATES = ('warn', 'alarm', 'refused')     # coraz gorzej: runner/dbstore.size_alarm i odmowa zapisu (kod 7)
+STORAGE_FORGET = {'raw': 85, 'parts': 85, 'value': 75}     # % zajętości, 5 pod progiem alarmu: niżej alarm jest zapomniany
 STORAGE_LIMITS = {'raw': 'limitu odczytu rozpakowanej bazy', 'parts': 'pułapu części', 'value': 'limitu wartości KV'}
 MAX_LOG_LOOKUPS = 3                     # cykl przerwany przed zapisem nie ma wiersza podsumowania — wtedy poprzedni
 QUALITY_TITLE = 'Alarm: jakość pakietu redakcyjnego GI'
@@ -331,7 +332,8 @@ def evaluate_storage(github, runs, now):
             continue
         state.update(checked=True, run=run.get('id'), generation=summary.get('generation'), layout=summary.get('layout'),
                      stored_bytes=summary.get('stored_bytes'), largest_value=summary.get('largest_value'),
-                     db_bytes=summary.get('db_bytes'), size_state=summary.get('size_state'))
+                     db_bytes=summary.get('db_bytes'), size_state=summary.get('size_state'),
+                     size_used_pct=summary.get('size_used_pct'), size_limit=summary.get('size_limit'))
         if state['size_state'] == 'refused':
             note = summary.get('save_refused') or {}
             waiting = (f'nie pytają źródeł do {note["next_try"]}, chyba że zmieni się kod, limit albo przełącznik'
@@ -369,11 +371,13 @@ def storage_issue_body(state):
 def told(issue, state):
     """(czy powiadomić o pogorszeniu, stan do zapamiętania w zgłoszeniu). GitHub powiadamia o nowym komentarzu, a o zmianie treści
     nie: bez komentarza między ostrzeżeniem (75 %) a odmową zapisu właściciel nie dostałby żadnej wiadomości. Wahanie wokół
-    progu 90 % nie powiadamia drugi raz, a każda nowa odmowa tak. Zgłoszenie bez znacznika (sprzed R50): tylko zapamiętać."""
+    progu 90 % nie powiadamia drugi raz, a każda nowa odmowa i alarm po wyraźnym spadku tak. Zgłoszenie bez znacznika: tylko
+    zapamiętać."""
     found, now, level = re.search(r'<!-- zgłoszono: (\w+) -->', issue.get('body') or ''), state['size_state'], STORAGE_STATES.index
     if not found or found[1] not in STORAGE_STATES:
         return False, now
-    return level(now) > level(found[1]), now if found[1] == 'refused' else max(now, found[1], key=level)
+    fell = (state.get('size_used_pct') or 100) < STORAGE_FORGET.get(state.get('size_limit'), 0)
+    return level(now) > level(found[1]), now if found[1] == 'refused' or fell else max(now, found[1], key=level)
 
 
 def delivery_issue_body(state):
