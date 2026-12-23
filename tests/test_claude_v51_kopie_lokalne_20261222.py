@@ -1,8 +1,8 @@
 """IND-009: niezależna kopia lokalnej bazy GI. Przerwania na każdym kroku, uszkodzenia, pełny dysk, równoległy zapis i odtworzenie."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 import errno
 import io
 import itertools
@@ -20,9 +20,9 @@ from unittest import mock
 
 from gi_sources.registry import DB_NAME
 from gi_sources.runner import Scheduler
-from gi_sources.store import SourceStore
+from gi_sources.store import SourceStore, utc_text
 from runner import local_copies, local_runtime, local_windows
-from runner.local_copies import CopyError, LEDGER, MANIFEST, check, copies, make, restore, states
+from runner.local_copies import CopyError, LEDGER, MANIFEST, check, copies, make, restore, states, taken_at
 from runner.local_runtime import LocalRuntime
 from test_claude_backoff_host_20261219 import feed
 from test_claude_review_sources_20261218 import Clock, FakeSource, reply
@@ -113,9 +113,15 @@ class Store(unittest.TestCase):
 
     def cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
+        with redirect_stdout(out), redirect_stderr(err), mock.patch.object(local_runtime, "now_utc", self.clock.now):
             code = local_runtime.main([str(a) for a in argv])
         return code, [json.loads(line) for line in (out.getvalue() + err.getvalue()).splitlines()]
+
+    def copy(self, hours=6, keep=8):
+        """Kopia po kwadransie, tak jak robi ją harmonogram."""
+        with redirect_stdout(io.StringIO()) as out, mock.patch.object(local_runtime, "now_utc", self.clock.now):
+            code = local_runtime.copy(mock.Mock(data_dir=self.data, copies_to=self.folder, copy_hours=hours, copies_keep=keep))
+        return code, json.loads(out.getvalue())
 
 
 class LocalCopies(Store):
@@ -147,7 +153,7 @@ class LocalCopies(Store):
     def test_keeping_fewer_copies_frees_space_before_the_next_one(self):
         self.three_copies()
         self.slot()
-        with mock.patch.object(local_copies.tempfile, "mkdtemp", side_effect=OSError(errno.ENOSPC, "pełny dysk")), self.assertRaises(OSError):
+        with mock.patch.object(local_copies, "_workplace", side_effect=OSError(errno.ENOSPC, "pełny dysk")), self.assertRaises(OSError):
             self.make(keep=2)
         self.assertEqual(len(self.names()), 2)
 
@@ -496,7 +502,8 @@ class LocalCopies(Store):
         names = self.names()
         shutil.rmtree(self.data)
         code, said = self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")
-        self.assertEqual((code, said), (1, [{"slots": {"error": "LOCAL_RUNTIME_NOT_INITIALIZED"}, "copies": dict.fromkeys(names, "OK")}]))
+        self.assertEqual((code, said), (1, [{"slots": {"error": "LOCAL_RUNTIME_NOT_INITIALIZED"}, "copies": dict.fromkeys(names, "OK"),
+                                             "newest_copy": {"name": names[0], "age_hours": 0.0, "limit_hours": 13, "state": "OK"}}]))
         restore(self.folder, self.data)
         code, said = self.cli("--data-dir", self.data, "--copies-to", self.base / "odlaczony", "status")
         self.assertEqual((code, len(said[0]["slots"]), said[0]["copies"]), (1, 4, {"error": "FileNotFoundError"}))
@@ -607,9 +614,7 @@ class LocalCopies(Store):
         for failing in range(1, 4 if WINDOWS else 6):                # tam nazwy utrwala sama ich zmiana
             calls = iter(range(1, 100))
             with self.subTest(failing=failing), mock.patch.object(local_copies.os, "fsync", lambda fd: real(fd) if next(calls) != failing else (_ for _ in ()).throw(full)):
-                with redirect_stdout(io.StringIO()) as out:
-                    code = local_runtime.copy(mock.Mock(data_dir=self.data, copies_to=self.folder, copy_hours=0, copies_keep=8))
-            self.assertEqual((code, json.loads(out.getvalue())), (1, {"copy": "FAILED", "error": "No space left on device"}))
+                self.assertEqual(self.copy(hours=0), (1, {"copy": "FAILED", "error": "No space left on device"}))
             self.assertEqual([p.name for p in self.folder.glob(".*")], [])
             # Piąty zapis utrwala tylko nazwę gotowej kopii, więc zostaje ona dobra, choć wynik to FAILED.
             self.assertEqual(self.names()[-3:] if failing == 5 else self.names(), before)
@@ -617,6 +622,86 @@ class LocalCopies(Store):
                 check(copy)
         self.slot()
         self.assertEqual(self.make(keep=2)["copy"], "SAVED")
+        with mock.patch.object(local_copies.os, "fsync", side_effect=full):
+            self.assertEqual(self.cli("--data-dir", self.base / "nowe", "--copies-to", self.folder, "restore"),
+                             (1, [{"status": "FAILED", "error": "LOCAL_RUNTIME_DISK_FULL"}]))
+        self.assertEqual(sorted(self.base.glob("*nowe*")), [])
+
+    def newest(self, folder=None):
+        code, (report,) = self.cli("--data-dir", self.data, "--copies-to", folder or self.folder, "status")
+        return code, report["newest_copy"], report.get("last", {}).get("copy")
+
+    def test_status_says_how_old_the_newest_good_copy_is_and_why_there_is_no_newer_one(self):
+        """Harmonogram bez okna nie ma gdzie wypisać, że kopie się nie udają. Granica to dwa odstępy między kopiami i godzina."""
+        no_space = mock.patch.object(local_copies, "_workplace", side_effect=OSError(errno.ENOSPC, "No space left on device"))
+        self.assertEqual(self.newest(), (1, {"state": "NONE", "cause": "NOT_ATTEMPTED"}, None))
+        with no_space:
+            self.copy()
+        failed = {"at": "2026-12-20T10:04:00Z", "copy": "FAILED", "error": "No space left on device", "copies_to": str(self.folder), "copy_hours": 6}
+        self.assertEqual(self.newest(), (1, {"state": "NONE", "cause": "FAILED"}, failed))
+        name = self.copy()[1]["name"]
+
+        def told(hours, state="OK", cause=None, limit=13):
+            code, newest, last = self.newest()
+            why = {"cause": cause} if cause else {}
+            self.assertEqual((code, newest), (int(state != "OK"), {"name": name, "age_hours": hours, "limit_hours": limit, "state": state, **why}))
+            return last["copy"]
+
+        def at(hours, seconds=0):
+            self.clock.advance((taken_at(name) + timedelta(hours=hours, seconds=seconds) - self.clock.now()).total_seconds())
+
+        self.assertEqual(told(0.0), "SAVED")
+        at(6, 60)
+        self.slot()
+        with no_space:
+            self.copy()
+            self.assertEqual(told(6.3), "FAILED")                    # od razu widać błąd, ale kopia nie jest jeszcze za stara
+            at(13)
+            told(13.0)
+            at(13, 1)                                                # komputer stoi: zapis zawiódł raz, ale nie dlatego kopia jest stara
+            told(13.0, "TOO_OLD", "NOT_RUNNING")
+            self.slot()
+            told(13.3, "TOO_OLD", "FAILED")                          # harmonogram pracuje, a ostatnia próba się nie udała
+        name = self.copy()[1]["name"]
+        at(120)
+        self.assertEqual(told(120.0, "TOO_OLD", "NOT_RUNNING"), "SAVED")
+        self.slot()
+        told(120.3, "TOO_OLD", "NOT_ATTEMPTED")                      # np. zadanie bez --copies-to
+        earlier, name = name, self.copy(hours=24)[1]["name"]
+        at(48)
+        told(48.0, limit=49)                                         # odstęp ustawiony w harmonogramie, a nie domyślny
+        at(-0.25)
+        told(-0.2, limit=49)
+        at(-0.25, -1)                                                # od tej różnicy także kwadrans mówi o niezgodnym zegarze
+        told(-0.3, "CLOCK_INCONSISTENT", limit=49)
+        self.damage(self.folder / name)
+        name = earlier
+        told(120.0, "TOO_OLD", limit=49)                             # liczy się najnowsza dobra; o nowszej mówi `copies`
+        elsewhere = self.base / "inny folder"
+        elsewhere.mkdir()
+        self.assertEqual(self.newest(elsewhere)[:2], (1, {"state": "NONE"}))      # `last` mówi, w którym folderze kopie są
+
+    def test_the_last_result_stays_in_the_ledger_until_the_next_copy(self):
+        self.copy()
+        with mock.patch.object(local_copies, "_discard", return_value=[".gi-20261220T0404Z.czesc"]):
+            self.slot()
+            code, said = self.copy(hours=0)
+        self.assertEqual((code, said["copy"], said["not_removed"]), (1, "SAVED", [".gi-20261220T0404Z.czesc"]))
+        for _ in range(2):
+            self.slot()
+            self.assertEqual(self.copy(), (0, {"copy": "CURRENT", "name": said["name"]}))
+            last = self.newest()[2]
+            self.assertEqual((last["copy"], last["at"], last["not_removed"]), ("CURRENT", utc_text(self.clock.now()), said["not_removed"]))
+        self.slot()
+        self.copy(hours=0)
+        self.assertNotIn("not_removed", self.newest()[2])
+        # Dziennik z wcześniejszej wersji nie ma jeszcze tej tabeli, a utraconego zapis wyniku nie zakłada od nowa.
+        with closing(sqlite3.connect(self.data / LEDGER)) as ledger, ledger:
+            ledger.execute("DROP TABLE last_results")
+        self.assertEqual(self.newest()[::2], (0, None))
+        self.assertEqual(self.slot()["status"], "SUCCESS")
+        (self.data / LEDGER).unlink()
+        self.assertEqual((self.copy()[1]["copy"], (self.data / LEDGER).exists()), ("FAILED", False))
 
     def test_a_copy_taken_during_foreign_writes_is_one_committed_state(self):
         stop, wrote = threading.Event(), threading.Event()

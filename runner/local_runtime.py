@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
+import errno
 import json
 import math
 import os
@@ -25,7 +26,7 @@ from gi_sources.registry import DB_NAME, build_adapters, data_dir
 from gi_sources.runner import DEFERRED_STATUS, SUCCESS_STATUSES, Scheduler
 from gi_sources.store import SourceStore, utc_text
 from runner import local_windows
-from runner.local_copies import LEDGER, CopyError, make, restore, states
+from runner.local_copies import LEDGER, CopyError, make, permitted, restore, states, taken_at
 
 SLOT_SECONDS = 900
 SLOT_OFFSET = 240
@@ -40,6 +41,9 @@ DELIVERY_TOOL = Path(__file__).resolve().parents[1] / "tools" / "gi_local_delive
 DELIVERY_RIGHTS = ("rights-catalog", "rights-ledger", "rights-ledger-sha256")
 STOP_SECONDS = 60
 BREAKS_DAYS = 31
+NO_ACCESS_HELP = ("System nie daje temu kontu dostępu do tych plików. Zwykle założyło je konto z poprzedniego komputera albo sprzed "
+                  "instalacji systemu od nowa, rzadziej trzyma je inny program. O uszkodzeniu to nie świadczy, więc niczego nie usuwaj. "
+                  "Co zrobić: README, „Nowy komputer albo Windows od nowa”.")
 
 
 class LocalRuntimeError(RuntimeError):
@@ -113,6 +117,7 @@ def process_lock(directory: Path):
 
 
 def check_private_directory(directory: Path):
+    os.scandir(directory).close()       # closed to this account (PermissionError) is not the same as open to others
     if os.name == "nt":
         # A file moved here from another folder keeps its own access list, and Windows opens it by its full path
         # without asking about the folder, so both databases are checked too.
@@ -146,6 +151,7 @@ class LocalRuntime:
         self.lock = None
         self.journal = None
 
+    @permitted("LOCAL_RUNTIME_NO_ACCESS", LocalRuntimeError)
     def __enter__(self):
         if not self.directory.is_dir():
             if not self.initialize:
@@ -298,15 +304,15 @@ class LocalRuntime:
     def _read(directory):
         """Rejestr kwadransów i baza źródeł (`source`), tylko do odczytu."""
         directory = data_dir(str(directory))
-        path = directory / LEDGER
-        checked_regular(path)
-        if not path.is_file():
-            raise LocalRuntimeError("LOCAL_RUNTIME_NOT_INITIALIZED")
-        check_private_directory(directory)
-        source = directory / DB_NAME
-        checked_regular(source)
-        if not source.is_file():
-            raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_DB_MISSING")
+        path, source = directory / LEDGER, directory / DB_NAME
+        with permitted("LOCAL_RUNTIME_NO_ACCESS", LocalRuntimeError):
+            checked_regular(path)
+            if not path.is_file():
+                raise LocalRuntimeError("LOCAL_RUNTIME_NOT_INITIALIZED")
+            check_private_directory(directory)
+            checked_regular(source)
+            if not source.is_file():
+                raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_DB_MISSING")
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as con:
             con.row_factory = sqlite3.Row
             if con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
@@ -319,6 +325,15 @@ class LocalRuntime:
         with LocalRuntime._read(directory) as con:
             return [dict(row, counts=json.loads(row["counts"])) for row in con.execute(
                 "SELECT * FROM slots ORDER BY slot DESC LIMIT ?", (limit,))]
+
+    @staticmethod
+    def last_results(directory):
+        """Ostatni wynik kopii (`copy`) i dostawy (`delivery`) zapisany przez remember(). Wspólną radę `status` podaje raz, na końcu."""
+        with LocalRuntime._read(directory) as con:
+            if not con.execute("SELECT 1 FROM main.sqlite_master WHERE name='last_results'").fetchone():
+                return {}                                        # dziennik z wcześniejszej wersji albo bez kopii i dostaw
+            return {what: {"at": at, **json.loads(result, object_hook=lambda said: {key: said[key] for key in said if key != "help"})}
+                    for what, at, result in con.execute("SELECT what, at, result FROM main.last_results ORDER BY what")}
 
     @staticmethod
     def first_slot(directory):
@@ -398,6 +413,19 @@ class LocalRuntime:
             return copy.read_bytes(), read_at
 
 
+def remember(directory, what, result):
+    """Ostatni wynik kopii i dostawy zostaje w dzienniku: pythonw nie ma gdzie go wypisać, więc pokazuje go `status`. Po CURRENT (nowa
+    kopia nie była potrzebna) nadal widać, co powiedziała ostatnia zapisana."""
+    with suppress(OSError, ValueError, sqlite3.Error):           # brak tego wpisu nie może zatrzymać pobierania
+        with closing(sqlite3.connect((data_dir(str(directory)) / LEDGER).as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS last_results (what TEXT PRIMARY KEY, at TEXT NOT NULL, result TEXT NOT NULL)")
+            before = db.execute("SELECT result FROM last_results WHERE what=?", (what,)).fetchone()
+            if before and result.get("copy") == "CURRENT":
+                before = json.loads(before[0])
+                result = {**result, **{key: before[key] for key in ("damaged", "not_removed") if key in before}}
+            db.execute("INSERT OR REPLACE INTO last_results VALUES(?,?,?)", (what, utc_text(now_utc()), json.dumps(result, ensure_ascii=False)))
+
+
 def deliver(args):
     """Przed kwadransem: dostawa zamkniętych wydań (tools/gi_local_delivery.py) w osobnym procesie, jeden wiersz wyniku na
     wydanie. Pierwsza próba po zamknięciu trafia więc na bazę dokładnie z chwili zamknięcia, także po nocy z wyłączonym
@@ -420,25 +448,62 @@ def deliver(args):
             process.kill()
             process.wait()
         raise
-    print(output or json.dumps({"delivery": "FAILED", "error": f"exit {process.returncode}"}), flush=True)
+    output = output or json.dumps({"delivery": "FAILED", "error": f"exit {process.returncode}"})
+    print(output, flush=True)
+    with suppress(ValueError):
+        remember(args.data_dir, "delivery", {"editions": [json.loads(line) for line in output.split("\n")]})
     return process.returncode
 
 
 def copy(args):
     """Po kwadransie: sprawdzona kopia bazy na innym nośniku (runner/local_copies.py), wynik w jednym wierszu. Błąd kopii nie
-    zatrzymuje pobierania i nie rusza wcześniejszych kopii."""
+    zatrzymuje pobierania i nie rusza wcześniejszych kopii. Kod 1: nie powstała albo w folderze jest coś, czym trzeba się zająć."""
     try:
         result = make(args.data_dir, args.copies_to, hours=args.copy_hours, keep=args.copies_keep)
     except (CopyError, OSError, ValueError, sqlite3.Error) as error:
         name = str(error) if isinstance(error, CopyError) else getattr(error, "strerror", None) or getattr(error, "sqlite_errorname", None)
         result = {"copy": "FAILED", "error": name or type(error).__name__, **named(error)}
-    print(json.dumps(result), flush=True)
-    return int(result["copy"] == "FAILED" or "damaged" in result)
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+    remember(args.data_dir, "copy", {**result, "copies_to": os.path.abspath(args.copies_to), "copy_hours": args.copy_hours})
+    return int(result["copy"] == "FAILED" or "damaged" in result or "not_removed" in result)
+
+
+def newest_copy(report, hours):
+    """Najnowsza dobra kopia i jej wiek; NO_ACCESS, gdy najnowszej nie da się otworzyć i nie wiadomo, czy jest dobra. TOO_OLD: minęły dwa
+    odstępy między kopiami i godzina na sam kwadrans, więc cała następna przepadła. `cause`: NOT_RUNNING, gdy zestarzała się, kiedy
+    harmonogram stał (np. wyłączony komputer); FAILED, gdy ostatnia próba się nie udała (powód w `last`); NOT_ATTEMPTED, gdy po
+    ostatnim kwadransie próby nie było, np. zadanie nie ma --copies-to."""
+    last = report.get("last", {}).get("copy", {})
+    limit = 2 * last.get("copy_hours", hours) + 1                # odstęp, z którym pracuje harmonogram, a nie domyślny z tego wywołania
+    name = next((name for name, state in report["copies"].items() if state in ("OK", "STORE_UNREADABLE", "NO_ACCESS")), None)
+    if name and report["copies"][name] == "NO_ACCESS":
+        return {"name": name, "state": "NO_ACCESS"}
+    found, age = {"state": "NONE"}, math.inf
+    if name:
+        age = (now_utc() - taken_at(name)).total_seconds() / 3600
+        found = {"name": name, "age_hours": round(age, 1), "limit_hours": limit,
+                 "state": "CLOCK_INCONSISTENT" if age * 3600 < -SLOT_SECONDS else "TOO_OLD" if age > limit else "OK"}
+    finished = [row for row in report["slots"] if row["status"] != "RUNNING"] if isinstance(report["slots"], list) else []
+    if finished and age > limit:
+        if name and finished[0]["slot"] - taken_at(name).timestamp() <= limit * 3600:
+            found["cause"] = "NOT_RUNNING"
+        elif last.get("copy") == "FAILED":
+            found["cause"] = "FAILED"
+        elif last.get("at", "") < finished[0]["finished_at"]:
+            found["cause"] = "NOT_ATTEMPTED"
+    return found
+
+
+def error_name(error):
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return "LOCAL_RUNTIME_DISK_FULL"
+    return str(error) if isinstance(error, (LocalRuntimeError, CopyError)) else type(error).__name__
 
 
 def named(error):
-    """Kopie, o które chodzi, żeby właściciel wiedział, co przenieść."""
-    return {"copies": error.names} if getattr(error, "names", None) else {}
+    """Kopie, o które chodzi, żeby właściciel wiedział, co przenieść, i co zrobić, gdy brakuje tylko prawa dostępu."""
+    return {**({"copies": error.names} if getattr(error, "names", None) else {}),
+            **({"help": NO_ACCESS_HELP} if str(error).endswith("_NO_ACCESS") else {})}
 
 
 def main(argv=None):
@@ -460,8 +525,9 @@ def main(argv=None):
     # Private artifacts on the owner's host. Never write production
     # secrets or configure a service from this CLI.
     os.umask(0o077)
-    if hasattr(sys.stdout, "reconfigure"):      # a Windows code page cannot write every character; pythonw has no stdout
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):      # a Windows code page cannot write every character; pythonw has no streams
+            stream.reconfigure(encoding="utf-8", errors="replace")
     install_stop_signal()
     try:
         bounded(args.poll, 1, 60, "poll")
@@ -476,21 +542,30 @@ def main(argv=None):
             if args.initialize:
                 parser.error("status is read-only")
             parts, report, code = {"slots": lambda: LocalRuntime.status(args.data_dir),
-                                   "breaks": lambda: LocalRuntime.recent_breaks(args.data_dir)}, {}, 0
+                                   "breaks": lambda: LocalRuntime.recent_breaks(args.data_dir),
+                                   "last": lambda: LocalRuntime.last_results(args.data_dir)}, {}, 0
             if os.name == "nt":
                 parts["privacy"] = lambda: local_windows.PRIVACY
             if args.copies_to:
                 parts["copies"] = lambda: states(args.data_dir, args.copies_to)
+                parts["newest_copy"] = lambda: newest_copy(report, args.copy_hours)
             for part, read in parts.items():                     # each on its own: after losing a disk one of them is gone
-                if part in ("breaks", "privacy") and isinstance(report["slots"], dict):
+                if part in ("breaks", "last", "privacy") and isinstance(report["slots"], dict):
                     continue                                     # the store cannot be read, and `slots` already says why
+                if part == "newest_copy" and "error" in report["copies"]:
+                    continue
                 try:
                     report[part] = read()
                     code |= part == "copies" and any(state != "OK" for state in report[part].values())
-                except (LocalRuntimeError, ValueError, OSError, sqlite3.Error) as error:
+                    code |= part == "newest_copy" and report[part]["state"] != "OK"
+                except (LocalRuntimeError, CopyError, ValueError, OSError, sqlite3.Error) as error:
                     if part == "slots" and not args.copies_to:
                         raise
-                    report[part], code = {"error": str(error) if isinstance(error, LocalRuntimeError) else type(error).__name__}, 1
+                    report[part], code = {"error": error_name(error)}, 1
+            if not report.get("last"):
+                report.pop("last", None)                         # neither copying nor delivery is in use
+            if "NO_ACCESS" in json.dumps(report):
+                report["help"] = NO_ACCESS_HELP
             print(json.dumps(report, ensure_ascii=False))
             return int(code)
         with LocalRuntime(args.data_dir, initialize=args.initialize, budget=args.budget) as runtime:
@@ -512,8 +587,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 0
     except (LocalRuntimeError, CopyError, ValueError, OSError, sqlite3.Error) as error:
-        print(json.dumps({"status": "FAILED", "error": str(error) if isinstance(error, (LocalRuntimeError, CopyError)) else type(error).__name__, **named(error)}),
-              file=sys.stderr, flush=True)
+        print(json.dumps({"status": "FAILED", "error": error_name(error), **named(error)}, ensure_ascii=False), file=sys.stderr, flush=True)
         return 1
 
 

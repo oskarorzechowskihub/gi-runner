@@ -1,10 +1,17 @@
 """IND-008 na Windows: te same polecenia, stany, kody wyjścia i trwałość danych co na Linuksie.
 
 Testy bez dopisku przechodzą na obu systemach. `only_windows` sprawdza to, czego na Linuksie nie ma: prawdziwe listy dostępu,
-katalog trzymany przez inny program, pythonw bez okna i polecenia z README. Bez sieci i bez zmian w systemie."""
+katalog trzymany przez inny program, pythonw bez okna i polecenia z README. `closed` zamyka pliki przed tym kontem naprawdę, na każdym
+systemie po jego myśli. Bez sieci i bez zmian w systemie."""
 from __future__ import annotations
 
-from contextlib import chdir
+from contextlib import ExitStack, chdir, contextmanager, nullcontext
+import ctypes
+from ctypes import wintypes
+import errno
+import hashlib
+import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -26,11 +33,11 @@ import test_claude_r42_wznowienie_renderer_20261221 as package  # noqa: E402
 from gi_sources.registry import DB_NAME  # noqa: E402
 from gi_sources.store import SourceStore, utc_text  # noqa: E402
 from runner import local_copies, local_runtime, local_windows  # noqa: E402
-from runner.local_copies import LEDGER, copies, restore, states  # noqa: E402
+from runner.local_copies import LEDGER, CopyError, copies, restore, states  # noqa: E402
 from runner.local_runtime import LocalRuntime, LocalRuntimeError, slot_for  # noqa: E402
 from test_claude_backoff_host_20261219 import feed  # noqa: E402
 from test_claude_review_sources_20261218 import reply  # noqa: E402
-from test_claude_v51_kopie_lokalne_20261222 import SLOT, WINDOWS, Store  # noqa: E402
+from test_claude_v51_kopie_lokalne_20261222 import SLOT, WINDOWS, Store, reading_the_medium  # noqa: E402
 
 only_windows = unittest.skipUnless(WINDOWS, "tylko Windows")
 folder_module = package.delivery
@@ -113,27 +120,42 @@ class Copies(Store):
         self.assertEqual(restore(self.folder, target)["name"], saved)
         self.assertEqual(self.slot(target)["status"], "SUCCESS")
 
-    def test_an_old_copy_open_in_another_program_does_not_stop_the_new_ones(self):
-        """Otwarty plik nie pozwala Windows zmienić nazwy kopii albo, jeśli ktoś otworzył go chwilę później, usunąć jej do końca."""
+    def test_an_old_copy_that_cannot_be_removed_is_named_and_does_not_stop_the_new_ones(self):
+        """Windows nie zmieni nazwy kopii otwartej w innym programie, a otwartej chwilę później nie usunie do końca. Na Linuksie odmawia
+        system plików: zmiany nazwy (tu podstawiona odmowa, jak po chattr +i) albo usunięcia plików z kopii tylko do odczytu."""
         renamed = local_copies._rename
         for late in (False, True):
             with self.subTest(late=late):
                 self.three_copies()
                 oldest = copies(self.folder)[-1]
-                reader = [] if late else [open(oldest / DB_NAME, "rb")]
+                reader = [open(oldest / DB_NAME, "rb")] if WINDOWS and not late else []
 
                 def rename(source, target):
+                    if source == oldest and not (WINDOWS or late):
+                        raise PermissionError(errno.EPERM, "Operation not permitted")
                     renamed(source, target)
-                    if source == oldest and not reader:
+                    if source == oldest and WINDOWS:
                         reader.append(open(target / DB_NAME, "rb"))
-                with mock.patch.object(local_windows, "PATIENCE_SECONDS", 0.5), mock.patch.object(local_copies, "_rename", rename):
+                with nullcontext() if WINDOWS or not late else closed(oldest, readable=True), \
+                        mock.patch.object(local_windows, "PATIENCE_SECONDS", 0.5), mock.patch.object(local_copies, "_rename", rename):
                     for _ in range(2):
                         self.slot()
-                        self.assertEqual(self.make(keep=2)["copy"], "SAVED")
-                reader[0].close()
+                        code, told = self.copy(hours=0, keep=2)
+                        self.assertEqual((code, told["copy"], told["not_removed"]), (1, "SAVED", [f".{oldest.name}.czesc" if late else oldest.name]))
+                for stream in reader:
+                    stream.close()
                 self.slot()
-                self.assertEqual((self.make(keep=2)["copy"], len(self.names())), ("SAVED", 2))
-                self.assertEqual(list(self.folder.glob(".*")), [])
+                code, told = self.copy(hours=0, keep=2)
+                self.assertEqual((code, "not_removed" in told, len(self.names()), list(self.folder.glob(".*"))), (0, False, 2, []))
+
+    def test_a_rest_of_an_interrupted_restore_that_cannot_be_removed_is_named(self):
+        self.make()
+        rest = self.base / ".nowa-0123456789abcdef.czesc"
+        rest.mkdir()
+        (rest / DB_NAME).write_bytes(b"x")
+        with open(rest / DB_NAME, "rb") if WINDOWS else closed(rest, readable=True):
+            told = restore(self.folder, self.base / "nowa")
+        self.assertEqual((told["restore"], told["not_removed"]), ("RESTORED", [rest.name]))
 
     def test_a_copy_whose_name_could_not_be_changed_is_not_saved(self):
         self.three_copies()
@@ -166,6 +188,21 @@ class Copies(Store):
             self.assertEqual(local_copies.make(self.data, share, hours=0, keep=2)["copy"], "SAVED")
         self.assertEqual(set(states(self.data, share).values()), {"OK"})
         self.assertEqual(restore(share, self.base / "z udziału")["restore"], "RESTORED")
+
+
+@only_windows
+class OnTheMedium(unittest.TestCase):
+    def test_the_system_is_told_to_write_through_and_to_read_without_its_memory(self):
+        """Bez zaniku zasilania skutku tych dwóch próśb nie widać, więc sprawdzane jest, czy system je dostaje."""
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        asked = mock.Mock(**{name: mock.Mock(side_effect=getattr(kernel32, name)) for name in ("MoveFileExW", "CreateFileW")})
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(local_windows, "_library", lambda _name: asked):
+            made, named = Path(root) / "robocza", Path(root) / "gotowa"
+            made.write_bytes(b"x" * 5000)
+            local_windows.move(made, named)
+            self.assertEqual(local_windows.digest(named), hashlib.sha256(b"x" * 5000).hexdigest())
+        self.assertEqual(asked.MoveFileExW.call_args.args[2], 0x8)                  # MOVEFILE_WRITE_THROUGH
+        self.assertEqual(asked.CreateFileW.call_args.args[5], 0x20000000)           # FILE_FLAG_NO_BUFFERING
 
 
 @only_windows
@@ -239,6 +276,250 @@ def access_list(owner, *entries, missing=False):
     return head + owner + (b"" if missing else listed)
 
 
+def root_obeys_file_permissions(yes):
+    """Root omija prawa plików dzięki CAP_DAC_OVERRIDE i CAP_DAC_READ_SEARCH (bity 1 i 2); bez nich chmod działa na niego jak na każdego."""
+    libc, header, sets = ctypes.CDLL(None), (ctypes.c_uint32 * 2)(0x20080522, 0), (ctypes.c_uint32 * 6)()    # sets: czynne, dozwolone, dziedziczone
+    assert libc.capget(header, sets) == 0
+    sets[0] = sets[0] & ~6 if yes else sets[0] | sets[1] & 6
+    assert libc.capset(header, sets) == 0
+
+
+@contextmanager
+def closed(*places, readable=False):
+    """Na ten czas `places` są jak założone przez inne konto (poprzedni komputer, Windows od nowa): widać je w folderze, w którym leżą,
+    ale system nie daje ich otworzyć. `readable`: daje czytać, a nie daje pisać."""
+    if not WINDOWS:
+        held = [(handle := os.open(place, os.O_RDONLY), os.fstat(handle).st_mode & 0o777) for place in places]
+        try:
+            for handle, _mode in held:
+                os.fchmod(handle, 0o500 if readable else 0)
+            if os.getuid() == 0:
+                root_obeys_file_permissions(True)
+            yield
+        finally:
+            if os.getuid() == 0:
+                root_obeys_file_permissions(False)
+            for handle, mode in held:
+                os.fchmod(handle, mode)                              # także gdy w tym czasie zmieniła nazwę
+                os.close(handle)
+        return
+    kernel32, advapi32 = (ctypes.WinDLL(name, use_last_error=True) for name in ("kernel32", "advapi32"))
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    me, held = local_windows._me(), []
+    allowed = access_list(me, (0, INHERITED_BY_ALL, FULL, SYSTEM), *([(0, INHERITED_BY_ALL, READ, me)] if readable else []))
+    try:
+        for path in reversed([path for place in places for path in (place, *(() if readable else place.rglob("*")))]):   # katalog po plikach
+            before = local_windows._access(path)                     # listę zmienia i potem przywraca uchwyt otwarty, póki wolno
+            handle = wintypes.HANDLE(kernel32.CreateFileW(str(path), 0x60000, 7, None, 3, 0x02000000, None))      # READ_CONTROL | WRITE_DAC
+            held.append((handle, before))
+            local_windows._checked(advapi32.SetKernelObjectSecurity(handle, 4, allowed))
+        yield
+    finally:
+        for handle, before in held:
+            local_windows._checked(advapi32.SetKernelObjectSecurity(handle, 4, before))
+            kernel32.CloseHandle(handle)
+
+
+class AnotherAccount(Store):
+    """Kopie, katalog danych i folder wydań (ten w r46) po zmianie komputera: brak prawa odczytu to nie uszkodzenie ani brak danych."""
+
+    def once(self, *argv):
+        with mock.patch.object(local_runtime, "LocalRuntime", lambda directory, **_: self.runtime(directory)):
+            return self.cli("--data-dir", self.data, *argv, "once")
+
+    def test_a_copy_closed_to_this_account_is_not_damaged_and_stops_copying_and_restoring(self):
+        self.three_copies()
+        self.slot()
+        names, new, target = self.names(), self.base / "nowa", ("--copies-to", self.folder)
+        for shut in (names[:1], names):                              # także jedna: nowsza nie może po cichu ustąpić starszej
+            refusal = {"error": "LOCAL_COPY_NO_ACCESS", "copies": shut, "help": local_runtime.NO_ACCESS_HELP}
+            with self.subTest(closed=len(shut)), closed(*(self.folder / name for name in shut)):
+                self.assertEqual(self.cli("--data-dir", new, *target, "restore"), (1, [{"status": "FAILED", **refusal}]))
+                code, (_, told) = self.once(*target, "--copy-hours", 0)
+                self.assertEqual((code, told), (1, {"copy": "FAILED", **refusal}))
+                code, (report,) = self.cli("--data-dir", self.data, *target, "status")
+                self.assertEqual((code, report["copies"], report["help"]),
+                                 (1, {name: "NO_ACCESS" if name in shut else "OK" for name in names}, local_runtime.NO_ACCESS_HELP))
+                self.assertEqual(report["newest_copy"], {"name": names[0], "state": "NO_ACCESS"})        # a nie: nie ma dobrej
+                self.assertEqual((self.names(), list(self.folder.glob(".*")), new.exists()), (names, [], False))
+        self.damage(self.folder / names[1])                          # naprawdę uszkodzona zostaje uszkodzona, także obok zamkniętej
+        with closed(self.folder / names[0]):
+            self.assertEqual(states(self.data, self.folder), {names[0]: "NO_ACCESS", names[1]: "DAMAGED", names[2]: "OK"})
+        self.assertEqual((self.make()["copy"], restore(self.folder, new)["restore"]), ("SAVED", "RESTORED"))
+
+    def test_a_copy_that_closes_in_the_middle_of_the_work_is_not_damaged(self):
+        """Np. inny program otworzył ją na wyłączność. Zamyka się przy każdym kolejnym wywołaniu w module, na Windows przy co jedenastym."""
+        self.three_copies()
+        template, name, new = self.base / "wzor", self.names()[0], self.base / "nowa"
+        shutil.copytree(self.folder, template)
+
+        def closing_at(moment, work):
+            seen = 0
+            with ExitStack() as closing:
+                def tracer(frame, event, _arg):
+                    nonlocal seen
+                    if event == "call" and frame.f_code.co_filename == local_copies.__file__:
+                        seen += 1
+                        if seen == moment:
+                            closing.enter_context(closed(self.folder / name))
+                sys.settrace(tracer)
+                try:
+                    told = work()
+                    told = told.get("copy") or told.get("restore") or told[name], *told.get("damaged", ())
+                except CopyError as error:
+                    told = str(error), *error.names
+                finally:
+                    sys.settrace(None)
+            return told, seen >= moment
+
+        def answers(work):
+            said, in_time = set(), True
+            for moment in itertools.count(1, 11 if WINDOWS else 1):
+                if not in_time:
+                    return said
+                shutil.rmtree(self.folder)
+                shutil.copytree(template, self.folder)
+                shutil.rmtree(new, ignore_errors=True)
+                told, in_time = closing_at(moment, work)
+                said.add(told)
+
+        refused = ("LOCAL_COPY_NO_ACCESS", name)
+        self.assertEqual(answers(self.make), {("CURRENT",), refused})
+        self.slot()
+        self.assertEqual(answers(lambda: self.make(keep=2)), {("SAVED",), refused})
+        self.assertEqual(answers(lambda: restore(self.folder, new)), {("RESTORED",), refused})
+        self.assertEqual(answers(lambda: states(self.data, self.folder)), {("OK",), ("NO_ACCESS",)})
+        self.assertEqual(answers(lambda: states(self.base / "stracona", self.folder)), {("OK",), ("NO_ACCESS",), refused})
+
+    def test_a_folder_of_copies_closed_to_this_account(self):
+        self.three_copies()
+        self.slot()
+        with closed(self.folder):
+            self.assertRaisesRegex(CopyError, "^LOCAL_COPY_NO_ACCESS$", self.make)
+            code, (report,) = self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")
+            self.assertEqual((code, report["copies"], report["help"]), (1, {"error": "LOCAL_COPY_NO_ACCESS"}, local_runtime.NO_ACCESS_HELP))
+        with closed(self.folder, readable=True), mock.patch.object(local_windows, "PATIENCE_SECONDS", 0):       # odmowa dopiero przy zapisie
+            with mock.patch.object(os, "mkdir", side_effect=os.mkdir) as tried:
+                self.assertRaisesRegex(CopyError, "^LOCAL_COPY_NO_ACCESS$", self.make)
+            self.assertEqual(tried.call_count, 1)                    # mkdtemp w starszych wydaniach Pythona 3.13 próbowałoby na Windows bez końca
+            self.assertRaisesRegex(CopyError, "^LOCAL_COPY_NO_ACCESS$", self.make, keep=2)                      # i przy usuwaniu starej
+        self.assertEqual((len(self.names()), self.make()["copy"]), (3, "SAVED"))
+
+    @staticmethod
+    def refused(number=None):
+        error = PermissionError(errno.EACCES, "odmowa albo nośnik")
+        if number:
+            error.winerror = number
+        return error
+
+    def test_a_medium_that_gives_back_no_bytes_is_damage_even_if_windows_calls_it_a_lack_of_permission(self):
+        """Błąd odczytu sektora (CRC, 23) to w Pythonie na Windows także PermissionError. Taka kopia nie może zatrzymać odtwarzania."""
+        self.assertEqual([number for number in (None, 5, 19, 23, 27, 30, 32) if local_copies.no_access(self.refused(number))], [None, 5, 32])
+        self.assertFalse(local_copies.no_access(OSError(errno.EIO, "nośnik")))
+        self.three_copies()
+        newest = self.names()[0]
+
+        def unreadable(path):
+            if path.parent.name == newest:
+                raise self.refused(23)
+        with reading_the_medium(unreadable):
+            self.assertEqual(states(self.data, self.folder)[newest], "DAMAGED")
+            told = restore(self.folder, self.base / "nowa")
+        self.assertEqual((told["restore"], told["damaged"]), ("RESTORED_FROM_OLDER_COPY", [newest]))
+
+    @only_windows
+    def test_windows_says_why_a_copy_does_not_open(self):
+        """Kopia, którą ktoś akurat trzyma na wyłączność, jest dobra. Numer błędu podaje tylko reader(): open() go gubi."""
+        self.make()
+        name, = self.names()
+        create = ctypes.WinDLL("kernel32").CreateFileW
+        create.restype = wintypes.HANDLE
+        held = wintypes.HANDLE(create(str(self.folder / name / DB_NAME), 0x80000000, 0, None, 3, 0, None))       # GENERIC_READ, tylko dla siebie
+        self.assertEqual(states(self.data, self.folder), {name: "NO_ACCESS"})
+        ctypes.windll.kernel32.CloseHandle(held)
+        self.assertEqual(states(self.data, self.folder), {name: "OK"})
+        for number, state in ((5, "NO_ACCESS"), (32, "NO_ACCESS"), (23, "DAMAGED")):
+            with mock.patch.object(local_windows, "reader", side_effect=self.refused(number)):
+                self.assertEqual(states(self.data, self.folder), {name: state})
+        with closed(self.folder / name), self.assertRaises(PermissionError) as refused:
+            local_windows.reader(self.folder / name / DB_NAME)
+        self.assertEqual(refused.exception.winerror, 5)
+
+    def test_a_data_directory_of_another_account_is_neither_missing_nor_started_anew(self):
+        self.make()
+        profile = self.base / "stary profil"
+        with self.runtime(profile / "dane", initialize=True) as runtime:
+            runtime.run_slot()
+        refusal = {"status": "FAILED", "error": "LOCAL_RUNTIME_NO_ACCESS", "help": local_runtime.NO_ACCESS_HELP}
+        for place, data in ((self.data, self.data), (profile, profile / "dane")):
+            before = {path.name: path.read_bytes() for path in data.iterdir()}
+            another = nullcontext() if WINDOWS else mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1)
+            with self.subTest(closed=place.name), closed(place), another:
+                for command in (["status"], ["once"], ["--initialize", "once"], ["--copies-to", self.folder, "restore"]):
+                    self.assertEqual(self.cli("--data-dir", data, *command), (1, [refusal]), command)
+                name, = self.names()
+                self.assertEqual(self.cli("--data-dir", data, "--copies-to", self.folder, "status"),
+                                 (1, [{"slots": {"error": "LOCAL_RUNTIME_NO_ACCESS"}, "copies": {name: "STORE_UNREADABLE"},
+                                       "newest_copy": {"name": name, "age_hours": 0.0, "limit_hours": 13, "state": "OK"},
+                                       "help": local_runtime.NO_ACCESS_HELP}]))
+            self.assertEqual({path.name: path.read_bytes() for path in data.iterdir()}, before)
+        self.assertEqual(self.slot()["status"], "SUCCESS")
+        with closed(profile, readable=True), self.assertRaisesRegex(CopyError, "^LOCAL_RUNTIME_NO_ACCESS$"):
+            restore(self.folder, profile / "nowa")
+
+    def test_the_advice_is_readable_and_the_readme_has_that_chapter(self):
+        raw = io.BytesIO()
+        with closed(self.data), mock.patch.object(sys, "stderr", io.TextIOWrapper(raw, encoding="cp1252")):     # jak potok na Windows
+            self.assertEqual(local_runtime.main(["--data-dir", str(self.data), "status"]), 1)
+            sys.stderr.flush()
+            said = json.loads(raw.getvalue().decode("utf-8"))
+        chapter = re.search("„(.+)”", said["help"])[1]
+        self.assertIn(f"\n#### {chapter}\n", (ROOT / "README.md").read_text(encoding="utf-8"))
+
+    @only_windows
+    def test_the_commands_from_the_readme_give_the_access_back(self):
+        """Kopie ze starego komputera: administrator ma do nich prawa tylko w swoim oknie, a program pracuje w zwykłym."""
+        self.three_copies()
+        names, new, target = self.names(), self.base / "nowa", {'"E:\\gi-kopie"': f"'{self.folder}'"}
+        me = local_windows._me()
+        me = "-".join(map(str, ("*S", me[0], int.from_bytes(me[2:8], "big"), *struct.unpack_from(f"<{me[1]}L", me, 8))))
+        icacls(self.base, "/grant", me + ":(OI)(CI)F")               # sam dysk jest dostępny; kopie mają własne listy, więc ich to nie zmienia
+        for copy in copies(self.folder):
+            icacls(copy, "/setowner", "*S-1-5-19", "/T")             # LOCAL SERVICE jako konto z tamtego komputera
+        with ordinary_window():
+            code, (said,) = self.cli("--data-dir", new, "--copies-to", self.folder, "restore")
+            self.assertEqual((code, said["error"], said["copies"]), (1, "LOCAL_COPY_NO_ACCESS", names))
+        told = powershell(readme("icacls", {**target, "Start-Process powershell -Verb RunAs -ArgumentList": "Write-Output"}))
+        self.assertEqual((told.count(str(self.folder)), told.count(me[1:]), "$" in told), (4, 2, False))   # podniesione okno nic nie liczy
+        powershell(readme("icacls", {**target, **WITHOUT_ASKING}))
+        with ordinary_window():
+            self.assertEqual(restore(self.folder, new)["name"], names[0])
+            self.assertEqual(self.slot(new)["status"], "SUCCESS")
+            self.assertEqual(local_copies.make(new, self.folder, hours=0, keep=2)["copy"], "SAVED")
+            self.assertEqual(set(states(new, self.folder).values()), {"OK"})
+        command = readme("restore\n", {**target, ".venv\\Scripts\\python": f"& '{sys.executable}'", '"$HOME\\gi\\dane"': f"'{self.base / 'z README'}'"})
+        self.assertEqual(json.loads(powershell(command))["restore"], "RESTORED")
+
+
+@contextmanager
+def ordinary_window():
+    """Ta sama osoba w zwykłym oknie: przynależność do administratorów służy tam tylko do odmowy, a nowe pliki należą do niej samej."""
+    advapi32, checked = ctypes.WinDLL("advapi32", use_last_error=True), local_windows._checked
+    administrators, me = (ctypes.create_string_buffer(sid) for sid in (ADMINISTRATORS, local_windows._me()))
+    whole, limited = wintypes.HANDLE(), wintypes.HANDLE()
+    disabled, owner = (ctypes.c_void_p * 2)(ctypes.addressof(administrators)), ctypes.c_void_p(ctypes.addressof(me))
+    checked(advapi32.OpenProcessToken(wintypes.HANDLE(-1), 0x8B, ctypes.byref(whole)))       # ASSIGN_PRIMARY, DUPLICATE, QUERY, ADJUST_DEFAULT
+    checked(advapi32.CreateRestrictedToken(whole, 1, 1, disabled, 0, None, 0, None, ctypes.byref(limited)))              # 1: bez przywilejów
+    checked(advapi32.SetTokenInformation(limited, 4, ctypes.byref(owner), ctypes.sizeof(owner)))                         # 4: właściciel nowych plików
+    checked(advapi32.ImpersonateLoggedOnUser(limited))
+    try:
+        yield
+    finally:
+        checked(advapi32.RevertToSelf())
+        for token in (limited, whole):
+            ctypes.windll.kernel32.CloseHandle(token)
+
+
 class AccessList(unittest.TestCase):
     """Odpowiednik „właściciel i chmod 700”: nikt poza mną, SYSTEM i administratorami."""
     mine = [(0, INHERITED_BY_ALL, FULL, sid) for sid in (SYSTEM, ADMINISTRATORS, ME)]
@@ -267,13 +548,10 @@ class AccessList(unittest.TestCase):
 
 @only_windows
 class PrivateDirectory(Store):
-    def icacls(self, path, *args):
-        subprocess.run(["icacls", str(path), *args], check=True, capture_output=True)
-
     def shared(self, name):
         folder = self.base / name
         folder.mkdir()
-        self.icacls(folder, "/grant", "*S-1-1-0:(OI)(CI)R")
+        icacls(folder, "/grant", "*S-1-1-0:(OI)(CI)R")
         return folder
 
     def test_the_directory_made_here_is_private_wherever_it_lies(self):
@@ -298,12 +576,22 @@ class PrivateDirectory(Store):
                     LocalRuntime.status(self.data)
                 with self.assertRaisesRegex(LocalRuntimeError, "DIRECTORY_NOT_PRIVATE"):
                     self.runtime(self.data).__enter__()
-                powershell(readme("icacls", {'"$HOME\\gi\\dane"': f"'{self.data}'"}))
+                powershell(readme("icacls", {'"E:\\gi-kopie"': f"'{self.data}'", **WITHOUT_ASKING}))
                 self.assertEqual(self.slot()["status"], "SUCCESS")
 
     def test_status_says_what_was_checked_and_what_was_not(self):
         code, (report,) = self.cli("--data-dir", self.data, "status")
         self.assertEqual((code, report["privacy"]), (0, {"access": "OWNER_AND_ADMINISTRATORS", "not_checked": ["CLOUD_SYNC", "DISK_ENCRYPTION"]}))
+
+
+def icacls(path, *args):
+    done = subprocess.run(["icacls", str(path), *args], capture_output=True, text=True, errors="replace")
+    if done.returncode:
+        raise AssertionError(done.stdout + done.stderr)
+
+
+# Zgodę administratora daje człowiek, a wynik zostaje w osobnym oknie. Testy na Windows mają już prawa administratora.
+WITHOUT_ASKING = {"-Verb RunAs": "-Wait -NoNewWindow", "-NoExit ": ""}
 
 
 def readme(word, changes):
@@ -325,7 +613,7 @@ def powershell(script):
         path = Path(temp) / "polecenia.ps1"
         path.write_text("$ErrorActionPreference = 'Stop'\n" + script + "\nexit $LASTEXITCODE\n", encoding="utf-8-sig")
         done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)],
-                              capture_output=True, text=True, errors="replace", env=environment)
+                              capture_output=True, text=True, errors="replace", env=environment, cwd=ROOT)
     if done.returncode:
         raise AssertionError(done.stdout + done.stderr)
     return done.stdout
@@ -372,32 +660,43 @@ class CommandLine(unittest.TestCase):
         report = json.loads(done.stdout.decode("utf-8").splitlines()[0])
         self.assertEqual((done.returncode, report["delivery"]), (1, "FAILED"), done)
         self.assertRegex(report["error"], "wymagają przypiętego katalogu praw|Nie potwierdzono możliwości zapisu")
+        self.assertEqual(self.last()["delivery"]["editions"], [report])
+
+    def last(self):
+        """Ostatnie wyniki kopii i dostawy według `status`."""
+        done = self.run_command("status")
+        self.assertEqual(done.returncode, 0, done)
+        return json.loads(done.stdout.decode("utf-8")).get("last", {})
 
     @only_windows
     def test_without_a_window_the_work_is_the_same(self):
-        """pythonw, jak w Harmonogramie zadań: nie ma okna ani gdzie pisać, a dostawa i kopia odbywają się tak samo."""
+        """pythonw, jak w Harmonogramie zadań: nie ma okna ani gdzie pisać, a dostawa i kopia odbywają się tak samo. Wyniki ma `status`."""
         pythonw = Path(sys.executable).with_name("pythonw.exe")
         for deliver, expected in ((("--deliver-to", self.base / "odłączony"), 1), ((), 0)):
             done = subprocess.run(**self.command("--copies-to", self.folder, *deliver, "once", python=pythonw), timeout=120)
             self.assertEqual((done.returncode, len(copies(self.folder))), (expected, 1))
+            last = self.last()
+            self.assertEqual((last["copy"]["copy"], last["delivery"]["editions"][0]["delivery"]), ("SAVED" if deliver else "CURRENT", "FAILED"))
 
     @only_windows
     def test_the_task_from_the_readme(self):
         """Polecenie z README składa zadanie o opisanych ustawieniach. Zamiast rejestracji jest podgląd, więc w systemie nic nie zostaje."""
-        show = """function Show-Task($TaskName, $Action, $Trigger, $Settings) {
+        show = """function Show-Task($TaskName, $Action, $Trigger, $Settings, [switch]$Force) {
     $z = New-ScheduledTask -Action $Action -Trigger $Trigger -Settings $Settings
     $a, $u = $z.Actions[0], $z.Settings
     ConvertTo-Json -Compress @($a.Execute, $a.WorkingDirectory, $a.Arguments, $z.Triggers[0].CimClass.CimClassName,
         [string]$z.Triggers[1].Repetition.Interval, $u.StartWhenAvailable, [int]$u.MultipleInstances, [string]$u.ExecutionTimeLimit,
-        $u.DisallowStartIfOnBatteries, $u.StopIfGoingOnBatteries)
+        $u.DisallowStartIfOnBatteries, $u.StopIfGoingOnBatteries, [bool]$Force)
 }
 """
-        report = json.loads(powershell(show + readme("Register-ScheduledTask", {"Register-ScheduledTask": "Show-Task"})))
-        home = os.environ["USERPROFILE"]
-        self.assertEqual(report, [
-            home + r"\gi\gi-runner\.venv\Scripts\pythonw.exe", home + r"\gi\gi-runner",
-            rf'-m runner.local_runtime --data-dir "{home}\gi\dane" --copies-to "E:\gi-kopie" watch',
-            "MSFT_TaskLogonTrigger", "PT15M", True, 2, "PT0S", False, False])        # 2: IgnoreNew
+        home, task = os.environ["USERPROFILE"], {"Register-ScheduledTask": "Show-Task"}
+        slashes = {'gi-runner", ': 'gi-runner\\", ', 'dane", ': 'dane\\", ', 'gi-kopie" ': 'gi-kopie\\" '}      # tak podpowiada ścieżki klawisz Tab
+        for changes in (task, {**task, **slashes}):
+            report = json.loads(powershell(show + readme("Register-ScheduledTask", changes)))
+            self.assertEqual(report, [
+                home + r"\gi\gi-runner\.venv\Scripts\pythonw.exe", home + r"\gi\gi-runner",
+                rf'-m runner.local_runtime --data-dir "{home}\gi\dane" --copies-to "E:\gi-kopie" watch',
+                "MSFT_TaskLogonTrigger", "PT15M", True, 2, "PT0S", False, False, True])        # 2: IgnoreNew
 
 
 class DeliveryTool(unittest.TestCase):

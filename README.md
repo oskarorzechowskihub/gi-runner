@@ -69,22 +69,27 @@ python -m unittest discover -s tests -p test_codex_local_runtime.py -v
 
 Wszystko wykonuj jako ten sam zwykły użytkownik, w zwykłym oknie PowerShell. Nie „Uruchom jako administrator”: plików
 założonych przez administratora zwykły użytkownik potem nie otworzy. Katalog danych ma leżeć na dysku NTFS tego komputera, poza
-repozytorium i poza OneDrive (OneDrive zwykle obejmuje Pulpit, Dokumenty i Obrazy).
+repozytorium i poza OneDrive (OneDrive zwykle obejmuje Pulpit, Dokumenty i Obrazy). Ścieżki podawaj bez `\` na końcu.
 
-Raz, w katalogu repozytorium (Python 3.13 z python.org). Katalogu danych nie zakładaj ręcznie: `--initialize` robi to sam, od razu
-prywatnie. Ostatnie polecenie pobiera już należne źródła:
+Raz pobierz i zainstaluj program (Git z git-scm.com, Python 3.13 z python.org). Bez Gita: na stronie repozytorium „Code”, „Download
+ZIP”, a rozpakuj tak, żeby `README.md` leżał w `gi\gi-runner`. Dalsze polecenia wpisuj w tym katalogu. Folder kopii wybierz najlepiej na
+innym dysku. Katalogu danych nie zakładaj ręcznie: `--initialize` robi to sam, od razu prywatnie. Ostatnie polecenie pobiera już należne
+źródła:
 
 ```powershell
+git clone https://github.com/oskarorzechowskihub/gi-runner.git "$HOME\gi\gi-runner"
+cd "$HOME\gi\gi-runner"
 py -3.13 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
+mkdir -Force "E:\gi-kopie"
 .venv\Scripts\python -m runner.local_runtime --data-dir "$HOME\gi\dane" --initialize once
 ```
 
-Zadanie w Harmonogramie zadań Windows: popraw trzy ścieżki w pierwszym wierszu i wklej całość (folder kopii musi istnieć). Narzędzie
-samo niczego w systemie nie rejestruje.
+Zadanie w Harmonogramie zadań Windows: popraw trzy ścieżki w pierwszym wierszu i wklej całość. Narzędzie samo niczego w systemie nie
+rejestruje.
 
 ```powershell
-$repo, $dane, $kopie = "$HOME\gi\gi-runner", "$HOME\gi\dane", "E:\gi-kopie"
+$repo, $dane, $kopie = "$HOME\gi\gi-runner", "$HOME\gi\dane", "E:\gi-kopie" | ForEach-Object { $_.TrimEnd("\") }
 $polecenie = New-ScheduledTaskAction -Execute "$repo\.venv\Scripts\pythonw.exe" -WorkingDirectory $repo `
     -Argument "-m runner.local_runtime --data-dir `"$dane`" --copies-to `"$kopie`" watch"
 $start = @(
@@ -93,7 +98,7 @@ $start = @(
 )
 $ustawienia = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName "GI harmonogram" -Action $polecenie -Trigger $start -Settings $ustawienia
+Register-ScheduledTask -TaskName "GI harmonogram" -Force -Action $polecenie -Trigger $start -Settings $ustawienia
 ```
 
 - Harmonogram rusza po zalogowaniu i pracuje bez okna (`pythonw.exe`). Co 15 minut Windows sprawdza, czy działa, i uruchamia go tylko
@@ -101,13 +106,18 @@ Register-ScheduledTask -TaskName "GI harmonogram" -Action $polecenie -Trigger $s
   pominięciu zaplanowanego uruchomienia” (komputer był wyłączony), a zerowy limit czasu wyłącza domyślne zatrzymanie po trzech
   dniach. Katalog roboczy musi być katalogiem repozytorium. Zadanie nie budzi uśpionego komputera. Gdyby Windows odmówił rejestracji
   (odmowa dostępu), usuń wiersz z `-AtLogOn`: zadanie ruszy wtedy najwyżej 15 minut po zalogowaniu.
-- Codzienną dostawę (niżej, IND-010) włącza dopisane do argumentów `` --deliver-to `"D:\gi-dostawy`" ``.
+- Codzienną dostawę (niżej, IND-010) włącza dopisane do argumentów `` --deliver-to `"D:\gi-dostawy`" `` (folder musi istnieć:
+  `mkdir -Force "D:\gi-dostawy"`).
+- Zmiana ustawień: popraw wiersz i wklej całość jeszcze raz (`-Force` zastępuje poprzednie zadanie), a potem
+  `Stop-ScheduledTask "GI harmonogram"` i `Start-ScheduledTask "GI harmonogram"`.
 - Stan: `(Get-ScheduledTask "GI harmonogram").State` (`Running` = pracuje) oraz `status`, który można uruchomić zawsze:
 
   ```powershell
   .venv\Scripts\python -m runner.local_runtime --data-dir "$HOME\gi\dane" --copies-to "E:\gi-kopie" status
   ```
 
+  Harmonogram bez okna nie ma gdzie wypisać wyników, więc `status` pokazuje w `last` ostatni wynik kopii i dostawy, a w `newest_copy`
+  wiek najnowszej dobrej kopii (opis w IND-009).
 - Zatrzymanie: `Disable-ScheduledTask "GI harmonogram"`, a potem `Stop-ScheduledTask "GI harmonogram"`; samo `Stop-ScheduledTask`
   zatrzymuje go najwyżej na 15 minut. Wznowienie: `Enable-ScheduledTask` i `Start-ScheduledTask`, usunięcie:
   `Unregister-ScheduledTask`, każde z tą samą nazwą. Danych te polecenia nie ruszają.
@@ -117,18 +127,10 @@ Register-ScheduledTask -TaskName "GI harmonogram" -Action $polecenie -Trigger $s
 - Gdy zadanie od razu się kończy (`Get-ScheduledTaskInfo "GI harmonogram"`, `LastTaskResult` 1), wpisz w katalogu repozytorium to samo
   polecenie z `python.exe` zamiast `pythonw.exe`: powód pojawi się w oknie. `LOCAL_RUNTIME_ALREADY_RUNNING` znaczy, że drugi
   harmonogram pracuje już na tych danych.
-- `LOCAL_RUNTIME_DIRECTORY_NOT_PRIVATE`: lista dostępu katalogu albo jednej z baz wpuszcza kogoś poza Tobą, SYSTEM i administratorami
-  (np. katalog założony ręcznie na innym dysku albo baza przeniesiona z udostępnionego folderu). `PermissionError`: pliki założył
-  administrator. Naprawa jest ta sama, w drugim wypadku raz w oknie administratora:
-
-  ```powershell
-  $dane = "$HOME\gi\dane"
-  $ja = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-  icacls $dane /reset
-  icacls $dane /inheritance:r /grant:r "*${ja}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
-  icacls "$dane\*" /reset
-  ```
-
+- `LOCAL_RUNTIME_DIRECTORY_NOT_PRIVATE`: katalog albo jedna z baz należy do kogoś innego lub lista dostępu wpuszcza kogoś poza Tobą,
+  SYSTEM i administratorami (np. katalog założony ręcznie na innym dysku albo baza przeniesiona z udostępnionego folderu).
+  `LOCAL_RUNTIME_NO_ACCESS`: pliki założyło inne konto albo administrator. Naprawa jest ta sama: krok 2 z „Nowy komputer albo Windows
+  od nowa” (koniec IND-009), z katalogiem danych w pierwszym wierszu.
 - `privacy` w `status` mówi, co z prywatności katalogu sprawdzono, a czego zwykły program nie sprawdzi (`not_checked`): czy OneDrive
   albo inny program nie wysyła go do chmury i czy dysk jest szyfrowany (BitLocker).
 - Testy na Windows uruchamia zadanie `windows` w `.github/workflows/gi-drive-tests.yml` (pull request). Brak odbioru na komputerze
@@ -141,7 +143,7 @@ prywatnego folderu na dysku. Używa tych samych narzędzi co chmura (`Build-Clou
 zmieniają się tylko dwa końce: baza z katalogu harmonogramu (`--local-data`) i folder zamiast Drive (`--folder`).
 
 ```sh
-mkdir -m 700 /private/gi-dostawy      # folder musi istnieć; podaj podfolder dysku, a nie sam punkt montowania
+mkdir -m 700 /private/gi-dostawy      # Windows: mkdir -Force "D:\gi-dostawy"; podaj podfolder dysku, a nie sam punkt montowania
 python -m runner.local_runtime --data-dir /private/gi-local --deliver-to /private/gi-dostawy watch
 # Jednorazowo, bez harmonogramu (można powtarzać; gotowa dostawa jest tylko potwierdzana):
 python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private/gi-dostawy
@@ -150,7 +152,8 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
 - Wynik to jeden wiersz na wydanie: `DELIVERED`, `READY` (już gotowe, sumy sprawdzone), `WAITING` (trwa jeszcze przebieg
   zaczęty przed 20:45), `EMPTY` (przez całe okno komputer niczego nie pobrał, więc nie ma czego dostarczyć), `UNFINISHED`
   (dostawę zaczęto z innej bazy i ta nie ma z czego jej dokończyć), `NO_RIGHTS_CATALOG` (zaległe wydanie 13–22 XII bez
-  katalogu praw) albo `FAILED`.
+  katalogu praw) albo `FAILED`. Wydania, których foldery założyło inne konto (np. na poprzednim komputerze), wymienia razem
+  ostatni wiersz, `NO_ACCESS`: nie wiadomo, czy są gotowe, a nowe powstają dalej. Ostatnie wiersze pokazuje też `status`, w `last`.
 - Pakiet powstaje z bazy dokładnie z chwili zamknięcia, bo dostawa rusza przed pierwszym pobraniem po 20:45: wieczorem, a po
   nocy z wyłączonym komputerem rano. Gdy ta próba się nie uda (np. pełny dysk), następna niesie te same wydarzenia i dane, ale
   terminy skreślone przez źródło po zamknięciu i odłożone szczegóły są według nowszej bazy; pakiet to podaje
@@ -181,7 +184,7 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
 ### IND-009 — niezależna kopia lokalnej bazy i jej odtworzenie (kandydat, Linux i Windows)
 
 ```sh
-mkdir -m 700 /mnt/drugi-dysk/gi-kopie      # folder musi istnieć, najlepiej na innym dysku niż baza
+mkdir -m 700 /mnt/drugi-dysk/gi-kopie      # Windows: mkdir -Force "E:\gi-kopie"; najlepiej na innym dysku niż baza
 python -m runner.local_runtime --data-dir /private/gi-local --copies-to /mnt/drugi-dysk/gi-kopie watch
 # Stan kopii (każda czytana i sprawdzana od nowa) oraz odtworzenie do nowego albo pustego katalogu:
 python -m runner.local_runtime --data-dir /private/gi-local --copies-to /mnt/drugi-dysk/gi-kopie status
@@ -192,12 +195,17 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   zatwierdzonego stanu. Widoczna staje się dopiero po odczytaniu z dysku, z pominięciem pamięci systemu, i sprawdzeniu sum,
   spójności i kluczy obcych.
 - Zostaje 8 kopii (`--copies-keep`, najmniej 2); na dysku potrzebne jest miejsce na jedną więcej. Znika tylko wcześniejszy
-  stan tej samej bazy, i to wtedy, gdy dwie najnowsze kopie są dobre. Uszkodzona, która nim nie jest (np. nowsza od tej,
-  z której odtworzono) albo której dziennika nie da się sprawdzić, zostaje, a każda nowa kopia wymienia ją w `damaged`
-  z kodem 1, dopóki jej nie usuniesz. Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który
-  przestał odpowiadać i nie zgłasza błędu, zatrzymuje też pobieranie.
+  stan tej samej bazy, i to wtedy, gdy dwie najnowsze kopie są dobre. Stara kopia, której system nie pozwala usunąć (np. jest
+  otwarta w innym programie), zostaje do następnego razu: nowe powstają dalej, a wynik wymienia ją w `not_removed` z kodem 1.
+- Uszkodzona kopia, która nie jest wcześniejszym stanem tej bazy (np. nowsza od tej, z której odtworzono) albo której dziennika
+  nie da się sprawdzić, nie znika sama: każda nowa kopia wymienia ją w `damaged` z kodem 1. Usuń ją dopiero, gdy `status` mówi przy
+  niej `DAMAGED`, a przy nowszej `OK`. `NO_ACCESS` to nie uszkodzenie, tylko brak prawa odczytu (niżej: „Nowy komputer albo Windows
+  od nowa”), i takiej kopii nie usuwaj: może być dobra i jedyna.
+- Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który przestał odpowiadać i nie zgłasza błędu,
+  zatrzymuje też pobieranie.
 - `restore` bierze najnowszą dobrą kopię, wymienia nowsze uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
-  istniejących danych. Podaj podkatalog dysku, a nie sam punkt montowania. Kwadranse po kopii są potem widoczne jako
+  istniejących danych. Podaj podkatalog dysku, a nie sam punkt montowania. Gdy brakuje miejsca (`LOCAL_RUNTIME_DISK_FULL`),
+  nic nie zostawia: zwolnij tyle, ile zajmuje kopia, i powtórz. Kwadranse po kopii są potem widoczne jako
   pominięte, a wydarzenia pobrane ponownie po odtworzeniu starszej kopii mogą jeszcze raz trafić do najbliższego wydania.
 - Jeden folder należy do jednej bazy. Dobra kopia z inną historią zatrzymuje kopiowanie (`LOCAL_COPY_FOLDER_OF_ANOTHER_STORE`)
   i odtwarzanie (`LOCAL_COPY_FOLDER_OF_SEVERAL_STORES`), a `copies` wymienia jej nazwę. Tak jest też, gdy dwie bazy wyszły
@@ -207,16 +215,60 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   z tych baz, oddaje jej stan.
 - `same_disk: true` ostrzega, że kopia nie przeżyje awarii dysku.
 - Na Windows każda kopia ma własną listę dostępu (Ty, SYSTEM, administratorzy), jeśli folder leży na dysku NTFS; na exFAT
-  (zwykle pendrive) plików nic nie chroni. Kopii otwartej w innym programie Windows nie da usunąć: zostaje do następnego razu.
+  (zwykle pendrive) plików nic nie chroni.
 - Dziennik wyprzedzający zegar (data komputera na chwilę skoczyła) to `CLOCK_INCONSISTENT` i kod 1: do tej daty nic nie jest
   pobierane. Przenieś z folderu kopie z przyszłą datą i odtwórz wcześniejszą do nowego katalogu.
-- `status` zwraca 1, gdy któraś kopia jest uszkodzona (`DAMAGED`) albo ma inną historię (`OTHER_STORE`, kopiowanie stoi), gdy
-  dziennika bazy nie da się odczytać (`STORE_UNREADABLE` przy dobrych kopiach: nowe nie powstają) oraz gdy brakuje bazy lub
-  folderu, i pokazuje to, co zostało.
+- `status` zwraca 1, gdy któraś kopia jest uszkodzona (`DAMAGED`), zamknięta przed tym kontem (`NO_ACCESS`, kopiowanie i
+  odtwarzanie stoją) albo ma inną historię (`OTHER_STORE`, kopiowanie stoi), gdy dziennika bazy nie da się odczytać
+  (`STORE_UNREADABLE` przy dobrych kopiach: nowe nie powstają) oraz gdy brakuje bazy lub folderu, i pokazuje to, co zostało.
+- `newest_copy` w `status` to wiek najnowszej dobrej kopii. Kod jest 1 także wtedy, gdy takiej nie ma (`NONE`), gdy jest za stara
+  (`TOO_OLD`) i gdy najnowszej nie da się otworzyć, więc nie wiadomo, czy jest dobra (`NO_ACCESS`). Za stara jest po dwóch odstępach
+  `--copy-hours`, z którymi pracuje harmonogram, i godzinie, czyli gdy przepadła cała następna. `cause` mówi dlaczego: `NOT_RUNNING`
+  (zestarzała się, gdy harmonogram stał, np. komputer był wyłączony; nowa powstanie po pierwszym kwadransie), `FAILED` (próby się nie
+  udają, a powód i czas ostatniej są w `last`) albo `NOT_ATTEMPTED` (po ostatnim kwadransie próby nie było, np. zadanie nie ma
+  `--copies-to`).
 - Zapisuje jeden proces naraz: blokada katalogu danych obejmuje kwadrans i kopię.
 - Odbiór w chmurze: zabicie procesu na każdej linii kopiowania i odtwarzania, wyścig sześciu procesów, zapis w trakcie
   kopiowania, dysk po cichu zapisujący inne bajty, dwie bazy z jednej kopii w jednym folderze, dziewięć za małych dysków
   z prawdziwą bazą 85 MB (kopia ok. 1 s). Produkcyjny magazyn chmurowy bez zmian.
+
+#### Nowy komputer albo Windows od nowa
+
+Na nowym komputerze i po instalacji Windows od nowa Twoje konto jest dla systemu kimś innym, nawet gdy nazywa się tak samo, a kopie,
+foldery wydań i katalog danych na dysku NTFS otwiera tylko konto, które je założyło, oraz administrator. `status` pokazuje wtedy
+`NO_ACCESS`, a `restore`, kopiowanie i harmonogram odmawiają (`LOCAL_COPY_NO_ACCESS`, `LOCAL_RUNTIME_NO_ACCESS`). Nie świadczy to o
+uszkodzeniu, więc niczego nie usuwaj.
+
+1. Pobierz i zainstaluj program poleceniami z „Windows 11: start po zalogowaniu”, ale bez ostatniego (`--initialize`): założyłoby
+   nową, pustą bazę.
+2. Nadaj sobie prawa do folderu kopii: w zwykłym oknie PowerShell wklej całość i potwierdź pytanie Windows o zgodę administratora.
+   Wynik pokaże osobne okno. Potem powtórz to dla folderu dostaw i dla katalogu danych, jeśli ocalały, zmieniając tylko pierwszy wiersz.
+
+   ```powershell
+   $folder = "E:\gi-kopie"
+   $ja = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+   $naprawa = @(
+       "icacls '$folder' /setowner '*$ja' /T /Q"
+       "icacls '$folder' /reset /Q"
+       "icacls '$folder' /inheritance:r /grant:r '*${ja}:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'"
+       "icacls '$folder\*' /reset /T /Q"
+   ) -join "; "
+   Start-Process powershell -Verb RunAs -ArgumentList "-NoExit -NoProfile -Command $naprawa"
+   ```
+
+   Twoje konto i ścieżka są wpisane w polecenie, zanim Windows zapyta o zgodę. Prawa dostajesz więc Ty, także gdy zgody udziela inne
+   konto administratora.
+3. W zwykłym oknie, w katalogu repozytorium, odtwórz bazę z najnowszej dobrej kopii. Gdy ocalał katalog danych, pomiń ten krok.
+
+   ```powershell
+   .venv\Scripts\python -m runner.local_runtime --data-dir "$HOME\gi\dane" --copies-to "E:\gi-kopie" restore
+   ```
+
+4. Załóż zadanie w Harmonogramie zadań (IND-008) z tym samym katalogiem danych i tym samym folderem kopii.
+
+Gdy nowa, pusta baza już powstała, najpierw zatrzymaj zadanie i zmień nazwę jej katalogu, bo `restore` nie zastępuje istniejących
+danych. Dysk exFAT (zwykle pendrive) nie ma list dostępu, więc krok 2 jest tam zbędny. Na Linuksie zastępuje go
+`sudo chown -R "$USER" /private/gi-kopie`.
 
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 

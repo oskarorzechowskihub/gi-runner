@@ -12,7 +12,8 @@ przerwę. Gdy ta próba się nie uda, a baza ma już późniejsze odczyty, wydar
 
 Wynik: jeden wiersz JSON na wydanie, od najstarszego. Kod 1 = błąd (tego wydania nie uznano za gotowe), 3 = któreś wydanie nie
 jest gotowe z innego powodu: trwa przebieg sprzed zamknięcia (WAITING), brak odczytów w oknie (EMPTY), dostawa zaczęta z innej
-bazy (UNFINISHED) albo zaległe wydanie 13-22 XII bez katalogu praw (NO_RIGHTS_CATALOG), 0 = dostarczone albo już gotowe.
+bazy (UNFINISHED) albo zaległe wydanie 13-22 XII bez katalogu praw (NO_RIGHTS_CATALOG), 0 = dostarczone albo już gotowe. Wydania,
+do których folderów to konto nie ma dostępu, są razem w ostatnim wierszu (NO_ACCESS, kod 1).
 """
 from argparse import ArgumentParser
 from datetime import datetime, timedelta
@@ -31,7 +32,8 @@ from private_editorial_scope import CATALOG_SHA256, in_scope
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS.parent))
-from runner.local_runtime import LocalRuntime  # noqa: E402
+from runner.local_copies import permitted  # noqa: E402
+from runner.local_runtime import NO_ACCESS_HELP, LocalRuntime  # noqa: E402
 
 STEP_SECONDS = 300
 LOOKBACK_DAYS = 31
@@ -41,6 +43,10 @@ stopped, working = [], []       # kod wyjścia po sygnale zatrzymania; działaj�
 
 
 class StepFailed(RuntimeError):
+    pass
+
+
+class NoAccess(StepFailed):
     pass
 
 
@@ -83,10 +89,13 @@ def run_tool(temp, name, *args, accept=(0,)):
 
 def editions(folder, last, first):
     """Od najstarszego: wydania bez pokwitowania od dnia pierwszego kwadransa harmonogramu albo pierwszej dostawy w folderze
-    (najwyżej z miesiąca) i ostatnie zamknięte. Bez folderu (np. odłączony dysk) tylko ostatnie, żeby błąd był jeden."""
-    if not folder.is_dir():
+    (najwyżej z miesiąca) i ostatnie zamknięte. Gdy folderu nie da się przeczytać (np. odłączony dysk), tylko ostatnie, żeby błąd
+    był jeden. Wydanie, do którego nie wolno zajrzeć, też tu jest: o pokwitowaniu nic nie wiadomo, a powie to próba dostawy."""
+    try:
+        os.scandir(folder).close()
+    except OSError:
         return [last]
-    started = {path.name: (path / 'REDAKCJA_READY.json').exists() for path in folder.glob('20??-??-??')}
+    started = {path.name: os.path.exists(path / 'REDAKCJA_READY.json') for path in folder.glob('20??-??-??')}
     days = [last - timedelta(days=back) for back in range(LOOKBACK_DAYS, 0, -1)]
     return [day for day in days if min([*started, first.isoformat()]) <= day.isoformat() and not started.get(day.isoformat())] + [last]
 
@@ -99,7 +108,8 @@ def deliver(args, edition, last, temp):
         raise StepFailed('Folder dostaw musi leżeć poza repozytorium: pakiet jest prywatny.')
     since, cutoff = planned_window(edition)
     collected = LocalRuntime.answered(args.data_dir, since, cutoff)
-    started = (folder / edition.isoformat() / WRITER).is_file()
+    with permitted('DELIVERY_NO_ACCESS', NoAccess):
+        started = (folder / edition.isoformat() / WRITER).is_file()
     if edition != last and not (collected or started):
         return None
     build_rights, expected = [], []
@@ -140,7 +150,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if bool(args.rights_ledger) != bool(args.rights_ledger_sha256):
         parser.error('Rejestr praw i jego dokładna suma SHA-256 są wymagane razem.')
-    now, codes = datetime.now(WARSAW), []
+    now, codes, closed = datetime.now(WARSAW), [], []
     last = now.date() if now.time() > CUTOFF else now.date() - timedelta(days=1)
     try:
         first = LocalRuntime.first_slot(args.data_dir)
@@ -150,11 +160,19 @@ def main(argv=None):
         try:
             with TemporaryDirectory() as temp:
                 report = deliver(args, edition, last, temp)
+        except NoAccess:
+            closed.append(edition.isoformat())
+            continue
         except (StepFailed, OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as error:
             report = {'edition': edition.isoformat(), 'delivery': 'FAILED', 'error': str(error) or type(error).__name__}
+            if 'NO_ACCESS' in report['error'] or 'PermissionError' in report['error']:     # katalog danych; to, czego nie otworzyło narzędzie
+                report['help'] = NO_ACCESS_HELP
         if report is not None:
             print(json.dumps(report, ensure_ascii=False), flush=True)
             codes.append({'FAILED': 1, 'DELIVERED': 0, 'READY': 0}.get(report['delivery'], 3))
+    if closed:
+        print(json.dumps({'delivery': 'NO_ACCESS', 'editions': closed, 'help': NO_ACCESS_HELP}, ensure_ascii=False), flush=True)
+        codes.append(1)
     return 1 if 1 in codes else max(codes)
 
 

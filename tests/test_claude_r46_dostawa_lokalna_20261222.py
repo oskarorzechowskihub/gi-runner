@@ -29,7 +29,8 @@ from gi_sources.registry import DB_NAME, build_adapters  # noqa: E402
 from gi_sources.runner import DEFERRED_STATUS, RunResult  # noqa: E402
 from gi_sources.store import Record, SourceStore, utc_text  # noqa: E402
 from runner import local_runtime  # noqa: E402
-from runner.local_runtime import LocalRuntime  # noqa: E402
+from runner.local_runtime import NO_ACCESS_HELP, LocalRuntime  # noqa: E402
+from test_claude_v51_windows_20261222 import closed  # noqa: E402
 
 delivery = fixture.delivery
 DAY = fixture.DAY
@@ -47,6 +48,30 @@ class Case(unittest.TestCase):
     def delivered(self):
         """Co przybyło w folderze dostaw poza blokadą, którą na Windows jest plik."""
         return [p.name for p in self.root.iterdir() if not (WINDOWS and p.name == delivery.Folder.LOCK)]
+
+
+# Uruchamia narzędzie bez zmian, a za każdym razem, gdy system odmawia mu blokady folderu, pisze BUSY.
+SAYING_WHEN_IT_WAITS = """import os, runpy, sys
+if os.name == 'nt':
+    import msvcrt as system
+    name, refused = 'locking', PermissionError
+else:
+    import fcntl as system
+    name, refused = 'flock', BlockingIOError
+real = getattr(system, name)
+def lock(handle, mode, *size):
+    try:
+        real(handle, mode | getattr(system, 'LOCK_NB', 0), *size)
+    except refused:
+        print('BUSY', flush=True)
+        if os.name == 'nt':
+            raise
+        real(handle, mode)
+setattr(system, name, lock)
+sys.argv = sys.argv[1:]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
 
 
 class FolderInPlaceOfDrive(Case):
@@ -138,16 +163,17 @@ class FolderInPlaceOfDrive(Case):
         other["delivery_snapshot"]["gi_generation"] = 3
         other = delivery.recover_package(json.dumps(other).encode(), DAY)
         drive = delivery.Folder(self.root)
-        command = [sys.executable, str(ROOT / "tools" / "Deliver-GiDrive.py"), "--date", DAY.isoformat(), "--folder", str(self.root),
-                   "--package", str(self.source)]
+        command = [sys.executable, "-c", SAYING_WHEN_IT_WAITS, str(ROOT / "tools" / "Deliver-GiDrive.py"), "--date", DAY.isoformat(),
+                   "--folder", str(self.root), "--package", str(self.source)]
         with drive.writing():
             second = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env={k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"})
-            with self.assertRaises(subprocess.TimeoutExpired):
-                second.wait(3)
-            self.assertEqual(self.delivered(), [])
+            self.addCleanup(second.kill)
+            for _ in range(2 if WINDOWS else 1):                     # tam pyta co chwilę, a na Linuksie po odmowie czeka w systemie
+                self.assertEqual(second.stdout.readline(), "BUSY\n")
+            self.assertEqual((second.poll(), self.delivered()), (None, []))
             folder = delivery.destination(drive, DAY.isoformat(), create=True)
             delivery.deliver(drive, folder, other, delivery.editorial_ticket(other, DAY))
-        receipt = json.loads(second.communicate(timeout=60)[0])
+        receipt = json.loads(second.communicate(timeout=60)[0].replace("BUSY\n", ""))
         self.assertEqual((second.returncode, [f["created"] for f in receipt["files"]]), (0, [False] * 4))
         self.assertEqual(self.visible(), {**other, "REDAKCJA_READY.json": delivery.editorial_ticket(other, DAY)})
 
@@ -183,7 +209,7 @@ def stoppable(start):
     return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"preexec_fn": start}
 
 
-WAIT = "for _ in range(1200):\n    time.sleep(0.05)\n"      # nie jedno długie sleep, bo na Windows Ctrl+Break go nie przerywa
+WAIT = "for _ in range(1200):\n    time.sleep(0.05)\n"      # nie jedno długie sleep: dlaczego, mówi test_claude_ind008_sigterm_20261220.py
 
 
 class FakeScheduler:
@@ -334,6 +360,28 @@ class FromLocalDatabase(Case):
         self.assertTrue((self.root / whole.isoformat() / "REDAKCJA_READY.json").is_file())
         self.assertEqual([p.name for p in (self.root / partial.isoformat()).iterdir()], [local.WRITER])
         self.assertEqual((list((self.root / foreign.isoformat()).iterdir()), (self.root / note.isoformat()).read_text()), ([], "notatka"))
+
+    def test_editions_and_folders_of_another_account_are_named_and_nothing_is_started_over(self):
+        """Wydania z poprzedniego komputera: nie wiadomo, czy są gotowe, ale nowe powstaje obok nich; zamknięty folder to jeden wiersz."""
+        day, hour = timedelta(days=1), timedelta(hours=1)
+        for back, name in ((2, "pierwszy"), (1, "drugi"), (0, "nowy")):
+            self.slot(self.cutoff - back * day - hour, name=name, found=self.cutoff - back * day - hour)
+        old, last = [(self.edition - back * day).isoformat() for back in (2, 1)], self.edition.isoformat()
+        self.assertEqual([r["delivery"] for r in self.deliveries()[1]], ["DELIVERED"] * 3)
+        shutil.rmtree(self.root / last)
+        with closed(*(self.root / name for name in old)):
+            code, (new, refused) = self.deliveries()
+            self.assertEqual((code, new["edition"], new["delivery"]), (1, last, "DELIVERED"))
+            self.assertEqual(refused, {"delivery": "NO_ACCESS", "editions": old, "help": NO_ACCESS_HELP})
+        with closed(self.root):
+            self.assertEqual(self.deliveries(), (1, [{"delivery": "NO_ACCESS", "editions": [last], "help": NO_ACCESS_HELP}]))
+        failed = {"edition": last, "delivery": "FAILED", "help": NO_ACCESS_HELP}
+        with closed(self.data):
+            self.assertEqual(self.deliveries(), (1, [{**failed, "error": "LOCAL_RUNTIME_NO_ACCESS"}]))
+        said = "Deliver-GiDrive.py: PermissionError: [Errno 13] Permission denied: '.sd_lock'"
+        with mock.patch.object(local, "run_tool", side_effect=local.StepFailed(said)):
+            self.assertEqual(self.deliveries(), (1, [{**failed, "error": said}]))
+        self.assertEqual(self.deliveries(), (0, [{"edition": last, "delivery": "READY"}]))
 
     def test_which_editions_are_due(self):
         day = datetime(2027, 1, 16).date()
@@ -489,6 +537,21 @@ class SchedulerDelivers(Case):
                 self.assertEqual(out.getvalue().splitlines()[0], str(["--data-dir", str(self.root / "dane"), "--folder", str(self.root),
                                                                       "--rights-catalog", "k.json"]))
         self.assertEqual(local_runtime.DELIVERY_TOOL, ROOT / "tools" / "gi_local_delivery.py")
+
+    def test_status_shows_what_the_last_delivery_said(self):
+        """Harmonogram bez okna nie ma gdzie tego wypisać. Rada przy braku dostępu stoi w `status` raz, na końcu."""
+        failed = {"edition": "2027-01-13", "delivery": "FAILED", "error": "zażółć\u2028gęślą"}       # znak, na którym splitlines() dzieli wiersz
+        closed_ones = {"delivery": "NO_ACCESS", "editions": ["2027-01-14"]}
+        lines = "\n".join(json.dumps(line, ensure_ascii=False) for line in (failed, {**closed_ones, "help": NO_ACCESS_HELP}))
+        for text, expected, advice in (("sys.stdout.buffer.write(%r); sys.exit(1)" % lines.encode(), [failed, closed_ones], NO_ACCESS_HELP),
+                                       ("sys.exit(5)", [{"delivery": "FAILED", "error": "exit 5"}], None)):
+            with mock.patch.object(LocalRuntime, "run_slot", return_value={"slot": 1, "status": "SUCCESS"}), \
+                    mock.patch.object(local_runtime, "DELIVERY_TOOL", self.tool(text)), redirect_stdout(io.StringIO()) as out:
+                local_runtime.main(["--data-dir", str(self.root / "dane"), "--initialize", "--deliver-to", str(self.root), "once"])
+                out.truncate(0), out.seek(0)
+                self.assertEqual(local_runtime.main(["--data-dir", str(self.root / "dane"), "status"]), 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual((report["last"]["delivery"]["editions"], report.get("help")), (expected, advice))
 
     def test_the_delivery_goes_before_the_first_collection_after_the_closing(self):
         """Tylko wtedy pakiet powstaje z bazy z chwili zamknięcia: rano źródła mogły już skreślić termin podany wieczorem."""

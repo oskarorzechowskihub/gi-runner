@@ -82,17 +82,21 @@ def move(source, target):
         time.sleep(0.25)
 
 
-def digest(path):
-    """Suma SHA-256 tego, co jest na nośniku, a nie w pamięci systemu (FILE_FLAG_NO_BUFFERING: odczyt całymi sektorami)."""
+def reader(path):
+    """Plik do odczytu wprost z nośnika, a nie z pamięci systemu (FILE_FLAG_NO_BUFFERING: całymi sektorami)."""
     import msvcrt
     create, no_buffering = _library("kernel32").CreateFileW, 0x20000000
     create.restype = wintypes.HANDLE
     handle = create(str(path), 0x80000000, 7, None, 3, no_buffering, None)      # GENERIC_READ, bez blokowania innych, OPEN_EXISTING
     if handle == wintypes.HANDLE(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise ctypes.WinError(ctypes.get_last_error())           # z numerem błędu, którego open() nie podaje
+    return open(msvcrt.open_osfhandle(handle, os.O_RDONLY), "rb", buffering=0)
+
+
+def digest(path):
+    """Suma SHA-256 tego, co jest na nośniku."""
     total = hashlib.sha256()
-    with open(msvcrt.open_osfhandle(handle, os.O_RDONLY), "rb", buffering=0) as stream, mmap.mmap(-1, 1 << 20) as block, \
-            memoryview(block) as sectors:
+    with reader(path) as stream, mmap.mmap(-1, 1 << 20) as block, memoryview(block) as sectors:
         while (count := stream.readinto(sectors)) == len(sectors):
             total.update(sectors)
         total.update(sectors[:count])                            # niepełny blok jest ostatni
