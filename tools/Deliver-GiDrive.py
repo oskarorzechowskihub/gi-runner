@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import tempfile
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -138,12 +139,25 @@ class Drive:
         return wire_json(url, 'POST', blob, {**self.headers, 'Content-Type': 'multipart/related; boundary=' + boundary})
 
 
+def patiently(action, *args):
+    """Na Windows program, który właśnie czyta świeży plik (antywirus, indeks wyszukiwania), nie pozwala przez chwilę przenieść
+    ani usunąć pliku lub katalogu, w którym on leży. Gdzie indziej odmowa jest od razu błędem."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return action(*args)
+        except PermissionError:
+            if os.name != 'nt' or time.monotonic() > deadline:
+                raise
+        time.sleep(0.25)
+
+
 class Folder:
     """IND-010: ten sam interfejs co Drive, ale prywatny folder na dysku — bez sieci i konta Google. Plik pojawia się pod
     swoją nazwą dopiero w całości, utrwalony, i nigdy nie jest zastępowany. `.NAZWA.sha256` to suma zapisującego (na Drive:
     sd_sha256), `.sd_writer` oznacza folder tego obiegu. Folder główny musi już istnieć (np. dysk jest podłączony).
     Suma i plik to dwa zapisy, więc cała dostawa odbywa się pod `writing()`."""
-    WRITER = '.sd_writer'
+    WRITER, LOCK = '.sd_writer', '.sd_lock'
 
     def __init__(self, root):
         self.root = Path(root).resolve()
@@ -151,14 +165,25 @@ class Folder:
 
     @contextmanager
     def writing(self):
-        """Jedna dostawa naraz: druga czeka, a potem potwierdza gotową. Blokadę zwalnia system, także po zabiciu procesu."""
-        if os.name != 'posix' or not self.root.is_dir():
+        """Jedna dostawa naraz: druga czeka, a potem potwierdza gotową. Blokadę zwalnia system, także po zabiciu procesu.
+        Windows nie blokuje katalogu, więc tam blokada jest na pliku, który zostaje w folderze."""
+        if not self.root.is_dir():
             yield
             return
-        import fcntl
-        handle = os.open(self.root, os.O_RDONLY)
+        windows = os.name == 'nt'
+        handle = os.open(self.root / self.LOCK, os.O_RDWR | os.O_CREAT) if windows else os.open(self.root, os.O_RDONLY)
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            if windows:
+                import msvcrt
+                while True:
+                    try:
+                        msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+                        break
+                    except PermissionError:         # zajęta; flock czeka sam, a tu trzeba pytać
+                        time.sleep(0.25)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX)
             yield
         finally:
             os.close(handle)
@@ -179,7 +204,7 @@ class Folder:
         made = Path(tempfile.mkdtemp(prefix=f'.{name}-', dir=self.root))
         try:
             self._write(made / self.WRITER, b'gi-delivery-v1')
-            os.rename(made, self.root / name)       # widoczny od razu ze znacznikiem, także po przerwaniu
+            patiently(os.rename, made, self.root / name)    # widoczny od razu ze znacznikiem, także po przerwaniu
         except OSError:
             shutil.rmtree(made, ignore_errors=True)
             raise
@@ -206,7 +231,7 @@ class Folder:
                 stream.flush()
                 os.fsync(stream.fileno())
             if replace:
-                os.replace(temp, path)
+                patiently(os.replace, temp, path)
             else:
                 try:
                     os.link(temp, path)             # odmawia, gdy plik już istnieje
@@ -215,9 +240,9 @@ class Folder:
                 except OSError:                     # dysk bez twardych dowiązań (exFAT, udział sieciowy); jeden zapisujący
                     if path.exists():
                         raise FileExistsError(path) from None
-                    os.rename(temp, path)
+                    patiently(os.rename, temp, path)
         finally:
-            Path(temp).unlink(missing_ok=True)
+            patiently(Path(temp).unlink, True)      # True: może już go nie być
         cls._sync(path.parent)
 
     @staticmethod
