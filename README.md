@@ -410,9 +410,14 @@ sekretu już nie pokaże.
 
    Wycofana wersja zostaje jako poprzednia, więc odtworzenie cofa się tak samo, poleceniem `restore-prev`.
 
-6. Gdy magazyn w chmurze jest całkiem pusty, zrób to samo co w punkcie 5 z poleceniem `restore-file` i dopisanym `--empty-store`.
-   Nowa meta nie zna wtedy końca ostatniego wydania, więc pakiety dnia nie powstaną, dopóki raz go nie podasz. Po 20:45, przy
-   zatrzymanym cyklu, uruchom w tym samym oknie jeden cykl na komputerze i dopiero potem wznów `gi.yml`:
+6. Gdy magazyn w chmurze jest całkiem pusty, zrób to samo co w punkcie 5 z poleceniem `restore-file` i dopisanym
+   `--empty-store --last-generation NUMER`. `NUMER` to `generation` z podsumowania ostatniego udanego cyklu. Bez niego generacje
+   liczą się od 1, a projekcja publiczna odmawia numerów nie wyższych niż ostatni opublikowany.
+
+   Cykl wznów od razu, jak w punkcie 5. Nowa meta nie zna jednak końca ostatniego wydania, więc pakiety dnia nie powstaną, dopóki
+   raz go nie podasz. Zrób to po 20:45 w dniu, którego wydanie nie jest jeszcze dostarczone: znów zatrzymaj `gi.yml`, a gdy jego
+   przebieg się skończy, uruchom w oknie z punktu 1 jeden cykl na komputerze. W ostatnim wierszu wpisz koniec okna ostatniego
+   dostarczonego wydania, bo pakiet obejmie wszystko od tej chwili:
 
    ```powershell
    $env:GI_CYCLE_LOCAL_WRITER = "1"
@@ -424,22 +429,29 @@ sekretu już nie pokaże.
    python -m runner.cycle
    ```
 
-   Robocza kopia bazy zostaje potem w folderze `gi-runner-data` w katalogu tymczasowym systemu. Usuń ją.
+   Potem wznów `gi.yml`. Robocza kopia bazy zostaje w folderze `gi-runner-data` w katalogu tymczasowym systemu. Usuń ją.
 
 7. Gdy zginęła albo zepsuła się sama meta („brak gi/meta.json”, „meta nie jest poprawnym JSON”), bazy nadal leżą w magazynie i nie
    trzeba pliku. Miejsca baz to `A` i `B`, a w układzie generacji nazwy z `generations.slots` ostatniego udanego cyklu. Wypróbuj
-   każde bez zapisu i wybierz to z najnowszym `data_at`. Potem, przy cyklu zatrzymanym jak w punkcie 5, zapisz. Po `--not-before`
-   wpisz koniec okna ostatniego dostarczonego wydania, bo nowa meta go nie zna.
+   każde bez zapisu:
 
    ```sh
    python -m runner.dbstore restore-meta A
    python -m runner.dbstore restore-meta B
-   python -m runner.dbstore restore-meta B --not-before 2026-12-05T19:45:00Z --apply
    ```
 
-   Polecenie sprawdza całą bazę i zapisuje samą metę, więc żadnej bazy nie nadpisuje. Przed wznowieniem potrzebny jest jeden cykl
-   z `GI_BRIEF_SINCE`, jak w punkcie 6. W układzie generacji dwie niewybrane zostają w magazynie i zajmują miejsce: program ich już
-   nie zna, więc sam ich nie usunie.
+   Wybierz to, przy którym `newer` jest puste (`{}`): program nie widzi nowszej całej bazy. Potem, przy cyklu zatrzymanym jak
+   w punkcie 5, zapisz. Zamiast `MIEJSCE` wpisz wybrane, zamiast `KONIEC_OKNA` koniec okna ostatniego dostarczonego wydania
+   (w postaci jak w punkcie 5), bo nowa meta go nie zna, a zamiast `NUMER` to samo co w punkcie 6:
+
+   ```sh
+   python -m runner.dbstore restore-meta MIEJSCE --not-before KONIEC_OKNA --last-generation NUMER --apply
+   ```
+
+   Polecenie sprawdza całą bazę i zapisuje samą metę, więc żadnej bazy nie nadpisuje. Starszą bazę przyjmie tylko z dopisanym
+   `--take-older`, bo następne cykle zastąpią wtedy nowszą. Dalej jak w punkcie 6: cykl wznów od razu, a wieczorem uruchom jeden
+   z `GI_BRIEF_SINCE`. W układzie generacji niewybrana najnowsza znika sama po ponad godzinie pracy cyklu, a starsze niewybrane
+   zostają i zajmują miejsce, bo program ich już nie zna.
 
 #### Generacje: kolejność włączenia i powrót do A/B
 

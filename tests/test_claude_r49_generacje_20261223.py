@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 TESTY = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTY.parent), str(TESTY)]
 from runner import cycle, dbstore, generations, retention  # noqa: E402
-from runner.kv import KV, KVError  # noqa: E402
+from runner.kv import KV, Conflict, KVError  # noqa: E402
 from gi_sources.store import SourceStore  # noqa: E402
 from test_claude_r31_kv_transport import Server, _response  # noqa: E402
 from test_dbstore import cli_run_output, load_tool  # noqa: E402
@@ -1205,18 +1205,23 @@ class Odzyskanie(Magazyn):
                     self.bramka.store[META] = zepsuta
                 przed = dict(self.bramka.store)
                 self.assertEqual(self.cykl(uklad)[0], 3)
+                starsza = [] if nazwa == nazwy[0] else ['--take-older']      # najnowszą wymienia jeszcze spis zapisów w toku
                 wynik, odmowa = self.polecenie('restore-meta', nazwa)
-                self.assertEqual((odmowa, wynik['applied'], self.bramka.store), (None, False, przed))
-                self.assertIn('--not-before', self.polecenie('restore-meta', nazwa, '--apply')[1])
-                wynik, odmowa = self.polecenie('restore-meta', nazwa, '--not-before', '2026-12-05T19:45:00Z', '--apply')
+                self.assertEqual((odmowa, wynik['applied'], self.bramka.store, list(wynik['newer'])), (None, False, przed, nazwy[:len(starsza)]))
+                self.assertIn('--not-before', self.polecenie('restore-meta', nazwa, '--apply', *starsza)[1])
+                wynik, odmowa = self.polecenie('restore-meta', nazwa, '--not-before', '2026-12-05T19:45:00Z', '--apply', *starsza)
                 self.assertEqual((odmowa, self.baza()), (None, raw))
+                self.assertEqual((self.meta()['data_at'], self.meta()['size_state']), (dbstore.data_time(raw), 'ok'))
                 self.assertIn('nowa meta nie ma last_brief_until', wynik['brief'])
                 self.assertEqual({k: v for k, v in self.bramka.store.items() if k != META}, {k: v for k, v in przed.items() if k != META})
                 self.assertIsNone(self.polecenie('check-all')[1])
                 self.assertIn('daje się odczytać', self.polecenie('restore-meta', nazwa, '--apply', '--allow-older')[1])
                 self.dobre(2, uklad); self.dobre(1, uklad, minuty=120); self.dobre(2, uklad)      # po godzinie znika też wpis nowszej generacji
                 self.assertLess(przebiegi(raw), przebiegi(self.baza()))
-                self.assertEqual(('retired' in self.meta(), nazwa in str(sorted(self.bramka.store))), (uklad == 'xz-gen', uklad == 'xz-gen'))
+                # README: niewybrana najnowsza znika sama jako sierota, starszych niewybranych nikt już nie usunie
+                zostaly = {n for n in nazwy if dbstore.part_key(n, 0) in self.bramka.store}
+                self.assertEqual(('retired' in self.meta(), zostaly),
+                                 (uklad == 'xz-gen', {*nazwy[1:], nazwa} if uklad == 'xz-gen' else {*nazwy[1:]} - {nazwa}))
 
     def test_utrata_mety_w_dzisiejszym_ukladzie(self):
         """W A/B dalszy klucz slotu może być resztką większej bazy. Slot zapisany do połowy, pusty i obcy nie dają mety."""
@@ -1227,20 +1232,109 @@ class Odzyskanie(Magazyn):
         start = {**self.bramka.store, 'gi/db/A/2.xz': b'resztka'}
         for slot, raw in bazy.items():
             self.bramka.store = dict(start)
-            self.assertIsNone(self.polecenie('restore-meta', slot, '--apply', '--allow-older')[1])
+            self.assertIsNone(self.polecenie('restore-meta', slot, '--apply', '--allow-older', '--take-older')[1])
             self.assertEqual((self.baza(), self.meta()['store']['slot'], len(self.meta()['store']['parts'])), (raw, slot, 2))
             self.dobre(2, 'xz-ab')
         self.bramka.store = dict(start)
         punkt = (TESTY.parent / 'README.md').read_text(encoding='utf-8').split('\n7. Gdy zginęła')[1].split('\n#### ')[0]
-        zapisane = [self.polecenie(*shlex.split(w)[3:])[0]['applied'] for w in re.findall(r'^ +python -m runner.*$', punkt, re.M)]
-        self.assertEqual((zapisane, self.meta()['store']['slot']), ([False, False, True], 'B'))
+        proba_a, proba_b, zapis = (shlex.split(w)[3:] for w in re.findall(r'^ +python -m runner.*$', punkt, re.M))
+        self.assertEqual((self.polecenie(*zapis)[0], self.bramka.store), (None, start), 'przepisane bez wstawienia własnych wartości')
+        nowsze = {p[1]: self.polecenie(*p)[0]['newer'] for p in (proba_a, proba_b)}
+        (najnowsza,) = [slot for slot, x in nowsze.items() if not x]
+        self.assertEqual((sorted(nowsze), bazy[najnowsza], self.bramka.store), (['A', 'B'], max(bazy.values(), key=dbstore.data_time), start))
+        wartosci = {'MIEJSCE': najnowsza, 'KONIEC_OKNA': '2026-12-05T19:45:00Z', 'NUMER': '2234'}
+        self.assertEqual({x for x in zapis if x.isupper()}, set(wartosci))
+        self.assertIsNone(self.polecenie(*(wartosci.get(x, x) for x in zapis))[1])
+        self.assertEqual((self.meta()['store']['slot'], self.meta()['generation']), (najnowsza, 2235))
+        calosc = start['gi/db/A/0.xz'] + start['gi/db/A/1.xz']
+        cwiartki = {f'gi/db/A/{i}.xz': calosc[i * len(calosc) // 4:(i + 1) * len(calosc) // 4] for i in range(4)}
+        with contextlib.closing(sqlite3.connect(self.tmp / 'obca.sqlite3')) as con, con:
+            con.execute('CREATE TABLE runs (run_id TEXT, finished_at TEXT)')
+        obca = {'gi/db/A/0.xz': lzma.compress((self.tmp / 'obca.sqlite3').read_bytes())}
         polowa = {**start, 'gi/db/A/1.xz': start['gi/db/B/1.xz']}
         for magazyn, slot, powod in ((polowa, 'A', 'uszkodzony strumień'), ({}, 'A', 'niepełna'), ({'gi/db/A/0.xz': start['gi/db/A/0.xz']}, 'A', 'niepełna'),
-                                     (start, 'C', 'nieznana nazwa'), (start, 'g/../../meta.json', 'nieznana nazwa')):
+                                     (start, 'C', 'nieznana nazwa'), (start, 'g/../../meta.json', 'nieznana nazwa'), (obca, 'A', 'schemat'),
+                                     (cwiartki, 'A', 'niepełna (części: 3)'),
+                                     ({**start, 'gi/db/A/1.xz': start['gi/db/A/1.xz'] + b'x'}, 'A', 'wielostrumieniowy')):
             with self.subTest(slot=slot, powod=powod):
                 self.bramka.store = dict(magazyn)
                 self.assertIn(powod, self.polecenie('restore-meta', slot, '--apply', '--allow-older')[1])
                 self.assertEqual(self.bramka.store, magazyn)
+
+    def bez_mety(self):
+        """Magazyn A/B po utracie mety: (dobra meta, slot nowszej bazy, slot starszej)."""
+        self.bramka.store.clear()
+        self.dobre(3, 'xz-ab')
+        nowsza, starsza = self.meta()['store']['slot'], self.meta()['prev_store']['slot']
+        return self.bramka.store.pop(META), nowsza, starsza
+
+    def test_restore_meta_nie_zastepuje_dobrej_mety(self):
+        """Pierwszy odczyt mety bywa przekłamany, a zepsutą metę ktoś mógł naprawić w trakcie sprawdzania bazy: żadnego zapisu."""
+        dobra, slot, _ = self.bez_mety()
+        polecenie = 'restore-meta', slot, '--apply', '--allow-older'
+        for opis, odczyt, lezy, naprawia in (('strona pośrednika', b'<html>przerwa</html>', dobra, False), ('urwana', dobra[:200], dobra, False),
+                                             ('404', None, dobra, False), ('naprawiona', b'{"generation": 9, ', b'{"generation": 9, ', True)):
+            with self.subTest(opis):
+                self.bramka.store[META], self.bramka.widok = lezy, {META: iter([odczyt])}
+                self.wtraca = lambda _chwila, _metoda, klucz: naprawia and '/db/' in klucz and self.bramka.store.update({META: dobra})
+                self.bramka.zapisy.clear()
+                self.assertIn('inna niż na początku', self.polecenie(*polecenie)[1])
+                self.assertEqual((self.bramka.zapisy, self.bramka.store[META]), ([], dobra))
+        del self.bramka.store[META]             # meta pojawia się dopiero tuż przed zapisem: zatrzymuje go warunek bramki
+        self.wtraca = lambda chwila, metoda, _klucz: (chwila, metoda) == ('przed', 'PUT') and self.bramka.store.update({META: dobra})
+        with self.assertRaises(Conflict):
+            self.polecenie(*polecenie)
+        self.assertEqual(self.bramka.store[META], dobra)
+
+    def test_restore_meta_warunki_zapisu(self):
+        """Pracujący cykl, dane starsze niż próg i starsza z dwóch baz: bez zgody nic się nie zapisuje."""
+        dobra, nowsza, starsza = self.bez_mety()
+        przed, czasy = dict(self.bramka.store), [json.loads(dobra)['at'], json.loads(dobra)['prev_store']['data_at']]
+        with mock.patch.object(dbstore, 'writers_stopped', return_value=(False, {'state': 'active'})):
+            self.assertIn('nie jest zatrzymany', self.polecenie('restore-meta', nowsza, '--apply', '--allow-older')[1])
+        self.assertIn('próg ciągłości', self.polecenie('restore-meta', nowsza, '--apply', '--not-before', '2027-01-01T00:00:00Z')[1])
+        self.assertEqual([self.polecenie('restore-meta', slot)[0]['newer'] for slot in (nowsza, starsza)], [{}, {nowsza: czasy[0]}])
+        odmowa = self.polecenie('restore-meta', starsza, '--apply', '--allow-older')[1]
+        for tekst in (f'w {starsza} dane sięgają {czasy[1]}', f'{nowsza} ({czasy[0]})', '--take-older'):
+            self.assertIn(tekst, odmowa)
+        self.assertEqual(self.bramka.store, przed)
+        klucz = f'gi/db/{nowsza}/1.xz'          # nowsza uszkodzona: nie ma o co pytać
+        self.bramka.store[klucz] = przed[klucz][:-1]
+        self.assertIsNone(self.polecenie('restore-meta', starsza, '--apply', '--allow-older')[1])
+        self.assertEqual(self.meta()['data_at'], czasy[1])
+
+    def test_numer_generacji_po_utracie_mety(self):
+        """Projekcja publiczna przyjmuje tylko rosnące numery, więc numeracja ma iść dalej, a nie od 1."""
+        _, slot, _ = self.bez_mety()
+        start, zgoda = dict(self.bramka.store), ('--apply', '--allow-older')
+        for args in ((), ('0',), ('-5',), ('ostatni',)):
+            self.assertIn('python -m runner.dbstore check', self.polecenie('restore-meta', slot, *zgoda, '--last-generation', *args)[1])
+        self.assertIn('python -m runner.dbstore check', self.polecenie('restore-prev', *zgoda, '--last-generation', '5')[1])
+        self.assertEqual(self.bramka.store, start)
+        wynik = self.polecenie('restore-meta', slot, *zgoda)[0]
+        self.assertEqual((wynik['new_generation'], self.meta()['generation']), (1, 1))
+        self.assertIn('--last-generation', wynik['numbering'])
+        self.bramka.store = dict(start)
+        wynik = self.polecenie('restore-meta', slot, *zgoda, '--last-generation', '2234')[0]
+        self.assertEqual((wynik['new_generation'], 'numbering' in wynik, self.dobre(1, 'xz-ab')['generation']), (2235, False, 2236))
+        plik, cel = self.tmp / 'kopia.xz', {'KV_MOCK_DIR': str(self.tmp / 'pusty')}
+        self.polecenie('export', 'current', plik)
+        self.assertIn('numbering', self.polecenie('restore-file', plik, '--empty-store', **cel)[0])
+        wynik = self.polecenie('restore-file', plik, '--empty-store', '--apply', '--last-generation', '41', **cel)[0]
+        self.assertEqual((wynik['new_generation'], self.polecenie('check', **cel)[0]['generation']), (42, 42))
+
+    def test_cykl_od_razu_a_pakiet_wieczorem(self):
+        """README: po restore-meta cykl pracuje od razu, a pełne okno buduje jeden wieczorny cykl z GI_BRIEF_SINCE."""
+        _, slot, _ = self.bez_mety()
+        self.teraz, koniec = datetime(2026, 12, 6, 8, 0, tzinfo=timezone.utc), '2026-12-05T19:46:00Z'
+        self.assertIsNone(self.polecenie('restore-meta', slot, '--apply', '--allow-older')[1])
+        self.dobre(2, 'xz-ab', GI_BRIEF='1')
+        self.teraz = self.teraz.replace(hour=19, minute=40)
+        self.dobre(1, 'xz-ab', GI_BRIEF='1')
+        self.assertEqual([k for k in self.bramka.store if 'brief' in k], [])
+        self.dobre(1, 'xz-ab', GI_BRIEF='1', GI_BRIEF_SINCE=koniec)
+        self.assertEqual(json.loads(self.bramka.store['gi/brief/2026-12-06.json'])['window'], {'since': koniec, 'until': '2026-12-06T20:06:00Z'})
+        self.assertEqual(self.meta()['last_brief_until'], '2026-12-06T20:06:00Z')
 
     def test_polecenia_z_README_po_kolei(self):
         """Właściciel kopiuje polecenia z README. Tu idą w tej samej kolejności, razem z ustawianymi po drodze zmiennymi: sprawdzenie,

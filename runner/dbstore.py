@@ -602,6 +602,24 @@ def restore_meta_plan(get, slot, now, nature=GI_NATURE):
     return new, read_db(get, new), report       # jeszcze raz tak, jak odczyta to każdy czytelnik
 
 
+def newer_slots(get, slot, data_at, now):
+    """Całe bazy z danymi nowszymi niż wybrana: {slot: czas danych}. Bez mety da się znaleźć tylko A, B i wpisy spisu PENDING
+    (ostatni zapis xz-gen)."""
+    try:
+        listed = [e['slot'] for e in strict_json_loads(get(PENDING) or b'{}')['writes'] if is_entry(e)]
+    except (ValueError, TypeError, KeyError, RecursionError):
+        listed = []
+    found = {}
+    for other in dict.fromkeys(('A', 'B', *listed)):
+        try:
+            at = None if other == slot else restore_meta_plan(get, other, now)[0]['data_at']
+        except Inconsistent:
+            continue            # pusty, niepełny albo uszkodzony: nie ma czego wybrać
+        if at and (not data_at or _when(at) > _when(data_at)):
+            found[other] = at
+    return found
+
+
 def check_all(get, tries=3):
     """Każda generacja wskazana przez meta z osobna: pełny odczyt, sumy, schemat i integralność bazy. Zwraca (raport, czy wszystkie
     dobre) przy tej samej mecie przed odczytem i po nim. W xz-ab cykl w toku nadpisuje slot prev, zanim zmieni metę — poprzednia
@@ -639,7 +657,11 @@ def main(argv=None):
        python -m runner.dbstore restore-file <plik> [--apply …]   → odtworzenie z kopii niezależnej (.sqlite3/.xz/.gz)
        python -m runner.dbstore restore-meta <slot> [--apply …]   → gdy zginęła albo zepsuła się sama gi/meta.json: nowa meta dla bazy
                                                                     leżącej w slocie A, B albo g/… (nazwy: `generations.slots`
-                                                                    w podsumowaniu cyklu); zapisuje tylko metę. O pakiecie dnia niżej
+                                                                    w podsumowaniu cyklu); zapisuje tylko metę. O pakiecie dnia niżej.
+                                                                    `newer` to całe bazy nowsze od wybranej: wtedy --apply wymaga
+                                                                    świadomego --take-older, bo następne cykle by je zastąpiły
+         … --last-generation <numer>: przy restore-meta i --empty-store numeracja idzie dalej od `generation` z ostatniego udanego
+           cyklu; bez tego od 1, a projekcja publiczna odmawia numerów nie wyższych niż ostatni opublikowany
          … --empty-store: do magazynu bez meta i bez śladów bazy (nowa generacja 1). Próba poza produkcją: KV_MOCK_DIR=<pusty
            katalog> — wtedy --apply nie wymaga warunków 1–3, bo nie ma tam cyklu ani dostaw. Nowa meta nie zna końca
            okna ostatniego wydania (last_brief_until): bez jednego cyklu z GI_BRIEF_SINCE pakiet dnia nie powstanie.
@@ -656,10 +678,12 @@ def main(argv=None):
     from .kv import KV
     args = argv if argv is not None else sys.argv[1:]
     empty, lost = '--empty-store' in args, args[:1] == ['restore-meta']
+    last = args[args.index('--last-generation') + 1:][:1] if '--last-generation' in args else None
     if not args or args[0] not in ('check', 'check-all', 'export', 'restore-prev', 'restore-third', 'restore-file', 'restore-meta') \
             or (args[0] in ('restore-file', 'restore-meta') and len(args) < 2) \
             or (args[0] == 'export' and (len(args) < 3 or args[1] not in POINTED)) \
-            or (empty and args[0] != 'restore-file'):
+            or (empty and args[0] != 'restore-file') \
+            or (last is not None and not ((empty or lost) and last and re.fullmatch('[1-9][0-9]{0,8}', last[0]))):
         raise SystemExit(main.__doc__)
     apply, allow_older = '--apply' in args, '--allow-older' in args
     at = args.index('--not-before') + 1 if '--not-before' in args else 0
@@ -721,9 +745,10 @@ def main(argv=None):
         print(json.dumps({'mode': 'export', 'which': args[1], **{k: p[k] for k in ('generation', 'data_at', 'sha256', 'bytes', 'cursors')},
                           'file_bytes': len(data), 'file_sha256': sha(data), 'schema': report}))
         return
-    now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    now, newer = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), {}
     if lost:
         (new, raw, report), puts = restore_meta_plan(kv.get, args[1], now), []
+        newer = newer_slots(kv.get, args[1], new['data_at'], now)
     elif args[0] != 'restore-file':
         new, puts = restore_prev_meta(meta, now, args[0].removeprefix('restore-')), []
         raw = read_db(kv.get, new)  # poprzednia generacja musi być w całości czytelna i zgodna, zanim meta na nią wskaże
@@ -740,6 +765,8 @@ def main(argv=None):
         except (lzma.LZMAError, OSError, EOFError, zlib.error) as e:
             raise SystemExit(f'plik kopii nie rozpakowuje się ({type(e).__name__}) — nic nie zapisano') from e
         new, puts, report = restore_file_plan(raw, meta, now)
+    if last:
+        new['generation'] = int(last[0]) + 1
     # próg ciągłości: jawny --not-before operatora i (zawsze) koniec okna ostatniego dziennika z meta — dane starsze od
     # opublikowanego dziennika wróciłyby w nim jako nowe; ostrzejszy z dwóch progów (GI-010)
     floors = [f for f in (floor, meta.get('last_brief_until')) if f]
@@ -749,14 +776,24 @@ def main(argv=None):
         if older and not allow_older:
             raise SystemExit(f"przywracane dane sięgają {new.get('data_at')} — wcześniej niż próg ciągłości {effective}: fakty z "
                              'dostarczonego wydania wróciłyby jako nowe; potrzebna decyzja właściciela (--allow-older) — nic nie zapisano')
+        if newer and '--take-older' not in args:
+            raise SystemExit(f"w {args[1]} dane sięgają {new.get('data_at')}, a nowsza cała baza leży w: "
+                             + ', '.join(f'{slot} ({at})' for slot, at in newer.items()) + ' — wybierz ją albo świadomie starszą '
+                             '(--take-older): następne cykle zastąpiłyby nowszą; nic nie zapisano')
         for key, data in puts:
             kv.put(key, data)
+        if lost and kv.get(META) != blob:       # odczyt sprzed sprawdzania bazy mógł być chwilowo zły albo ktoś metę już naprawił
+            raise SystemExit('gi/meta.json jest teraz inna niż na początku — sprawdź: python -m runner.dbstore check; nic nie zapisano')
         # nieczytelnej mety bramka nie umie porównać z numerem: jej warunkowy zapis zawsze by odmówił, a nie ma w niej czego chronić
         kv.put(META, json.dumps(new).encode(), if_generation=None if lost and blob else meta.get('generation', 0))
     print(json.dumps({'mode': args[0], 'from_generation': meta.get('generation'), 'new_generation': new['generation'],
                       'restored_generation': new.get('restored_generation'), 'data_at': new.get('data_at'), 'not_before': floor,
                       'brief_until': meta.get('last_brief_until'), 'continuity_floor': effective,
                       'older_than_not_before': older, 'parts': len(puts), 'schema': report, 'applied': apply,
+                      **({'newer': newer} if lost else {}),
+                      **({'numbering': 'generacje liczą się znów od 1, a projekcja publiczna odmówi każdej o numerze nie wyższym niż '
+                                       'ostatnia opublikowana: podaj --last-generation <generation z ostatniego udanego cyklu>'}
+                         if not meta and not last else {}),
                       **({'brief': 'pakiet dnia nie powstanie, a cykl tego nie zgłosi: nowa meta nie ma last_brief_until. Najbliższe '
                                    f'wydanie wymaga jednego cyklu po 20:45 z GI_BRIEF_SINCE={floor or "<koniec okna ostatniego wydania>"} '
                                    '(gi.yml tej zmiennej nie przekazuje)'} if not meta else {})}))
