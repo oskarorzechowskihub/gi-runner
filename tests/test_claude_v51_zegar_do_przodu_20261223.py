@@ -18,6 +18,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import test_claude_review_sources_20261218 as review  # noqa: E402
 from gi_sources.adapter import Limits, RunContext  # noqa: E402
+from gi_sources.adapters.eli import EliLegalActs  # noqa: E402
+from gi_sources.adapters.sejm import SejmLegislation  # noqa: E402
 from gi_sources.runner import Scheduler  # noqa: E402
 from gi_sources.store import utc_text  # noqa: E402
 from gi_sources.transport import WireResponse  # noqa: E402
@@ -61,7 +63,7 @@ class Schedule(review.StoreCase):
     """Zegar +30 dni i powrót: harmonogram pracuje dalej od razu, a nie od tamtej daty."""
 
     ANSWERS = {"zwykle": review.reply({"items": [1]}), "zawodzi": timed_out, "przerwane": review.reply({"items": [2]}),
-               "ograniczone": WireResponse(429, {"retry-after": "7200"}, b""), "zajete": WireResponse(503, {"retry-after": "7200"}, b"")}
+               "ograniczone": WireResponse(429, {"retry-after": "7200"}, b""), "zajete": WireResponse(503, {"retry-after": "7200"}, b""), "bez-naglowka": WireResponse(429, {}, b"")}
 
     def setUp(self) -> None:
         super().setUp()
@@ -122,6 +124,8 @@ class Schedule(review.StoreCase):
                 self.clock.moment = self.today + timedelta(hours=1)
                 both = self.schedule(name, "zwykle")
                 self.assertEqual([both.run_one(self.store, "zwykle", "manual").ok, both.due(self.store)], [True, []])
+                self.clock.moment = self.today + timedelta(hours=2)             # następny przebieg innego źródła nie przesuwa przerwy
+                self.assertTrue(both.run_one(self.store, "zwykle", "manual").ok)
                 calls = len(self.source.calls)
                 for hours, due in ((2.99, False), (3, True)):
                     self.clock.moment = self.today + timedelta(hours=hours)
@@ -130,6 +134,14 @@ class Schedule(review.StoreCase):
                         self.assertEqual(both.run_one(self.store, name, "schedule").status, "SKIPPED_BACKOFF")
                 self.assertEqual(len(self.source.calls), calls)
                 self.today += timedelta(days=60)
+
+    def test_a_rate_limit_without_retry_after_keeps_its_pause(self) -> None:
+        scheduler = self.schedule("bez-naglowka", "zwykle")
+        self.ahead(scheduler, days=30)
+        self.assertEqual(scheduler.due(self.store), ["zwykle"])
+        scheduler.run_due(self.store)
+        self.clock.moment = self.today + timedelta(minutes=30)
+        self.assertEqual(scheduler.run_one(self.store, "bez-naglowka", "schedule").status, "SKIPPED_BACKOFF")
 
     def test_a_process_killed_while_the_clock_was_ahead_keeps_nobody_out(self) -> None:
         for seconds, free in ((60, False), (61, True)):
@@ -152,6 +164,34 @@ class Schedule(review.StoreCase):
         with context.unit():
             pass
         self.assertFalse(self.store.acquire_lease("source:zwykle", "drugi", self.clock.now(), 600))
+
+
+class SejmCursors(review.StoreCase):
+    """Kursory z przyszłości: po poprawieniu zegara źródło pyta o cały okres, którego przy złym zegarze nie widziało."""
+
+    def after_the_correction(self, adapter, pattern: str) -> list[str]:
+        self.today = self.clock.moment
+        for days in (0, 30, 30.1, 1 / 24):                              # drugi przebieg przy złym zegarze pyta już tylko o przyszłość
+            self.clock.moment = self.today + timedelta(days=days)
+            before = len(self.source.urls(pattern))
+            self.assertTrue(self.run_adapter(adapter).ok)
+        return self.source.urls(pattern)[before:]
+
+    def ago(self, days: int) -> str:
+        return (self.today - timedelta(days=days)).date().isoformat()
+
+    def test_processes_and_prints_are_read_again(self) -> None:
+        self.source.on(r"/sejm/term$", review.reply([{"num": 10, "current": True, "from": "2023-11-13"}]))
+        self.source.on(r"/term10/(processes\?|prints$)", review.reply([]))
+        urls = self.after_the_correction(SejmLegislation(), "/term10/")
+        self.assertIn("modifiedSince=" + self.ago(21), urls[0])         # przed poprawką: data z przyszłości
+        self.assertTrue(urls[-1].endswith("/prints"), urls)             # przed poprawką: druki dopiero po tamtej dacie
+
+    def test_acts_and_their_changes_are_read_again(self) -> None:
+        self.source.on(r"/eli/", review.reply({"count": 0, "offset": 0, "totalCount": 0, "items": []}))
+        search, _monitor, changes = self.after_the_correction(EliLegalActs(), "/eli/")
+        self.assertIn("pubDateFrom=%s&pubDateTo=%s" % (self.ago(30), self.ago(0)), search)
+        self.assertIn("since=" + self.ago(3), changes)
 
 
 if __name__ == "__main__":
