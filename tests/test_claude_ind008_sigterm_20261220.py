@@ -4,7 +4,8 @@ w trakcie przebiegu źródła nie może zostawić blokad harmonogramu (30 min) i
 Bez obsługi sygnału Python kończy proces bez bloków finally: kolejny slot raportuje BLOCKED
 (SCHEDULER_ALREADY_RUNNING, kod 1) aż do wygaśnięcia blokady. Test uruchamia prawdziwy proces CLI
 (`main(... once)`), wysyła SIGTERM w trakcie przebiegu (także w otwartej transakcji źródła) i sprawdza
-bazę oraz następny slot. Dane syntetyczne, bez sieci."""
+bazę oraz następny slot. Na Windows tym samym jest Ctrl+Break; SIGTERM to tam zabicie bez sprzątania, opisane w
+test_codex_local_runtime. Dane syntetyczne, bez sieci."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -30,6 +31,10 @@ from gi_sources.adapter import SourceAdapter,Limits,Rights,SchedulePolicy
 from gi_sources.store import Record
 import runner.local_runtime as lr
 moment=datetime.fromisoformat(sys.argv[2]); in_unit=sys.argv[3]=='unit'
+# Krótkie kroki, nie jedno sleep(60): Ctrl+Break na Windows go nie przerywa, a na Linuksie sygnał, który przyjdzie tuż przed nim, jest
+# obsłużony dopiero po nim (zmierzone: 4 z 154 023 prób, przy krokach 0 z 171 932).
+def wait():
+    for _ in range(1200): time.sleep(.05)
 class Slow(SourceAdapter):
     source_id='local-fixture'
     title='fixture'
@@ -43,17 +48,18 @@ class Slow(SourceAdapter):
                 ctx.put_record(Record(canonical_id='test:local-fixture:stopped',record_type='test_item',
                     source_id=self.source_id,source_record_id='stopped',payload={'id':'stopped'},
                     response_sha256='0'*64,title='test'))
-                print('IN_RUN',flush=True); time.sleep(60)
-        print('IN_RUN',flush=True); time.sleep(60)
+                print('IN_RUN',flush=True); wait()
+        print('IN_RUN',flush=True); wait()
 class Fixed(lr.LocalRuntime):
     def __init__(self,directory,**kw):
         super().__init__(directory,now=lambda:moment,adapters={'local-fixture':Slow()},nature='TEST_FIXTURE',**kw)
 lr.LocalRuntime=Fixed
 sys.exit(lr.main(['--data-dir',sys.argv[1],'--initialize','once']))
 """
+STOP = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
 
 
-@unittest.skipUnless(sys.platform == "linux", "lokalny nadzorca IND-008 jest tylko dla Linuksa (flock)")
+@unittest.skipUnless(sys.platform in ("linux", "win32"), "lokalny harmonogram działa na Linuksie i Windows")
 class SigtermStopTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="gi-ind008-sigterm-")
@@ -72,10 +78,10 @@ class SigtermStopTests(unittest.TestCase):
     def stop_during_run(self, where):
         child = subprocess.Popen([sys.executable, "-c", CHILD, str(self.directory), self.clock.now().isoformat(), where],
                                  cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True)
+                                 stderr=subprocess.PIPE, text=True, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         try:
             self.assertEqual(child.stdout.readline().strip(), "IN_RUN")
-            child.send_signal(signal.SIGTERM)
+            child.send_signal(STOP)
             child.communicate(timeout=30)
         finally:
             if child.poll() is None:

@@ -29,11 +29,13 @@ from gi_sources.registry import DB_NAME, build_adapters  # noqa: E402
 from gi_sources.runner import DEFERRED_STATUS, RunResult  # noqa: E402
 from gi_sources.store import Record, SourceStore, utc_text  # noqa: E402
 from runner import local_runtime  # noqa: E402
-from runner.local_runtime import LocalRuntime  # noqa: E402
+from runner.local_runtime import NO_ACCESS_HELP, LocalRuntime  # noqa: E402
+from test_claude_v51_windows_20261222 import closed  # noqa: E402
 
 delivery = fixture.delivery
 DAY = fixture.DAY
 FILES = ["GI_PAKIET.json", "GI_PAKIET.md", "MANIFEST.json", "REDAKCJA_READY.json"]
+WINDOWS = os.name == "nt"
 
 
 class Case(unittest.TestCase):
@@ -42,6 +44,34 @@ class Case(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / "dostawy"
         self.root.mkdir(mode=0o700)
+
+    def delivered(self):
+        """Co przybyło w folderze dostaw poza blokadą, którą na Windows jest plik."""
+        return [p.name for p in self.root.iterdir() if not (WINDOWS and p.name == delivery.Folder.LOCK)]
+
+
+# Uruchamia narzędzie bez zmian, a za każdym razem, gdy system odmawia mu blokady folderu, pisze BUSY.
+SAYING_WHEN_IT_WAITS = """import os, runpy, sys
+if os.name == 'nt':
+    import msvcrt as system
+    name, refused = 'locking', PermissionError
+else:
+    import fcntl as system
+    name, refused = 'flock', BlockingIOError
+real = getattr(system, name)
+def lock(handle, mode, *size):
+    try:
+        real(handle, mode | getattr(system, 'LOCK_NB', 0), *size)
+    except refused:
+        print('BUSY', flush=True)
+        if os.name == 'nt':
+            raise
+        real(handle, mode)
+setattr(system, name, lock)
+sys.argv = sys.argv[1:]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
 
 
 class FolderInPlaceOfDrive(Case):
@@ -133,16 +163,17 @@ class FolderInPlaceOfDrive(Case):
         other["delivery_snapshot"]["gi_generation"] = 3
         other = delivery.recover_package(json.dumps(other).encode(), DAY)
         drive = delivery.Folder(self.root)
-        command = [sys.executable, str(ROOT / "tools" / "Deliver-GiDrive.py"), "--date", DAY.isoformat(), "--folder", str(self.root),
-                   "--package", str(self.source)]
+        command = [sys.executable, "-c", SAYING_WHEN_IT_WAITS, str(ROOT / "tools" / "Deliver-GiDrive.py"), "--date", DAY.isoformat(),
+                   "--folder", str(self.root), "--package", str(self.source)]
         with drive.writing():
             second = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env={k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"})
-            with self.assertRaises(subprocess.TimeoutExpired):
-                second.wait(3)
-            self.assertEqual(list(self.root.iterdir()), [])
+            self.addCleanup(second.kill)
+            for _ in range(2 if WINDOWS else 1):                     # tam pyta co chwilę, a na Linuksie po odmowie czeka w systemie
+                self.assertEqual(second.stdout.readline(), "BUSY\n")
+            self.assertEqual((second.poll(), self.delivered()), (None, []))
             folder = delivery.destination(drive, DAY.isoformat(), create=True)
             delivery.deliver(drive, folder, other, delivery.editorial_ticket(other, DAY))
-        receipt = json.loads(second.communicate(timeout=60)[0])
+        receipt = json.loads(second.communicate(timeout=60)[0].replace("BUSY\n", ""))
         self.assertEqual((second.returncode, [f["created"] for f in receipt["files"]]), (0, [False] * 4))
         self.assertEqual(self.visible(), {**other, "REDAKCJA_READY.json": delivery.editorial_ticket(other, DAY)})
 
@@ -171,6 +202,14 @@ def in_a_terminal():
 
 def under_nohup():
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+
+def stoppable(start):
+    """Ustawienia procesu, który test zatrzyma sygnałem. Na Windows jest nim Ctrl+Break, a dostaje go cała grupa procesów, więc osobna."""
+    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"preexec_fn": start}
+
+
+WAIT = "for _ in range(1200):\n    time.sleep(0.05)\n"      # nie jedno długie sleep: dlaczego, mówi test_claude_ind008_sigterm_20261220.py
 
 
 class FakeScheduler:
@@ -206,12 +245,16 @@ class FakeScheduler:
         return self.results
 
 
-@unittest.skipUnless(sys.platform == "linux", "lokalny harmonogram działa na Linuksie")
+@unittest.skipUnless(sys.platform in ("linux", "win32"), "lokalny harmonogram działa na Linuksie i Windows")
 class FromLocalDatabase(Case):
     def setUp(self):
         super().setUp()
         self.data = self.root.parent / "dane"
         now = datetime.now(WARSAW)
+        # 20:45 może wypaść w trakcie testu, a dostawa ma pytać o to samo ostatnie zamknięte wydanie co on.
+        clock = mock.patch.object(local, "datetime", mock.Mock(wraps=datetime, now=lambda _zone: now))
+        clock.start()
+        self.addCleanup(clock.stop)
         self.edition = now.date() if now.time() > CUTOFF else now.date() - timedelta(days=1)
         self.cutoff = planned_window(self.edition)[1]
 
@@ -246,7 +289,7 @@ class FromLocalDatabase(Case):
         working.__enter__()
         code, report = self.deliver()
         self.assertEqual((code, report["delivery"]), (3, "WAITING"))      # przebieg zaczęty przed zamknięciem jeszcze trwa
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.delivered(), [])
         working.__exit__(None, None, None)                                # harmonogram zginął: na przerwany przebieg nie ma co czekać
         code, report = self.deliver()
         self.assertEqual((code, report["delivery"], report["previous"]), (0, "DELIVERED", "NO_PREVIOUS_DELIVERY"), report)
@@ -322,6 +365,28 @@ class FromLocalDatabase(Case):
         self.assertEqual([p.name for p in (self.root / partial.isoformat()).iterdir()], [local.WRITER])
         self.assertEqual((list((self.root / foreign.isoformat()).iterdir()), (self.root / note.isoformat()).read_text()), ([], "notatka"))
 
+    def test_editions_and_folders_of_another_account_are_named_and_nothing_is_started_over(self):
+        """Wydania z poprzedniego komputera: nie wiadomo, czy są gotowe, ale nowe powstaje obok nich; zamknięty folder to jeden wiersz."""
+        day, hour = timedelta(days=1), timedelta(hours=1)
+        for back, name in ((2, "pierwszy"), (1, "drugi"), (0, "nowy")):
+            self.slot(self.cutoff - back * day - hour, name=name, found=self.cutoff - back * day - hour)
+        old, last = [(self.edition - back * day).isoformat() for back in (2, 1)], self.edition.isoformat()
+        self.assertEqual([r["delivery"] for r in self.deliveries()[1]], ["DELIVERED"] * 3)
+        shutil.rmtree(self.root / last)
+        with closed(*(self.root / name for name in old)):
+            code, (new, refused) = self.deliveries()
+            self.assertEqual((code, new["edition"], new["delivery"]), (1, last, "DELIVERED"))
+            self.assertEqual(refused, {"delivery": "NO_ACCESS", "editions": old, "help": NO_ACCESS_HELP})
+        with closed(self.root):
+            self.assertEqual(self.deliveries(), (1, [{"delivery": "NO_ACCESS", "editions": [last], "help": NO_ACCESS_HELP}]))
+        failed = {"edition": last, "delivery": "FAILED", "help": NO_ACCESS_HELP}
+        with closed(self.data):
+            self.assertEqual(self.deliveries(), (1, [{**failed, "error": "LOCAL_RUNTIME_NO_ACCESS"}]))
+        said = "Deliver-GiDrive.py: PermissionError: [Errno 13] Permission denied: '.sd_lock'"
+        with mock.patch.object(local, "run_tool", side_effect=local.StepFailed(said)):
+            self.assertEqual(self.deliveries(), (1, [{**failed, "error": said}]))
+        self.assertEqual(self.deliveries(), (0, [{"edition": last, "delivery": "READY"}]))
+
     def test_which_editions_are_due(self):
         day = datetime(2027, 1, 16).date()
         due = lambda first, last=day: [d.day for d in local.editions(self.root, last, first)]  # noqa: E731
@@ -390,23 +455,27 @@ class FromLocalDatabase(Case):
         (self.data / local_runtime.LEDGER).write_bytes(b"uszkodzony rejestr" * 100)
         code, report = self.deliver()
         self.assertEqual((code, report["delivery"]), (1, "FAILED"), report)
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.delivered(), [])
 
     def test_stopping_during_the_build_leaves_no_private_files(self):
         self.slot(self.cutoff - timedelta(minutes=20))
         self.slot(self.cutoff + timedelta(minutes=5))
         temp, build = self.root.parent / "tymczasowe", self.root.parent / "budowa.py"
         temp.mkdir()
-        build.write_text("import tempfile, time\nfrom pathlib import Path\nPath(tempfile.mkdtemp(), 'prywatna-kopia').write_text('x')\ntime.sleep(60)\n")
+        # Ctrl+Break dostaje na Windows także to narzędzie; kończy się sekundę później, więc już po obsłudze sygnału w dostawie.
+        build.write_text("import signal, sys, tempfile, time\nfrom pathlib import Path\n"
+                         "def stop(*_):\n    time.sleep(1)\n    sys.exit(1)\nsignal.signal(getattr(signal, 'SIGBREAK', signal.SIGTERM), stop)\n"
+                         "Path(tempfile.mkdtemp(), 'prywatna-kopia').write_text('x')\n" + WAIT)
         # Drugi sygnał trafia w sam środek sprzątania: przy zatrzymaniu całej grupy procesów harmonogram przysyła go jeszcze raz.
-        code = ("import os, shutil, signal, sys, gi_local_delivery as local; remove, tool = shutil.rmtree, local.run_tool\n"
-                "def again(*args, **more):\n    os.kill(os.getpid(), signal.SIGTERM)\n    remove(*args, **more)\n"
+        code = ("import shutil, signal, sys, gi_local_delivery as local; remove, tool = shutil.rmtree, local.run_tool\n"
+                "def again(*args, **more):\n    signal.raise_signal(signal.SIGTERM)\n    remove(*args, **more)\n"
                 "def run(temp, name, *args, **more):\n    return tool(temp, %r if name.startswith('Build') else name, *args, **more)\n"
                 "shutil.rmtree, local.run_tool, local.in_scope = again, run, lambda day: False\n"
                 "local.clean_up_when_stopped(); sys.exit(local.main(sys.argv[1:]))") % str(build)
-        for stop, result in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
-            process = subprocess.Popen([sys.executable, "-c", code, "--data-dir", str(self.data), "--folder", str(self.root)], preexec_fn=in_a_terminal,
+        for stop, result in ((signal.CTRL_BREAK_EVENT, 149),) if WINDOWS else ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
+            process = subprocess.Popen([sys.executable, "-c", code, "--data-dir", str(self.data), "--folder", str(self.root)], **stoppable(in_a_terminal),
                                        env={**os.environ, "TMPDIR": str(temp), "PYTHONPATH": str(ROOT / "tools")}, stdout=subprocess.DEVNULL)
+            self.addCleanup(process.kill)                 # gdyby sygnał nie dotarł
             while process.poll() is None and not list(temp.glob("*/*/prywatna-kopia")):
                 time.sleep(0.005)
             process.send_signal(stop)
@@ -446,14 +515,14 @@ class FromLocalDatabase(Case):
         old, report = map(json.loads, out.getvalue().splitlines())
         self.assertEqual((code, report["delivery"], old["delivery"]), (1, "FAILED", "NO_RIGHTS_CATALOG"))
         self.assertIn("katalogu praw", report["error"])
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.delivered(), [])
         out = io.StringIO()                       # zaległe wydanie z okna praw nie zasłania stanu dzisiejszego
         with mock.patch.object(local, "in_scope", side_effect=lambda day: day != self.edition), redirect_stdout(out):
             code = local.main(["--data-dir", str(self.data), "--folder", str(self.root)])
         self.assertEqual((code, [json.loads(line)["delivery"] for line in out.getvalue().splitlines()]), (3, ["NO_RIGHTS_CATALOG", "DELIVERED"]))
 
 
-@unittest.skipUnless(sys.platform == "linux", "lokalny harmonogram działa na Linuksie")
+@unittest.skipUnless(sys.platform in ("linux", "win32"), "lokalny harmonogram działa na Linuksie i Windows")
 class SchedulerDelivers(Case):
     def tool(self, text):
         path = self.root.parent / "narzedzie.py"
@@ -472,6 +541,21 @@ class SchedulerDelivers(Case):
                 self.assertEqual(out.getvalue().splitlines()[0], str(["--data-dir", str(self.root / "dane"), "--folder", str(self.root),
                                                                       "--rights-catalog", "k.json"]))
         self.assertEqual(local_runtime.DELIVERY_TOOL, ROOT / "tools" / "gi_local_delivery.py")
+
+    def test_status_shows_what_the_last_delivery_said(self):
+        """Harmonogram bez okna nie ma gdzie tego wypisać. Rada przy braku dostępu stoi w `status` raz, na końcu."""
+        failed = {"edition": "2027-01-13", "delivery": "FAILED", "error": "zażółć\u2028gęślą"}       # znak, na którym splitlines() dzieli wiersz
+        closed_ones = {"delivery": "NO_ACCESS", "editions": ["2027-01-14"]}
+        lines = "\n".join(json.dumps(line, ensure_ascii=False) for line in (failed, {**closed_ones, "help": NO_ACCESS_HELP}))
+        for text, expected, advice in (("sys.stdout.buffer.write(%r); sys.exit(1)" % lines.encode(), [failed, closed_ones], NO_ACCESS_HELP),
+                                       ("sys.exit(5)", [{"delivery": "FAILED", "error": "exit 5"}], None)):
+            with mock.patch.object(LocalRuntime, "run_slot", return_value={"slot": 1, "status": "SUCCESS"}), \
+                    mock.patch.object(local_runtime, "DELIVERY_TOOL", self.tool(text)), redirect_stdout(io.StringIO()) as out:
+                local_runtime.main(["--data-dir", str(self.root / "dane"), "--initialize", "--deliver-to", str(self.root), "once"])
+                out.truncate(0), out.seek(0)
+                self.assertEqual(local_runtime.main(["--data-dir", str(self.root / "dane"), "status"]), 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual((report["last"]["delivery"]["editions"], report.get("help")), (expected, advice))
 
     def test_the_delivery_goes_before_the_first_collection_after_the_closing(self):
         """Tylko wtedy pakiet powstaje z bazy z chwili zamknięcia: rano źródła mogły już skreślić termin podany wieczorem."""
@@ -495,20 +579,26 @@ class SchedulerDelivers(Case):
                                  "dostawa 15 07:05", "pobranie 15 07:05"])
 
     def test_stopping_the_scheduler_lets_the_delivery_remove_its_private_files(self):
-        copy = self.root / "prywatna-kopia"
-        tool = self.tool("import signal\nfrom pathlib import Path\ncopy = Path(%r)\n" % str(copy) +
+        copy, ready = self.root / "prywatna-kopia", self.root / "gotowe"      # Windows nie usunie kopii, dopóki narzędzie ją zapisuje
+        tool = self.tool("import signal\nfrom pathlib import Path\ncopy, ready = Path(%r), Path(%r)\n" % (str(copy), str(ready)) +
                          "def stop(*_):\n    time.sleep(1)\n    copy.unlink()\n    sys.exit(143)\n"
-                         "signal.signal(signal.SIGTERM, stop)\ncopy.write_text('x')\ntime.sleep(60)\n")
+                         "signal.signal(getattr(signal, 'SIGBREAK', signal.SIGTERM), stop)\ncopy.write_text('x')\nready.touch()\n" + WAIT)
         code = "import sys; from pathlib import Path; from runner import local_runtime as r; r.DELIVERY_TOOL = Path(sys.argv[1]); sys.exit(r.main(sys.argv[2:]))"
-        for stop, start in ((signal.SIGTERM, in_a_terminal), (signal.SIGHUP, in_a_terminal), (signal.SIGTERM, under_nohup)):
+        for stop, start in ((signal.CTRL_BREAK_EVENT, None),) if WINDOWS else (
+                (signal.SIGTERM, in_a_terminal), (signal.SIGHUP, in_a_terminal), (signal.SIGTERM, under_nohup)):
             process = subprocess.Popen([sys.executable, "-c", code, str(tool), "--data-dir", str(self.root / "dane"), "--initialize",
-                                        "--deliver-to", str(self.root), "watch"], cwd=ROOT, stdout=subprocess.DEVNULL, preexec_fn=start)
-            while process.poll() is None and not copy.exists():
+                                        "--deliver-to", str(self.root), "watch"], cwd=ROOT, stdout=subprocess.DEVNULL, **stoppable(start))
+            self.addCleanup(process.kill)
+            while process.poll() is None and not ready.exists():
                 time.sleep(0.01)
-            ignored = int(re.search(r"SigIgn:\s*(\w+)", Path(f"/proc/{process.pid}/status").read_text())[1], 16) >> signal.SIGHUP - 1 & 1
+            if not WINDOWS:
+                ignored = int(re.search(r"SigIgn:\s*(\w+)", Path(f"/proc/{process.pid}/status").read_text())[1], 16) >> signal.SIGHUP - 1 & 1
+                self.assertEqual(ignored, int(start is under_nohup))
             process.send_signal(stop)
-            self.assertEqual((process.wait(30), copy.exists(), ignored), (0, False, int(start is under_nohup)))
+            self.assertEqual((process.wait(30), copy.exists()), (0, False))
+            ready.unlink()
 
+    @unittest.skipIf(WINDOWS, "nohup i SIGHUP są na Linuksie; na Windows zamknięcie okna zabija proces")
     def test_under_nohup_the_delivery_outlives_the_terminal(self):
         code = "import signal, gi_local_delivery as local; local.clean_up_when_stopped(); print(signal.getsignal(signal.SIGHUP) == signal.SIG_IGN)"
         for start, expected in ((in_a_terminal, "False"), (under_nohup, "True")):
