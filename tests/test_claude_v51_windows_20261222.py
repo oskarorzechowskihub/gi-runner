@@ -14,7 +14,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from unittest import mock
@@ -183,22 +182,22 @@ class HeldByAnotherProgram(unittest.TestCase):
 
     def test_the_name_changes_as_soon_as_the_file_is_released(self):
         reader = open(self.made / "plik", "rb")
-        threading.Timer(1, reader.close).start()
-        local_windows.move(self.made, self.root / "gotowa")
-        self.assertEqual((self.root / "gotowa" / "plik").read_bytes(), b"x")
+        with mock.patch.object(local_windows.time, "sleep", side_effect=lambda _seconds: reader.close()) as waited:
+            local_windows.move(self.made, self.root / "gotowa")
+        self.assertEqual(((self.root / "gotowa" / "plik").read_bytes(), waited.call_count), (b"x", 1))
 
     def test_waiting_is_limited(self):
-        with open(self.made / "plik", "rb"), mock.patch.object(local_windows, "PATIENCE_SECONDS", 0.5):
-            with self.assertRaises(PermissionError):
-                local_windows.move(self.made, self.root / "gotowa")
-        self.assertTrue(self.made.is_dir())
+        waited = []                                                  # suma czekania zamiast zegara
+        with open(self.made / "plik", "rb"), mock.patch.object(local_windows.time, "sleep", waited.append), \
+                mock.patch.object(local_windows.time, "monotonic", lambda: sum(waited)), self.assertRaises(PermissionError):
+            local_windows.move(self.made, self.root / "gotowa")
+        self.assertEqual((round(sum(waited)), self.made.is_dir()), (local_windows.PATIENCE_SECONDS, True))
 
     def test_an_existing_folder_is_never_replaced(self):
         (self.root / "gotowa").mkdir()
-        started = time.monotonic()
-        with self.assertRaises(FileExistsError):
+        with mock.patch.object(local_windows.time, "sleep") as waited, self.assertRaises(FileExistsError):
             local_windows.move(self.made, self.root / "gotowa")
-        self.assertLess(time.monotonic() - started, local_windows.PATIENCE_SECONDS)
+        waited.assert_not_called()                                   # to nie chwilowa odmowa
 
     def test_the_folder_of_an_edition_waits_too(self):
         real, reader = os.rename, []
@@ -206,11 +205,11 @@ class HeldByAnotherProgram(unittest.TestCase):
         def rename(source, target):
             if not reader:                                           # znacznik wydania właśnie zapisano; ktoś go czyta
                 reader.append(open(Path(source) / folder_module.Folder.WRITER, "rb"))
-                threading.Timer(1, reader[0].close).start()
             real(source, target)
-        with mock.patch.object(os, "rename", rename):
+        with mock.patch.object(os, "rename", rename), \
+                mock.patch.object(folder_module.time, "sleep", side_effect=lambda _seconds: reader[0].close()) as waited:
             made = folder_module.Folder(self.root).mkdir("2027-01-15")
-        self.assertEqual(made["appProperties"], {"sd_writer": "gi-delivery-v1"})
+        self.assertEqual((made["appProperties"], waited.call_count), ({"sd_writer": "gi-delivery-v1"}, 1))
 
 
 class Refused(unittest.TestCase):
@@ -319,11 +318,14 @@ def readme(word, changes):
 
 
 def powershell(script):
+    """Jak w zwykłym oknie Windows PowerShell. PowerShell 7, z którego CI uruchamia testy, zostawia procesom w PSModulePath katalogi
+    swoich modułów, a tych Windows PowerShell nie wczyta."""
+    environment = {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / "polecenia.ps1"
         path.write_text("$ErrorActionPreference = 'Stop'\n" + script + "\nexit $LASTEXITCODE\n", encoding="utf-8-sig")
         done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)],
-                              capture_output=True, text=True, errors="replace")
+                              capture_output=True, text=True, errors="replace", env=environment)
     if done.returncode:
         raise AssertionError(done.stdout + done.stderr)
     return done.stdout
