@@ -25,7 +25,7 @@ def load_consistent(kv, cutoff):
     # DEC-17 + PR #5: układ bazy (gzip-legacy albo części xz A/B) rozpoznaje runner.dbstore po meta; sumy części i całości sprawdzane tam.
     # KV buforuje meta i dane osobno: przy rolloverze gzip-legacy poprzednia wartość może jeszcze odpowiadać zatwierdzonej meta.
     # Generacja przywrócona ma data_at (czas danych): cutoff porównywany z nim, nie z czasem przywrócenia.
-    from runner.dbstore import LEGACY_DB, LEGACY_PREV, META, Inconsistent, parse_meta, read_db
+    from runner.dbstore import LEGACY_DB, LEGACY_PREV, META, Inconsistent, parse_meta, read_db, refusal_text
     reason = 'Brak metadanych generacji GI.'
     for delay in READ_DELAYS:
         if delay:
@@ -40,7 +40,8 @@ def load_consistent(kv, cutoff):
             reason = 'Metadane generacji GI nieczytelne po ponowieniu.'
             continue
         if data_at < cutoff:
-            reason = 'Ostatnia widoczna generacja GI poprzedza cutoff.'
+            refused = refusal_text(manifest)    # baza nie mieści się w magazynie: nowszej generacji na razie nie będzie
+            reason = f'Ostatnia widoczna generacja GI poprzedza cutoff{": " if refused else ""}{refused}.'
             continue
         reason = 'Brak spójnej pary metadanych i bazy GI po ponowieniu.'
         if not manifest.get('sha256'):

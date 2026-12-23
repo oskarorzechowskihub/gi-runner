@@ -39,10 +39,13 @@ class LimitOdczytu(Base):
         code, out = self.cykl(limit)
         self.assertEqual(code, 7, 'odmowa zapisu jak przy bazie za dużej po kompresji')
         self.assertTrue(any(x.startswith('::error::') and str(limit) in x for x in out), out)
-        self.assertIn('nic nie zapisano', json.loads(out[-1])['error'])
-        self.assertEqual(self.pliki(), przed, 'magazyn bajt w bajt bez zmian')
+        self.assertIn('baza bez zmian', json.loads(out[-1])['error'])
+        self.assertEqual({k: v for k, v in self.pliki().items() if k != 'gi__meta.json'},
+                         {k: v for k, v in przed.items() if k != 'gi__meta.json'}, 'części bajt w bajt bez zmian')
         with mock.patch.object(dbstore, 'RAW_READ_LIMIT', limit):
-            self.assertEqual(dbstore.load_consistent(self.kv.get, wait=0)[0], meta, 'ostatnia generacja nadal czytelna')
+            po = dbstore.load_consistent(self.kv.get, wait=0)[0]
+        po.pop(dbstore.REFUSAL)                         # jedyna zmiana: notatka o odmowie (R50)
+        self.assertEqual(po, meta, 'ostatnia generacja nadal czytelna')
         self.assertEqual(self.cycle('xz-ab'), 0, 'po podniesieniu limitu albo zmniejszeniu bazy cykl zapisuje dalej')
 
     def test_ostrzezenie_i_alarm_licza_rozpakowana_baze(self):

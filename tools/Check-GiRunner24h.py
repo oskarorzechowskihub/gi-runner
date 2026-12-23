@@ -276,7 +276,7 @@ def main():
         try:
             # DEC-17: układ bazy (gzip-legacy albo części xz A/B) rozpoznaje runner.dbstore po meta
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-            from runner.dbstore import Inconsistent, layout, load_consistent
+            from runner.dbstore import REFUSAL, Inconsistent, layout, load_consistent
             try:
                 meta, raw = load_consistent(get_db, tries=3, wait=20)
             except Inconsistent as error:
@@ -285,7 +285,8 @@ def main():
                 raise ValueError('No GI database in KV')
             stored = (meta.get('store') or {}).get('stored_bytes') if layout(meta) == 'xz-ab' else len(get('gi/db.sqlite3.gz'))
             output['kv'] = {'ok': True, 'generation': meta['generation'], 'at': meta['at'], 'sha256': meta['sha256'],
-                            'compressed_bytes': stored, 'db_bytes': len(raw), 'run': meta.get('run'), 'layout': layout(meta)}
+                            'compressed_bytes': stored, 'db_bytes': len(raw), 'run': meta.get('run'), 'layout': layout(meta),
+                            **({REFUSAL: meta[REFUSAL]} if REFUSAL in meta else {})}   # baza nie mieści się w magazynie
             output['database'] = database_report(raw, start, end)
             output['evening_briefs'] = check_briefs(get, start, end, meta.get('brief_refs'))
             mirror = json.loads(options.mirror_state.read_bytes()) if options.mirror_state else None

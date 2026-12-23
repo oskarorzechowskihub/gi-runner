@@ -139,6 +139,22 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   kopiowania, dysk po cichu zapisujący inne bajty, dwie bazy z jednej kopii w jednym folderze, dziewięć za małych dysków
   z prawdziwą bazą 85 MB (kopia ok. 1 s). Produkcyjny magazyn chmurowy bez zmian.
 
+### Magazyn bazy w chmurze: ile miejsca zostało i co się dzieje, gdy się skończy
+
+Zajętość liczy się od bliższego z dwóch limitów: 512 MiB rozpakowanej bazy albo 60 MiB po kompresji (układ `xz-ab`).
+
+| Stan | Co robi cykl | Co widać |
+|---|---|---|
+| `ok`, poniżej 75 % | zbiera i zapisuje | |
+| `warn`, od 75 % | zbiera i zapisuje | ostrzeżenie w przebiegu, zgłoszenie STORAGE_SIZE |
+| `alarm`, od 90 % | zbiera i zapisuje; program kończy się kodem 6, ale przebieg jest udany, więc wieczorna dostawa rusza | błąd w przebiegu, to samo zgłoszenie |
+| `refused`, baza ponad limitem | nic nowego nie zapisuje i nie pyta źródeł (kod 7, przebieg nieudany) | błąd w przebiegu, to samo zgłoszenie; dostawa mówi, dlaczego nie ma nowych danych |
+
+Po odmowie ostatnia zapisana generacja zostaje nietknięta. Cykl próbuje znowu po 30 min, potem coraz rzadziej, najrzadziej
+co 6 h, i od razu po zmianie kodu, limitu albo przełącznika (`GI_DB_COMPACT`, `GI_DB_RETENTION`, `GI_DB_LAYOUT`).
+Pierwszy udany zapis kończy odmowę, a zgłoszenie zamyka się samo. Źródła nadrabiają przerwę, ale nie wróci to, co źródło zdążyło usunąć ze swojej listy.
+Stan magazynu bez zapisywania: `python -m runner.dbstore check`.
+
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 
 `tools/gi_source_rights.py` prowadzi ewidencję warunków i decyzji dla każdego źródła jako dopisywany łańcuch zdarzeń JSONL. Każde zdarzenie jest zapisane kanonicznie i wskazuje SHA-256 poprzedniego wiersza. Nowa wersja rejestru musi bajt w bajt zawierać poprzednią (`check --previous`), więc historii decyzji, dowodów i zmian warunków nie da się usunąć ani przepisać. Dane rejestru leżą prywatnie, obok katalogu praw. To repozytorium zawiera tylko kod i dane syntetyczne w testach.
