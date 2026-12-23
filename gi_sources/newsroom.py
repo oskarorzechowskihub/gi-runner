@@ -333,11 +333,11 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 # GI-061: dated after the cutoff (an announcement, an embargoed or mis-dated entry): never an EVENT of this
                 # edition. A date ahead when the date readers see (occurred_at) is the future one; otherwise accounted
                 # with its reason (a legal act signed earlier but dated for publication later is checked, not announced).
-                # Nobody signs an act in the future: DU/2026/1760 came from ELI with 2027-12-17 and 2027-12-22 (23 XII 2026)
-                # and stood among the dates ahead. The corrected date comes back as a revision.
-                if (record["occurred_at"] or "") > until and record["record_type"] != "legal_act":
+                if (record["occurred_at"] or "") > until:
                     if entity not in ahead_ids:
                         ahead_ids.add(entity)
+                        if record["record_type"] == "legal_act":     # DU/2026/1760 came from ELI signed on 2027-12-17 (23 XII 2026)
+                            item["date_note"] = "data podpisania ze źródła jest w przyszłości — błąd do sprawdzenia, nie termin"
                         ahead.append((record["occurred_at"], entity, item))
                 else:
                     out["BACKFILL"].append({**item, "reason": "data zdarzenia po zamknięciu wydania — do sprawdzenia, nie wydarzenie"})

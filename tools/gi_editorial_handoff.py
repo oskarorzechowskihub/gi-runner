@@ -44,7 +44,7 @@ EVENT_KEYS = ("canonical_id", "title", "record_type", "event_kind", "topic", "ge
 STAT_KEYS = ("series_id", "name", "geo", "unit", "period", "value", "status_flag", "previous_period", "previous_value", "official_url",
              "human_url", "source", "source_id", "draft_sentence", "headline", "before", "after",
              "status_before", "status_after", "value_changed", "revisions_count")   # V51 GI-059: ile rewizji ma seria w oknie
-AHEAD_KEYS = ("canonical_id", "title", "record_type", "occurred_at", "published_at", "official_url", "source_id", "status")
+AHEAD_KEYS = ("canonical_id", "title", "record_type", "occurred_at", "published_at", "official_url", "source_id", "status", "date_note")
 RULES = [
     "Pakiet jest wejściem dla redakcji, nie wydaniem. Plan i szkice wymagają zatwierdzenia; niezatwierdzone wydanie pozostaje prywatne (HOLD).",
     "Wiadomością dnia może być tylko zdarzenie z okna wydania (EVENT/EVENT_UPDATE) albo nowy odczyt statystyki z nagłówkiem.",
@@ -450,7 +450,8 @@ def render(pkg: dict) -> str:
     lines += ["", f"Korekty danych historycznych (nie są wiadomościami): {len(st['revisions_not_news'])}"
                   + (f" (w tym {same} to tylko zmiana oznaczenia u źródła, wartość bez zmian)" if same else "") + ". "
                   f"Uzupełnione starsze okresy: {st['older_periods_backfilled']}.", "", "## Terminy w najbliższych dniach", ""]
-    lines += [f"- {a.get('occurred_at', '?')}: {a['title']}" for a in pkg["dates_ahead"][:MD_DATES_AHEAD]] or ["- brak"]
+    lines += [f"- {a.get('occurred_at', '?')}: {a['title']}" + (f" (**{a['date_note']}**)" if a.get("date_note") else "")
+              for a in pkg["dates_ahead"][:MD_DATES_AHEAD]] or ["- brak"]
     lines += omitted_line(len(pkg["dates_ahead"]), min(len(pkg["dates_ahead"]), MD_DATES_AHEAD), "dates_ahead")
     ex = pkg["excluded"]
     lines += ["", "## Wyłączone z pakietu", "",

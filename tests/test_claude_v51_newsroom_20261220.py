@@ -8,7 +8,6 @@ import shutil
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -253,22 +252,21 @@ class EventTimeHasAnUpperBound(Base):
         self.assertEqual(where["p:src-new:import"], "BACKFILL")
         self.assertNotIn("p:src-a:przyszle", [e["canonical_id"] for e in found["EVENT"] + found["EVENT_UPDATE"]])
 
-    def test_act_signed_in_the_future_is_checked_and_comes_back_with_the_corrected_date(self) -> None:
-        # DU/2026/1760 z 23 XII 2026: źródło podało podpisanie 2027-12-17 i ogłoszenie 2027-12-22, a pakiet dał akt do terminów
+    def test_act_signed_in_the_future_stays_on_the_list_with_a_warning(self) -> None:
+        # DU/2026/1760 z 23 XII 2026: źródło podało podpisanie 2027-12-17, a pakiet wypisał akt jak zwykły termin
+        import gi_editorial_handoff as handoff
         self.first_import_done("src-a")
-        act = Record("eli:src-a:rok", "legal_act", "src-a", "rok", {"display_address": "Dz.U. 2026 poz. 2"}, GOOD,
-                     title="Rozporządzenie z dnia 15 grudnia 2026 r.", occurred_at="2027-12-15", published_at="2027-12-17",
-                     document_url="https://src-a.gov.pl/rok")
-        self.put(act)
-        this = newsroom.classify(self.store, self.adapters, since=SINCE, until=UNTIL, now=NOW)
-        self.assertEqual([category for category, entries in this.items() for e in entries if e.get("canonical_id") == act.canonical_id],
-                         ["BACKFILL"])
-        self.assertEqual(self.feed()["dates_ahead"], [])
-        self.put(replace(act, occurred_at="2026-12-15", published_at="2026-12-17"), at="2026-12-18T08:00:00Z")
-        since, until = newsroom.edition_window(date(2026, 12, 18))
-        following = newsroom.classify(self.store, self.adapters, since=since, until=until,
-                                      now=datetime(2026, 12, 18, 19, 54, tzinfo=timezone.utc))
-        self.assertEqual([(e["canonical_id"], e["published_at"]) for e in following["EVENT_UPDATE"]], [(act.canonical_id, "2026-12-17")])
+        self.put(self.press("p:src-a:przyszle", occurred="2026-12-20T09:00:00Z"))
+        self.put(Record("eli:src-a:rok", "legal_act", "src-a", "rok", {"display_address": "Dz.U. 2026 poz. 2"}, GOOD,
+                        title="Rozporządzenie z dnia 15 grudnia 2026 r.", occurred_at="2027-12-15", published_at="2027-12-17",
+                        document_url="https://src-a.gov.pl/rok"))
+        package = handoff.build(self.feed(), {"src-a": {"public": True, "attribution": "Fixture"}})
+        self.assertEqual([(a["canonical_id"], "date_note" in a) for a in package["dates_ahead"]],
+                         [("p:src-a:przyszle", False), ("eli:src-a:rok", True)])
+        self.assertEqual([line for line in handoff.render(package).splitlines() if line.startswith("- 202")],
+                         ["- 2026-12-20T09:00:00Z: Komunikat p:src-a:przyszle",
+                          "- 2027-12-15: Rozporządzenie z dnia 15 grudnia 2026 r. (**data podpisania ze źródła jest w przyszłości — "
+                          "błąd do sprawdzenia, nie termin**)"])
 
 
 class IndependentConfirmation(Base):
