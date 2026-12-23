@@ -333,7 +333,8 @@ python -m runner.volumes_proof kopia.sqlite3 zlozona.sqlite3 --edition 2026-12-0
 Sprawdzone na kopii prawdziwej bazy: 338 957 wierszy, schemat i 79 wyników czytelników (pakiet dnia, plan redakcji, eksport
 portalu v1 i v2, dziennik audytu, wszystkie ścieżki API; 5 wydań) identyczne po podziale i złożeniu; po `VACUUM` także bajt
 w bajt. Zabicie w połowie i pełny dysk zostawiają oryginał nietknięty i żadnego wyniku. Dowód porównuje wiersze (z rowid)
-i schemat, nie sumę pliku, bo układ stron zależy od kolejności zapisów.
+i schemat, nie sumę pliku, bo układ stron zależy od kolejności zapisów. `tomy.json` ma skrót całej bazy sprzed podziału: gdy
+złożona różni się od niego (np. ze spisu zniknął tom) albo skrótu brakuje, `merge` kończy się kodem 1 i nic nie zapisuje.
 
 | | po roku | po 3 latach | po 5 latach |
 |---|---|---|---|

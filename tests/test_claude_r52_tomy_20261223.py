@@ -493,7 +493,7 @@ class Unused(unittest.TestCase):
 
 class Tool(Case):
     def run_tool(self, *args, code=0, module='runner.volumes', cwd=ROOT):
-        done = subprocess.run([sys.executable, '-m', module, *map(str, args)], cwd=cwd, env={**os.environ, 'PYTHONPATH': str(ROOT)},
+        done = subprocess.run([sys.executable, '-m', module, *map(str, args)], cwd=cwd, env={**os.environ, 'PYTHONPATH': str(ROOT), 'PYTHONUTF8': '1'},
                               capture_output=True, text=True, encoding='utf-8')
         self.assertEqual(done.returncode, code, done.stderr)
         return done
@@ -529,6 +529,25 @@ class Tool(Case):
         tome.write_bytes(tome.read_bytes()[:-3])
         self.run_tool('merge', '--from', out, '--out', self.dir / 'inna.sqlite3', code=1)
         self.assertFalse((self.dir / 'inna.sqlite3').exists())
+
+    def test_a_manifest_without_a_volume_does_not_make_a_smaller_database(self):
+        """Wpis tomu usunięty ze spisu, brak skrótu całości albo inny skrót: kod 1, powód na wyjściu i żadnego pliku."""
+        out, back = self.dir / 'podzial', self.dir / 'zlozona.sqlite3'
+        self.run_tool('split', '--db', self.db, '--out', out, '--today', '2027-02-08')
+        manifest = json.loads((out / 'tomy.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['whole'], volumes.digest(self.db))
+        less = {**manifest['whole'], 'tables': {**manifest['whole']['tables'], 'series': [0, volumes.sha(b'')]}}
+        for changed, reason in (({'volumes': manifest['volumes'][:1]}, 'changes, event_log, fetch_receipts'),
+                                ({'volumes': manifest['volumes'][1:]}, 'changes, event_log, fetch_receipts'),
+                                ({'volumes': []}, 'changes, event_log, fetch_receipts'), ({'whole': less}, ': series;'),
+                                ({'whole': None}, 'brak skrótu całości')):
+            wrong = {key: value for key, value in {**manifest, **changed}.items() if value is not None}
+            (out / 'tomy.json').write_text(json.dumps(wrong), encoding='utf-8')
+            self.assertIn(reason, self.run_tool('merge', '--from', out, '--out', back, code=1).stderr)
+            self.assertFalse(back.exists())
+        (out / 'tomy.json').write_text(json.dumps(manifest), encoding='utf-8')
+        self.run_tool('merge', '--from', out, '--out', back)
+        self.same(self.db, back)
 
     def test_killed_half_way(self):
         """Proces zabity w trakcie podziału: kopia źródłowa cała, wyniku nie ma, ponowienie działa."""

@@ -342,6 +342,7 @@ def main(argv=None):
         if args.command == 'split':
             ready.mkdir()
             now = datetime(args.today.year, args.today.month, args.today.day, tzinfo=timezone.utc)
+            whole = digest(args.db)
             hot, closed = split_all(args.db, folder, now)
             if not closed:
                 raise SystemExit('żaden cały miesiąc nie jest jeszcze dość stary; nic nie zapisano')
@@ -353,18 +354,22 @@ def main(argv=None):
                 entries.append({**entry, 'file': name})
             hot_raw = (ready / 'goraca.sqlite3').read_bytes()
             (ready / 'tomy.json').write_text(json.dumps({'format': 'gi-volumes/1', 'hot': {'bytes': len(hot_raw), 'sha256': sha(hot_raw)},
-                                                         'volumes': entries}, indent=1), encoding='utf-8')
+                                                         'whole': whole, 'volumes': entries}, indent=1), encoding='utf-8')
             result = {'hot_bytes': len(hot_raw), 'volumes': [{k: e[k] for k in ('until', 'bytes', 'raw_bytes')} for e in entries]}
         else:
             manifest = json.loads((args.source / 'tomy.json').read_text(encoding='utf-8'))
             hot = args.source / 'goraca.sqlite3'
             if sha(hot.read_bytes()) != manifest['hot']['sha256']:
                 raise SystemExit('część gorąca niezgodna z tomy.json; nic nie zapisano')
+            if not manifest.get('whole'):
+                raise SystemExit('brak skrótu całości w tomy.json; nic nie zapisano')
             paths = []
             for number, entry in enumerate(manifest['volumes']):
                 paths.append(Path(folder) / f'{number}.sqlite3')
                 paths[-1].write_bytes(unpack((args.source / entry['file']).read_bytes(), entry))
             build(hot, paths, ready)
+            if wrong := differences(manifest['whole'], digest(ready)):     # np. wpis tomu usunięty ze spisu
+                raise SystemExit(f'złożona baza niezgodna z tomy.json: {", ".join(wrong)}; nic nie zapisano')
             result = {'full_bytes': ready.stat().st_size, 'volumes': len(paths)}
         os.replace(ready, out)
     print(json.dumps(result))
