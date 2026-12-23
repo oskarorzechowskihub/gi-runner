@@ -278,7 +278,7 @@ def read_refusal(kv_get, meta):
     from .kv import KVError
     try:
         note = json.loads(kv_get(REFUSAL_KEY) or b'null')
-    except (KVError, OSError, ValueError):
+    except (KVError, OSError, ValueError, RecursionError):
         return None
     good = isinstance(note, dict) and note.get('generation') == meta.get('generation', 0) and _count(note.get('tries')) \
         and _moment(note.get('since')) and _moment(note.get('at'))

@@ -8,7 +8,7 @@
 3. `restore-file` ponad limit pokazywał ślad Pythona zamiast jednego zdania; brakowało testu dokładnie na granicy limitów.
 Atrapa KV w katalogu tymczasowym, bez sieci i produkcji.
 python -m unittest tests.test_claude_r50_odmowa_zapisu_20261223 -v"""
-import io, json, os, shutil, subprocess, sys, tempfile, unittest
+import hashlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -48,8 +48,8 @@ class Magazyn(Base):
         return {p.name: p.read_bytes() for p in self.kvdir.iterdir()}
 
     def dane(self):
-        """Wszystko poza notatką o odmowie: meta i części bazy, bajt w bajt."""
-        return {k: v for k, v in self.pliki().items() if k != 'gi__lease.json'}
+        """Wszystko poza notatką o odmowie: meta i części bazy, bajt w bajt. Skróty, bo różnicę setek KB unittest liczy minutami."""
+        return {k: hashlib.sha256(v).hexdigest() for k, v in self.pliki().items() if k != 'gi__lease.json'}
 
     def notatka(self):
         plik = self.kvdir / 'gi__lease.json'
@@ -214,8 +214,8 @@ class PoOdmowie(Magazyn):
                 return odczyt(kv, key)
             with self.subTest(str(blad)), mock.patch.object(KV, 'get', get):
                 self.assertEqual(self.cykl(RAW_READ_LIMIT=limit)[::2], (7, ['run']))
-        for tresc in (b'', b'{', b'\xff\xfe', b'null', b'[]', b'7', b'{}'):
-            with self.subTest(tresc):
+        for tresc in (b'', b'{', b'\xff\xfe', b'null', b'[]', b'7', b'{}', b'[' * 200_000):
+            with self.subTest(tresc[:9]):
                 self.zapisz_notatke(tresc)
                 self.assertEqual(self.cykl(RAW_READ_LIMIT=limit)[::2], (7, ['run']))
 
@@ -224,7 +224,7 @@ class PoOdmowie(Magazyn):
         ani jej opisu nie rusza, a jego notatka nikogo nie zatrzymuje. Warunek zapisu też widzi wtedy stary numer generacji."""
         stare, limit = self.pliki(), self.za_maly()
         self.assertEqual((self.cycle('xz-ab'), self.cycle('xz-ab')), (0, 0))
-        nowe = self.pliki()
+        nowe = self.dane()
         with mock.patch.object(KV, 'get', lambda kv, key: stare.get(key.replace('/', '__'))):
             self.assertEqual(self.cykl(RAW_READ_LIMIT=limit)[::2], (7, ['run']))
         self.assertEqual(self.dane(), nowe)
@@ -239,7 +239,7 @@ class PoOdmowie(Magazyn):
         for psuj in ({'at': None}, {'at': 'wczoraj'}, {'at': 5}, {'conditions': None}, None, [], 'tak',
                      {'tries': 0}, {'tries': -3}, {'tries': '2'}, {'tries': None}, {'since': None},
                      {'at': '2099-01-01T00:00:00Z'}, {'at': '2099-01-01T00:00:00Z', 'since': '2099-01-01T00:00:00Z'},
-                     {'at': dobra['at'].rstrip('Z')}, {'at': '0999-01-01T00:00:00Z'}, {'generation': 1}, {'generation': None}):
+                     {'at': dobra['at'].rstrip('Z')}, {'at': '0999-01-01T00:00:00Z'}, {'generation': 1}, {'generation': 3}, {'generation': None}):
             with self.subTest(psuj):
                 self.zapisz_notatke({**dobra, **psuj} if isinstance(psuj, dict) else psuj)
                 kod, _, polecenia = self.cykl(RAW_READ_LIMIT=limit)
@@ -393,7 +393,7 @@ class CoWidziWlasciciel(Magazyn):
     def test_powiadomienie_przy_kazdym_nowym_pogorszeniu(self):
         """O nowym komentarzu GitHub powiadamia, o zmianie treści zgłoszenia nie. Wahanie wokół progu 90 % nie powiadamia drugi raz."""
         stany = {s['size_state']: s for s in (self.stan(self.cykl(RAW_READ_LIMIT=limit())[1]) for limit in
-                                              (lambda: self.limit_dla(0.8), lambda: self.limit_dla(0.95), self.za_maly))}
+                                              (lambda: self.limit_dla(0.88), lambda: self.limit_dla(0.95), self.za_maly))}
         self.assertEqual(list(stany), ['warn', 'alarm', 'refused'])
         zgloszenie, komentarze = {'number': 5, 'body': 'treść sprzed R50'}, []
         github = mock.Mock(open_alarm=lambda title: dict(zgloszenie), update=lambda nr, body: zgloszenie.update(body=body),
@@ -410,6 +410,19 @@ class CoWidziWlasciciel(Magazyn):
         self.assertEqual(zgloszenie, przed, 'bez wysłanego powiadomienia następne sprawdzenie spróbuje znowu')
         watch.act(stany['refused'], github, dry_run=True, title=watch.STORAGE_TITLE)
         self.assertEqual((zgloszenie, github.comment.call_count), (przed, 1))
+
+    def test_drugi_alarm_po_zwolnieniu_miejsca_powiadamia(self):
+        """Alarm, kompakcja (ok. 81 %) i znowu 90 %: drugi alarm też dostaje komentarz. Wahanie 88-91 % nadal nie."""
+        zgloszenie, komentarze = {'number': 5, 'body': '<!-- zgłoszono: warn -->'}, []
+        github = mock.Mock(open_alarm=lambda title: dict(zgloszenie), update=lambda nr, body: zgloszenie.update(body=body),
+                           comment=lambda nr, tresc: komentarze.append(tresc))
+        for limit, kroki in (('raw', ((91, 1), (88, 1), (91, 1), (81, 1), (89, 1), (90, 2))), ('value', ((80, 3), (78, 3), (81, 3), (70, 3), (80, 4)))):
+            zgloszenie['body'] = '<!-- zgłoszono: warn -->'
+            for zajete, ile in kroki:
+                stan = 'alarm' if zajete >= (80 if limit == 'value' else 90) else 'warn'
+                watch.act({'checked_at': '', 'size_state': stan, 'size_used_pct': zajete, 'size_limit': limit,
+                           'alarms': [{'code': 'STORAGE_SIZE', 'detail': f'{zajete} %'}]}, github, title=watch.STORAGE_TITLE)
+                self.assertEqual(len(komentarze), ile, (limit, zajete))
 
     def test_zgloszenie_przy_pustym_magazynie(self):
         with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {'KV_MOCK_DIR': t}):
