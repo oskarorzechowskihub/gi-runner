@@ -205,7 +205,7 @@ class RunContext:
             return
         name, holder, ttl_seconds = self._lease
         moment = self._now()
-        if (moment - self._lease_renewed).total_seconds() < ttl_seconds / 3:
+        if 0 <= (moment - self._lease_renewed).total_seconds() < ttl_seconds / 3:      # below 0: the clock was set back
             return
         if not self.store.acquire_lease(name, holder, moment, ttl_seconds):
             raise StoreError("LEASE_LOST")
