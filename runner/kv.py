@@ -207,3 +207,12 @@ class KV:
             raise Conflict(key)
         if code != 204:
             raise KVError(f'zapis {key}: HTTP {code}', code)
+
+    def delete(self, key):
+        """Usunięcie klucza. Tylko 204 jest potwierdzeniem, także dla klucza, którego już nie ma: 404 oznacza bramkę bez tej nazwy."""
+        if self.mock:
+            (self.mock / key.replace('/', '__')).unlink(missing_ok=True)
+            return
+        code, _ = self._req('DELETE', key)
+        if code != 204:
+            raise KVError(f'usunięcie {key}: HTTP {code}', code)
