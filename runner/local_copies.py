@@ -42,12 +42,16 @@ def no_access(error):
     return isinstance(error, PermissionError) and getattr(error, "winerror", None) in (None, 5, 32)
 
 
-def not_read(error):
-    """Czy system nie oddał bajtów (nośnik, sieć), więc nic o nich nie wiadomo. Brak pliku to wiadomość, a nie błąd odczytu; Windows nazywa
-    tak jednak także dysk albo udział, który właśnie zniknął."""
+def not_read(copy, error):
+    """Czy system nie oddał bajtów kopii (nośnik, sieć), więc nic o nich nie wiadomo. Brak pliku to wiadomość dopiero wtedy, gdy lista plików
+    kopii daje się odczytać i go nie ma: tak samo nazywa się też dysk albo udział, który właśnie zniknął. SQLite czyta dopiero plik o dobrej
+    sumie, a pod tą sumą kopia była sprawdzona, zanim dostała nazwę: jego błąd nie świadczy więc o innych bajtach."""
     if isinstance(error, FileNotFoundError):
-        return getattr(error, "winerror", None) not in (None, 2, 3)
-    return isinstance(error, (OSError, sqlite3.OperationalError))
+        try:
+            return {MANIFEST, *FILES} <= set(os.listdir(copy))
+        except OSError:
+            return True
+    return isinstance(error, (OSError, sqlite3.Error))
 
 
 @contextmanager
@@ -218,7 +222,9 @@ def check(copy):
                 raise CopyError("LOCAL_COPY_DAMAGED")
             for name in FILES:
                 with _open(copy / name) as db:
-                    if db.execute("PRAGMA quick_check").fetchone()[0] != "ok" or db.execute("PRAGMA foreign_key_check").fetchone():
+                    if (said := db.execute("PRAGMA quick_check").fetchone()[0]) != "ok":
+                        raise sqlite3.DatabaseError(said)        # także błąd odczytu: SQLite podaje go tu jako tekst
+                    if db.execute("PRAGMA foreign_key_check").fetchone():
                         raise CopyError("LOCAL_COPY_DAMAGED")
     except UNREADABLE as error:
         raise CopyError("LOCAL_COPY_DAMAGED") from error
@@ -231,7 +237,7 @@ def verdict(copy, unread="DAMAGED"):
         check(copy)
     except CopyError as error:
         state = str(error).removeprefix("LOCAL_COPY_")
-        return unread if state == "DAMAGED" and not_read(error.__cause__) else state
+        return unread if state == "DAMAGED" and not_read(copy, error.__cause__) else state
     return "OK"
 
 

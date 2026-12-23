@@ -46,22 +46,42 @@ def reading_the_medium(before):
                              lambda fd, *args: (before(Path(os.readlink(f"/proc/self/fd/{fd}"))), real(fd, *args))[1])
 
 
+class Checking:
+    """Połączenie, w którym `missed()` mówi, czy quick_check trafia na błąd odczytu: SQLite nie zgłasza wtedy wyjątku, tylko oddaje tekst."""
+
+    def __init__(self, db, missed):
+        self.db, self.missed, self.close = db, missed, db.close
+
+    def execute(self, sql):
+        if sql == "PRAGMA quick_check" and self.missed():
+            sql = "SELECT 'Tree 2 page 3: unable to get the page. error code=10'"
+        return self.db.execute(sql)
+
+
 @contextmanager
 def not_giving_back(copy, *, since=1, once=False):
     """System nie oddaje bajtów tej kopii: przy odczycie numer `since`, a bez `once` także przy każdym następnym. Zwraca licznik odczytów."""
-    reads = []
+    reads, connect = [], local_copies._open
+
+    def missed(path):
+        if copy in Path(path).parts:
+            reads.append(path)
+            return len(reads) == since or len(reads) > since and not once
 
     def failing(real, error):
         def read(path, *args, **options):
-            if copy in Path(path).parts:
-                reads.append(path)
-                if len(reads) == since or len(reads) > since and not once:
-                    raise error
+            if missed(path):
+                raise error
             return real(path, *args, **options)
         return read
+
+    @contextmanager
+    def checking(path):
+        with connect(path) as db:
+            yield Checking(db, lambda: missed(path))
     with mock.patch.object(local_copies, "_digest", failing(local_copies._digest, OSError(errno.EIO, "nośnik"))), \
             mock.patch.object(local_copies, "_manifest", failing(local_copies._manifest, OSError(errno.EIO, "nośnik"))), \
-            mock.patch.object(local_copies, "_open", failing(local_copies._open, sqlite3.OperationalError("disk I/O error"))):
+            mock.patch.object(local_copies, "_open", failing(checking, sqlite3.OperationalError("disk I/O error"))):
         yield reads
 
 
@@ -546,7 +566,7 @@ class LocalCopies(Store):
         self.refused(self.data, [newest])
 
     def test_a_copy_without_a_file_is_damaged_and_stops_nothing(self):
-        """Brak pliku to wiadomość o kopii, a nie błąd odczytu; na Windows tak samo nazywa się jednak zniknięcie całego dysku albo udziału."""
+        """Brak pliku to wiadomość o kopii, a nie błąd odczytu."""
         for name in (MANIFEST, LEDGER, DB_NAME):
             self.slot()
             newest = self.make()["name"]
@@ -554,11 +574,34 @@ class LocalCopies(Store):
             self.slot()
             told = self.make()
             self.assertEqual((told["copy"], told["damaged"][0]), ("SAVED", newest))
-        for number, unknown in ((None, False), (2, False), (3, False), (53, True), (67, True)):
-            error = FileNotFoundError(errno.ENOENT, "nie ma")
-            if number:
-                error.winerror = number
-            self.assertEqual(local_copies.not_read(error), unknown)
+
+    def test_every_way_of_not_giving_back_the_bytes_is_the_same(self):
+        """Nośnik i sieć mają różne błędy: Windows nazywa zły sektor brakiem uprawnień, a udział, który zniknął przy open(), brakiem pliku."""
+        self.three_copies()
+        trial = self.base / "próba"
+        restore(self.folder, trial)
+        self.together(trial, self.data)
+        foreign = make(trial, self.folder, hours=0, keep=8)["name"]
+        self.together(trial, self.data)
+        sector = PermissionError(errno.EACCES, "CRC")
+        sector.winerror = 23
+        for error in (OSError(errno.EIO, "nośnik"), OSError(errno.ETIMEDOUT, "sieć"), sector, FileNotFoundError(errno.ENOENT, "udział")):
+            for step in ("_manifest", "_digest"):
+                real = getattr(local_copies, step)
+
+                def failing(path, *args, **options):
+                    if foreign in Path(path).parts:
+                        raise error
+                    return real(path, *args, **options)
+                with self.subTest(error=error, step=step), mock.patch.object(local_copies, step, failing), \
+                        self.assertRaisesRegex(CopyError, "UNREADABLE"):
+                    self.make()
+        # Pliku brakuje naprawdę, ale o tym mówi dopiero lista plików kopii.
+        (self.folder / foreign / MANIFEST).unlink()
+        listed = mock.patch.object(local_copies.os, "listdir", side_effect=OSError(errno.EIO, "nośnik"))
+        with listed, self.assertRaisesRegex(CopyError, "UNREADABLE"):
+            self.make()
+        self.assertEqual(self.make()["damaged"], [foreign])
 
     def test_a_damaged_ledger_of_the_store_is_not_a_missing_one(self):
         """Uszkodzona strona ze starszymi kwadransami, których `status` nie pokazuje: nowe kopie nie powstają, więc nic nie jest „OK”."""
