@@ -46,22 +46,42 @@ def reading_the_medium(before):
                              lambda fd, *args: (before(Path(os.readlink(f"/proc/self/fd/{fd}"))), real(fd, *args))[1])
 
 
+class Checking:
+    """Połączenie, w którym `missed()` mówi, czy quick_check trafia na błąd odczytu: SQLite nie zgłasza wtedy wyjątku, tylko oddaje tekst."""
+
+    def __init__(self, db, missed):
+        self.db, self.missed, self.close = db, missed, db.close
+
+    def execute(self, sql):
+        if sql == "PRAGMA quick_check" and self.missed():
+            sql = "SELECT 'Tree 2 page 3: unable to get the page. error code=10'"
+        return self.db.execute(sql)
+
+
 @contextmanager
 def not_giving_back(copy, *, since=1, once=False):
     """System nie oddaje bajtów tej kopii: przy odczycie numer `since`, a bez `once` także przy każdym następnym. Zwraca licznik odczytów."""
-    reads = []
+    reads, connect = [], local_copies._open
+
+    def missed(path):
+        if copy in Path(path).parts:
+            reads.append(path)
+            return len(reads) == since or len(reads) > since and not once
 
     def failing(real, error):
         def read(path, *args, **options):
-            if copy in Path(path).parts:
-                reads.append(path)
-                if len(reads) == since or len(reads) > since and not once:
-                    raise error
+            if missed(path):
+                raise error
             return real(path, *args, **options)
         return read
+
+    @contextmanager
+    def checking(path):
+        with connect(path) as db:
+            yield Checking(db, lambda: missed(path))
     with mock.patch.object(local_copies, "_digest", failing(local_copies._digest, OSError(errno.EIO, "nośnik"))), \
             mock.patch.object(local_copies, "_manifest", failing(local_copies._manifest, OSError(errno.EIO, "nośnik"))), \
-            mock.patch.object(local_copies, "_open", failing(local_copies._open, sqlite3.OperationalError("disk I/O error"))):
+            mock.patch.object(local_copies, "_open", failing(checking, sqlite3.OperationalError("disk I/O error"))):
         yield reads
 
 
@@ -503,8 +523,9 @@ class LocalCopies(Store):
 
     def test_an_own_copy_that_cannot_be_read_does_not_stop_the_next_ones(self):
         """Zły sektor w kopii jedynej bazy: kopie powstają dalej, a nieczytelna jest wymieniana i nie znika."""
-        self.three_copies()                                          # bez zapisu w dzienniku wystarcza nowsza własna
+        self.three_copies()
         oldest = self.names()[-1]
+        self.forget_copies()                                         # bez zapisu w dzienniku wystarcza nowsza własna
         self.slot()
         with not_giving_back(oldest):
             self.assertEqual(self.make()["damaged"], [oldest])
@@ -532,21 +553,96 @@ class LocalCopies(Store):
                 self.slot()
                 self.assertEqual(self.copy(hours=0)[1], {"copy": "FAILED", "error": "LOCAL_COPY_UNREADABLE", "copies": [newest]})
 
+    def test_however_many_own_copies_cannot_be_read_the_next_ones_are_made(self):
+        """Własnej nieczytelnej nie da się poznać po treści, więc pamięta je wszystkie dziennik bazy, a nie tylko ostatnią."""
+        self.slot()
+        planned = self.copy()[1]["name"]
+        self.slot(count=4)
+        extra = self.copy(hours=0)[1]["name"]                        # ręczna, godzinę po planowej
+        with not_giving_back(extra):
+            said = []
+            for _ in range(24):
+                self.slot()
+                said.append(self.copy()[1])
+        self.assertEqual([told["copy"] for told in said], ["CURRENT"] * 19 + ["SAVED"] + ["CURRENT"] * 4)
+        self.assertEqual((said[0]["name"], said[19]["damaged"]), (planned, [extra]))
+        self.assertEqual(LocalRuntime.last_results(self.data)["copy"]["damaged"], [extra])        # `status` pokazuje to też po CURRENT
+        for _ in range(2):
+            self.slot()
+            self.copy(hours=0)
+        with not_giving_back(self.names()[0]), not_giving_back(self.names()[1]):
+            self.slot()
+            self.assertEqual(self.copy(hours=0)[1]["copy"], "SAVED")
+
+    def test_a_copy_is_known_even_if_saving_was_cut_off_right_after_it_appeared(self):
+        self.three_copies()
+        rename = local_copies._rename
+
+        def cut_off(source, target):
+            rename(source, target)
+            if target.parent == self.folder and target.name.startswith("gi-"):
+                raise KeyboardInterrupt
+        self.slot()
+        with mock.patch.object(local_copies, "_rename", cut_off), self.assertRaises(KeyboardInterrupt):
+            self.copy(hours=0)
+        self.assertEqual(len(self.names()), 4)
+        with not_giving_back(self.names()[0]):
+            self.slot()
+            self.assertEqual(self.copy(hours=0)[1]["copy"], "SAVED")
+
+    def forget_copies(self):
+        """Dziennik jak z wcześniejszej wersji programu albo po zmianie ścieżki folderu."""
+        with closing(sqlite3.connect(self.data / LEDGER)) as ledger, ledger:
+            ledger.execute("DROP TABLE known_copies")
+
+    def test_copies_from_before_the_ledger_listed_them_are_known_too(self):
+        """Dziennik z wcześniejszej wersji: tylko ostatni wynik. Mówi o najnowszej, a reszta wpisuje się, gdy choć raz się przeczyta."""
+        away = self.base / "odłączony"
+        self.slot()
+        self.copy()
+        self.slot()
+        newest = self.copy(hours=0)[1]["name"]
+        self.forget_copies()
+        with not_giving_back(newest):
+            os.rename(self.folder, away)
+            self.assertEqual(self.copy()[1]["error"], "LOCAL_COPY_FOLDER_MISSING")        # nie zaciera, którą kopię zapisała ta baza
+            os.rename(away, self.folder)
+            self.assertEqual([(self.slot(), self.copy()[1]["copy"])[1] for _ in range(3)], ["CURRENT"] * 3)
+            self.slot()
+            self.assertEqual(self.copy(hours=0)[1]["copy"], "SAVED")
+        for _ in range(2):
+            self.slot()
+            self.copy(hours=0)
+        self.forget_copies()
+        self.slot()
+        self.assertEqual(self.copy()[1]["copy"], "CURRENT")
+        with not_giving_back(self.names()[0]), not_giving_back(self.names()[1]):
+            self.slot()
+            self.assertEqual(self.copy(hours=0)[1]["copy"], "SAVED")
+
     def test_after_restoring_past_an_unreadable_copy_the_next_ones_are_made(self):
         self.three_copies()
-        newest = self.names()[0]
-        self.data = self.base / "odtworzona"
+        newest, folder, away = self.names()[0], self.folder, self.base / "odłączony"
+        self.data, self.folder = self.base / "odtworzona", self.base / "skrót do kopii"         # ten sam folder pod inną ścieżką
+        if WINDOWS:
+            import _winapi
+            _winapi.CreateJunction(str(folder), str(self.folder))
+        else:
+            self.folder.symlink_to(folder)
         with not_giving_back(newest):
             code, said = self.cli("--data-dir", self.data, "--copies-to", self.folder, "restore")
             self.assertEqual((code, said[0]["restore"], said[0]["damaged"]), (0, "RESTORED_FROM_OLDER_COPY", [newest]))
             self.slot()
+            os.rename(folder, away)
+            self.assertEqual(self.copy(hours=0)[1]["error"], "LOCAL_COPY_FOLDER_MISSING")  # nie zaciera, co pominęło odtworzenie
+            os.rename(away, folder)
             code, said = self.copy(hours=0)
             self.assertEqual((code, said["copy"], said["damaged"]), (1, "SAVED", [newest]))
         self.slot()                                                  # znów się czyta, więc widać, że to inna historia: rozstrzyga właściciel
         self.refused(self.data, [newest])
 
     def test_a_copy_without_a_file_is_damaged_and_stops_nothing(self):
-        """Brak pliku to wiadomość o kopii, a nie błąd odczytu; na Windows tak samo nazywa się jednak zniknięcie całego dysku albo udziału."""
+        """Brak pliku to wiadomość o kopii, a nie błąd odczytu."""
         for name in (MANIFEST, LEDGER, DB_NAME):
             self.slot()
             newest = self.make()["name"]
@@ -554,11 +650,34 @@ class LocalCopies(Store):
             self.slot()
             told = self.make()
             self.assertEqual((told["copy"], told["damaged"][0]), ("SAVED", newest))
-        for number, unknown in ((None, False), (2, False), (3, False), (53, True), (67, True)):
-            error = FileNotFoundError(errno.ENOENT, "nie ma")
-            if number:
-                error.winerror = number
-            self.assertEqual(local_copies.not_read(error), unknown)
+
+    def test_every_way_of_not_giving_back_the_bytes_is_the_same(self):
+        """Nośnik i sieć mają różne błędy: Windows nazywa zły sektor brakiem uprawnień, a udział, który zniknął przy open(), brakiem pliku."""
+        self.three_copies()
+        trial = self.base / "próba"
+        restore(self.folder, trial)
+        self.together(trial, self.data)
+        foreign = make(trial, self.folder, hours=0, keep=8)["name"]
+        self.together(trial, self.data)
+        sector = PermissionError(errno.EACCES, "CRC")
+        sector.winerror = 23
+        for error in (OSError(errno.EIO, "nośnik"), OSError(errno.ETIMEDOUT, "sieć"), sector, FileNotFoundError(errno.ENOENT, "udział")):
+            for step in ("_manifest", "_digest"):
+                real = getattr(local_copies, step)
+
+                def failing(path, *args, **options):
+                    if foreign in Path(path).parts:
+                        raise error
+                    return real(path, *args, **options)
+                with self.subTest(error=error, step=step), mock.patch.object(local_copies, step, failing), \
+                        self.assertRaisesRegex(CopyError, "UNREADABLE"):
+                    self.make()
+        # Pliku brakuje naprawdę, ale o tym mówi dopiero lista plików kopii.
+        (self.folder / foreign / MANIFEST).unlink()
+        listed = mock.patch.object(local_copies.os, "listdir", side_effect=OSError(errno.EIO, "nośnik"))
+        with listed, self.assertRaisesRegex(CopyError, "UNREADABLE"):
+            self.make()
+        self.assertEqual(self.make()["damaged"], [foreign])
 
     def test_a_damaged_ledger_of_the_store_is_not_a_missing_one(self):
         """Uszkodzona strona ze starszymi kwadransami, których `status` nie pokazuje: nowe kopie nie powstają, więc nic nie jest „OK”."""

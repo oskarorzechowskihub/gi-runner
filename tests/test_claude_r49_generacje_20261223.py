@@ -1251,6 +1251,25 @@ class Odzyskanie(Magazyn):
                 self.assertIsNone(self.polecenie('restore-meta', najnowsza, '--apply', '--allow-older', '--take-older')[1])
                 self.assertEqual(self.meta()['store']['slot'], najnowsza)
 
+    def test_newer_jest_null_takze_w_ab_po_przerwanej_pierwszej_probie_generacji(self):
+        """Cykl, który zginął przed zapisem mety w `g/`, zostawia spis. Bez mety program nie wie, czy w `g/` nie ma nic nowszego, więc
+        nawet przy nowszej z A i B jest null, a nie `{}`. Rozstrzyga `data_at`, tak jak każe README."""
+        self.bramka.store.clear()
+        self.dobre(2, 'xz-ab')
+        self.przerwany()
+        self.assertIn(SPIS, self.bramka.store)
+        biezaca = self.meta()['store']['slot']
+        del self.bramka.store[META]
+        przed = dict(self.bramka.store)
+        wyniki = {slot: self.polecenie('restore-meta', slot)[0] for slot in 'AB'}
+        self.assertEqual({slot: w['newer'] for slot, w in wyniki.items()},
+                         {biezaca: None, 'BA'[biezaca == 'B']: {biezaca: wyniki[biezaca]['data_at']}})
+        self.assertEqual(max(wyniki, key=lambda slot: wyniki[slot]['data_at']), biezaca)
+        self.assertIn('nie zna nazw wszystkich generacji', self.polecenie('restore-meta', biezaca, '--apply', '--allow-older')[1])
+        self.assertEqual(self.bramka.store, przed)
+        self.assertIsNone(self.polecenie('restore-meta', biezaca, '--apply', '--allow-older', '--take-older')[1])
+        self.dobre(1, 'xz-ab')
+
     def test_utrata_mety_w_dzisiejszym_ukladzie(self):
         """W A/B dalszy klucz slotu może być resztką większej bazy. Slot zapisany do połowy, pusty i obcy nie dają mety."""
         self.bramka.store.clear()

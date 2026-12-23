@@ -42,12 +42,16 @@ def no_access(error):
     return isinstance(error, PermissionError) and getattr(error, "winerror", None) in (None, 5, 32)
 
 
-def not_read(error):
-    """Czy system nie oddał bajtów (nośnik, sieć), więc nic o nich nie wiadomo. Brak pliku to wiadomość, a nie błąd odczytu; Windows nazywa
-    tak jednak także dysk albo udział, który właśnie zniknął."""
+def not_read(copy, error):
+    """Czy system nie oddał bajtów kopii (nośnik, sieć), więc nic o nich nie wiadomo. Brak pliku to wiadomość dopiero wtedy, gdy lista plików
+    kopii daje się odczytać i go nie ma: tak samo nazywa się też dysk albo udział, który właśnie zniknął. SQLite czyta dopiero plik o dobrej
+    sumie, a pod tą sumą kopia była sprawdzona, zanim dostała nazwę: jego błąd nie świadczy więc o innych bajtach."""
     if isinstance(error, FileNotFoundError):
-        return getattr(error, "winerror", None) not in (None, 2, 3)
-    return isinstance(error, (OSError, sqlite3.OperationalError))
+        try:
+            return {MANIFEST, *FILES} <= set(os.listdir(copy))
+        except OSError:
+            return True
+    return isinstance(error, (OSError, sqlite3.Error))
 
 
 @contextmanager
@@ -106,12 +110,24 @@ def _history(db):
 
 
 def _known(db, folder):
-    """Kopie, które ta baza sama zapisała w tym folderze albo już pominęła jako uszkodzone. Mówi o nich ostatni wynik w jej dzienniku."""
+    """Kopie w tym folderze, które ta baza zapisała albo pominęła jako uszkodzone: z jej dziennika (_remember) i z ostatniego wyniku, bo tylko
+    on mówi o pominiętych przez restore i o kopiach sprzed wprowadzenia tego spisu."""
+    known = set()
+    with suppress(sqlite3.Error):                                # dziennik z wcześniejszej wersji nie ma tej tabeli
+        known.update(name for name, in db.execute("SELECT name FROM known_copies WHERE folder=?", (str(folder),)))
     with suppress(*UNREADABLE):                                  # bez harmonogramu nie ma takiego wpisu
         last = json.loads(db.execute("SELECT result FROM last_results WHERE what='copy'").fetchone()[0])
         if Path(last["copies_to"]).resolve() == folder:
-            return {last.get("name"), *last.get("damaged", ())}
-    return set()
+            known.update((last.get("name"), *last.get("damaged", ())))
+    return known
+
+
+def _remember(source, folder, names):
+    """Dopisuje kopie do spisu znanych. Własna, która przestanie się czytać, nie da się już rozpoznać po treści, a nie może zatrzymać następnych."""
+    with suppress(OSError, sqlite3.Error):                       # brak tego wpisu nie może zatrzymać kopii
+        with closing(sqlite3.connect((source / LEDGER).as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS known_copies (folder TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (folder, name))")
+            db.executemany("INSERT OR IGNORE INTO known_copies VALUES(?,?)", [(str(folder), name) for name in names])
 
 
 def _manifest(copy):
@@ -218,7 +234,9 @@ def check(copy):
                 raise CopyError("LOCAL_COPY_DAMAGED")
             for name in FILES:
                 with _open(copy / name) as db:
-                    if db.execute("PRAGMA quick_check").fetchone()[0] != "ok" or db.execute("PRAGMA foreign_key_check").fetchone():
+                    if (said := db.execute("PRAGMA quick_check").fetchone()[0]) != "ok":
+                        raise sqlite3.DatabaseError(said)        # także błąd odczytu: SQLite podaje go tu jako tekst
+                    if db.execute("PRAGMA foreign_key_check").fetchone():
                         raise CopyError("LOCAL_COPY_DAMAGED")
     except UNREADABLE as error:
         raise CopyError("LOCAL_COPY_DAMAGED") from error
@@ -231,7 +249,7 @@ def verdict(copy, unread="DAMAGED"):
         check(copy)
     except CopyError as error:
         state = str(error).removeprefix("LOCAL_COPY_")
-        return unread if state == "DAMAGED" and not_read(error.__cause__) else state
+        return unread if state == "DAMAGED" and not_read(copy, error.__cause__) else state
     return "OK"
 
 
@@ -284,6 +302,7 @@ def make(directory, folder, *, hours, keep):
     if not history:
         return {"copy": "WAITING"}                               # żaden kwadrans się jeszcze nie zakończył
     state = _refuse_foreign(present, history, "LOCAL_COPY_FOLDER_OF_ANOTHER_STORE")
+    _remember(source, folder, [copy.name for copy in present if state[copy] == "OK" or copy.name in known])
     # Nieczytelna może być dobrą kopią innej bazy, więc nowa nie powstaje obok niej. Nie zatrzymuje, gdy ta baza ją zna albo gdy jest już
     # nowsza własna: przy dobrej cudzej by nie powstała.
     if unread := [copy.name for copy in takewhile(lambda copy: state[copy] != "OK", present)
@@ -315,6 +334,7 @@ def make(directory, folder, *, hours, keep):
         _sync(work / MANIFEST)
         _sync(work)
         check(work)
+        _remember(source, folder, [final.name])                  # przed zmianą nazwy: po przerwaniu nie zostaje kopia, której baza nie zna
         _rename(work, final)
         _sync(folder)
     except BaseException:

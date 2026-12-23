@@ -361,14 +361,15 @@ def main(argv=None):
             hot = args.source / 'goraca.sqlite3'
             if sha(hot.read_bytes()) != manifest['hot']['sha256']:
                 raise SystemExit('część gorąca niezgodna z tomy.json; nic nie zapisano')
-            if not manifest.get('whole'):
+            whole = manifest.get('whole')
+            if not isinstance(whole, dict) or not isinstance(whole.get('tables'), dict) or not {'schema', 'user_version'} <= whole.keys():
                 raise SystemExit('brak skrótu całości w tomy.json; nic nie zapisano')
             paths = []
             for number, entry in enumerate(manifest['volumes']):
                 paths.append(Path(folder) / f'{number}.sqlite3')
                 paths[-1].write_bytes(unpack((args.source / entry['file']).read_bytes(), entry))
             build(hot, paths, ready)
-            if wrong := differences(manifest['whole'], digest(ready)):     # np. wpis tomu usunięty ze spisu
+            if wrong := differences(whole, digest(ready)):     # np. wpis tomu usunięty ze spisu
                 raise SystemExit(f'złożona baza niezgodna z tomy.json: {", ".join(wrong)}; nic nie zapisano')
             result = {'full_bytes': ready.stat().st_size, 'volumes': len(paths)}
         os.replace(ready, out)

@@ -205,8 +205,10 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   od nowa”), i takiej kopii nie usuwaj: może być dobra i jedyna.
 - Kopia, której bajtów system nie oddaje (zły sektor, zerwany udział sieciowy), mogłaby być dobrą kopią innej bazy, więc nowa nie powstaje
   obok niej: `LOCAL_COPY_UNREADABLE` z nazwą w `copies`, a następny kwadrans próbuje od nowa. Jeśli to się powtarza, podłącz dysk
-  ponownie, a gdy to nie pomaga, zabierz tę kopię z folderu. Nie zatrzymuje pracy ta, którą według dziennika zapisała ta sama baza albo
-  pominęło `restore`, ani starsza od czytelnej kopii tej bazy: jest wymieniana w `damaged`.
+  ponownie, a gdy to nie pomaga, zabierz tę kopię z folderu. Własne kopie nie zatrzymują pracy, choćby kilka naraz przestało się czytać:
+  dziennik bazy pamięta wszystkie, które zapisała albo rozpoznała w tym folderze, oraz pominięte przez `restore`. Nieczytelną wymienia
+  w `damaged` każda następna zapisana. Po zmianie ścieżki folderu (np. innej literze dysku) dziennik poznaje je od nowa, więc gdy
+  najnowsza akurat wtedy się nie czyta, trzeba ją zabrać. Starsza od czytelnej kopii tej bazy nie zatrzymuje nigdy.
 - Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który przestał odpowiadać i nie zgłasza błędu,
   zatrzymuje też pobieranie.
 - `restore` bierze najnowszą dobrą kopię, wymienia nowsze uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
@@ -346,7 +348,7 @@ złożona różni się od niego (np. ze spisu zniknął tom) albo skrótu brakuj
 | tomy po xz (jedna kopia) | 47 MB | 142 MB | 237 MB |
 | zapisy KV na dobę przy 96 cyklach (limit 1000): całość / z tomami | 576 / 384 | 1248 / 480 | 1920 / 576 |
 | magazyn KV z tomami: gorąca ×2, tomy ×2 (limit konta 1 GB) | 160 MB | 400 MB | 640 MB |
-| złożenie całej bazy | 11 s, 0,24 GB pamięci | ok. 35 s | ok. 1 min |
+| `merge`: złożenie i sprawdzenie skrótu całości, po połowie czasu | 30–40 s, 0,3 GB pamięci | ok. 2 min | ok. 3 min |
 
 Zmierzone: przyrost 1–10 XII, podział i złożenie prawdziwej kopii oraz 27 miesięcy tego przyrostu powielonego na kopii (po 12
 miesiącach 5,2 mln wierszy, złożona baza identyczna z niedzieloną), a przy 12 miesiącach także czas, pamięć i rozmiar po xz.
@@ -527,9 +529,10 @@ sekretu już nie pokaże.
    ```
 
    Wybierz to z najpóźniejszym `data_at` (z równych dowolne). `newer` wymienia całe bazy nowsze od sprawdzanej: puste (`{}`) znaczy,
-   że takiej nie ma, a `null` (tylko w układzie generacji), że program nie zna nazw wszystkich i rozstrzyga samo `data_at`. Potem,
-   przy cyklu zatrzymanym jak w punkcie 5, zapisz. Zamiast `MIEJSCE` wpisz wybrane, zamiast `KONIEC_OKNA` koniec okna ostatniego
-   dostarczonego wydania (w postaci jak w punkcie 5), bo nowa meta go nie zna, a zamiast `NUMER` to samo co w punkcie 6:
+   że takiej nie ma, a `null` (w układzie generacji, a przy `A` i `B` także po przerwanej pierwszej próbie jego włączenia), że program
+   nie zna nazw wszystkich i rozstrzyga samo `data_at`. Potem, przy cyklu zatrzymanym jak w punkcie 5, zapisz. Zamiast `MIEJSCE`
+   wpisz wybrane, zamiast `KONIEC_OKNA` koniec okna ostatniego dostarczonego wydania (w postaci jak w punkcie 5), bo nowa meta go
+   nie zna, a zamiast `NUMER` to samo co w punkcie 6:
 
    ```sh
    python -m runner.dbstore restore-meta MIEJSCE --not-before KONIEC_OKNA --last-generation NUMER --apply
