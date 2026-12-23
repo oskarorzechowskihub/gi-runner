@@ -7,6 +7,7 @@ import errno
 import io
 import itertools
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import shutil
@@ -20,30 +21,61 @@ from unittest import mock
 from gi_sources.registry import DB_NAME
 from gi_sources.runner import Scheduler
 from gi_sources.store import SourceStore
-from runner import local_copies, local_runtime
+from runner import local_copies, local_runtime, local_windows
 from runner.local_copies import CopyError, LEDGER, MANIFEST, check, copies, make, restore, states
 from runner.local_runtime import LocalRuntime
 from test_claude_backoff_host_20261219 import feed
 from test_claude_review_sources_20261218 import Clock, FakeSource, reply
 
 SLOT = 900
+WINDOWS = os.name == "nt"
+PROCESSES = multiprocessing.get_context("spawn" if WINDOWS else "fork")
 
 
-@unittest.skipUnless(sys.platform == "linux", "lokalny harmonogram działa na Linuksie")
-class LocalCopies(unittest.TestCase):
+def private(path):
+    return local_windows.private(path) if WINDOWS else not path.stat().st_mode & 0o077
+
+
+def reading_the_medium(before):
+    """Podstawia `before(plik)` tuż przed odczytem kopii z nośnika, czyli z pominięciem pamięci systemu."""
+    if WINDOWS:
+        real = local_windows.digest
+        return mock.patch.object(local_windows, "digest", lambda path: (before(Path(path)), real(path))[1])
+    real = os.posix_fadvise
+    return mock.patch.object(local_copies.os, "posix_fadvise",
+                             lambda fd, *args: (before(Path(os.readlink(f"/proc/self/fd/{fd}"))), real(fd, *args))[1])
+
+
+def perform(base, moment, work, *args):
+    """W osobnym procesie, na tych samych katalogach. Na Windows proces nie dziedziczy stanu testu, więc odtwarza zegar i źródło."""
+    try:
+        case = LocalCopies()
+        case.prepare(base, moment)
+        os._exit(getattr(case, work)(*args) or 0)
+    finally:
+        os._exit(1)
+
+
+@unittest.skipUnless(sys.platform in ("linux", "win32"), "lokalny harmonogram działa na Linuksie i Windows")
+class Store(unittest.TestCase):
+    """Prawdziwa baza z syntetycznym źródłem na sterowanym zegarze i folder jej kopii."""
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="gi-kopie-")
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
-        self.data, self.folder = self.base / "dane", self.base / "kopie"
+        self.prepare(temp.name, datetime(2026, 12, 20, 10, 4, tzinfo=timezone.utc))
         self.folder.mkdir()
-        self.clock = Clock(datetime(2026, 12, 20, 10, 4, tzinfo=timezone.utc))
+        with self.runtime(self.data, initialize=True) as runtime:
+            runtime.run_slot()
+
+    def prepare(self, base, moment):
+        self.base = Path(base).resolve()
+        self.data, self.folder = self.base / "dane", self.base / "kopie"
+        self.clock = Clock(moment)
         self.sender = FakeSource(self.clock)
         self.sender.on(r"/kopie-fixture$", lambda *_: reply({"items": [self.clock.now().minute + 60 * self.clock.now().hour]}))
         adapter = feed("kopie-fixture", interval=SLOT)
         self.adapters = {adapter.source_id: adapter}
-        with self.runtime(self.data, initialize=True) as runtime:
-            runtime.run_slot()
 
     def runtime(self, directory, **options):
         return LocalRuntime(directory, now=self.clock.now, adapters=self.adapters, nature="TEST_FIXTURE", scheduler_factory=self.scheduler, **options)
@@ -66,6 +98,11 @@ class LocalCopies(unittest.TestCase):
             self.slot()
             self.assertEqual(self.make()["copy"], "SAVED")
 
+    def start(self, work, *args):
+        process = PROCESSES.Process(target=perform, args=(str(self.base), self.clock.now(), work, *args))
+        process.start()
+        return process
+
     def names(self):
         return [p.name for p in copies(self.folder)]
 
@@ -80,6 +117,8 @@ class LocalCopies(unittest.TestCase):
             code = local_runtime.main([str(a) for a in argv])
         return code, [json.loads(line) for line in (out.getvalue() + err.getvalue()).splitlines()]
 
+
+class LocalCopies(Store):
     def test_a_copy_is_complete_checked_and_not_repeated(self):
         saved = self.make(hours=6)
         self.assertEqual((saved["copy"], saved["name"], saved["revisions"], saved["same_disk"]), ("SAVED", "gi-20261220T1004Z", 1, True))
@@ -90,7 +129,7 @@ class LocalCopies(unittest.TestCase):
         self.assertEqual(self.make(hours=6)["copy"], "CURRENT")
         self.slot()                                                  # dokładnie sześć godzin
         self.assertEqual(self.make(hours=6)["name"], "gi-20261220T1604Z")
-        self.assertEqual([oct(p.stat().st_mode & 0o077) for p in copies(self.folder)], ["0o0", "0o0"])
+        self.assertEqual([private(p) for p in copies(self.folder)], [True, True])
 
     def test_old_copies_go_only_after_the_two_newest_are_good(self):
         self.three_copies()
@@ -114,29 +153,22 @@ class LocalCopies(unittest.TestCase):
 
     def test_a_race_of_processes_runs_one_slot_and_saves_one_copy(self):
         self.clock.advance(SLOT)
-        wait, start = os.pipe()
-        children = []
-        for _ in range(6):
-            pid = os.fork()
-            if not pid:
-                try:
-                    os.close(start)
-                    os.read(wait, 1)                                 # koniec potoku = wszystkie naraz
-                    with self.runtime(self.data) as runtime:
-                        done = runtime.run_slot()["status"], self.make()["copy"]
-                    os._exit({("SUCCESS", "SAVED"): 10, ("NOT_DUE", "CURRENT"): 11}.get(done, 1))
-                except local_runtime.RuntimeBusy:
-                    os._exit(12)
-                finally:
-                    os._exit(1)
-            children.append(pid)
-        os.close(wait)
-        os.close(start)
-        codes = [os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) for pid in children]
+        gate = PROCESSES.Barrier(6)
+        children = [self.start("race", gate) for _ in range(6)]
+        codes = [child.join() or child.exitcode for child in children]
         self.assertEqual((codes.count(10), set(codes) <= {10, 11, 12}), (1, True), codes)
         with SourceStore(self.data / DB_NAME, readonly=True) as store:
             self.assertEqual(len(store.runs("kopie-fixture", limit=50)), 2)
         self.assertEqual([bool(check(copy)) for copy in copies(self.folder)], [True])
+
+    def race(self, gate):
+        gate.wait(60)                                                # wszystkie naraz
+        try:
+            with self.runtime(self.data) as runtime:
+                done = runtime.run_slot()["status"], self.make()["copy"]
+        except local_runtime.RuntimeBusy:
+            return 12
+        return {("SUCCESS", "SAVED"): 10, ("NOT_DUE", "CURRENT"): 11}.get(done, 1)
 
     def test_restore_continues_the_history_and_names_the_gap(self):
         self.three_copies()
@@ -217,15 +249,13 @@ class LocalCopies(unittest.TestCase):
     def test_a_disk_that_kept_something_else_than_was_written_is_not_a_copy(self):
         """Np. pendrive o fałszywej pojemności: tuż po zapisie system oddaje z pamięci dobre bajty, a na nośniku są inne."""
         self.three_copies()
-        before, real = self.names(), os.posix_fadvise
+        before = self.names()
         for name, written, kept in ((DB_NAME, b'{"id":', b'{"iq":'), (LEDGER, b'{"OK"', b'{"OQ"')):    # baza dalej jest spójna
-            def from_the_medium(fd, *args):                          # dopiero odczyt z pominięciem pamięci pokazuje, co zostało zapisane
-                path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            def from_the_medium(path):                               # dopiero odczyt z pominięciem pamięci pokazuje, co zostało zapisane
                 if path.name == name and path.parent.name.startswith(".gi-"):
                     path.write_bytes(path.read_bytes().replace(written, kept))
-                return real(fd, *args)
             self.slot()
-            with self.subTest(file=name), mock.patch.object(local_copies.os, "posix_fadvise", from_the_medium):
+            with self.subTest(file=name), reading_the_medium(from_the_medium):
                 with self.assertRaisesRegex(CopyError, "DAMAGED"):
                     self.make(keep=2)
                 self.assertEqual(self.names(), before[:2])           # --copies-keep 2 zwolniło miejsce, dwie najnowsze zostały
@@ -388,7 +418,7 @@ class LocalCopies(unittest.TestCase):
     def test_one_failed_read_never_makes_an_own_copy_foreign(self):
         """Nośnik raz nie oddał pliku, a chwilę potem już tak: sprawdzone dla każdego odczytu kopii z osobna."""
         self.three_copies()
-        real, targets = os.posix_fadvise, (self.base / f"nowa-{number}" for number in itertools.count())
+        targets = (self.base / f"nowa-{number}" for number in itertools.count())
 
         def copied():
             self.slot()
@@ -399,12 +429,11 @@ class LocalCopies(unittest.TestCase):
             for failing in itertools.count(1):
                 reads = itertools.count(1)
 
-                def from_the_medium(*args):
+                def from_the_medium(_path):
                     if next(reads) == failing:
                         raise OSError(errno.EIO, "chwilowy błąd")
-                    return real(*args)
 
-                with mock.patch.object(local_copies.os, "posix_fadvise", from_the_medium):
+                with reading_the_medium(from_the_medium):
                     try:
                         told = work()
                     except (CopyError, OSError) as error:        # np. nie dało się odczytać właśnie zapisanej kopii
@@ -431,7 +460,10 @@ class LocalCopies(unittest.TestCase):
                     self.make()
                 code, said = self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")
                 shown = said[0]["slots"] if isinstance(slots, dict) else len(said[0]["slots"])
+                self.assertEqual(said[0].get("breaks"), None if isinstance(slots, dict) else {"error": "DatabaseError"})
                 self.assertEqual((code, shown, said[0]["copies"]), (1, slots, {newest: "STORE_UNREADABLE", older: "DAMAGED"}))
+                code, (alone,) = self.cli("--data-dir", self.data, "status")
+                self.assertEqual((code, alone.get("slots", {"error": alone.get("error")})), (1, said[0]["slots"]))
         ledger.unlink()                                              # dopiero bez dziennika porównanie jest z najnowszą dobrą kopią
         self.assertEqual(states(self.data, self.folder), {newest: "OK", older: "DAMAGED"})
 
@@ -474,7 +506,12 @@ class LocalCopies(unittest.TestCase):
         self.three_copies()
         elsewhere = self.base / "archiwum"
         os.rename(self.folder / self.names()[-1], elsewhere)
-        (self.folder / "gi-20261220T0004Z").symlink_to(elsewhere)
+        link = self.folder / "gi-20261220T0004Z"
+        if WINDOWS:
+            import _winapi
+            _winapi.CreateJunction(str(elsewhere), str(link))        # dowiązanie, które może tam założyć zwykły użytkownik
+        else:
+            link.symlink_to(elsewhere)
         self.slot()
         self.assertEqual((self.make(keep=2)["copy"], len(self.names())), ("SAVED", 2))
         check(elsewhere)
@@ -488,35 +525,37 @@ class LocalCopies(unittest.TestCase):
                 make(self.data, folder, hours=0, keep=2)
         self.assertFalse((self.base / "odlaczony").exists())
 
-    def killed_at_every_line(self, work, verify):
-        """Proces znika bez sprzątania (jak przy SIGKILL albo zaniku zasilania) kolejno na każdej wykonanej linii modułu."""
-        line = 0
-        while True:
-            line += 1
-            verify.prepare()
-            child = os.fork()
-            if not child:
-                seen = 0
+    def killed_at_line(self, line, work):
+        seen = 0
 
-                def tracer(frame, event, _arg):
-                    nonlocal seen
-                    if frame.f_code.co_filename != local_copies.__file__:
-                        return None
-                    seen += event == "line"
-                    if seen == line:
-                        os._exit(9)
-                    return tracer
-                try:
-                    sys.settrace(tracer)
-                    work()
-                    os._exit(0)
-                finally:
-                    os._exit(1)
-            code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        def tracer(frame, event, _arg):
+            nonlocal seen
+            if frame.f_code.co_filename != local_copies.__file__:
+                return None
+            seen += event == "line"
+            if seen == line:
+                os._exit(9)
+            return tracer
+        sys.settrace(tracer)
+        getattr(self, work)()
+
+    def killed_at_every_line(self, work, verify):
+        """Proces znika bez sprzątania (jak przy SIGKILL albo zaniku zasilania) kolejno na każdej wykonanej linii modułu;
+        na Windows na co ósmej, bo tam każdy proces wczytuje wszystko od nowa."""
+        for line in itertools.count(1, 8 if WINDOWS else 1):
+            verify.prepare()
+            child = self.start("killed_at_line", line, work)
+            child.join()
             verify.check(line)
-            if code != 9:
-                self.assertEqual(code, 0)
+            if child.exitcode != 9:
+                self.assertEqual(child.exitcode, 0)
                 return line
+
+    def copy_keeping_two(self):
+        self.make(keep=2)
+
+    def restore_to_new(self):
+        restore(self.folder, self.base / "nowe")
 
     def test_killed_at_any_moment_every_visible_copy_is_good(self):
         self.three_copies()
@@ -537,7 +576,7 @@ class LocalCopies(unittest.TestCase):
                     for copy in left:
                         check(copy)
                     test.assertTrue({p.name for p in left} >= set(before[:2]) or len(left) >= 2)
-        self.assertGreater(self.killed_at_every_line(lambda: self.make(keep=2), Verify), 60)
+        self.assertGreater(self.killed_at_every_line("copy_keeping_two", Verify), 60)
         shutil.rmtree(self.folder)
         shutil.copytree(template, self.folder)
         (self.folder / ".gi-przerwana.czesc").mkdir()                 # resztka po przerwaniu znika przy następnej kopii
@@ -559,13 +598,13 @@ class LocalCopies(unittest.TestCase):
                 if target.exists():
                     self.assertEqual([local_copies._digest(target / n) for n in (DB_NAME, LEDGER)],
                                      [local_copies._digest(copies(folder)[0] / n) for n in (DB_NAME, LEDGER)], line)
-        self.assertGreater(self.killed_at_every_line(lambda: restore(folder, target), Verify), 30)
+        self.assertGreater(self.killed_at_every_line("restore_to_new", Verify), 30)
 
     def test_full_disk_at_any_write_keeps_earlier_copies_and_never_says_saved(self):
         self.three_copies()
         self.slot()
         before, real, full = self.names(), os.fsync, OSError(errno.ENOSPC, "No space left on device")
-        for failing in range(1, 6):
+        for failing in range(1, 4 if WINDOWS else 6):                # tam nazwy utrwala sama ich zmiana
             calls = iter(range(1, 100))
             with self.subTest(failing=failing), mock.patch.object(local_copies.os, "fsync", lambda fd: real(fd) if next(calls) != failing else (_ for _ in ()).throw(full)):
                 with redirect_stdout(io.StringIO()) as out:

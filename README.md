@@ -7,7 +7,7 @@ Repozytorium zawiera wyłącznie kod `gi_sources` i workflow — bez danych i be
 
 Domyślny eksport i API pozostają w formacie `sd-audit/1`. Odbiorcy z włączoną obsługą v2 mogą jawnie wybrać `audit-export --schema sd-audit/2 --out <prywatny-plik>` albo parametr `schema=sd-audit/2` w prywatnym API audytu. V2 podaje dokładną liczbę ponowień albo `UNKNOWN` i nie jest kontraktem publicznej projekcji. Wcześniejsze ID zdarzeń zachowują się tak samo: nie wolno podmieniać v1 przez v2 pod tym samym ID. Nie włączać v2 w istniejącym importerze przed odebraniem kompatybilnego odbiorcy.
 
-### IND-008 — lokalny harmonogram GI (kandydat, Linux)
+### IND-008 — lokalny harmonogram GI (kandydat, Linux i Windows)
 
 Istniejący silnik `gi_sources` może pracować na własnym trwałym pliku SQLite bez
 GitHub Actions, Workers KV, Drive ani Sites. Nadzorca `runner.local_runtime`
@@ -16,8 +16,10 @@ mechanizmu należnych źródeł; nie implementuje drugiego kolektora.
 
 **Nie uruchamiać na katalogu używanym przez produkcyjny cykl, `gi_sources serve`
 lub inne procesy zapisujące.** Dopiero po autoryzowanym odbiorze operator zakłada
-osobny prywatny katalog na trwałym dysku Linux (własność użytkownika, chmod 700).
-Przykłady administracyjne, nie polecenie uruchomienia produkcji:
+osobny prywatny katalog na trwałym dysku tego komputera (Linux: własność użytkownika,
+chmod 700; Windows: dostęp tylko dla użytkownika, SYSTEM i administratorów).
+Przykłady administracyjne, nie polecenie uruchomienia produkcji (te same polecenia
+działają na Windows, zob. niżej):
 
 ```sh
 # Jawna inicjalizacja (lub adopcja istniejącej zweryfikowanej prywatnej kopii).
@@ -37,16 +39,21 @@ python -m runner.local_runtime --data-dir /private/gi-local status
   Dziennik utrwalany przed rozpoczęciem pracy, wynik zatwierdzany po pracy.
   `RUNNING` po przerwaniu procesu zostaje `INTERRUPTED`, nie SUCCESS. Nie
   usuwa obcych blokad SQLite; po awarii czeka na ich naturalne wygaśnięcie,
-  co może kosztować jeden lub więcej slotów. Blokada flock chroni wyłącznie
-  procesy tego nadzorcy; nie jest blokadą dla wszystkich starszych narzędzi.
+  co może kosztować jeden lub więcej slotów. Blokada pliku (flock, na Windows
+  blokada bajtu) znika razem z procesem i chroni wyłącznie procesy tego nadzorcy;
+  nie jest blokadą dla wszystkich starszych narzędzi.
 - SUCCESS, IDLE, PARTIAL, BLOCKED, FAILED, INTERRUPTED i NOT_DUE są rozróżniane.
   `once` powtarzający nieudany slot zachowuje kod błędu. `status` to odczyt
   historii, nie dowód zdrowia aktualnego procesu ani pełnego stanu danych.
+- `status` podaje ostatnie kwadranse (`slots`) i wykaz przerw z ostatniego miesiąca
+  (`breaks`), także trwającej: `NOT_RUNNING` to kwadranse, które się nie odbyły
+  (komputer uśpiony albo wyłączony, przebieg przerwany), `NO_ANSWER` to godzina lub
+  dłużej bez odpowiedzi żadnego źródła. Po przerwie należne źródła są pobierane raz.
 - Budżet źródeł i margines do kolejnej granicy czasu są lokalne; nie obiecują
   bezwarunkowej twardej granicy przy zawieszonym systemie operacyjnym.
 - Nie tworzy nowej bazy po utracie istniejącej, nie traktuje TEST_FIXTURE jako
-  REAL_PUBLIC_SOURCES, nie korzysta z sekretów chmury. Nie instaluje systemd,
-  nie uruchamia produkcji, nie publikuje. To część IND-008, nie rozwiązanie
+  REAL_PUBLIC_SOURCES, nie korzysta z sekretów chmury. Nie instaluje systemd ani
+  zadania Windows, nie uruchamia produkcji, nie publikuje. To część IND-008, nie rozwiązanie
   całego IND-007/009/016/019.
 - Odbiór lokalny: syntetyczne odpowiedzi + rzeczywiste SQLite, doba 96 slotów
   w kontrolowanym zegarze, restart i zabicie osobnego procesu także podczas
@@ -58,7 +65,76 @@ python -m runner.local_runtime --data-dir /private/gi-local status
 python -m unittest discover -s tests -p test_codex_local_runtime.py -v
 ```
 
-### IND-010 — codzienna dostawa bez Actions, KV i Google Drive (kandydat, Linux)
+#### Windows 11: start po zalogowaniu i praca w tle
+
+Wszystko wykonuj jako ten sam zwykły użytkownik, w zwykłym oknie PowerShell. Nie „Uruchom jako administrator”: plików
+założonych przez administratora zwykły użytkownik potem nie otworzy. Katalog danych ma leżeć na dysku NTFS tego komputera, poza
+repozytorium i poza OneDrive (OneDrive zwykle obejmuje Pulpit, Dokumenty i Obrazy).
+
+Raz, w katalogu repozytorium (Python 3.13 z python.org). Katalogu danych nie zakładaj ręcznie: `--initialize` robi to sam, od razu
+prywatnie. Ostatnie polecenie pobiera już należne źródła:
+
+```powershell
+py -3.13 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m runner.local_runtime --data-dir "$HOME\gi\dane" --initialize once
+```
+
+Zadanie w Harmonogramie zadań Windows: popraw trzy ścieżki w pierwszym wierszu i wklej całość (folder kopii musi istnieć). Narzędzie
+samo niczego w systemie nie rejestruje.
+
+```powershell
+$repo, $dane, $kopie = "$HOME\gi\gi-runner", "$HOME\gi\dane", "E:\gi-kopie"
+$polecenie = New-ScheduledTaskAction -Execute "$repo\.venv\Scripts\pythonw.exe" -WorkingDirectory $repo `
+    -Argument "-m runner.local_runtime --data-dir `"$dane`" --copies-to `"$kopie`" watch"
+$start = @(
+    New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 15)
+)
+$ustawienia = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName "GI harmonogram" -Action $polecenie -Trigger $start -Settings $ustawienia
+```
+
+- Harmonogram rusza po zalogowaniu i pracuje bez okna (`pythonw.exe`). Co 15 minut Windows sprawdza, czy działa, i uruchamia go tylko
+  wtedy, gdy nie działa (`IgnoreNew`), więc wstaje też po błędzie. `StartWhenAvailable` to „uruchom zadanie jak najszybciej po
+  pominięciu zaplanowanego uruchomienia” (komputer był wyłączony), a zerowy limit czasu wyłącza domyślne zatrzymanie po trzech
+  dniach. Katalog roboczy musi być katalogiem repozytorium. Zadanie nie budzi uśpionego komputera. Gdyby Windows odmówił rejestracji
+  (odmowa dostępu), usuń wiersz z `-AtLogOn`: zadanie ruszy wtedy najwyżej 15 minut po zalogowaniu.
+- Codzienną dostawę (niżej, IND-010) włącza dopisane do argumentów `` --deliver-to `"D:\gi-dostawy`" ``.
+- Stan: `(Get-ScheduledTask "GI harmonogram").State` (`Running` = pracuje) oraz `status`, który można uruchomić zawsze:
+
+  ```powershell
+  .venv\Scripts\python -m runner.local_runtime --data-dir "$HOME\gi\dane" --copies-to "E:\gi-kopie" status
+  ```
+
+- Zatrzymanie: `Disable-ScheduledTask "GI harmonogram"`, a potem `Stop-ScheduledTask "GI harmonogram"`; samo `Stop-ScheduledTask`
+  zatrzymuje go najwyżej na 15 minut. Wznowienie: `Enable-ScheduledTask` i `Start-ScheduledTask`, usunięcie:
+  `Unregister-ScheduledTask`, każde z tą samą nazwą. Danych te polecenia nie ruszają.
+- Zakończenie zadania, wylogowanie i zamknięcie okna terminala zabijają proces od razu, jak zanik zasilania: niedokończona
+  transakcja znika, kwadrans ma stan `INTERRUPTED`, a jeśli trwało pobieranie, następny kwadrans lub dwa mogą być `BLOCKED`. Danych
+  to nie uszkadza. Tylko Ctrl+C w oknie terminala zatrzymuje harmonogram łagodnie.
+- Gdy zadanie od razu się kończy (`Get-ScheduledTaskInfo "GI harmonogram"`, `LastTaskResult` 1), wpisz w katalogu repozytorium to samo
+  polecenie z `python.exe` zamiast `pythonw.exe`: powód pojawi się w oknie. `LOCAL_RUNTIME_ALREADY_RUNNING` znaczy, że drugi
+  harmonogram pracuje już na tych danych.
+- `LOCAL_RUNTIME_DIRECTORY_NOT_PRIVATE`: lista dostępu katalogu albo jednej z baz wpuszcza kogoś poza Tobą, SYSTEM i administratorami
+  (np. katalog założony ręcznie na innym dysku albo baza przeniesiona z udostępnionego folderu). `PermissionError`: pliki założył
+  administrator. Naprawa jest ta sama, w drugim wypadku raz w oknie administratora:
+
+  ```powershell
+  $dane = "$HOME\gi\dane"
+  $ja = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  icacls $dane /reset
+  icacls $dane /inheritance:r /grant:r "*${ja}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+  icacls "$dane\*" /reset
+  ```
+
+- `privacy` w `status` mówi, co z prywatności katalogu sprawdzono, a czego zwykły program nie sprawdzi (`not_checked`): czy OneDrive
+  albo inny program nie wysyła go do chmury i czy dysk jest szyfrowany (BitLocker).
+- Testy na Windows uruchamia zadanie `windows` w `.github/workflows/gi-drive-tests.yml` (pull request). Brak odbioru na komputerze
+  właściciela i naturalnej doby.
+
+### IND-010 — codzienna dostawa bez Actions, KV i Google Drive (kandydat, Linux i Windows)
 
 Ten sam harmonogram może przed każdym kwadransem dostarczyć pakiety redakcyjne zamkniętych wydań do
 prywatnego folderu na dysku. Używa tych samych narzędzi co chmura (`Build-CloudGiPackage.py`, `Deliver-GiDrive.py`);
@@ -87,12 +163,13 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
 - Każdy plik jest zapisywany raz, w całości i nigdy zastępowany, a `REDAKCJA_READY.json` powstaje na końcu. Przerwana
   dostawa kończy się przy następnym kwadransie z plików już zapisanych; zmieniony plik jest zgłaszany, nie poprawiany.
 - Dwie dostawy uruchomione naraz nie przeszkadzają sobie: druga czeka i potwierdza komplet pierwszej. Blokada działa na
-  dysku tego komputera, nie na udziale sieciowym.
+  dysku tego komputera, nie na udziale sieciowym; na Windows jest nią plik `.sd_lock` w folderze dostaw.
 - Folder kopiuj w całości, z ukrytymi plikami (trzymają sumy kontrolne). Folder wewnątrz repozytorium jest odrzucany.
 - Generacją jest numer kwadransa ostatniego odczytu w bazie; jest większa od generacji chmurowych, a zaległe wydania oddane
   razem mają ten sam numer.
 - Zatrzymanie harmonogramu w trakcie dostawy, także przez zamknięcie okna terminala, usuwa jej pliki tymczasowe (prywatną
-  kopię bazy); po zaniku zasilania mogą zostać w katalogu tymczasowym systemu.
+  kopię bazy); po zaniku zasilania mogą zostać w katalogu tymczasowym systemu. Na Windows usuwa je tylko Ctrl+C w oknie
+  terminala, a zakończenie zadania i zamknięcie okna działają jak zanik zasilania.
 - Prawa bez zmian: wydania 13–22 XII 2026 wymagają przypiętego katalogu (`--rights-catalog`), rejestr praw
   (`--rights-ledger` z sumą) tylko zawęża dostawę. Projekcja publiczna nie powstaje z bazy lokalnej.
 - Odtworzenie bez Drive: `gi_local_handoff.py` kopiuje pokwitowany pakiet na inny nośnik i porównuje bajty,
@@ -101,7 +178,7 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
   kopii prawdziwej bazy); przerwania zapisu, 16 pełnych dysków, dwie dostawy naraz, komputer bez sieci, wyłączony na noc i na
   kilka zamknięć. Brak odbioru na komputerze właściciela i naturalnej doby.
 
-### IND-009 — niezależna kopia lokalnej bazy i jej odtworzenie (kandydat, Linux)
+### IND-009 — niezależna kopia lokalnej bazy i jej odtworzenie (kandydat, Linux i Windows)
 
 ```sh
 mkdir -m 700 /mnt/drugi-dysk/gi-kopie      # folder musi istnieć, najlepiej na innym dysku niż baza
@@ -129,6 +206,8 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   przenieś, a jeśli ma dalej pracować, daj jej osobny folder. `restore` widzi tylko folder: jeśli zapisywała w nim jedna
   z tych baz, oddaje jej stan.
 - `same_disk: true` ostrzega, że kopia nie przeżyje awarii dysku.
+- Na Windows każda kopia ma własną listę dostępu (Ty, SYSTEM, administratorzy), jeśli folder leży na dysku NTFS; na exFAT
+  (zwykle pendrive) plików nic nie chroni. Kopii otwartej w innym programie Windows nie da usunąć: zostaje do następnego razu.
 - Dziennik wyprzedzający zegar (data komputera na chwilę skoczyła) to `CLOCK_INCONSISTENT` i kod 1: do tej daty nic nie jest
   pobierane. Przenieś z folderu kopie z przyszłą datą i odtwórz wcześniejszą do nowego katalogu.
 - `status` zwraca 1, gdy któraś kopia jest uszkodzona (`DAMAGED`) albo ma inną historię (`OTHER_STORE`, kopiowanie stoi), gdy

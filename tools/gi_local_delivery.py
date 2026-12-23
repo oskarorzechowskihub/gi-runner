@@ -47,13 +47,15 @@ class StepFailed(RuntimeError):
 def clean_up_when_stopped():
     """SIGTERM, Ctrl+C albo zamknięcie terminala kończy działające narzędzie, a potem to, po zwykłym sprzątaniu. Bez wyjątku
     z obsługi sygnału: sygnał przychodzi nieraz dwa razy (do całej grupy procesów i od harmonogramu) i drugi przerywałby usuwanie
-    prywatnej kopii bazy. Pod nohup zamknięcie terminala nadal niczego nie zatrzymuje."""
+    prywatnej kopii bazy. Pod nohup zamknięcie terminala nadal niczego nie zatrzymuje. Na Windows tak działa tylko Ctrl+C
+    i Ctrl+Break: zamknięcie okna zabija proces od razu."""
     def stop(number, _frame):
         stopped.append(128 + number)
         for process in working:
             process.kill()
-    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        if number != signal.SIGHUP or signal.getsignal(number) != signal.SIG_IGN:
+    for name in ('SIGTERM', 'SIGINT', 'SIGHUP', 'SIGBREAK'):
+        number = getattr(signal, name, None)            # SIGHUP nie istnieje na Windows, a SIGBREAK poza nim
+        if number is not None and (name != 'SIGHUP' or signal.getsignal(number) != signal.SIG_IGN):
             signal.signal(number, stop)
 
 
@@ -61,7 +63,7 @@ def run_tool(temp, name, *args, accept=(0,)):
     """Pliki tymczasowe narzędzi (kopia bazy, pakiet) leżą w jednym katalogu, który znika także po zatrzymaniu usługi."""
     command = [sys.executable, str(TOOLS / name), *map(str, args)]
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
-                          env={**os.environ, 'TMPDIR': temp}) as process:
+                          env={**os.environ, 'TMPDIR': temp, 'PYTHONIOENCODING': 'utf-8'}) as process:
         working[:] = [process]
         try:
             if stopped:         # sygnał przyszedł przed uruchomieniem narzędzia albo w jego trakcie
@@ -157,5 +159,7 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    if sys.stdout is not None:          # harmonogram czyta UTF-8, a strona kodowa Windows nie ma wszystkich znaków
+        sys.stdout.reconfigure(encoding='utf-8')
     clean_up_when_stopped()
     raise SystemExit(main())

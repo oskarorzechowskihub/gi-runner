@@ -34,6 +34,7 @@ from runner.local_runtime import LocalRuntime  # noqa: E402
 delivery = fixture.delivery
 DAY = fixture.DAY
 FILES = ["GI_PAKIET.json", "GI_PAKIET.md", "MANIFEST.json", "REDAKCJA_READY.json"]
+WINDOWS = os.name == "nt"
 
 
 class Case(unittest.TestCase):
@@ -42,6 +43,10 @@ class Case(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / "dostawy"
         self.root.mkdir(mode=0o700)
+
+    def delivered(self):
+        """Co przybyło w folderze dostaw poza blokadą, którą na Windows jest plik."""
+        return [p.name for p in self.root.iterdir() if not (WINDOWS and p.name == delivery.Folder.LOCK)]
 
 
 class FolderInPlaceOfDrive(Case):
@@ -139,7 +144,7 @@ class FolderInPlaceOfDrive(Case):
             second = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env={k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"})
             with self.assertRaises(subprocess.TimeoutExpired):
                 second.wait(3)
-            self.assertEqual(list(self.root.iterdir()), [])
+            self.assertEqual(self.delivered(), [])
             folder = delivery.destination(drive, DAY.isoformat(), create=True)
             delivery.deliver(drive, folder, other, delivery.editorial_ticket(other, DAY))
         receipt = json.loads(second.communicate(timeout=60)[0])
@@ -171,6 +176,14 @@ def in_a_terminal():
 
 def under_nohup():
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+
+def stoppable(start):
+    """Ustawienia procesu, który test zatrzyma sygnałem. Na Windows jest nim Ctrl+Break, a dostaje go cała grupa procesów, więc osobna."""
+    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"preexec_fn": start}
+
+
+WAIT = "for _ in range(1200):\n    time.sleep(0.05)\n"      # nie jedno długie sleep, bo na Windows Ctrl+Break go nie przerywa
 
 
 class FakeScheduler:
@@ -206,7 +219,7 @@ class FakeScheduler:
         return self.results
 
 
-@unittest.skipUnless(sys.platform == "linux", "lokalny harmonogram działa na Linuksie")
+@unittest.skipUnless(sys.platform in ("linux", "win32"), "lokalny harmonogram działa na Linuksie i Windows")
 class FromLocalDatabase(Case):
     def setUp(self):
         super().setUp()
@@ -246,7 +259,7 @@ class FromLocalDatabase(Case):
         working.__enter__()
         code, report = self.deliver()
         self.assertEqual((code, report["delivery"]), (3, "WAITING"))      # przebieg zaczęty przed zamknięciem jeszcze trwa
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.delivered(), [])
         working.__exit__(None, None, None)                                # harmonogram zginął: na przerwany przebieg nie ma co czekać
         code, report = self.deliver()
         self.assertEqual((code, report["delivery"], report["previous"]), (0, "DELIVERED", "NO_PREVIOUS_DELIVERY"), report)
@@ -390,23 +403,27 @@ class FromLocalDatabase(Case):
         (self.data / local_runtime.LEDGER).write_bytes(b"uszkodzony rejestr" * 100)
         code, report = self.deliver()
         self.assertEqual((code, report["delivery"]), (1, "FAILED"), report)
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.delivered(), [])
 
     def test_stopping_during_the_build_leaves_no_private_files(self):
         self.slot(self.cutoff - timedelta(minutes=20))
         self.slot(self.cutoff + timedelta(minutes=5))
         temp, build = self.root.parent / "tymczasowe", self.root.parent / "budowa.py"
         temp.mkdir()
-        build.write_text("import tempfile, time\nfrom pathlib import Path\nPath(tempfile.mkdtemp(), 'prywatna-kopia').write_text('x')\ntime.sleep(60)\n")
+        # Ctrl+Break dostaje na Windows także to narzędzie; kończy się sekundę później, więc już po obsłudze sygnału w dostawie.
+        build.write_text("import signal, sys, tempfile, time\nfrom pathlib import Path\n"
+                         "def stop(*_):\n    time.sleep(1)\n    sys.exit(1)\nsignal.signal(getattr(signal, 'SIGBREAK', signal.SIGTERM), stop)\n"
+                         "Path(tempfile.mkdtemp(), 'prywatna-kopia').write_text('x')\n" + WAIT)
         # Drugi sygnał trafia w sam środek sprzątania: przy zatrzymaniu całej grupy procesów harmonogram przysyła go jeszcze raz.
-        code = ("import os, shutil, signal, sys, gi_local_delivery as local; remove, tool = shutil.rmtree, local.run_tool\n"
-                "def again(*args, **more):\n    os.kill(os.getpid(), signal.SIGTERM)\n    remove(*args, **more)\n"
+        code = ("import shutil, signal, sys, gi_local_delivery as local; remove, tool = shutil.rmtree, local.run_tool\n"
+                "def again(*args, **more):\n    signal.raise_signal(signal.SIGTERM)\n    remove(*args, **more)\n"
                 "def run(temp, name, *args, **more):\n    return tool(temp, %r if name.startswith('Build') else name, *args, **more)\n"
                 "shutil.rmtree, local.run_tool, local.in_scope = again, run, lambda day: False\n"
                 "local.clean_up_when_stopped(); sys.exit(local.main(sys.argv[1:]))") % str(build)
-        for stop, result in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
-            process = subprocess.Popen([sys.executable, "-c", code, "--data-dir", str(self.data), "--folder", str(self.root)], preexec_fn=in_a_terminal,
+        for stop, result in ((signal.CTRL_BREAK_EVENT, 149),) if WINDOWS else ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
+            process = subprocess.Popen([sys.executable, "-c", code, "--data-dir", str(self.data), "--folder", str(self.root)], **stoppable(in_a_terminal),
                                        env={**os.environ, "TMPDIR": str(temp), "PYTHONPATH": str(ROOT / "tools")}, stdout=subprocess.DEVNULL)
+            self.addCleanup(process.kill)                 # gdyby sygnał nie dotarł
             while process.poll() is None and not list(temp.glob("*/*/prywatna-kopia")):
                 time.sleep(0.005)
             process.send_signal(stop)
@@ -446,14 +463,14 @@ class FromLocalDatabase(Case):
         old, report = map(json.loads, out.getvalue().splitlines())
         self.assertEqual((code, report["delivery"], old["delivery"]), (1, "FAILED", "NO_RIGHTS_CATALOG"))
         self.assertIn("katalogu praw", report["error"])
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.delivered(), [])
         out = io.StringIO()                       # zaległe wydanie z okna praw nie zasłania stanu dzisiejszego
         with mock.patch.object(local, "in_scope", side_effect=lambda day: day != self.edition), redirect_stdout(out):
             code = local.main(["--data-dir", str(self.data), "--folder", str(self.root)])
         self.assertEqual((code, [json.loads(line)["delivery"] for line in out.getvalue().splitlines()]), (3, ["NO_RIGHTS_CATALOG", "DELIVERED"]))
 
 
-@unittest.skipUnless(sys.platform == "linux", "lokalny harmonogram działa na Linuksie")
+@unittest.skipUnless(sys.platform in ("linux", "win32"), "lokalny harmonogram działa na Linuksie i Windows")
 class SchedulerDelivers(Case):
     def tool(self, text):
         path = self.root.parent / "narzedzie.py"
@@ -495,20 +512,26 @@ class SchedulerDelivers(Case):
                                  "dostawa 15 07:05", "pobranie 15 07:05"])
 
     def test_stopping_the_scheduler_lets_the_delivery_remove_its_private_files(self):
-        copy = self.root / "prywatna-kopia"
-        tool = self.tool("import signal\nfrom pathlib import Path\ncopy = Path(%r)\n" % str(copy) +
+        copy, ready = self.root / "prywatna-kopia", self.root / "gotowe"      # Windows nie usunie kopii, dopóki narzędzie ją zapisuje
+        tool = self.tool("import signal\nfrom pathlib import Path\ncopy, ready = Path(%r), Path(%r)\n" % (str(copy), str(ready)) +
                          "def stop(*_):\n    time.sleep(1)\n    copy.unlink()\n    sys.exit(143)\n"
-                         "signal.signal(signal.SIGTERM, stop)\ncopy.write_text('x')\ntime.sleep(60)\n")
+                         "signal.signal(getattr(signal, 'SIGBREAK', signal.SIGTERM), stop)\ncopy.write_text('x')\nready.touch()\n" + WAIT)
         code = "import sys; from pathlib import Path; from runner import local_runtime as r; r.DELIVERY_TOOL = Path(sys.argv[1]); sys.exit(r.main(sys.argv[2:]))"
-        for stop, start in ((signal.SIGTERM, in_a_terminal), (signal.SIGHUP, in_a_terminal), (signal.SIGTERM, under_nohup)):
+        for stop, start in ((signal.CTRL_BREAK_EVENT, None),) if WINDOWS else (
+                (signal.SIGTERM, in_a_terminal), (signal.SIGHUP, in_a_terminal), (signal.SIGTERM, under_nohup)):
             process = subprocess.Popen([sys.executable, "-c", code, str(tool), "--data-dir", str(self.root / "dane"), "--initialize",
-                                        "--deliver-to", str(self.root), "watch"], cwd=ROOT, stdout=subprocess.DEVNULL, preexec_fn=start)
-            while process.poll() is None and not copy.exists():
+                                        "--deliver-to", str(self.root), "watch"], cwd=ROOT, stdout=subprocess.DEVNULL, **stoppable(start))
+            self.addCleanup(process.kill)
+            while process.poll() is None and not ready.exists():
                 time.sleep(0.01)
-            ignored = int(re.search(r"SigIgn:\s*(\w+)", Path(f"/proc/{process.pid}/status").read_text())[1], 16) >> signal.SIGHUP - 1 & 1
+            if not WINDOWS:
+                ignored = int(re.search(r"SigIgn:\s*(\w+)", Path(f"/proc/{process.pid}/status").read_text())[1], 16) >> signal.SIGHUP - 1 & 1
+                self.assertEqual(ignored, int(start is under_nohup))
             process.send_signal(stop)
-            self.assertEqual((process.wait(30), copy.exists(), ignored), (0, False, int(start is under_nohup)))
+            self.assertEqual((process.wait(30), copy.exists()), (0, False))
+            ready.unlink()
 
+    @unittest.skipIf(WINDOWS, "nohup i SIGHUP są na Linuksie; na Windows zamknięcie okna zabija proces")
     def test_under_nohup_the_delivery_outlives_the_terminal(self):
         code = "import signal, gi_local_delivery as local; local.clean_up_when_stopped(); print(signal.getsignal(signal.SIGHUP) == signal.SIG_IGN)"
         for start, expected in ((in_a_terminal, "False"), (under_nohup, "True")):

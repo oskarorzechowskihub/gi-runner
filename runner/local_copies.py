@@ -19,6 +19,7 @@ import sqlite3
 import tempfile
 
 from gi_sources.registry import DB_NAME, data_dir
+from runner import local_windows
 
 LEDGER = "local-runtime.sqlite3"
 MANIFEST = "KOPIA.json"
@@ -35,12 +36,16 @@ class CopyError(RuntimeError):
 
 
 def _open(path):
-    # immutable: sprawdzenie nie zostawia obok kopii plików -wal i -shm.
-    return closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True))
+    # immutable: sprawdzenie nie zostawia obok kopii plików -wal i -shm. Udział sieciowy Windows (file://serwer/udział) SQLite
+    # przyjmuje tylko z pustą nazwą serwera, czyli jako ścieżkę //serwer/udział.
+    uri = re.sub(r"^file://(?=[^/])", "file:////", path.as_uri())
+    return closing(sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True))
 
 
 def _digest(path, *, written=False):
     """Suma tego, co jest na dysku. `written`: tego, co właśnie zapisaliśmy, czyli jeszcze z pamięci systemu."""
+    if os.name == "nt" and not written:
+        return local_windows.digest(path)
     with open(path, "rb") as stream:
         if not written:                                          # inaczej system oddałby bajty z pamięci, a nie z nośnika
             os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
@@ -48,11 +53,17 @@ def _digest(path, *, written=False):
 
 
 def _sync(path):
-    handle = os.open(path, os.O_RDONLY)
+    if os.name == "nt" and path.is_dir():                        # nazwy w katalogu utrwala tam _rename
+        return
+    handle = os.open(path, os.O_RDWR if os.name == "nt" else os.O_RDONLY)   # Windows utrwala tylko przez uchwyt do zapisu
     try:
         os.fsync(handle)
     finally:
         os.close(handle)
+
+
+def _rename(source, target):
+    (local_windows.move if os.name == "nt" else os.rename)(source, target)
 
 
 def _history(db):
@@ -100,16 +111,27 @@ def _refuse_foreign(present, history, code):
     return foreign
 
 
+def _discard(unfinished):
+    """Resztki pod nazwą roboczą. Pliku otwartego w innym programie Windows nie da usunąć: zostaje do następnego razu."""
+    shutil.rmtree(unfinished, ignore_errors=os.name == "nt")
+
+
 def _remove(copy):
-    """Najpierw znika nazwa, potem pliki: przerwane usuwanie nie zostawia czegoś, co wygląda jak kopia."""
+    """Najpierw znika nazwa, potem pliki: przerwane usuwanie nie zostawia czegoś, co wygląda jak kopia. Na Windows kopia otwarta
+    w innym programie zostaje do następnego razu, a nowe powstają dalej."""
     leaving = copy.with_name(f".{copy.name}.czesc")
-    os.rename(copy, leaving)
-    shutil.rmtree(leaving)
+    try:
+        _rename(copy, leaving)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        return
+    _discard(leaving)
 
 
 def copies(folder):
     """Kompletne kopie od najnowszej (nazwa zaczyna się od daty)."""
-    return sorted((p for p in Path(folder).iterdir() if NAME.fullmatch(p.name) and p.is_dir() and not p.is_symlink()), reverse=True)
+    return sorted((p for p in Path(folder).iterdir() if NAME.fullmatch(p.name) and p.is_dir() and not (p.is_symlink() or p.is_junction())), reverse=True)
 
 
 def check(copy):
@@ -138,7 +160,7 @@ def states(directory, folder):
     """Stan każdej kopii do pokazania; OTHER_STORE zatrzymuje kopiowanie. Gdy bazy już nie ma, porównanie jest z najnowszą dobrą
     kopią, tak jak przy odtwarzaniu. Gdy jest, ale jej dziennika nie da się odczytać, nie ma z czym porównać dobrych kopii ani z
     czego robić nowych: STORE_UNREADABLE."""
-    present, ledger = copies(folder), data_dir(str(directory)) / LEDGER
+    present, ledger = copies(Path(folder).resolve()), data_dir(str(directory)) / LEDGER
     usable = [copy for copy in present if good(copy)]
     try:
         with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
@@ -189,7 +211,7 @@ def make(directory, folder, *, hours, keep):
         if moment == newest or (moment - newest).total_seconds() < hours * 3600:
             return {"copy": "CURRENT", "name": earlier[0].name}
     for abandoned in folder.glob(".gi-*.czesc"):               # po przerwaniu; pracuje tu jeden proces (blokada katalogu danych)
-        shutil.rmtree(abandoned)
+        _discard(abandoned)
     _rotate(folder, keep, history)                             # zmniejszenie --copies-keep zwalnia miejsce, zanim będzie potrzebne
     work, sums = Path(tempfile.mkdtemp(prefix=".gi-", suffix=".czesc", dir=folder)), {}
     try:
@@ -206,7 +228,7 @@ def make(directory, folder, *, hours, keep):
         _sync(work / MANIFEST)
         _sync(work)
         check(work)
-        os.rename(work, final)
+        _rename(work, final)
         _sync(folder)
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
@@ -227,7 +249,7 @@ def restore(folder, directory):
         raise CopyError("LOCAL_RUNTIME_DIRECTORY_NOT_EMPTY")
     present, damaged = copies(folder), []
     for abandoned in target.parent.glob(f".{glob.escape(target.name)}-*.czesc"):   # po przerwanym odtwarzaniu
-        shutil.rmtree(abandoned)
+        _discard(abandoned)
     for copy in present:
         try:
             manifest = check(copy)
@@ -245,7 +267,9 @@ def restore(folder, directory):
                 if _digest(work / name) != manifest["sha256"][name]:
                     raise CopyError("LOCAL_COPY_READBACK")
             _sync(work)
-            os.rename(work, target)                              # katalog docelowy pojawia się od razu w całości
+            if os.name == "nt" and target.exists():
+                target.rmdir()                                   # pusty; tu zmiana nazwy nie zastępuje nawet pustego
+            _rename(work, target)                                # katalog docelowy pojawia się od razu w całości
             _sync(target.parent)
         except BaseException:
             shutil.rmtree(work, ignore_errors=True)

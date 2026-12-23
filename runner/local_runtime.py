@@ -1,4 +1,4 @@
-"""Owner-controlled GI scheduler for a dedicated local Linux data directory.
+"""Owner-controlled GI scheduler for a dedicated local data directory (Linux or Windows).
 
 Reuses the existing gi_sources store, scheduler, quotas, parsers and audit.
 No GitHub, KV, Drive, public publication, autostart, or network service.
@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -24,6 +24,7 @@ import time
 from gi_sources.registry import DB_NAME, build_adapters, data_dir
 from gi_sources.runner import DEFERRED_STATUS, SUCCESS_STATUSES, Scheduler
 from gi_sources.store import SourceStore, utc_text
+from runner import local_windows
 from runner.local_copies import LEDGER, CopyError, make, restore, states
 
 SLOT_SECONDS = 900
@@ -38,6 +39,7 @@ NO_ANSWER_SLOTS = 4  # an hour: in normal work some source answers at least ever
 DELIVERY_TOOL = Path(__file__).resolve().parents[1] / "tools" / "gi_local_delivery.py"
 DELIVERY_RIGHTS = ("rights-catalog", "rights-ledger", "rights-ledger-sha256")
 STOP_SECONDS = 60
+BREAKS_DAYS = 31
 
 
 class LocalRuntimeError(RuntimeError):
@@ -62,10 +64,13 @@ def install_stop_signal():
     # slots report BLOCKED until they expire. As with Ctrl+C, the source unit rolls
     # back (BaseException) and both leases are released; the RUNNING slot becomes
     # INTERRUPTED on the next start, never SUCCESS. A closed terminal (SIGHUP) is
-    # the same stop, unless the process was started to outlive it (nohup).
+    # the same stop, unless the process was started to outlive it (nohup). Windows
+    # has Ctrl+Break (SIGBREAK) instead; there a closed window, "End task" and
+    # logging off leave no time to clean up, so they are the same as a power cut.
     signal.signal(signal.SIGTERM, _stop_requested)
-    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
-        signal.signal(signal.SIGHUP, _stop_requested)
+    for name in ("SIGHUP", "SIGBREAK"):
+        if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) != signal.SIG_IGN:
+            signal.signal(getattr(signal, name), _stop_requested)
 
 
 def now_utc():
@@ -87,16 +92,20 @@ def bounded(value, minimum, maximum, name):
 
 @contextmanager
 def process_lock(directory: Path):
-    # POSIX flock survives a process suspension, but the OS releases it on
-    # death, unlike an mtime/PID/TTL lock. Never unlink the lock inode.
-    if sys.platform != "linux":
-        raise LocalRuntimeError("LOCAL_RUNTIME_LINUX_ONLY")
-    import fcntl
-    fd = os.open(directory / LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    # A POSIX flock or a Windows byte lock survives a process suspension, but the
+    # OS releases it on death, unlike an mtime/PID/TTL lock. Never unlink the file.
+    if sys.platform not in ("linux", "win32"):
+        raise LocalRuntimeError("LOCAL_RUNTIME_LINUX_OR_WINDOWS_ONLY")
+    fd = os.open(directory / LOCK, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as error:      # Linux, Windows
             raise RuntimeBusy("LOCAL_RUNTIME_ALREADY_RUNNING") from error
         yield
     finally:
@@ -104,8 +113,14 @@ def process_lock(directory: Path):
 
 
 def check_private_directory(directory: Path):
-    info = directory.stat()
-    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+    if os.name == "nt":
+        # A file moved here from another folder keeps its own access list, and Windows opens it by its full path
+        # without asking about the folder, so both databases are checked too.
+        private = all(local_windows.private(path) for path in (directory, directory / DB_NAME, directory / LEDGER) if path.exists())
+    else:
+        info = directory.stat()
+        private = info.st_uid == os.geteuid() and not info.st_mode & 0o077
+    if not private:
         raise LocalRuntimeError("LOCAL_RUNTIME_DIRECTORY_NOT_PRIVATE")
 
 
@@ -341,7 +356,7 @@ class LocalRuntime:
                 counts = set(json.loads(counts)) - {DEFERRED_STATUS}
                 (idle if status == "IDLE" else answered if counts & set(SUCCESS_STATUSES) else tried if counts else set()).add(slot)
         result = []
-        for slot in range(first, end + 1, SLOT_SECONDS):
+        for slot in range(first, end, SLOT_SECONDS):
             before = result[-1] if result and result[-1][1] == slot else [0, 0, None]
             if slot in answered or slot in idle and before[2] != "NO_ANSWER":
                 continue
@@ -353,6 +368,15 @@ class LocalRuntime:
         return [{"from": utc_text(datetime.fromtimestamp(start, timezone.utc)),
                  "to": utc_text(datetime.fromtimestamp(min(stop, end), timezone.utc)), "cause": cause}
                 for start, stop, cause in result if cause == "NOT_RUNNING" or stop - start >= NO_ANSWER_SLOTS * SLOT_SECONDS]
+
+    @staticmethod
+    def recent_breaks(directory):
+        """Wykaz nieprzeprowadzonych cykli: przerwy z ostatniego miesiąca, od pierwszego kwadransa w rejestrze do początku
+        bieżącego, więc także ta, która jeszcze trwa. Lista kwadransów w `status` pokazuje tylko ostatnie godziny pracy."""
+        first, current = LocalRuntime.first_slot(directory), datetime.fromtimestamp(slot_for(now_utc()), timezone.utc)
+        if first is None:
+            return []
+        return LocalRuntime.breaks(directory, max(first, current - timedelta(days=BREAKS_DAYS)) - timedelta(seconds=1), current)
 
     @staticmethod
     def answered(directory, since, until):
@@ -383,11 +407,13 @@ def deliver(args):
         value = getattr(args, name.replace("-", "_"))
         if value:
             command += ["--" + name, value]
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8")
     try:
         output = process.communicate()[0].strip()
     except BaseException:
-        process.terminate()     # nie kill: narzędzie usuwa jeszcze prywatną kopię bazy
+        # Nie kill: narzędzie usuwa jeszcze prywatną kopię bazy. Na Windows to kill, ale tam Ctrl+C dostaje też samo narzędzie,
+        # a odczyt powyżej kończy się dopiero razem z nim, czyli po sprzątaniu.
+        process.terminate()
         try:
             process.wait(STOP_SECONDS)
         except subprocess.TimeoutExpired:
@@ -431,9 +457,11 @@ def main(argv=None):
     parser.add_argument("--copies-keep", type=int, default=8, help="how many copies stay (at least 2)")
     parser.add_argument("command", choices=("once", "watch", "status", "restore"))
     args = parser.parse_args(argv)
-    # Private artifacts on the owner's Linux host. Never write production
+    # Private artifacts on the owner's host. Never write production
     # secrets or configure a service from this CLI.
     os.umask(0o077)
+    if hasattr(sys.stdout, "reconfigure"):      # a Windows code page cannot write every character; pythonw has no stdout
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     install_stop_signal()
     try:
         bounded(args.poll, 1, 60, "poll")
@@ -447,15 +475,20 @@ def main(argv=None):
         if args.command == "status":
             if args.initialize:
                 parser.error("status is read-only")
-            parts, report, code = {"slots": lambda: LocalRuntime.status(args.data_dir)}, {}, 0
+            parts, report, code = {"slots": lambda: LocalRuntime.status(args.data_dir),
+                                   "breaks": lambda: LocalRuntime.recent_breaks(args.data_dir)}, {}, 0
+            if os.name == "nt":
+                parts["privacy"] = lambda: local_windows.PRIVACY
             if args.copies_to:
                 parts["copies"] = lambda: states(args.data_dir, args.copies_to)
             for part, read in parts.items():                     # each on its own: after losing a disk one of them is gone
+                if part in ("breaks", "privacy") and isinstance(report["slots"], dict):
+                    continue                                     # the store cannot be read, and `slots` already says why
                 try:
                     report[part] = read()
                     code |= part == "copies" and any(state != "OK" for state in report[part].values())
                 except (LocalRuntimeError, ValueError, OSError, sqlite3.Error) as error:
-                    if len(parts) == 1:
+                    if part == "slots" and not args.copies_to:
                         raise
                     report[part], code = {"error": str(error) if isinstance(error, LocalRuntimeError) else type(error).__name__}, 1
             print(json.dumps(report, ensure_ascii=False))
