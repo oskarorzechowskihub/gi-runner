@@ -38,7 +38,7 @@ TEXT_KINDS = {"O": "tekst ogłoszony", "T": "tekst aktu", "U": "tekst ujednolico
 
 ELI_RIGHTS = Rights(
     ref="reference/pinned/system/source_policy/SOURCE_INGESTION_CATALOG_V4.json#sejm-eli-legal-acts:ALLOW",
-    attribution="Źródło: Kancelaria Sejmu, ELI", terms_url="https://api.sejm.gov.pl/eli_pl.html",
+    attribution="Źródło: Kancelaria Sejmu, ELI. Informacja sektora publicznego (ustawa o otwartych danych, Dz.U. 2023 poz. 1524).", terms_url="https://api.sejm.gov.pl/eli_pl.html",
     public_projection="ALLOW",
     note="Official act metadata and identifiers only; texts are linked, not copied.")
 

@@ -12,7 +12,7 @@ PREFIX = "/foreign-travel-advice/"
 API = HOME + "/api/search.json"
 DOCS = HOME + "/help/reuse-govuk-content"
 LICENCE = "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/"
-ATTRIBUTION = "Źródło: Foreign, Commonwealth & Development Office, GOV.UK. Open Government Licence v3.0."
+ATTRIBUTION = "Źródło: Foreign, Commonwealth & Development Office, GOV.UK. Contains public sector information licensed under the Open Government Licence v3.0."
 COUNTRIES = {
     "bangladesh": "BD", "cambodia": "KH", "comoros": "KM", "ecuador": "EC", "ethiopia": "ET",
     "fiji": "FJ", "ghana": "GH", "kenya": "KE", "laos": "LA", "madagascar": "MG", "malawi": "MW",

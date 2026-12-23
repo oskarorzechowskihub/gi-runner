@@ -37,7 +37,8 @@ _RUN_WIDE_TRANSPORT_ERRORS = frozenset({"REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET
 
 _CATALOG = "reference/pinned/system/source_policy/SOURCE_INGESTION_CATALOG_V4.json#sejm-legislative-processes:ALLOW"
 PROCESS_RIGHTS = Rights(
-    ref=_CATALOG, attribution="Źródło: Kancelaria Sejmu, API Sejmu RP", terms_url="https://api.sejm.gov.pl/",
+    ref=_CATALOG, terms_url="https://api.sejm.gov.pl/",
+    attribution="Źródło: Kancelaria Sejmu, API Sejmu RP. Informacja sektora publicznego (ustawa o otwartych danych, Dz.U. 2023 poz. 1524).",
     public_projection="ALLOW",
     note="Official material and public-sector information. Metadata, dates, identifiers and link-outs only.")
 EXTENDED_RIGHTS = Rights(

@@ -65,7 +65,7 @@
       "attribution": {
         "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
         "required": true,
-        "text": "Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Bank Światowy nie popiera tego zastosowania."
+        "text": "Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Dostawcy danych: krajowe urzędy statystyczne i banki centralne, OECD, ONZ, Eurostat i Bank Światowy. Bank Światowy nie popiera tego zastosowania."
       },
       "checkedAt": "2026-11-25T12:40:00+01:00",
       "coverageDomains": [
@@ -446,7 +446,7 @@
       "attribution": {
         "licenseUrl": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
         "required": true,
-        "text": "Źródło: GOV.UK, Crown copyright, Open Government Licence v3.0"
+        "text": "Źródło: GOV.UK, Crown copyright. Contains public sector information licensed under the Open Government Licence v3.0."
       },
       "coverageDomains": [
         "governments",
@@ -892,7 +892,7 @@
       "attribution": {
         "licenseUrl": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
         "required": true,
-        "text": "Źródło: Foreign, Commonwealth & Development Office, GOV.UK. Open Government Licence v3.0."
+        "text": "Źródło: Foreign, Commonwealth & Development Office, GOV.UK. Contains public sector information licensed under the Open Government Licence v3.0."
       },
       "checkedAt": "2026-11-26",
       "coverageDomains": [
@@ -995,7 +995,7 @@
       "attribution": {
         "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
         "required": false,
-        "text": "Źródło: Global LEI Index, GLEIF (CC0 1.0). Agregacja GI."
+        "text": "Źródło: GLEIF, Global LEI Index (CC0 1.0). Agregacja GI."
       },
       "checkedAt": "2026-11-26",
       "coverageDomains": [

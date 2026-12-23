@@ -58,6 +58,14 @@ class OrderBeforeTheLimit(unittest.TestCase):
         shown = [c["case_id"] for c in newsroom.portal_projection(cases, events, [release])["overview"]]
         self.assertEqual(shown, ["gi-case:900", "gi-case:800", "gi-case:850"] + ["gi-case:%03d" % n for n in range(44, 7, -1)])
 
+    def test_an_overview_item_carries_the_date_of_its_event(self) -> None:
+        # Chwila, w której GI zobaczyło nową liczbę, nie jest datą danych: okres danych jest w treści, a `when` zostaje puste.
+        release = {"series_id": "s:1", "geo": "US", "verification": VERIFIED, "detected_at": "2026-12-17T12:00:00Z"}
+        cases = [case(1, "fr:001", "fr:002"), case(2, "s:1"), case(3, "fr:001", "s:1")]
+        shown = newsroom.portal_projection(cases, [event(1, "2026-12-15"), event(2, "2026-12-16T08:00:00Z")], [release])["overview"]
+        self.assertEqual({c["case_id"]: c["when"] for c in shown},
+                         {"gi-case:001": "2026-12-16T08:00:00Z", "gi-case:002": None, "gi-case:003": "2026-12-15"})
+
     def test_totals_count_every_item_once(self) -> None:
         events = [event(n, "2026-12-17") for n in range(60)]
         releases = [{"series_id": "s:%03d" % n, "geo": "US", "verification": VERIFIED, "detected_at": "2026-12-17T10:00:00Z"} for n in range(51)]
@@ -91,6 +99,13 @@ class ExportForThePortal(StatBase):
         self.assertEqual((window["events_total"], window["cases_total"]), ({"EU": 1, "US": 55}, 56))
         self.assertEqual(len(self.result["overview"]), 40)
         self.assertEqual(sum(map(len, self.result["topics"].values())), 56)
+
+    def test_events_link_the_terms_of_their_source(self) -> None:
+        source = self.result["sources"]["src-a"]
+        self.assertTrue(source["terms_url"])
+        self.assertEqual({(e["attribution"], e["terms_url"]) for e in self.result["countries"]["US"]["events"]},
+                         {(source["attribution"], source["terms_url"])})
+        self.assertRegex(self.result["overview"][0]["when"], "^2026-12-17T08:")
 
     def test_new_data_are_not_counted_as_events(self) -> None:
         for geo in ("US", "PL"):

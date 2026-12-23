@@ -9,7 +9,7 @@ from ..store import Observation, Series
 API = "https://api.gleif.org/api/v1/lei-records"
 DOCS = "https://www.gleif.org/en/lei-data/gleif-api/"
 TERMS = "https://www.gleif.org/en/meta/lei-data-terms-of-use"
-ATTRIBUTION = "Źródło: Global LEI Index, GLEIF (CC0 1.0). Agregacja GI."
+ATTRIBUTION = "Źródło: GLEIF, Global LEI Index (CC0 1.0). Agregacja GI."
 COUNTRIES = ("GH", "KE", "MZ", "RW", "SN", "TZ", "UG", "ZW", "BD", "LK", "NP")
 FILTERS = {"registration.status": "ISSUED", "entity.status": "ACTIVE", "entity.category": "GENERAL"}
 

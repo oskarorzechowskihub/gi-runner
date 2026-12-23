@@ -757,8 +757,11 @@ def portal_projection(cases: list[dict[str, Any]], events: list[dict[str, Any]],
         by_topic.setdefault(c["topic"], []).append(c["case_id"])
     times = {e["canonical_id"]: _moment(e) for e in ok_events} | {s["series_id"]: _moment(s) for s in ok_releases}
     overview = _leading(public, "case_id", lambda c: max((times.get(item, "") for item in c["items"]), default=""))
+    # The date a reader sees is the event's own. A statistics release has none (its period is in the facts), and when GI detected it is not one.
+    dated = {e["canonical_id"]: event_time(e) or "" for e in ok_events}
     return {"overview": [{"case_id": c["case_id"], "title": c["title"], "topic": c["topic"], "geo": c["geo"], "facts": c["draft"]["facts"][:3],
-                          "links": c["draft"]["links"][:3], "sources": c["draft"]["sources"]} for c in overview[:OVERVIEW_LIMIT]],
+                          "links": c["draft"]["links"][:3], "sources": c["draft"]["sources"],
+                          "when": max((dated.get(item, "") for item in c["items"]), default="") or None} for c in overview[:OVERVIEW_LIMIT]],
             "countries": {k: event_ids.get(k, [])[:COUNTRY_LIMIT] + series_ids.get(k, [])[:COUNTRY_LIMIT] for k in codes},
             "topics": {k: v for k, v in sorted(by_topic.items())},
             "totals": {"overview": len(public),

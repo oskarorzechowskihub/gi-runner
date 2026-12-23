@@ -38,7 +38,7 @@ class GovUkPressReleases(SourceAdapter):
     allowed_hosts = ("www.gov.uk",)
     parser_version = "govuk-press/1"
     domain = "governments"
-    rights = Rights(ref=SUPPLEMENT + "govuk-press-releases", attribution="Źródło: GOV.UK, Crown copyright, Open Government Licence v3.0",
+    rights = Rights(ref=SUPPLEMENT + "govuk-press-releases", attribution="Źródło: GOV.UK, Crown copyright. Contains public sector information licensed under the Open Government Licence v3.0.",
                     terms_url="https://www.gov.uk/help/terms-conditions", public_projection="ALLOW",
                     note="OGL: reuse incl. commercial with attribution; content not under OGL is excluded by GOV.UK itself.")
     schedule = SchedulePolicy(interval_seconds=30 * 60, freshness_seconds=2 * 86400)

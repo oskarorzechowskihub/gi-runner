@@ -53,7 +53,7 @@ class EcbKeyInterestRates(SourceAdapter):
     allowed_hosts = ("data-api.ecb.europa.eu",)
     parser_version = "ecb-kr/1"
     domain = "economy"
-    rights = Rights(ref=CATALOG + "ecb-key-interest-rates", attribution="Źródło: Europejski Bank Centralny (ECB Data Portal)",
+    rights = Rights(ref=CATALOG + "ecb-key-interest-rates", attribution="Źródło: Europejski Bank Centralny (ECB Data Portal). Te dane są dostępne bezpłatnie na stronie EBC.",
                     terms_url="https://data.ecb.europa.eu/help/api/data", public_projection="ALLOW",
                     note="Catalog V4: ALLOW, structured values only, raw bodies not stored.")
     schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=5 * 86400)

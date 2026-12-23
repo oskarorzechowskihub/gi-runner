@@ -23,7 +23,7 @@ SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
 
 WB_RIGHTS = Rights(
     ref=SUPPLEMENT + "worldbank-wdi-core",
-    attribution="Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Bank Światowy nie popiera tego zastosowania.",
+    attribution="Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Dostawcy danych: krajowe urzędy statystyczne i banki centralne, OECD, ONZ, Eurostat i Bank Światowy. Bank Światowy nie popiera tego zastosowania.",
     terms_url="https://datacatalog.worldbank.org/public-licenses#cc-by",
     public_projection="ALLOW",
     note="CC BY 4.0 default for World Bank datasets; no endorsement may be implied; only WB-produced national accounts and population.",

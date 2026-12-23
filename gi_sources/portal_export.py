@@ -108,7 +108,7 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
                 countries.setdefault(geo, {"indicators": [], "regions": {}, "events": []})["events"].append(
                     {"id": item_id, "title": event["title"], "kind": event["event_kind"], "topic": event["topic"], "when": event_time(event),
                      "fact": event["draft_sentence"], "url": event.get("official_url"), "source_id": event["source_id"],
-                     "attribution": sources[event["source_id"]]["attribution"]})
+                     "attribution": sources[event["source_id"]]["attribution"], "terms_url": sources[event["source_id"]]["terms_url"]})
     # Kept in `window`: readers accept no other top-level field of index.json and no additional field in a country file.
     window = {**feed["window"], "cases_total": projection["totals"]["overview"],
               "events_total": {geo: count["events"] for geo, count in projection["totals"]["countries"].items() if count["events"]}}
