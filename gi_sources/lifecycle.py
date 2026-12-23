@@ -109,8 +109,12 @@ def build_lifecycle(process: Mapping[str, Any], *, government: Sequence[Mapping[
     senate_at = next((i for i, s in enumerate(top) if s.get("type") == "SenatePosition"), len(top))
     work = [s for s in top[:senate_at] if (s.get("type") or "") in WORK_TYPES and (s.get("type") or "") != "SenatePositionConsideration"]
     after_senate = [{"name": s.get("name"), "date": s.get("date")} for s in top[senate_at + 1:] if (s.get("type") or "") in WORK_TYPES]
-    end = (by_type.get("End") or [None])[-1]
-    work_state = "CONFIRMED" if end else ("IN_PROGRESS" if work else "NOT_REACHED")
+    # Etap „Uchwalono” (End) mają ustawy. Uchwałę kończy decyzja „uchwalono” w czytaniu, a wniosku, informacji ani sprawozdania nie
+    # kończy żaden etap: z procesu wiadomo wtedy tylko, że go zamknięto. Zamknięty nie jest ani „w toku”, ani przed głosowaniem.
+    end = (by_type.get("End") or [None])[-1] or next(
+        (s for s in by_type.get("SejmReading") or [] if (s.get("decision") or "").casefold() == "uchwalono"), None)
+    closed = payload.get("closure_date") or payload.get("passed")
+    work_state = "CONFIRMED" if end or (closed and work) else "NOT_IN_SOURCE" if closed else "IN_PROGRESS" if work else "NOT_REACHED"
     phases.append(_phase("SEJM_WORK", work_state, date=max((s["date"] for s in work if s.get("date")), default=None),
                          source_id=SEJM_SOURCE, stages=len(work), last_stage=work[-1]["name"] if work else None))
 
@@ -119,23 +123,26 @@ def build_lifecycle(process: Mapping[str, Any], *, government: Sequence[Mapping[
         rejected = "odrzuc" in decision.casefold()
         # The "Uchwalono" stage often has no date; the third-reading stage that precedes it carries the vote date.
         third = [s for s in top if s.get("date") and (s.get("type") == "SejmReading") and "III czytanie" in (s.get("name") or "")]
-        vote_date, basis = end.get("date"), "data etapu „Uchwalono”"
+        vote_date, basis = end.get("date"), "data etapu „%s”" % end.get("name")
         if not vote_date and third:
             vote_date, basis = third[-1]["date"], "data etapu „III czytanie na posiedzeniu Sejmu” (etap „Uchwalono” bez daty)"
         phases.append(_phase("SEJM_VOTE", "REJECTED" if rejected else "CONFIRMED", date=vote_date, source_id=SEJM_SOURCE,
                              stage=end.get("name"), decision=end.get("decision"), date_basis=basis if vote_date else None,
                              votings=[v["canonical_id"] for v in votings], votings_source=VOTE_SOURCE if votings else None))
     else:
-        closed = payload.get("closure_date") and payload.get("passed") is False
-        phases.append(_phase("SEJM_VOTE", "CLOSED_WITHOUT_ADOPTION" if closed else "NOT_REACHED", date=payload.get("closure_date"),
+        # NOT_IN_SOURCE: źródło nie podaje tego etapu ani jego daty, a dzień zamknięcia procesu nie jest dniem głosowania.
+        state = "NOT_REACHED" if not closed else "CLOSED_WITHOUT_ADOPTION" if payload.get("passed") is False else "NOT_IN_SOURCE"
+        phases.append(_phase("SEJM_VOTE", state, date=payload.get("closure_date") if state == "CLOSED_WITHOUT_ADOPTION" else None,
                              source_id=SEJM_SOURCE, votings=[v["canonical_id"] for v in votings]))
 
+    # Gdy wyniku nie ma w źródle, nie wiadomo też, czy będą dalsze etapy: „nieosiągnięty” zapowiadałby Senat i podpis.
+    later = "NOT_IN_SOURCE" if phases[-1]["state"] == "NOT_IN_SOURCE" else "NOT_REACHED"
     senate = by_type.get("SenatePosition") or []
-    phases.append(_phase("SENATE", "CONFIRMED" if senate else "NOT_REACHED", date=senate[-1].get("date") if senate else None,
+    phases.append(_phase("SENATE", "CONFIRMED" if senate else later, date=senate[-1].get("date") if senate else None,
                          source_id=SEJM_SOURCE, stage=senate[-1].get("name") if senate else None,
                          decision=senate[-1].get("decision") if senate else None, sejm_after_senate=after_senate))
     to_president = by_type.get("ToPresident") or []
-    phases.append(_phase("TO_PRESIDENT", "CONFIRMED" if to_president else "NOT_REACHED",
+    phases.append(_phase("TO_PRESIDENT", "CONFIRMED" if to_president else later,
                          date=to_president[-1].get("date") if to_president else None, source_id=SEJM_SOURCE))
     signed, veto = by_type.get("PresidentSignature") or [], by_type.get("Veto") or []
     if veto:
@@ -143,7 +150,7 @@ def build_lifecycle(process: Mapping[str, Any], *, government: Sequence[Mapping[
     elif signed:
         phases.append(_phase("PRESIDENT_DECISION", "SIGNED", date=signed[-1].get("date"), source_id=SEJM_SOURCE, stage=signed[-1].get("name")))
     else:
-        phases.append(_phase("PRESIDENT_DECISION", "PENDING" if to_president else "NOT_REACHED", source_id=SEJM_SOURCE))
+        phases.append(_phase("PRESIDENT_DECISION", "PENDING" if to_president else later, source_id=SEJM_SOURCE))
 
     if acts:
         act = sorted(acts, key=lambda a: a.get("published_at") or "")[0]
@@ -154,9 +161,9 @@ def build_lifecycle(process: Mapping[str, Any], *, government: Sequence[Mapping[
     else:
         eli = payload.get("eli")
         reached = bool(signed) and not veto
-        phases.append(_phase("PUBLICATION", "IDENTIFIER_ONLY" if eli else ("PENDING" if reached else "NOT_REACHED"),
+        phases.append(_phase("PUBLICATION", "IDENTIFIER_ONLY" if eli else ("PENDING" if reached else later),
                              source_id=SEJM_SOURCE if eli else ELI_SOURCE, identifier=("eli:" + eli) if eli else None))
-        phases.append(_phase("IN_FORCE", "NOT_REACHED" if not eli else "NOT_STATED_IN_SOURCE", source_id=ELI_SOURCE))
+        phases.append(_phase("IN_FORCE", later if not eli else "NOT_STATED_IN_SOURCE", source_id=ELI_SOURCE))
 
     done = [p for p in phases if p["state"] in ("CONFIRMED", "SIGNED", "VETOED", "REJECTED", "WITHDRAWN", "CLOSED_WITHOUT_ADOPTION")]
     current = done[-1] if done else None

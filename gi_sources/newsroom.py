@@ -423,8 +423,8 @@ def _voting_result(p: Mapping[str, Any]) -> str:
             parts.append("wstrzymało się — %s" % p["abstain"])
         need = (" (wymagane: %s)" % p["majority_votes"]) if p.get("majority_votes") else ""
         return "głosowanie na liście%s: %s" % (need, ", ".join(parts))
-    if not (p.get("yes") or p.get("no") or p.get("abstain")) and p.get("present"):
-        return "sprawdzenie kworum — obecnych %s" % p["present"]
+    if [p.get(key) for key in ("yes", "no", "abstain")] == [0, 0, 0] and p.get("present") != 0:
+        return "sprawdzenie kworum — obecnych" + (": brak liczby w źródle" if p.get("present") is None else " %s" % p["present"])
     return "za %s, przeciw %s, wstrzymało się %s" % (p.get("yes"), p.get("no"), p.get("abstain"))
 
 

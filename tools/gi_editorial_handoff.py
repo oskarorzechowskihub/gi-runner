@@ -147,6 +147,7 @@ def source_gaps(at_text: str | None) -> list[dict] | None:
     sys.path.insert(0, str(GI_CODE))
     try:
         from gi_sources.registry import build_adapters
+        from gi_sources.runner import freshness_limit
         from gi_sources.store import SourceStore
         adapters = build_adapters()
     finally:
@@ -166,7 +167,7 @@ def source_gaps(at_text: str | None) -> list[dict] | None:
         last_ok, status, backoff = state.get("last_full_success_at"), state.get("last_status"), state.get("backoff_until")
         age = (at - datetime.fromisoformat(last_ok.replace("Z", "+00:00"))).total_seconds() if last_ok else None
         in_backoff = bool(backoff) and datetime.fromisoformat(backoff.replace("Z", "+00:00")) > at
-        if age is None or age > adapter.schedule.freshness_seconds or in_backoff or status == "PARTIAL" \
+        if age is None or age > freshness_limit(state, adapter) or in_backoff or status == "PARTIAL" \
                 or str(status or "").startswith("FAILED"):
             gaps.append({"source_id": sid, "title": adapter.title, "last_success_at": last_ok, "last_status": status,
                          "in_backoff": in_backoff, **({"state_missing": True} if sid not in states else {})})

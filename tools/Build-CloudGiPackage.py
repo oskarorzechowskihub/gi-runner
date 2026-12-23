@@ -156,6 +156,7 @@ def main():
     from runner.kv import KV, KVError
     from gi_sources.newsroom import build_feed
     from gi_sources.registry import build_adapters
+    from gi_sources.runner import freshness_limit
     from gi_sources.store import SourceStore
     from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render
 
@@ -226,7 +227,7 @@ def main():
         if state and not state['enabled']:
             continue
         last, status, backoff = state.get('last_full_success_at'), state.get('last_status'), state.get('backoff_until')
-        gap, held = is_source_gap(last, status, backoff, cutoff, adapters[source].schedule.freshness_seconds)
+        gap, held = is_source_gap(last, status, backoff, cutoff, freshness_limit(state, adapters[source]))
         if gap:
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,
                          'last_status': status, 'in_backoff': held,

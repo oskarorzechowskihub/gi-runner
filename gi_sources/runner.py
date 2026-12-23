@@ -320,6 +320,17 @@ def quiet_delay(store: SourceStore, adapter: SourceAdapter, moment: datetime, de
 FUTURE_TOLERANCE_SECONDS = 60
 
 
+def freshness_limit(state: Mapping[str, Any], adapter: SourceAdapter) -> int:
+    """Seconds after the last successful check in which the source counts as fresh. One rule for freshness() and for the
+    lists of source gaps in the edition package (gi-runner: Build-CloudGiPackage.py, gi_editorial_handoff.py)."""
+    limit = adapter.schedule.freshness_seconds
+    interval = int(state.get("interval_seconds") or 0)
+    if interval > adapter.schedule.interval_seconds:
+        # The owner slowed the source down: before its next planned check, and the retry after a failed one, nothing is late.
+        limit = max(limit, interval + MAX_FAILURE_BACKOFF_SECONDS)
+    return limit
+
+
 def freshness(state: Mapping[str, Any] | None, adapter: SourceAdapter, now: datetime) -> str:
     """FRESH, STALE, UNAVAILABLE, NEVER_FETCHED or FUTURE (last success beyond FUTURE_TOLERANCE_SECONDS ahead of now).
     Absence of new data is never implied by a failure."""
@@ -333,12 +344,7 @@ def freshness(state: Mapping[str, Any] | None, adapter: SourceAdapter, now: date
     failing = str(state.get("last_status") or "").startswith("FAILED")
     if failing:
         return "UNAVAILABLE"
-    limit = adapter.schedule.freshness_seconds
-    interval = int(state.get("interval_seconds") or 0)
-    if interval > adapter.schedule.interval_seconds:
-        # The owner slowed the source down: before its next planned check, and the retry after a failed one, nothing is late.
-        limit = max(limit, interval + MAX_FAILURE_BACKOFF_SECONDS)
-    if age > limit:
+    if age > freshness_limit(state, adapter):
         return "STALE"
     return "FRESH"
 

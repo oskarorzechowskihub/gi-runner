@@ -17,7 +17,8 @@ from gi_sources import newsroom, portal_contract_v2
 from gi_sources.api import PREFIX, Api
 from gi_sources.portal_export import build_export, write_export
 from gi_sources.store import Record
-from test_claude_v51_newsroom_20261220 import EDITION, GOOD, NOW, Base
+from test_claude_r42_dowody_statystyk_20261221 import StatBase
+from test_claude_v51_newsroom_20261220 import EDITION, GOOD, NOW
 
 VERIFIED = {"status": "VERIFIED_OFFICIAL_SOURCE"}
 # Wszystkie pola najwyższego poziomu umowy gi-portal-current/1. Starszy czytelnik może odrzucić plik z polem, którego nie zna,
@@ -53,8 +54,9 @@ class OrderBeforeTheLimit(unittest.TestCase):
         events = [event(n, "2026-12-17T%02d:%02d:00Z" % divmod(n, 60)) for n in range(45)]
         release = {"series_id": "s:1", "geo": "US", "verification": VERIFIED, "detected_at": "2026-12-17T12:00:00Z"}
         cases = [case(n, "fr:%03d" % n) for n in range(45)] + [case(800, "s:1"), case(900, "fr:000", importance=3)]
+        cases.append(case(850, "fr:000", "s:1"))                # o czasie sprawy decyduje jej najnowszy element
         shown = [c["case_id"] for c in newsroom.portal_projection(cases, events, [release])["overview"]]
-        self.assertEqual(shown, ["gi-case:900", "gi-case:800"] + ["gi-case:%03d" % n for n in range(44, 6, -1)])
+        self.assertEqual(shown, ["gi-case:900", "gi-case:800", "gi-case:850"] + ["gi-case:%03d" % n for n in range(44, 7, -1)])
 
     def test_totals_count_every_item_once(self) -> None:
         events = [event(n, "2026-12-17") for n in range(60)]
@@ -67,7 +69,7 @@ class OrderBeforeTheLimit(unittest.TestCase):
         self.assertEqual(result["totals"], {"overview": 41, "countries": {"US": {"events": 60, "releases": 51}}})
 
 
-class ExportForThePortal(Base):
+class ExportForThePortal(StatBase):
     def notice(self, name: str, geo: str = "US", title: str = "Dokument", minute: int = 0) -> Record:
         return Record("n:src-a:" + name, "press_release", "src-a", name, {"institution": "src-a", "geo": geo}, GOOD, title=title + " " + name,
                       occurred_at="2026-12-17T08:%02d:00Z" % minute, document_url="https://src-a.gov.pl/" + name, status="komunikat")
@@ -89,6 +91,14 @@ class ExportForThePortal(Base):
         self.assertEqual((window["events_total"], window["cases_total"]), ({"EU": 1, "US": 55}, 56))
         self.assertEqual(len(self.result["overview"]), 40)
         self.assertEqual(sum(map(len, self.result["topics"].values())), 56)
+
+    def test_new_data_are_not_counted_as_events(self) -> None:
+        for geo in ("US", "PL"):
+            self.series("fixture:rate:" + geo, geo=geo, sha=GOOD)
+        releases = newsroom.build_feed(self.store, self.adapters, edition=EDITION, now=NOW)["statistics"]["releases"]
+        self.assertEqual([release["verification"]["status"] for release in releases], ["VERIFIED_OFFICIAL_SOURCE"] * 2)
+        result = build_export(self.store, self.adapters, now=NOW, edition=EDITION, permitted={"src-a"})
+        self.assertEqual(result["window"]["events_total"], {"EU": 1, "US": 55})
 
     def test_older_readers_get_the_same_shape(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

@@ -225,11 +225,11 @@ def voting_record(term: int, item: Any, response_sha256: str, where: str) -> Rec
         "title": clean_text(item.get("title"), 500), "topic": clean_text(item.get("topic"), 500),
         "description": clean_text(item.get("description"), 300),
         # The API gives a zero as 0 (also in a quorum check and a vote on a list), so a missing number is unknown: without
-        # yes/no/abstain there is no result to store, without the number of absentees only that number is unknown.
-        "yes": non_negative(item, "yes", where), "no": non_negative(item, "no", where),
-        "abstain": non_negative(item, "abstain", where), "present": non_negative(item, "present", where, 0),
+        # yes/no/abstain there is no result to store, without one of the others only that number is unknown.
+        "yes": non_negative(item, "yes", where), "no": non_negative(item, "no", where), "abstain": non_negative(item, "abstain", where),
+        "present": non_negative(item, "present", where) if item.get("present") is not None else None,
         "not_participating": non_negative(item, "notParticipating", where) if item.get("notParticipating") is not None else None,
-        "total_voted": non_negative(item, "totalVoted", where, 0),
+        "total_voted": non_negative(item, "totalVoted", where) if item.get("totalVoted") is not None else None,
         "majority_type": clean_text(item.get("majorityType"), 40),
         "majority_votes": non_negative(item, "majorityVotes", where, 0),
     }

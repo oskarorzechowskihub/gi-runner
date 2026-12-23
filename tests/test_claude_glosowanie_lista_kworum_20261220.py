@@ -56,6 +56,12 @@ class VotingSentence(unittest.TestCase):
         self.assertEqual(text, "Sejm głosował: 72. posiedzenie Sejmu Rzeczypospolitej Polskiej w dniu 17 i 18 grudnia 2026 r. — "
                                "Głosowanie kworum. Wynik: sprawdzenie kworum — obecnych 422.")
 
+    def test_a_quorum_check_without_the_number_present_says_so(self) -> None:
+        # Brak pola zapisywał się jako 0, więc zdanie wracało do „za 0, przeciw 0, wstrzymało się 0”.
+        text = sentence({key: value for key, value in QUORUM.items() if key != "present"})
+        self.assertTrue(text.endswith("Wynik: sprawdzenie kworum — obecnych: brak liczby w źródle."), text)
+        self.assertTrue(sentence(dict(QUORUM, present=0)).endswith("Wynik: za 0, przeciw 0, wstrzymało się 0."))   # zero podane wprost
+
     def test_an_ordinary_vote_is_unchanged(self) -> None:
         self.assertEqual(sentence(ORDINARY), "Sejm głosował: Pkt. 3 Wniosek — głosowanie nad przyjęciem wniosku z druku 3506. "
                                              "Wynik: za 419, przeciw 0, wstrzymało się 8.")

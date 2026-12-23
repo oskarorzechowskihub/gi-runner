@@ -121,6 +121,14 @@ class LegislativeRights(Base):
         self.assertNotIn(ELI_SOURCE, [p["source_id"] for p in sejm["phases"]])
         self.assertNotIn("2027-01-02", [p["date"] for p in sejm["phases"]])
 
+    def test_a_cut_list_says_how_many_processes_there_are(self) -> None:
+        for n in range(42):
+            self.put(Record("fixture:process:%d" % n, "sejm_process", SEJM_SOURCE, str(n), {"number": str(n)}, GOOD,
+                            title="Proces", document_url="https://sejm.gov.pl/%d" % n))
+        for permitted, shown, total in ((self.SOURCES, 40, 42), ({ELI_SOURCE}, 0, 0)):
+            result = portal_export.build_export(self.store, self.adapters, now=NOW, edition=EDITION, permitted=permitted)
+            self.assertEqual((len(result["legislation"]["items"]), result["legislation"]["total"]), (shown, total))
+
 
 class CountryLimits(StatBase):
     def test_zero_is_a_number_with_evidence(self):
