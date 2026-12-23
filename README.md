@@ -293,6 +293,76 @@ Stan magazynu bez zapisywania: `python -m runner.dbstore check`.
 tygodni. `GI_DB_RETENTION=apply` zwolni miejsce dopiero, gdy bramka magazynu przyjmie nazwy `gi/archive/…`: do tego czasu
 archiwum nie powstaje i nic nie jest usuwane.
 
+#### Pojemność na lata: tomy historii (propozycja, nic jej nie używa; włączenie = decyzja właściciela)
+
+Stan z 22 XII 2026: 109,5 MB rozpakowanej bazy, 8,1 MB po kompresji, przyrost 2,2–2,9 MB na dobę. Limit 512 MiB wypada między
+**18 V a 4 VII 2027** (90 % od 29 IV, 75 % od 2 IV), limit 60 MiB po kompresji ok. X 2027. Co zajmuje miejsce (kopia z 10 XII, 84,7 MB):
+
+| Tabela | Udział z indeksami | Przyrost MB/dobę | Udział po xz | Powtórzenia |
+|---|---|---|---|---|
+| `observations` | 24 % | 0,04 | 12 % | |
+| `voting_votes` | 20 % | 0,73 | 10 % | nazwisko i klub przy każdym z 222 tys. głosów: 11 MB |
+| `records` | 20 % | 0,36 | 29 % | |
+| `record_revisions` | 18 % | 0,35 | 28 % | bieżąca treść drugi raz (jest w `records`): 9,5 MB |
+| `changes`, `event_log`, `fetch_receipts`, `runs`, inne | 18 % | 0,71 | 21 % | start i koniec przebiegu w `event_log` i w `runs`: 4 MB |
+
+Porównane drogi, każda za 0 zł:
+
+| Droga | Rozpakowana baza po 1 / 3 / 5 latach | Kiedy koniec miejsca | Ocena |
+|---|---|---|---|
+| bez zmian | 0,96 / 2,7 / 4,5 GB | V–VII 2027 | |
+| `GI_DB_COMPACT=1` | jednorazowo −10 % | +1–3 tygodnie | tylko zapas |
+| usunięcie powtórzeń z tabeli wyżej | jednorazowo −32 %; 0,46 / 1,3 / 2,1 GB | luty 2028 | nowy schemat: zmiana wszystkich czytelników i aplikacji |
+| treść spakowana w wierszu (zlib ze słownikiem) | −19 %, ale po xz +20 % | VIII–IX 2027 | przybliża drugi limit, nowy schemat |
+| limit odczytu 1 GiB zamiast 512 MiB | jak bez zmian | VIII–X 2027 (limit po kompresji) | jedna stała; **rezerwa**, ale pakowanie w każdym cyklu trwa 2–3 min zamiast 10 s i bierze ok. 3 GB pamięci |
+| **tomy historii** | część w cyklu 0,39 / 0,68 / 0,98 GB | **ok. I 2029**, z limitem 1 GiB ok. 2030 | te same wiersze, schemat i czytelnicy; **zalecane** |
+
+Tomy: cykl trzyma część gorącą (rekordy, serie, obserwacje, stan źródeł, ostatnie 35–66 dni historii), a starsze miesiące leżą
+w plikach zapisanych raz. Złożenie daje tę samą bazę schematu 1. `runner/volumes.py` działa dziś tylko na plikach z wiersza poleceń:
+
+```sh
+python -m runner.volumes split --db kopia.sqlite3 --out podzial      # oryginał tylko do odczytu; wynik powstaje cały albo wcale
+python -m runner.volumes merge --from podzial --out zlozona.sqlite3  # cofnięcie
+python -m runner.volumes_proof kopia.sqlite3 zlozona.sqlite3 --edition 2026-12-01 --history 0   # wiersze, schemat i czytelnicy
+```
+
+Sprawdzone na kopii prawdziwej bazy: 338 957 wierszy, schemat i 79 wyników czytelników (pakiet dnia, plan redakcji, eksport
+portalu v1 i v2, dziennik audytu, wszystkie ścieżki API; 5 wydań) identyczne po podziale i złożeniu; po `VACUUM` także bajt
+w bajt. Zabicie w połowie i pełny dysk zostawiają oryginał nietknięty i żadnego wyniku. Dowód porównuje wiersze (z rowid)
+i schemat, nie sumę pliku, bo układ stron zależy od kolejności zapisów.
+
+| | po roku | po 3 latach | po 5 latach |
+|---|---|---|---|
+| cała baza: rozpakowana / po xz | 0,96 GB / 76 MB | 2,7 GB / 211 MB | 4,5 GB / 346 MB |
+| część gorąca: rozpakowana / po xz | 0,39 GB / 33 MB | 0,68 GB / 57 MB | 0,98 GB / 83 MB |
+| tomy po xz (jedna kopia) | 47 MB | 142 MB | 237 MB |
+| zapisy KV na dobę przy 96 cyklach (limit 1000): całość / z tomami | 576 / 384 | 1248 / 480 | 1824 / 576 |
+| magazyn KV z tomami: gorąca ×2, tomy ×2 (limit konta 1 GB) | 160 MB | 400 MB | 640 MB |
+| złożenie całej bazy | 11 s, 0,24 GB pamięci | ok. 35 s | ok. 1 min |
+
+Zmierzone: przyrost 1–10 XII, podział i złożenie prawdziwej kopii oraz 27 miesięcy tego przyrostu powielonego na kopii (po 12
+miesiącach 5,2 mln wierszy, złożona baza identyczna z niedzieloną), a przy 12 miesiącach także czas, pamięć i rozmiar po xz.
+Wartości po 3 i 5 latach to prognoza liniowa: zmieni je nowe źródło albo gęstszy kalendarz Sejmu. Czasy pochodzą z obciążonego
+komputera prób, nie z GitHuba.
+
+**Kto musiałby umieć czytać tomy:** `runner/dbstore.py` (manifest, odczyt całości, `restore-prev`) i `runner/cycle.py` (zapis
+części gorącej, zamykanie miesiąca, pakiet dnia z całości). Dostawa (`tools/Build-CloudGiPackage.py`) czyta przez `dbstore`,
+a aplikacja, eksporty i lokalny harmonogram dostają złożoną bazę, więc zostają bez zmian. Bramka magazynu przyjmuje już wolne
+nazwy `gi/db/A/10.xz`…`99.xz` (stan z 16 XII, sprawdzić przed włączeniem). To ok. 250 wierszy kodu i testy: jedna paczka
+z osobnym odbiorem.
+
+**Terminy.** Decyzja najpóźniej **31 III 2027** (przy szybszym przyroście 90 % wypada 29 IV): tydzień na wpięcie i odbiór,
+tydzień cykli tylko z planem podziału, potem jeden miesiąc historii na dobę i dwa tygodnie obserwacji. Bez decyzji do 29 IV
+zostaje rezerwa: limit 1 GiB.
+
+**Zatrzymać, gdy** złożona baza różni się choćby jednym wierszem, odczyt zwrotny którejś kopii tomu się nie zgadza, dostawa
+nie złoży pakietu albo część gorąca nie maleje po zamknięciu miesiąca. Miesiąc zostaje wtedy niezamknięty, a baza niepodzielona.
+
+**Cofnięcie:** złożyć bazę (`merge`) i zapisać ją jak dotąd; tomy zostają nietknięte. Dopóki całość mieści się w limicie odczytu
+(bez zmiany limitu do V–VII 2027, z limitem 1 GiB do VIII–X 2027), wraca się jednym zapisem; później tylko do bazy lokalnej,
+której limity magazynu nie dotyczą. Utrata obu kopii jednego tomu to utrata historii tego miesiąca: rekordy i serie zostają,
+głosy można pobrać ponownie, wcześniejszych wersji treści nie.
+
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 
 `tools/gi_source_rights.py` prowadzi ewidencję warunków i decyzji dla każdego źródła jako dopisywany łańcuch zdarzeń JSONL. Każde zdarzenie jest zapisane kanonicznie i wskazuje SHA-256 poprzedniego wiersza. Nowa wersja rejestru musi bajt w bajt zawierać poprzednią (`check --previous`), więc historii decyzji, dowodów i zmian warunków nie da się usunąć ani przepisać. Dane rejestru leżą prywatnie, obok katalogu praw. To repozytorium zawiera tylko kod i dane syntetyczne w testach.
