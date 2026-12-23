@@ -41,7 +41,11 @@ def run_main():
 class CycleBase(Base):
     def setUp(self):
         super().setUp()
-        self.today = cycle.brief_clock(datetime.now(timezone.utc).replace(hour=21))[0]
+        clock, now = cycle.brief_clock, datetime.now(timezone.utc)
+        frozen = mock.patch.object(cycle, 'brief_clock', lambda moment=None: clock(moment or now))   # północ może wypaść w trakcie testu
+        frozen.start()
+        self.addCleanup(frozen.stop)
+        self.today = cycle.brief_clock(now.replace(hour=21))[0]
         self.brief_n = 0
 
     def brief_env(self, **extra):
