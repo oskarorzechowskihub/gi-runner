@@ -203,6 +203,10 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   nie da się sprawdzić, nie znika sama: każda nowa kopia wymienia ją w `damaged` z kodem 1. Usuń ją dopiero, gdy `status` mówi przy
   niej `DAMAGED`, a przy nowszej `OK`. `NO_ACCESS` to nie uszkodzenie, tylko brak prawa odczytu (niżej: „Nowy komputer albo Windows
   od nowa”), i takiej kopii nie usuwaj: może być dobra i jedyna.
+- Kopia, której bajtów system nie oddaje (zły sektor, zerwany udział sieciowy), mogłaby być dobrą kopią innej bazy, więc nowa nie powstaje
+  obok niej: `LOCAL_COPY_UNREADABLE` z nazwą w `copies`, a następny kwadrans próbuje od nowa. Jeśli to się powtarza, podłącz dysk
+  ponownie, a gdy to nie pomaga, zabierz tę kopię z folderu. Nie zatrzymuje pracy ta, którą według dziennika zapisała ta sama baza albo
+  pominęło `restore`, ani starsza od czytelnej kopii tej bazy: jest wymieniana w `damaged`.
 - Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który przestał odpowiadać i nie zgłasza błędu,
   zatrzymuje też pobieranie.
 - `restore` bierze najnowszą dobrą kopię, wymienia nowsze uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje

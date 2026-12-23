@@ -415,14 +415,15 @@ class LocalRuntime:
 
 def remember(directory, what, result):
     """Ostatni wynik kopii i dostawy zostaje w dzienniku: pythonw nie ma gdzie go wypisać, więc pokazuje go `status`. Po CURRENT (nowa
-    kopia nie była potrzebna) nadal widać, co powiedziała ostatnia zapisana."""
+    kopia nie była potrzebna) nadal widać, co powiedziała ostatnia zapisana, a po FAILED: która to była i co pominęła."""
     with suppress(OSError, ValueError, sqlite3.Error):           # brak tego wpisu nie może zatrzymać pobierania
         with closing(sqlite3.connect((data_dir(str(directory)) / LEDGER).as_uri() + "?mode=rw", uri=True)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS last_results (what TEXT PRIMARY KEY, at TEXT NOT NULL, result TEXT NOT NULL)")
             before = db.execute("SELECT result FROM last_results WHERE what=?", (what,)).fetchone()
-            if before and result.get("copy") == "CURRENT":
+            if before and (kept := {"CURRENT": ("damaged", "not_removed"), "FAILED": ("name", "damaged")}.get(result.get("copy"))):
                 before = json.loads(before[0])
-                result = {**result, **{key: before[key] for key in ("damaged", "not_removed") if key in before}}
+                if before.get("copies_to") == result.get("copies_to"):
+                    result = {**result, **{key: before[key] for key in kept if key in before}}
             db.execute("INSERT OR REPLACE INTO last_results VALUES(?,?,?)", (what, utc_text(now_utc()), json.dumps(result, ensure_ascii=False)))
 
 
@@ -536,7 +537,9 @@ def main(argv=None):
         if args.command == "restore":
             if not args.copies_to:
                 parser.error("restore needs --copies-to")
-            print(json.dumps(restore(args.copies_to, args.data_dir)))
+            result = restore(args.copies_to, args.data_dir)
+            print(json.dumps(result))
+            remember(args.data_dir, "copy", {**result, "copies_to": os.path.abspath(args.copies_to)})       # kopie pominięte teraz nie zatrzymają nowych
             return 0
         if args.command == "status":
             if args.initialize:
