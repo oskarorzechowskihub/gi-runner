@@ -523,8 +523,9 @@ class LocalCopies(Store):
 
     def test_an_own_copy_that_cannot_be_read_does_not_stop_the_next_ones(self):
         """Zły sektor w kopii jedynej bazy: kopie powstają dalej, a nieczytelna jest wymieniana i nie znika."""
-        self.three_copies()                                          # bez zapisu w dzienniku wystarcza nowsza własna
+        self.three_copies()
         oldest = self.names()[-1]
+        self.forget_copies()                                         # bez zapisu w dzienniku wystarcza nowsza własna
         self.slot()
         with not_giving_back(oldest):
             self.assertEqual(self.make()["damaged"], [oldest])
@@ -552,14 +553,89 @@ class LocalCopies(Store):
                 self.slot()
                 self.assertEqual(self.copy(hours=0)[1], {"copy": "FAILED", "error": "LOCAL_COPY_UNREADABLE", "copies": [newest]})
 
+    def test_however_many_own_copies_cannot_be_read_the_next_ones_are_made(self):
+        """Własnej nieczytelnej nie da się poznać po treści, więc pamięta je wszystkie dziennik bazy, a nie tylko ostatnią."""
+        self.slot()
+        planned = self.copy()[1]["name"]
+        self.slot(count=4)
+        extra = self.copy(hours=0)[1]["name"]                        # ręczna, godzinę po planowej
+        with not_giving_back(extra):
+            said = []
+            for _ in range(24):
+                self.slot()
+                said.append(self.copy()[1])
+        self.assertEqual([told["copy"] for told in said], ["CURRENT"] * 19 + ["SAVED"] + ["CURRENT"] * 4)
+        self.assertEqual((said[0]["name"], said[19]["damaged"]), (planned, [extra]))
+        self.assertEqual(LocalRuntime.last_results(self.data)["copy"]["damaged"], [extra])        # `status` pokazuje to też po CURRENT
+        for _ in range(2):
+            self.slot()
+            self.copy(hours=0)
+        with not_giving_back(self.names()[0]), not_giving_back(self.names()[1]):
+            self.slot()
+            self.assertEqual(self.copy(hours=0)[1]["copy"], "SAVED")
+
+    def test_a_copy_is_known_even_if_saving_was_cut_off_right_after_it_appeared(self):
+        self.three_copies()
+        rename = local_copies._rename
+
+        def cut_off(source, target):
+            rename(source, target)
+            if target.parent == self.folder and target.name.startswith("gi-"):
+                raise KeyboardInterrupt
+        self.slot()
+        with mock.patch.object(local_copies, "_rename", cut_off), self.assertRaises(KeyboardInterrupt):
+            self.copy(hours=0)
+        self.assertEqual(len(self.names()), 4)
+        with not_giving_back(self.names()[0]):
+            self.slot()
+            self.assertEqual(self.copy(hours=0)[1]["copy"], "SAVED")
+
+    def forget_copies(self):
+        """Dziennik jak z wcześniejszej wersji programu albo po zmianie ścieżki folderu."""
+        with closing(sqlite3.connect(self.data / LEDGER)) as ledger, ledger:
+            ledger.execute("DROP TABLE known_copies")
+
+    def test_copies_from_before_the_ledger_listed_them_are_known_too(self):
+        """Dziennik z wcześniejszej wersji: tylko ostatni wynik. Mówi o najnowszej, a reszta wpisuje się, gdy choć raz się przeczyta."""
+        away = self.base / "odłączony"
+        self.slot()
+        self.copy()
+        self.slot()
+        newest = self.copy(hours=0)[1]["name"]
+        self.forget_copies()
+        with not_giving_back(newest):
+            os.rename(self.folder, away)
+            self.assertEqual(self.copy()[1]["error"], "LOCAL_COPY_FOLDER_MISSING")        # nie zaciera, którą kopię zapisała ta baza
+            os.rename(away, self.folder)
+            self.assertEqual([(self.slot(), self.copy()[1]["copy"])[1] for _ in range(3)], ["CURRENT"] * 3)
+            self.slot()
+            self.assertEqual(self.copy(hours=0)[1]["copy"], "SAVED")
+        for _ in range(2):
+            self.slot()
+            self.copy(hours=0)
+        self.forget_copies()
+        self.slot()
+        self.assertEqual(self.copy()[1]["copy"], "CURRENT")
+        with not_giving_back(self.names()[0]), not_giving_back(self.names()[1]):
+            self.slot()
+            self.assertEqual(self.copy(hours=0)[1]["copy"], "SAVED")
+
     def test_after_restoring_past_an_unreadable_copy_the_next_ones_are_made(self):
         self.three_copies()
-        newest = self.names()[0]
-        self.data = self.base / "odtworzona"
+        newest, folder, away = self.names()[0], self.folder, self.base / "odłączony"
+        self.data, self.folder = self.base / "odtworzona", self.base / "skrót do kopii"         # ten sam folder pod inną ścieżką
+        if WINDOWS:
+            import _winapi
+            _winapi.CreateJunction(str(folder), str(self.folder))
+        else:
+            self.folder.symlink_to(folder)
         with not_giving_back(newest):
             code, said = self.cli("--data-dir", self.data, "--copies-to", self.folder, "restore")
             self.assertEqual((code, said[0]["restore"], said[0]["damaged"]), (0, "RESTORED_FROM_OLDER_COPY", [newest]))
             self.slot()
+            os.rename(folder, away)
+            self.assertEqual(self.copy(hours=0)[1]["error"], "LOCAL_COPY_FOLDER_MISSING")  # nie zaciera, co pominęło odtworzenie
+            os.rename(away, folder)
             code, said = self.copy(hours=0)
             self.assertEqual((code, said["copy"], said["damaged"]), (1, "SAVED", [newest]))
         self.slot()                                                  # znów się czyta, więc widać, że to inna historia: rozstrzyga właściciel

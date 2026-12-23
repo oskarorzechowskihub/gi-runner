@@ -110,12 +110,24 @@ def _history(db):
 
 
 def _known(db, folder):
-    """Kopie, które ta baza sama zapisała w tym folderze albo już pominęła jako uszkodzone. Mówi o nich ostatni wynik w jej dzienniku."""
+    """Kopie w tym folderze, które ta baza zapisała albo pominęła jako uszkodzone: z jej dziennika (_remember) i z ostatniego wyniku, bo tylko
+    on mówi o pominiętych przez restore i o kopiach sprzed wprowadzenia tego spisu."""
+    known = set()
+    with suppress(sqlite3.Error):                                # dziennik z wcześniejszej wersji nie ma tej tabeli
+        known.update(name for name, in db.execute("SELECT name FROM known_copies WHERE folder=?", (str(folder),)))
     with suppress(*UNREADABLE):                                  # bez harmonogramu nie ma takiego wpisu
         last = json.loads(db.execute("SELECT result FROM last_results WHERE what='copy'").fetchone()[0])
         if Path(last["copies_to"]).resolve() == folder:
-            return {last.get("name"), *last.get("damaged", ())}
-    return set()
+            known.update((last.get("name"), *last.get("damaged", ())))
+    return known
+
+
+def _remember(source, folder, names):
+    """Dopisuje kopie do spisu znanych. Własna, która przestanie się czytać, nie da się już rozpoznać po treści, a nie może zatrzymać następnych."""
+    with suppress(OSError, sqlite3.Error):                       # brak tego wpisu nie może zatrzymać kopii
+        with closing(sqlite3.connect((source / LEDGER).as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS known_copies (folder TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (folder, name))")
+            db.executemany("INSERT OR IGNORE INTO known_copies VALUES(?,?)", [(str(folder), name) for name in names])
 
 
 def _manifest(copy):
@@ -290,6 +302,7 @@ def make(directory, folder, *, hours, keep):
     if not history:
         return {"copy": "WAITING"}                               # żaden kwadrans się jeszcze nie zakończył
     state = _refuse_foreign(present, history, "LOCAL_COPY_FOLDER_OF_ANOTHER_STORE")
+    _remember(source, folder, [copy.name for copy in present if state[copy] == "OK" or copy.name in known])
     # Nieczytelna może być dobrą kopią innej bazy, więc nowa nie powstaje obok niej. Nie zatrzymuje, gdy ta baza ją zna albo gdy jest już
     # nowsza własna: przy dobrej cudzej by nie powstała.
     if unread := [copy.name for copy in takewhile(lambda copy: state[copy] != "OK", present)
@@ -321,6 +334,7 @@ def make(directory, folder, *, hours, keep):
         _sync(work / MANIFEST)
         _sync(work)
         check(work)
+        _remember(source, folder, [final.name])                  # przed zmianą nazwy: po przerwaniu nie zostaje kopia, której baza nie zna
         _rename(work, final)
         _sync(folder)
     except BaseException:
