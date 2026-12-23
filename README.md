@@ -141,15 +141,6 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
 
 ### GI-015 / GI-016 — niezmienne generacje bazy w chmurze (przygotowane, wyłączone)
 
-```sh
-# Tylko odczyt; działa też w dzisiejszym układzie, w którym jest bieżąca i poprzednia generacja:
-python -m runner.dbstore check-all                    # sumy, schemat i integralność każdej, którą wskazuje meta
-python -m runner.dbstore export prev kopia.sqlite3    # current | prev | third do nowego pliku .sqlite3, .xz albo .gz
-# Próba odtworzenia poza produkcją: pusty magazyn w katalogu
-KV_MOCK_DIR=pusty python -m runner.dbstore restore-file kopia.sqlite3 --empty-store --apply
-KV_MOCK_DIR=pusty python -m runner.dbstore check-all
-```
-
 - Zmienna repozytorium `GI_DB_LAYOUT=xz-gen` zapisuje każdą generację pod własną nazwą, której nic nie nadpisuje. Meta
   wskazuje nową dopiero wtedy, gdy cały zapis da się odczytać z powrotem, i wymienia trzy: bieżącą, poprzednią i trzecią,
   ostatnią z wcześniejszej doby UTC. Bez tej zmiany zmiennej układ A/B działa bajt w bajt jak dotąd.
@@ -158,16 +149,6 @@ KV_MOCK_DIR=pusty python -m runner.dbstore check-all
 - Potrzebna jest bramka, która nazwy `gi/db/g/…` przyjmuje, oddaje i usuwa (`DELETE` z odpowiedzią 204). Przy każdej jej
   odmowie cykl zapisuje w A/B i ostrzega, więc zbyt wczesne włączenie niczego nie psuje. Odpowiedzi 429 i 5xx to awaria, jak
   przy każdym innym kluczu.
-- Pierwszy cykl po włączeniu sam przechodzi z A/B. Wyłączenie to `GI_DB_LAYOUT=xz-ab`: najbliższy cykl zapisuje najnowszą bazę
-  w A/B, a trzeci zwykle zostawia sam ten układ. Kod albo bramkę wolno cofnąć dopiero, gdy z podsumowania cyklu zniknie pole
-  `generations`. Wcześniej dawny kod nie przeczyta nowych nazw (kod 3), a dawna bramka ich nie odda, więc cykl niczego nie
-  zapisze, dopóki nie wrócą. Gdy pierwszy cykl po włączeniu zginie przed zapisem mety i układ od razu zostanie wyłączony, pole
-  się nie pojawi, a części tej próby usunie dopiero następne włączenie.
-- `restore-prev`, `restore-third` i `restore-file` zmieniają metę dopiero po sprawdzeniu całej kopii, na warunkach opisanych
-  w `python -m runner.dbstore`. Cykl wznów kilka minut po `--apply`, bo KV pokazuje zmiany z opóźnieniem. Po `--empty-store`
-  pakiet dnia nie powstanie bez jednego cyklu z `GI_BRIEF_SINCE`; mówi o tym wynik polecenia.
-- Podsumowanie cyklu podaje nazwy trzech generacji (`generations.slots`). Gdy zginie sama meta, części spod
-  `gi/db/<nazwa>/0.xz`, `1.xz`… złożone po kolei w jeden plik `.xz` przyjmie `restore-file`.
 - Dwaj piszący naraz nie niszczą sobie danych, bo nie dzielą żadnej nazwy. Wyłączności piszącego klient sam nie zapewni: bramka
   sprawdza numer generacji odczytem przed zapisem. Praca jednego może więc przepaść, i to także przy `meta_visible: true`.
   Temu zapobiegnie dopiero magazyn z atomowym warunkiem.
@@ -179,6 +160,155 @@ KV_MOCK_DIR=pusty python -m runner.dbstore check-all
 - Odbiór na magazynie syntetycznym: proces przerwany po każdej zmianie w magazynie, dwaj piszący w każdym miejscu cyklu,
   opóźniona widoczność, uszkodzone części, odmowy bramki, doba z licznikiem operacji, przejście A/B → generacje → A/B przy
   dawnym czytelniku i odtworzenie trzeciej, gdy dwie nowsze są zepsute. Produkcyjny magazyn chmurowy bez zmian.
+
+#### Baza z chmury: sprawdzenie, kopia na dysk i odtworzenie
+
+Punkty 1–4 niczego w chmurze nie zmieniają i działają także dziś, w układzie A/B: jest w nim bieżąca i poprzednia wersja, bez
+trzeciej. Polecenia wpisuj w katalogu repozytorium, na Windows z `.venv\Scripts\python` zamiast `python`. Potrzebny jest adres
+i hasło bramki magazynu, te same co w sekretach `GI_STORE_URL` i `GI_STORE_TOKEN`. Nie ma ich w repozytorium, a GitHub zapisanego
+sekretu już nie pokaże.
+
+1. Podaj adres i hasło. Znikną razem z oknem. Na Linuksie: `read -r GI_STORE_URL; read -rs GI_STORE_TOKEN; export GI_STORE_URL
+   GI_STORE_TOKEN`.
+
+   ```powershell
+   $env:GI_STORE_URL = Read-Host "Adres bramki"
+   $env:GI_STORE_TOKEN = Read-Host "Hasło bramki"
+   ```
+
+2. Sprawdź wszystkie wersje:
+
+   ```sh
+   python -m runner.dbstore check-all
+   ```
+
+   `current` to bieżąca, `prev` poprzednia, `third` trzecia. `"ok": true` znaczy, że zgadzają się sumy, schemat i integralność
+   bazy. Przy `false` obok jest powód, a polecenie kończy się kodem 1. W układzie A/B cykl w toku nadpisuje poprzednią, więc jej
+   `false` sprawdź jeszcze raz po kilku minutach.
+
+3. Zapisz dobre wersje do plików. To cała baza, więc folder ma być prywatny i poza repozytorium, najlepiej na innym dysku:
+
+   ```sh
+   mkdir "$HOME/gi-chmura"
+   python -m runner.dbstore export current "$HOME/gi-chmura/current.xz"
+   python -m runner.dbstore export prev "$HOME/gi-chmura/prev.xz"
+   python -m runner.dbstore export third "$HOME/gi-chmura/third.xz"
+   ```
+
+   Każda jest przed zapisem sprawdzana, a istniejący plik nie jest zastępowany. Bez trzeciej wersji ostatnie polecenie odpowie
+   „meta nie wymienia trzeciej generacji”. Nazwa z końcówką `.sqlite3` daje zwykłą bazę, `.xz` i `.gz` spakowaną.
+
+4. Wypróbuj plik poza chmurą. Otwórz do tego drugie okno i nie podawaj w nim adresu ani hasła. Na Linuksie:
+   `export KV_MOCK_DIR="$HOME/gi-chmura/proba"`.
+
+   ```powershell
+   $env:KV_MOCK_DIR = "$HOME/gi-chmura/proba"
+   ```
+
+   ```sh
+   python -m runner.dbstore restore-file "$HOME/gi-chmura/prev.xz" --empty-store --apply
+   python -m runner.dbstore check-all
+   ```
+
+   Drugie polecenie ma pokazać `"ok": true`. Zamknij to okno: dopóki istnieje zmienna `KV_MOCK_DIR`, polecenia dotyczą folderu
+   próby, a nie chmury. Folder próby można usunąć.
+
+5. Odtwórz bazę w chmurze, gdy punkt 2 pokazał, że bieżąca jest zła, albo gdy ma złe dane mimo dobrych sum. Najpierw próba bez
+   zapisu; przykład dotyczy trzeciej wersji:
+
+   ```sh
+   python -m runner.dbstore restore-third
+   ```
+
+   | Co jest dobre | Polecenie |
+   |---|---|
+   | poprzednia | `restore-prev` |
+   | tylko trzecia | `restore-third` |
+   | tylko plik z punktu 3 | `restore-file "$HOME/gi-chmura/prev.xz"` |
+
+   Wynik podaje `continuity_floor`, czyli koniec okna ostatniego wydania. Zatrzymaj cykl i powtórz polecenie z tą wartością
+   po `--not-before` (gdy pole jest puste, wpisz koniec okna ostatniego dostarczonego wydania). `gh` musi być zalogowany,
+   a na Linuksie zamiast drugiego polecenia jest `export GI_CYCLE_PAUSED=1`:
+
+   ```sh
+   gh workflow disable gi.yml
+   ```
+
+   ```powershell
+   $env:GI_CYCLE_PAUSED = "1"
+   ```
+
+   ```sh
+   python -m runner.dbstore restore-third --not-before 2026-12-05T19:45:00Z --apply
+   python -m runner.dbstore check-all
+   ```
+
+   Gdy ostatni cykl jeszcze pracuje, polecenie odmówi: powtórz je po kilku minutach. Odmówi też, gdy dane są starsze niż ostatnie
+   wydanie (`older_than_not_before`), bo jego wydarzenia wróciłyby jako nowe. Możesz się na to świadomie zgodzić: wpisz
+   `--allow-older` zamiast `--not-before` z datą. Gdy `check-all` pokazuje już dobrą bieżącą, odczekaj kilka minut, bo magazyn
+   pokazuje zmiany z opóźnieniem, i wznów cykl:
+
+   ```sh
+   gh workflow enable gi.yml
+   ```
+
+   Wycofana wersja zostaje jako poprzednia, więc odtworzenie cofa się tak samo, poleceniem `restore-prev`.
+
+6. Gdy magazyn w chmurze jest całkiem pusty, zrób to samo co w punkcie 5 z poleceniem `restore-file` i dopisanym `--empty-store`.
+   Nowa meta nie zna wtedy końca ostatniego wydania, więc pakiety dnia nie powstaną, dopóki raz go nie podasz. Po 20:45, przy
+   zatrzymanym cyklu, uruchom w tym samym oknie jeden cykl na komputerze i dopiero potem wznów `gi.yml`:
+
+   ```powershell
+   $env:GI_CYCLE_LOCAL_WRITER = "1"
+   $env:GI_DB_LAYOUT = "xz-ab"
+   $env:GI_BRIEF_SINCE = "2026-12-05T19:45:00Z"
+   ```
+
+   ```sh
+   python -m runner.cycle
+   ```
+
+   Robocza kopia bazy zostaje potem w folderze `gi-runner-data` w katalogu tymczasowym systemu. Usuń ją.
+
+7. Gdy zginęła sama meta („brak gi/meta.json”), części bazy nadal leżą w magazynie. Ich nazwy podaje ostatni udany cykl
+   (`generations.slots`), a w układzie A/B to `A` i `B`. To polecenie składa jedną wersję w plik, który trzeba wypróbować jak
+   w punkcie 4:
+
+   ```sh
+   python -c "import sys, itertools, pathlib; from runner.kv import KV; kv = KV.from_env(); pathlib.Path(sys.argv[2]).write_bytes(b''.join(itertools.takewhile(bool, (kv.get(f'gi/db/{sys.argv[1]}/{i}.xz') for i in itertools.count()))))" A "$HOME/gi-chmura/bez-mety.xz"
+   ```
+
+   Samo odtworzenie w chmurze wtedy odmówi, także z `--empty-store`, bo widzi ślady bazy. Usunięcie ich w panelu Cloudflare
+   (`gi/db/A/0.xz`, `gi/db/B/0.xz`, `gi/db.sqlite3.gz`, `gi/db.prev.sqlite3.gz`, `gi/db/g/pending.json`) to osobna decyzja
+   właściciela, nie wcześniej niż po udanej próbie pliku.
+
+#### Generacje: kolejność włączenia i powrót do A/B
+
+1. Zrób punkty 1–4 z poprzedniego rozdziału: obie wersje dobre, pliki na dysku.
+2. Najpierw zmień bramkę, żeby przyjmowała nazwy `gi/db/g/…`. Układ A/B jej nie używa, więc cykl ma dalej kończyć się sukcesem.
+3. Włącz: `gh variable set GI_DB_LAYOUT --body xz-gen` (albo na GitHubie: Settings, Secrets and variables, Actions, Variables).
+4. W podsumowaniu następnego cyklu ma być `"layout": "xz-gen"` i `"meta_visible": true`. Pole `generations_hold` znaczy, że
+   bramka odmówiła: baza jest zapisana w A/B, a pole podaje powód.
+5. Po trzech cyklach `check-all` ma pokazać trzy dobre wersje, bieżącą i poprzednią ze slotem `g/…`, a niedługo po
+   najbliższej północy UTC także trzecią.
+
+Powrót to `gh variable set GI_DB_LAYOUT --body xz-ab`. Najbliższy cykl zapisuje najnowszą bazę w A/B, a trzeci zwykle zostawia sam
+ten układ. Bramkę albo kod wolno cofnąć dopiero, gdy udany cykl nie ma już w podsumowaniu pola `generations`, a `check-all`
+pokazuje `"layout": "xz-ab"` i tylko sloty `A` i `B`. Wcześniej dawny kod nie przeczyta nowych nazw (kod 3), a dawna bramka ich nie
+odda, więc cykl niczego nie zapisze, dopóki nie wrócą. Nieudany cykl też nie ma tego pola i niczego nie dowodzi. Gdy pierwszy
+cykl po włączeniu zginie przed zapisem mety i układ od razu zostanie wyłączony, pole się nie pojawi, a części tej próby usunie
+dopiero następne włączenie.
+
+Czego nie robić:
+
+- Nie cofaj bramki ani kodu przed końcem powrotu i nie włączaj układu, zanim bramka jest zmieniona.
+- Nie używaj `--apply`, gdy cykl pracuje, ani dwóch odtworzeń naraz. `GI_CYCLE_PAUSED=1` tylko potwierdza, że cykl stoi, a zatrzymuje
+  go `gh workflow disable gi.yml`.
+- Nie zmieniaj `GI_DB_LAYOUT` w trakcie odtwarzania.
+- Nie usuwaj ręcznie `gi/meta.json`, `gi/db/g/pending.json` ani części bazy. Zbędne generacje usuwa sam cykl.
+- Nie uruchamiaj `python -m runner.cycle` z adresem bramki inaczej niż w punkcie 6: bez `GI_DB_LAYOUT` program zapisałby bazę
+  w dawnym układzie gzip.
+- Nie wpisuj adresu ani hasła bramki do plików, zgłoszeń i rozmów, a plików z bazą nie kładź w repozytorium, bo jest publiczne.
 
 ### Rejestr praw źródeł (R39, `sd-source-rights-ledger/1`, kandydat)
 

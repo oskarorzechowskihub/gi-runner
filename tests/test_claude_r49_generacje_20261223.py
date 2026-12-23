@@ -6,7 +6,8 @@ Próby: przerwanie po każdej zmianie w magazynie (także zabity proces), dwaj p
 doba 112 cykli z licznikiem operacji, przejście A/B → xz-gen → A/B ze starym czytelnikiem, odzyskanie trzeciej generacji, gdy
 dwie nowsze są zepsute. Zegar podstawiony, bez sieci, produkcji i prawdziwych danych.
 python -m unittest tests.test_claude_r49_generacje_20261223 -v"""
-import contextlib, functools, hashlib, io, itertools, json, lzma, os, sqlite3, subprocess, sys, tempfile, threading, time, unittest
+import contextlib, functools, hashlib, io, itertools, json, lzma, os, re, shlex, sqlite3, subprocess, sys, tempfile, threading, time
+import unittest
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1143,6 +1144,25 @@ class Odzyskanie(Magazyn):
         for ile, env in ((0, {}), (1, {'GI_BRIEF_SINCE': '2026-12-05T19:45:00Z'}), (2, {})):
             self.dobre(1, minuty=1440, GI_BRIEF='1', GI_BRIEF_AFTER_LOCAL='00:00', **env)
             self.assertEqual(len(self.meta().get('brief_refs', ())), ile)
+
+    def test_polecenia_z_README_po_kolei(self):
+        """Właściciel kopiuje polecenia z README. Tu idą w tej samej kolejności, razem z ustawianymi po drodze zmiennymi: sprawdzenie,
+        eksport trzech generacji, próba w katalogu i odtworzenie trzeciej w magazynie."""
+        trzecia, przed = self.baza('third'), dict(self.bramka.store)
+        rozdzial = (TESTY.parent / 'README.md').read_text(encoding='utf-8').split('\n#### Baza z chmury', 1)[1].split('\n#### ', 1)[0]
+        proba, wszystkie = rozdzial.split('\n4. ')[1].split('\n5. ')[0], []
+        for tekst in (rozdzial.split('\n4. ')[0], proba, rozdzial.split('\n5. ')[1].split('\n6. ')[0]):
+            if tekst is not proba and wszystkie:
+                self.assertEqual(self.bramka.store, przed, 'do tej pory magazyn był tylko czytany')
+            blok = [w.strip().replace('$HOME', self.tmp.as_posix()) for w in re.findall(r'^ +(?:python -m runner|\$env:).*$', tekst, re.M)]
+            env = dict(re.findall(r'^\$env:(\w+) = "(.*)"$', '\n'.join(blok), re.M))
+            for args in (shlex.split(w)[3:] for w in blok if w.startswith('python')):
+                (self.tmp / 'gi-chmura').mkdir(exist_ok=True)
+                wynik, odmowa = self.polecenie(*args, **env)
+                self.assertEqual((odmowa, wynik is None), (None, False), args)
+                wszystkie.append(args[0])
+        self.assertEqual(wszystkie, ['check-all', 'export', 'export', 'export', 'restore-file', 'check-all', 'restore-third', 'restore-third', 'check-all'])
+        self.assertEqual((self.baza(), self.meta()['run']), (trzecia, 'restore-third'))
 
     def test_przywrocenie_z_pliku_tuz_po_wlaczeniu(self):
         """Oba sloty A/B są jeszcze wskazane jako poprzednia i trzecia. Kopia z pliku zajmuje slot trzeciej, więc meta jej nie wymienia."""
