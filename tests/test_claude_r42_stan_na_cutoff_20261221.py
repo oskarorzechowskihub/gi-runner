@@ -20,6 +20,7 @@ from contextlib import closing, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +30,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 from gi_sources import newsroom  # noqa: E402
 from gi_sources.adapters.sejm import SejmVotings  # noqa: E402
 from gi_sources.registry import build_adapters  # noqa: E402
-from gi_sources.store import Link, Observation, Series, SourceStore  # noqa: E402
+from gi_sources.runner import MAX_FAILURE_BACKOFF_SECONDS  # noqa: E402
+from gi_sources.store import Link, Observation, Record, Series, SourceStore, utc_text  # noqa: E402
 import gi_editorial_handoff  # noqa: E402
 from test_claude_v51_newsroom_20261220 import NOW, UNTIL, Base, source  # noqa: E402
 
@@ -252,6 +254,15 @@ class PackageGapsAtCutoffForTheWholePopulation(unittest.TestCase):
         self.store.ensure_source(self.source, 900, enabled=False)
         self.assertNotIn(self.source, self.gaps())
 
+    def test_a_slowed_source_is_late_only_after_its_own_interval(self) -> None:
+        # Właściciel wydłużył odstęp do tygodnia: próg jak w ocenie wydania (runner.freshness_limit), nie surowy próg adaptera.
+        cutoff, limit = datetime(2026, 12, 17, 19, 45, tzinfo=timezone.utc), 7 * 86400 + MAX_FAILURE_BACKOFF_SECONDS
+        self.store.ensure_source(self.source, 900)
+        self.store.configure_source(self.source, interval_seconds=7 * 86400)
+        for late, gap in ((1, True), (0, False)):
+            self.run_(utc_text(cutoff - timedelta(seconds=limit + late)), "OK")
+            self.assertEqual(self.source in self.gaps(), gap, late)
+
 
 def _load_build():
     import importlib.util
@@ -317,6 +328,28 @@ class CloudPackageGapsForTheWholePopulation(unittest.TestCase):
         self.assertEqual((package["source_gaps"][0]["last_success_at"], package["source_gaps"][0]["last_status"]), (None, None))
         self.assertIn("`%s`" % third, md)
         self.assertEqual([entry["source_id"] for entry in package["source_state_after_cutoff"]], [first])
+
+    def test_a_slowed_source_is_judged_as_in_the_plan(self) -> None:
+        # Odstęp ustawiony na dobę: próg to 30 h. Lista luk liczyła surowy próg adaptera (6 h), więc ta sama pozycja była
+        # w pakiecie zweryfikowana, a jej źródło stało na liście luk.
+        adapters, slow, late = build_adapters(), "noaa-swpc-geomagnetic", "fcdo-advice-updates"
+
+        def prepare(store: SourceStore, cutoff: datetime) -> None:
+            for sid in adapters:
+                store.ensure_source(sid, adapters[sid].schedule.interval_seconds)
+                if sid in (slow, late):
+                    store.configure_source(sid, interval_seconds=86400)
+                Runs.run_(SimpleNamespace(store=store), sid, utc_text(cutoff - timedelta(hours={slow: 10, late: 31}.get(sid, 0))), "OK")
+            at = utc_text(cutoff - timedelta(hours=10))
+            store.record_fetch(run_id="fixture", source_id=slow, url="https://services.swpc.noaa.gov/", requested_at=at, attempt=1,
+                               status=200, outcome="OK", byte_length=1, elapsed_ms=1, response_sha256="a" * 64, etag=None, last_modified=None)
+            store.put_record(Record("noaa:fixture:1", "noaa_geomagnetic_bulletin", slow, "1", {"code": "WARK05", "serial": 1}, "a" * 64,
+                                    title="Ostrzeżenie", occurred_at=at, document_url="https://www.swpc.noaa.gov/1"),
+                             run_id="fixture", now=at, parser_version="1", rights_ref="fixture")
+
+        package, _ = self.build(prepare)
+        self.assertEqual([event["verification"] for event in package["events"]], ["VERIFIED_OFFICIAL_SOURCE"])
+        self.assertEqual([gap["source_id"] for gap in package["source_gaps"]], [late])
 
 
 if __name__ == "__main__":
