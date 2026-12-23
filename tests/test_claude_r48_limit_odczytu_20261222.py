@@ -39,8 +39,8 @@ class LimitOdczytu(Base):
         code, out = self.cykl(limit)
         self.assertEqual(code, 7, 'odmowa zapisu jak przy bazie za dużej po kompresji')
         self.assertTrue(any(x.startswith('::error::') and str(limit) in x for x in out), out)
-        self.assertIn('nic nie zapisano', json.loads(out[-1])['error'])
-        self.assertEqual(self.pliki(), przed, 'magazyn bajt w bajt bez zmian')
+        self.assertIn('baza i meta bez zmian', json.loads(out[-1])['error'])
+        self.assertEqual({k: v for k, v in self.pliki().items() if k != 'gi__lease.json'}, przed, 'bajt w bajt bez zmian poza notatką (R50)')
         with mock.patch.object(dbstore, 'RAW_READ_LIMIT', limit):
             self.assertEqual(dbstore.load_consistent(self.kv.get, wait=0)[0], meta, 'ostatnia generacja nadal czytelna')
         self.assertEqual(self.cycle('xz-ab'), 0, 'po podniesieniu limitu albo zmniejszeniu bazy cykl zapisuje dalej')

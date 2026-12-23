@@ -26,7 +26,7 @@ Kroki i zabezpieczenia:
 Format bazy w KV (DEC-17): runner.dbstore. Odczyt rozpoznaje układ po meta (gzip-legacy albo xz-ab). Zapis wg GI_DB_LAYOUT:
 `gzip-legacy` (domyślnie — zachowanie sprzed DEC-17) albo `xz-ab` (części xz w slocie A/B, meta jako manifest zapisywany na końcu).
 Powrót: GI_DB_LAYOUT=gzip-legacy — następny cykl czyta bazę z xz i zapisuje ją znów jako gi/db.sqlite3.gz — tylko gdy gzip
-(i odtwarzany prev) mieści się w limicie wartości KV; inaczej nic nie zapisuje (kod 7), a meta zostaje na xz-ab.
+(i odtwarzany prev) mieści się w limicie wartości KV; inaczej baza zostaje w xz-ab (kod 7).
 Zwykła generacja usuwa z meta pola przywrócenia (restored_generation, restored_from, data_at).
 Przełącznik w chmurze: zmienna repozytorium GI_DB_LAYOUT, przekazywana do kroku cyklu w .github/workflows/gi.yml.
 DEC-17 krok 2 (runner.retention), domyślnie wyłączony: GI_DB_COMPACT=1 — przy xz-ab zapisywana jest baza po VACUUM INTO,
@@ -34,7 +34,12 @@ skompresowana presetem 9 (te same dane, mniej bajtów); GI_DB_RETENTION=plan —
 archiwizacji, bez zmian; GI_DB_RETENTION=apply (tylko z GI_DB_COMPACT=1) — raz na dobę archiwum w KV, odczyt zwrotny, DELETE.
 Alarm rozmiaru w chmurze (po udanym zapisie — dane są bezpieczne): gzip-legacy — ::warning:: od 15 MiB, ::error:: i kod 6 od 20 MiB;
 xz-ab — ::warning:: od 75 %, ::error:: i kod 6 od 90 % pułapu MAX_PARTS × PART_BYTES albo limitu odczytu rozpakowanej bazy
-(RAW_READ_LIMIT), zależnie od tego, co bliżej. Baza ponad którykolwiek z nich nie jest zapisywana (kod 7).
+(RAW_READ_LIMIT), zależnie od tego, co bliżej. W gi.yml kod 6 nie psuje przebiegu: wieczorna dostawa rusza od razu tylko po
+udanym cyklu, a bez niego czeka na własny harmonogram, który GitHub uruchamia z opóźnieniem.
+Baza ponad którykolwiek limit nie jest zapisywana (kod 7); zostaje po niej tylko notatka pod osobnym kluczem (dbstore.REFUSAL_KEY).
+Dopóki obowiązuje, cykle kończą się od razu kodem 7 i nie pytają źródeł o dane, których nie da się zapisać. Zwykła próba
+wraca najwcześniej po 30 min, potem coraz rzadziej, aż do 6 h (dbstore.REFUSAL_RETRY), i od razu po zmianie kodu, limitu albo
+przełącznika. Notatka dotyczy jednej generacji, więc udany zapis ją unieważnia.
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
 Porażka źródła w podsumowaniu (`failed_detail`): ostatnie próby z dziennika pobrań (numer, wynik, status HTTP, ms) i dobowy
 profil czasu odpowiedzi tego źródła — bez adresów; sam kod TIMEOUT nie odróżnia zawieszenia od zbyt wolnej odpowiedzi.
@@ -305,6 +310,14 @@ def keep_brief_refs(refs, day, ref, keep=BRIEF_REFS_KEEP):
     return {k: out[k] for k in sorted(out)[-keep:]}
 
 
+def save_conditions(layout):
+    """Od czego zależy, czy baza zmieści się w magazynie: kod, układ, limity, przełączniki. Zmiana któregokolwiek po odmowie
+    zapisu znaczy próbę w najbliższym cyklu (dbstore.held_refusal)."""
+    return {'code': os.environ.get('GITHUB_SHA', ''), 'layout': layout, 'raw_limit': dbstore.RAW_READ_LIMIT,
+            'parts_limit': [dbstore.MAX_PARTS, dbstore.PART_BYTES], 'value_limit': dbstore.KV_VALUE_LIMIT,
+            'compact': os.environ.get('GI_DB_COMPACT') == '1', 'retention': os.environ.get('GI_DB_RETENTION') or 'off'}
+
+
 def gi(*args, timeout=RUN_TIMEOUT):
     return subprocess.run([sys.executable, '-m', 'gi_sources', '--data-dir', str(DATA), *args], capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=timeout)
@@ -351,6 +364,34 @@ def main() -> int:
     except dbstore.Inconsistent as e:
         print(json.dumps({'error': f'baza w KV niespójna z meta ({e}) — nic nie zapisuję'})); return 3
     gen = int(meta.get('generation', 0))
+    conditions, last_refusal = save_conditions(want_layout), dbstore.read_refusal(kv.get, meta)
+
+    def refused(summary, note, next_try):
+        """Kod 7: ::error:: dla człowieka, wiersz podsumowania z size_state dla alarmu magazynu (tools/gi_dispatcher_watch.py)."""
+        whole = 'Zapisane dane są całe. ' if gen else ''        # load_consistent przeczytał je wyżej razem z sumami
+        then = (f'Do {next_try} cykle nie pytają źródeł, chyba że zmieni się kod, limit albo przełącznik' if next_try else
+                'Zapis notatki o tym nie jest potwierdzony, więc następny cykl może zapytać źródła od nowa')
+        room = ('' if conditions['compact'] or want_layout == 'gzip-legacy' else
+                ' Ok. 10 % miejsca zwalnia GI_DB_COMPACT=1 (DEC-17 krok 2, decyzja właściciela).')
+        print(f'::error::Magazyn GI: {dbstore.refusal_text(meta, note)}. {whole}{then}.{room}')
+        print(json.dumps({**summary, 'size_state': 'refused', 'save_refused': {**note, 'next_try': next_try}, 'generation': gen,
+                          'layout': want_layout, **effects()}))
+        return 7
+
+    def refuse(reason):
+        note = dbstore.refusal(meta, last_refusal, conditions, reason, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+        summary['error'], next_try = nothing_written('baza za duża na magazyn'), None
+        try:
+            put(dbstore.REFUSAL_KEY, json.dumps(note).encode(), report_failure=False)
+        except (KVError, Conflict) as e:
+            summary['refusal_note_error'] = type(e).__name__
+        else:
+            summary['error'] = 'baza za duża na magazyn — baza i meta bez zmian, zapisana notatka o odmowie (kv_written_keys)'
+            next_try = dbstore.refusal_next(note)
+        return refused(summary, note, next_try)
+    if dbstore.held_refusal(last_refusal, conditions, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())):
+        return refused({'exit': 1, 'seconds': 0, 'run_skipped': {'reason': 'STORE_REFUSED'},
+                        'error': nothing_written('baza za duża na magazyn, cykl czeka')}, last_refusal, dbstore.refusal_next(last_refusal))
     DATA.mkdir(parents=True, exist_ok=True)
     blob = kv.get(KEY_DB) if dbstore.layout(meta) == 'gzip-legacy' else None  # tylko do kopii prev i przywrócenia przy konflikcie
     if blob is not None and prev_raw is not None and meta.get('sha256'):
@@ -564,9 +605,7 @@ def main() -> int:
         try:
             store, parts = dbstore.stage_xz(raw, meta, preset=retention.COMPACT_PRESET if summary.get('compacted') else 6)
         except dbstore.TooLarge as e:
-            print(f'::error::Baza GI za duża na magazyn KV ({e}) — {nothing_written("baza bez zmian")}; '
-                  'potrzebny krok 2 magazynu')
-            print(json.dumps({**summary, 'error': nothing_written('baza za duża na magazyn'), **effects()})); return 7
+            return refuse(str(e))
         for key, data in parts:          # części najpierw, do slotu, na który nie wskazuje bieżąca meta
             put(key, data)
         new_meta['store'] = store
@@ -581,10 +620,12 @@ def main() -> int:
     else:
         gz = gzip.compress(raw, 6)
         prev_gz = gzip.compress(prev_raw, 6) if blob is None and prev_raw is not None else None  # powrót z xz-ab
-        if max(len(gz), len(prev_gz or b'')) > dbstore.KV_VALUE_LIMIT:  # sprawdzone przed pierwszym zapisem
-            print(f'::error::Baza GI jako gzip ({len(gz)} B) przekracza limit wartości KV — {nothing_written("baza bez zmian")}; '
-                  'gzip-legacy (także powrót z xz-ab) niemożliwy, potrzebny układ xz-ab (DEC-17)')
-            print(json.dumps({**summary, 'error': nothing_written('gzip powyżej limitu wartości KV'), **effects()})); return 7
+        largest = max(len(gz), len(prev_gz or b''))
+        if largest > dbstore.KV_VALUE_LIMIT:                    # sprawdzone przed pierwszym zapisem
+            return refuse(f'{largest} B po gzip > {dbstore.KV_VALUE_LIMIT} B limitu wartości KV: gzip-legacy, także powrót z xz-ab, '
+                          'niemożliwy, potrzebny układ xz-ab')
+        if len(raw) > dbstore.RAW_READ_LIMIT:                   # jak stage_xz: większej bazy nikt nie odczyta
+            return refuse(f'{len(raw)} B rozpakowanej bazy > {dbstore.RAW_READ_LIMIT} B limitu odczytu')
         if blob is not None:
             put(KEY_PREV, blob)
         elif prev_gz is not None:       # powrót z xz-ab: poprzednia generacja jako gzip, czytelnicy legacy znów mają prev
@@ -612,6 +653,7 @@ def main() -> int:
             new_meta['brief_refs'] = keep_brief_refs(meta.get('brief_refs'), today, ref)
             summary['brief'] = pending_brief['counts']
     new_meta['size_state'] = state = dbstore.size_alarm(largest, total, want_layout, raw_bytes=len(raw))
+    share, limit = dbstore.size_used(largest, total, want_layout, raw_bytes=len(raw))
     try:
         put(KEY_META, json.dumps(new_meta).encode(), if_generation=gen)
     except Conflict:
@@ -634,15 +676,16 @@ def main() -> int:
         except (KVError, SystemExit) as e:
             summary['brief_compat_error'] = str(e)[:120]
     print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw), 'layout': want_layout, 'stored_bytes': total,
-                      'largest_value': largest, 'kv_writes': len(written), 'size_state': state}))
-    if state == 'alarm':
-        print(f'::error::Magazyn GI ({want_layout}): największa wartość {largest} B, razem {total} B, rozpakowana baza {len(raw)} B — '
-              'próg alarmu (DEC-17); wymagany następny krok')
-        return 6
-    if state == 'warn':
-        print(f'::warning::Magazyn GI ({want_layout}): największa wartość {largest} B, razem {total} B, rozpakowana baza {len(raw)} B — '
-              'próg ostrzeżenia (gzip-legacy: 15 MiB na wartość; xz-ab: 75 % pułapu części albo limitu odczytu) (DEC-17)')
-    return 0 if r.returncode == 0 else 1
+                      'largest_value': largest, 'kv_writes': len(written), 'size_state': state,
+                      'size_used_pct': int(100 * share), 'size_limit': limit}))
+    if state != 'ok':
+        print(f'::{"error" if state == "alarm" else "warning"}::Magazyn GI ({want_layout}): zajęte {int(100 * share)} % '
+              f'{dbstore.LIMITS[limit]}; największa wartość {largest} B, razem {total} B, rozpakowana baza {len(raw)} B — '
+              + ('próg alarmu (DEC-17); dane zapisane, wymagany następny krok' if state == 'alarm' else
+                 'próg ostrzeżenia (gzip-legacy: 15 MiB na wartość; xz-ab: 75 % pułapu części albo limitu odczytu) (DEC-17)'))
+    if r.returncode:            # porażka źródła zostaje porażką także przy alarmie: kod 6 mówi tylko o miejscu
+        return 1
+    return 6 if state == 'alarm' else 0
 
 
 def cli():

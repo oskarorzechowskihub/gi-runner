@@ -151,7 +151,7 @@ class MultiPart(Base):
         meta, raw = self.snapshot()
         self.assertEqual(len(raw), meta['bytes'])
 
-    def test_too_large_writes_nothing(self):
+    def test_too_large_writes_no_database(self):
         self.cycle()
         before = self.meta()
         tiny = functools.partial(dbstore.stage_xz, part_bytes=1024, max_parts=2)
@@ -345,7 +345,7 @@ class Failures(Base):
             self.assertEqual(self.cycle('gzip-legacy'), 7)
         self.assertTrue(any('::error::' in str(c.args[0]) for c in p.call_args_list))
         self.assertEqual(self.meta(), before, 'meta zostaje na xz-ab')
-        self.assertEqual(sorted(p.name for p in self.kvdir.iterdir()), files, 'odmowa przed pierwszym zapisem')
+        self.assertEqual(sorted(p.name for p in self.kvdir.iterdir()), sorted([*files, 'gi__lease.json']), 'jedyny zapis: notatka o odmowie (R50)')
         self.assertEqual(self.cycle('gzip-legacy'), 0, 'w limicie powrót działa')
 
     def test_apply_requires_github_confirmation(self):
@@ -383,7 +383,7 @@ class Failures(Base):
             self.assertTrue(any('::warning::' in str(c.args[0]) for c in p.call_args_list))
         with mock.patch.multiple(dbstore, CAP_WARN=0, CAP_ALARM=0):
             with mock.patch('builtins.print') as p:
-                self.assertEqual(self.cycle('xz-ab'), 6, 'alarm = czerwony przebieg (powiadomienie GitHub), po udanym zapisie')
+                self.assertEqual(self.cycle('xz-ab'), 6, 'alarm = kod 6 po udanym zapisie (gi.yml: przebieg udany, zgłoszenie STORAGE_SIZE)')
             self.assertTrue(any('::error::' in str(c.args[0]) for c in p.call_args_list))
         self.assertEqual(self.meta()['size_state'], 'alarm')
         self.assertEqual(self.meta()['generation'], 2)

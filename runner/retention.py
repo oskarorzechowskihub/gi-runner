@@ -1,6 +1,7 @@
 """DEC-17 krok 2: kompakcja bazy GI i retencja danych operacyjnych. Domyślnie nieaktywne. Tylko biblioteka standardowa.
 
-Pułap magazynu xz-ab to MAX_PARTS × PART_BYTES po kompresji. Pomiar na rzeczywistej generacji 1739 (17 XII 2026):
+Magazyn xz-ab ma dwa pułapy: RAW_READ_LIMIT rozpakowanej bazy (kończy się pierwszy) i MAX_PARTS × PART_BYTES po kompresji.
+Pomiar na rzeczywistej generacji 1739 (17 XII 2026):
 - `compact`: VACUUM INTO + xz preset 9 (słownik 64 MiB zamiast 8 MiB). Te same dane logiczne, 7,09 → 5,77 MB po xz,
   dekompresja bez zmian (0,4 s); czytelnicy niczego nie zmieniają (lzma.decompress czyta parametry z nagłówka strumienia).
 - retencja: `runs`, `fetch_receipts` i `event_log` (tylko klasa operational) starsze niż KEEP_DAYS to ok. 18 % bazy po xz.
