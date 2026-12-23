@@ -189,6 +189,17 @@ class LocalCopies(Store):
         for copy in copies(self.folder):
             check(copy)
 
+    @unittest.skipUnless(sys.platform == "linux", "tylko na Linuksie ścieżka może mieć bajty spoza UTF-8")
+    def test_a_folder_with_any_name_gets_copies(self):
+        self.folder = self.folder.with_name(os.fsdecode("kopie-ż-".encode() + b"\xff"))
+        self.folder.mkdir()
+        first = self.make()
+        self.assertEqual(first["copy"], "SAVED")
+        self.slot()
+        self.damage(self.folder / first["name"])                    # rozpoznana ze spisu, więc nie zatrzymuje następnej
+        told = self.make()
+        self.assertEqual((told["copy"], told["damaged"]), ("SAVED", [first["name"]]))
+
     def test_keeping_fewer_copies_frees_space_before_the_next_one(self):
         self.three_copies()
         self.slot()

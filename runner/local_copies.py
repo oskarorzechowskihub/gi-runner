@@ -109,12 +109,17 @@ def _history(db):
     return db.execute("SELECT slot, started_at, finished_at, status, missed_slots, counts, error FROM slots WHERE status<>'RUNNING' ORDER BY slot").fetchall()
 
 
+def _name(folder):
+    """Ścieżka do zapisu w bazie. Na Linuksie może mieć bajty spoza UTF-8, których baza nie przyjmie: zapisujemy je jako \\xNN."""
+    return os.fsencode(folder).decode("utf-8", "backslashreplace")
+
+
 def _known(db, folder):
     """Kopie w tym folderze, które ta baza zapisała albo pominęła jako uszkodzone: z jej dziennika (_remember) i z ostatniego wyniku, bo tylko
     on mówi o pominiętych przez restore i o kopiach sprzed wprowadzenia tego spisu."""
     known = set()
     with suppress(sqlite3.Error):                                # dziennik z wcześniejszej wersji nie ma tej tabeli
-        known.update(name for name, in db.execute("SELECT name FROM known_copies WHERE folder=?", (str(folder),)))
+        known.update(name for name, in db.execute("SELECT name FROM known_copies WHERE folder=?", (_name(folder),)))
     with suppress(*UNREADABLE):                                  # bez harmonogramu nie ma takiego wpisu
         last = json.loads(db.execute("SELECT result FROM last_results WHERE what='copy'").fetchone()[0])
         if Path(last["copies_to"]).resolve() == folder:
@@ -127,7 +132,7 @@ def _remember(source, folder, names):
     with suppress(OSError, sqlite3.Error):                       # brak tego wpisu nie może zatrzymać kopii
         with closing(sqlite3.connect((source / LEDGER).as_uri() + "?mode=rw", uri=True)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS known_copies (folder TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (folder, name))")
-            db.executemany("INSERT OR IGNORE INTO known_copies VALUES(?,?)", [(str(folder), name) for name in names])
+            db.executemany("INSERT OR IGNORE INTO known_copies VALUES(?,?)", [(_name(folder), name) for name in names])
 
 
 def _manifest(copy):
