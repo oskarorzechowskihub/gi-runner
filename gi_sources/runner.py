@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from . import APP_VERSION
 from .adapter import Limits, RunContext, SchemaError, SourceAdapter
-from .store import Observation, SourceStore, StoreError, parse_utc, utc_text
+from .store import FUTURE_TOLERANCE_SECONDS, Observation, SourceStore, StoreError, parse_utc, utc_text
 from .transport import (SLOW_RETRY_CEILING_SECONDS, Attempt, HttpClient, RequestBudget, Sender, TransportError,
                         https_sender)
 
@@ -316,11 +316,6 @@ def quiet_delay(store: SourceStore, adapter: SourceAdapter, moment: datetime, de
         return delay
     notes["quiet_interval_seconds"] = quiet
     return quiet
-
-
-# GI-I43: a last success later than now by more than this is an inconsistent clock, not fresh data (the same tolerance as
-# Sergio's GI status, SER-I07).
-FUTURE_TOLERANCE_SECONDS = 60
 
 
 def planned(store: SourceStore, state: Mapping[str, Any], now: datetime) -> tuple[str | None, str | None]:

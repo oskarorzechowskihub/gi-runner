@@ -3,7 +3,8 @@
 Okno limitu dostawcy nie miało górnej granicy, więc po poprawieniu zegara dziennik pobrań z datą np. o 30 dni późniejszą
 wypełniał każde kolejne okno i źródło było pomijane (SKIPPED_REQUEST_WINDOW) aż do tamtej daty. Granica jest wspólną regułą
 zegara GI-I43: teraz + FUTURE_TOLERANCE_SECONDS. Tak samo termin następnego pobrania i przerwa po porażce, zapisane przy takim
-zegarze, kazały harmonogramowi czekać do tamtej daty. Źródło fikcyjne, kontrolowany zegar, bez sieci."""
+zegarze, kazały harmonogramowi czekać do tamtej daty, a blokada po zabitym procesie nie wpuszczała nikogo. Źródło fikcyjne,
+kontrolowany zegar, bez sieci."""
 from __future__ import annotations
 
 import sys
@@ -16,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import test_claude_review_sources_20261218 as review  # noqa: E402
-from gi_sources.adapter import Limits  # noqa: E402
+from gi_sources.adapter import Limits, RunContext  # noqa: E402
 from gi_sources.runner import Scheduler  # noqa: E402
 from gi_sources.store import utc_text  # noqa: E402
 from gi_sources.transport import WireResponse  # noqa: E402
@@ -129,6 +130,28 @@ class Schedule(review.StoreCase):
                         self.assertEqual(both.run_one(self.store, name, "schedule").status, "SKIPPED_BACKOFF")
                 self.assertEqual(len(self.source.calls), calls)
                 self.today += timedelta(days=60)
+
+    def test_a_process_killed_while_the_clock_was_ahead_keeps_nobody_out(self) -> None:
+        for seconds, free in ((60, False), (61, True)):
+            with self.subTest(seconds=seconds):
+                scheduler = self.schedule("zwykle")
+                moment = self.today + timedelta(seconds=seconds)
+                for name in (scheduler.LEASE, "source:zwykle"):                 # tyle zostaje w bazie po zabitym procesie
+                    self.store.db.execute("INSERT OR REPLACE INTO leases VALUES(?,?,?,?)",
+                                          (name, "zabity", utc_text(moment), utc_text(moment + timedelta(days=30))))
+                self.assertEqual(scheduler.acquire(self.store), free)
+                self.assertEqual(scheduler.run_one(self.store, "zwykle", "schedule").ok, free)
+
+    def test_a_working_run_keeps_its_source_when_the_clock_is_set_back(self) -> None:
+        """Przebieg zaczęty przy złym zegarze trwa dalej: pierwszy jego krok po poprawieniu zegara odnawia blokadę."""
+        self.clock.moment = self.today + timedelta(days=30)
+        self.assertTrue(self.store.acquire_lease("source:zwykle", "pracuje", self.clock.now(), 600))
+        context = RunContext(store=self.store, adapter=feed("zwykle"), run_id="fikcyjny", client=None, budget=None,
+                             now=self.clock.now, lease=("source:zwykle", "pracuje", 600))
+        self.clock.moment = self.today
+        with context.unit():
+            pass
+        self.assertFalse(self.store.acquire_lease("source:zwykle", "drugi", self.clock.now(), 600))
 
 
 if __name__ == "__main__":

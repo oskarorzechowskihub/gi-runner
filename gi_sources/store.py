@@ -168,6 +168,11 @@ def utc_text(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# GI-I43: a last success later than now by more than this is an inconsistent clock, not fresh data (the same tolerance as
+# Sergio's GI status, SER-I07).
+FUTURE_TOLERANCE_SECONDS = 60
+
+
 def parse_utc(text: str) -> datetime:
     return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 
@@ -421,11 +426,13 @@ class SourceStore:
                 self.db.execute("UPDATE source_state SET interval_seconds=? WHERE source_id=?", (interval_seconds, source_id))
 
     def acquire_lease(self, name: str, holder: str, now: datetime, ttl_seconds: int) -> bool:
-        """Single-activation guard. An expired lease may be taken over."""
-        stamp = utc_text(now)
+        """Single-activation guard. An expired lease may be taken over, and so may one dated later than now by more than
+        FUTURE_TOLERANCE_SECONDS: its holder's clock ran ahead, so a dead holder would keep everybody out until that date
+        (a working one stamps it anew: RunContext._keep_lease)."""
+        stamp, latest = utc_text(now), utc_text(now + timedelta(seconds=FUTURE_TOLERANCE_SECONDS))
         with self.unit():
-            row = self.db.execute("SELECT holder,expires_at FROM leases WHERE name=?", (name,)).fetchone()
-            if row and row["holder"] != holder and row["expires_at"] > stamp:
+            row = self.db.execute("SELECT holder,acquired_at,expires_at FROM leases WHERE name=?", (name,)).fetchone()
+            if row and row["holder"] != holder and row["expires_at"] > stamp and row["acquired_at"] <= latest:
                 return False
             self.db.execute("INSERT OR REPLACE INTO leases VALUES(?,?,?,?)",
                             (name, holder, stamp, utc_text(now + timedelta(seconds=ttl_seconds))))
