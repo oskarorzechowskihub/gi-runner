@@ -403,7 +403,7 @@ tego miesiąca: rekordy i serie zostają, głosy można pobrać ponownie, wcześ
   Temu zapobiegnie dopiero magazyn z atomowym warunkiem.
 - W pierwszej dobie po włączeniu trzecia wersja leży jeszcze w slocie A/B, więc przerwany zapis zastępczy może ją zepsuć.
   Cykl tego nie zgłasza, pokazuje to `check-all`. Bieżąca i poprzednia są całe.
-- Doba 112 cykli po trzy części to 562 zapisy, 336 usunięć i 1461 odczytów (A/B: 450, 0 i 786) przy darmowych 1000, 1000
+- Doba 112 cykli po trzy części to 562 zapisy, 336 usunięć i 1573 odczyty (A/B: 450, 0 i 898) przy darmowych 1000, 1000
   i 100 000. W magazynie leży najwyżej pięć generacji, dwa sloty A/B i resztki przerwanych zapisów z ostatniej godziny. Ponad
   500 MiB generacji cykl nie zapisze, więc razem to najwyżej ok. 650 MB z darmowego 1 GB.
 - Gdy baza nie mieści się w magazynie (`refused`, rozdział wyżej), cykl zapisuje tylko notatkę `gi/lease.json`: meta, wszystkie
@@ -411,6 +411,19 @@ tego miesiąca: rekordy i serie zostają, głosy można pobrać ponownie, wcześ
 - Odbiór na magazynie syntetycznym: proces przerwany po każdej zmianie w magazynie, dwaj piszący w każdym miejscu cyklu,
   opóźniona widoczność, uszkodzone części, odmowy bramki, doba z licznikiem operacji, przejście A/B → generacje → A/B przy
   dawnym czytelniku i odtworzenie trzeciej, gdy dwie nowsze są zepsute. Produkcyjny magazyn chmurowy bez zmian.
+
+#### Uszkodzona bieżąca baza w układzie A/B
+
+24 grudnia 2026 cykl ruszył osiem sekund po poprzednim. Magazyn pokazał mu jeszcze starą metę, więc zapisał bazę do slotu,
+w którym leżała już nowa. Meta wskazywała potem bazę, której nie było, i każdy następny cykl stawał z kodem 3. Od tej zmiany:
+
+- Cykl w chmurze nadpisuje cokolwiek najwcześniej 120 s po swoim starcie (`KV_VISIBLE_AFTER`) i dopiero po ponownym odczycie mety.
+  Zadania czekają na siebie w kolejce, więc zapis poprzedniego jest wtedy widoczny. Zwykły cykl i tak trwa tyle lub więcej.
+- Gdy bieżąca baza dalej nie zgadza się z metą po 10 minutach od zapisu, a poprzednia jest cała, cykl pracuje na poprzedniej.
+  Zgłasza to ostrzeżeniem i polem `fell_back` w podsumowaniu. Sprawdza to samo co ręczne `restore-prev`: sumy, schemat i to, czy
+  dane nie są starsze niż ostatnie wydanie. Brakujący kwadrans źródła oddają jeszcze raz.
+- Kod 3 zostaje, gdy poprzedniej też brakuje, gdy wydanie objęło nowsze dane albo gdy włączone są generacje `xz-gen`. Powód jest
+  w komunikacie, a dalej prowadzi następny rozdział.
 
 #### Baza z chmury: sprawdzenie, kopia na dysk i odtworzenie
 

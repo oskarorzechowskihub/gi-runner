@@ -47,6 +47,7 @@ REFUSAL = 'save_refused'       # pole w podsumowaniu cyklu i w raportach: notatk
 # dopuszcza tylko nazwy ze swojej listy, a z tej nikt inny nie korzysta.
 REFUSAL_KEY = 'gi/lease.json'
 REFUSAL_RETRY = 30 * 60, 6 * 3600    # s: przerwa po pierwszej odmowie i najdłuższa; podwajana jak przerwa źródła po błędach
+FALL_BACK_AFTER = 600        # s od zapisu mety: wcześniej niezgodna część może być tylko opóźnioną widocznością KV
 
 
 class Inconsistent(Exception):
@@ -578,6 +579,36 @@ def restore_prev_meta(meta, now, which='prev'):
     new['restored_generation'] = p['generation']
     new.pop('restored_from', None)
     return new
+
+
+def fall_back(get, now, nature=GI_NATURE):
+    """Bieżąca baza xz-ab trwale niezgodna z metą, a poprzednia w drugim slocie cała: (meta, surowa baza, numer poprzedniej) do dalszej
+    pracy cyklu. To samo co restore-prev (sumy, check_gi_db, próg ciągłości wydań), tylko bez zapisu: numer generacji zostaje, więc
+    zapis cyklu przechodzi zwykłą kontrolę, a trafia do slotu z uszkodzoną bazą. Inconsistent z powodem, gdy decyduje człowiek."""
+    blob = get(META)
+    meta = parse_meta(blob or b'')
+    p = pointed(meta, 'prev')
+    if not (meta.get('store') or {}).get('format') == p['store']['format'] == FORMAT or p['store']['slot'] == meta['store']['slot']:
+        raise Inconsistent('bieżąca i poprzednia baza nie leżą w slotach A i B')
+    if 'retired' in meta or 'third_store' in meta:
+        raise Inconsistent('magazyn ma jeszcze generacje xz-gen')
+    try:
+        age = (_when(now) - _when(meta['at'])).total_seconds()
+        until = meta.get('last_brief_until')
+        older = bool(until) and _when(p['data_at']) < _when(until)
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        raise Inconsistent('nieczytelny czas w mecie') from e
+    if age < FALL_BACK_AFTER:
+        raise Inconsistent(f'meta ma {round(age)} s, a magazyn pokazuje zapisy z opóźnieniem — następny cykl sprawdzi jeszcze raz')
+    if older:
+        raise Inconsistent(f'dane poprzedniej sięgają {p["data_at"]}, a ostatnie wydanie {until}: potrzebna decyzja właściciela')
+    raw = read_db(get, p)
+    check_gi_db(raw, nature)
+    if get(META) != blob:
+        raise Inconsistent('meta zmieniła się w trakcie odczytu')
+    base = {**restore_prev_meta(meta, now), 'generation': meta['generation']}
+    del base['prev_store']          # uszkodzona: żadna meta nie może jej już wskazać jako dobrej
+    return base, raw, p['generation']
 
 
 def restore_file_plan(raw, meta, now, nature=GI_NATURE):
