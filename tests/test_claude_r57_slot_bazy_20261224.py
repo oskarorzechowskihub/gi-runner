@@ -1,12 +1,12 @@
 """V51 R57: cykl ruszony zaraz po poprzednim widział jeszcze starą metę i nadpisał slot z nową bazą (24 XII 2026, 02:54 UTC).
 
 Meta wskazywała potem bazę, której już nie było, więc każdy następny cykl stawał z kodem 3. Dwie części poprawki:
-- nic nie jest nadpisywane, zanim magazyn na pewno pokaże zapis poprzedniego cyklu (dbstore.KV_VISIBLE_AFTER);
+- baza i pakiet dnia nie są nadpisywane, zanim magazyn pokaże zapis poprzedniego cyklu (dbstore.KV_VISIBLE_AFTER);
 - gdy bieżąca baza jest trwale uszkodzona, a poprzednia w drugim slocie cała, cykl pracuje dalej na poprzedniej
-  (dbstore.fall_back) na tych samych warunkach co ręczne restore-prev.
+  (dbstore.fall_back), chyba że musi o tym zdecydować człowiek.
 Prawdziwy cykl i klient KV na bramce w pamięci z testów R49; zegar i czekanie podstawione, bez sieci i prawdziwych danych.
 python -m unittest tests.test_claude_r57_slot_bazy_20261224 -v"""
-import contextlib, io, itertools, json, sys, time, unittest
+import contextlib, io, itertools, json, os, sqlite3, sys, time, unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -14,6 +14,7 @@ from unittest import mock
 TESTY = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTY.parent), str(TESTY)]
 from runner import cycle, dbstore  # noqa: E402
+from runner.kv import KVError  # noqa: E402
 import test_claude_r49_generacje_20261223 as r49  # noqa: E402
 from test_dbstore import load_tool  # noqa: E402
 
@@ -104,6 +105,22 @@ class StaraMeta(r49.Magazyn):
             dbstore.main(polecenie)
         self.assertEqual([60 < x <= 120 for x in self.przerwy], [True, True])
         self.assertEqual(self.baza(), plik.read_bytes())
+
+    def test_odtworzenie_w_pustym_magazynie_i_folderze_nie_czeka(self):
+        """Nie ma tam poprzedniego cyklu ani opóźnień; próba bez --apply też nie czeka."""
+        self.dobre(2, 'xz-ab')
+        plik = self.tmp / 'kopia.sqlite3'
+        plik.write_bytes(self.baza())
+        folder = {'KV_MOCK_DIR': str(self.tmp / 'folder')}
+        self.dobre(2, 'xz-ab', **folder)
+        with mock.patch.object(dbstore, 'KV_VISIBLE_AFTER', 120), mock.patch.object(time, 'sleep', side_effect=self.przerwy.append), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dbstore.main(['restore-file', str(plik)])
+            with mock.patch.dict(os.environ, folder):
+                dbstore.main(['restore-file', str(plik), '--apply', '--allow-older'])
+            self.bramka.store.clear()
+            dbstore.main(['restore-file', str(plik), '--empty-store', '--apply', '--allow-older'])
+        self.assertEqual((self.przerwy, self.baza()), ([], plik.read_bytes()))
 
     def test_bez_zbednego_czekania(self):
         """Cykl, który trwał dłużej, i cykl na folderze (jeden komputer, bez opóźnień) nie czekają."""
@@ -228,8 +245,12 @@ class Powrot(r49.Magazyn):
     def test_produkcja_nie_przyjmuje_danych_probnych(self):
         """Baza testowa w miejscu poprzedniej: na magazynie w sieci odmowa jak przy zwykłym zapisie."""
         self.uszkodz()
-        self.podstaw_poprzednia(self.baza('prev').replace(b'REAL_PUBLIC_SOURCES', b'TEST_FIXTURE_ONLY__'))
-        self.staje('charakter danych')
+        plik = self.tmp / 'probna.sqlite3'
+        plik.write_bytes(self.baza('prev'))
+        with contextlib.closing(sqlite3.connect(plik)) as con, con:
+            con.execute("UPDATE meta SET value='TEST_FIXTURE' WHERE key='data_nature'")
+        self.podstaw_poprzednia(plik.read_bytes())
+        self.staje('TEST_FIXTURE')
 
     def podstaw_poprzednia(self, raw):
         store, parts = dbstore.manifest(self.meta()['prev_store']['slot'], [dbstore.compress(raw, 'xz')])
@@ -350,6 +371,59 @@ class DwajPiszacy(r49.Magazyn):
         self.zepsuta()
         self.assertIn('nadpisana', out['error'])
 
+    def test_gzip_stara_meta_po_odmowie(self):
+        """Według starej mety cykl przywraca swoją bazę startową, a obowiązuje już inna: tego komunikat nie może nazwać całością."""
+        self.dobre(3, 'gzip-legacy')
+        stara = {k: self.bramka.store[k] for k in (META, dbstore.LEGACY_DB)}
+        self.dobre(1, 'gzip-legacy')
+        self.bramka.widok = {k: itertools.repeat(v) for k, v in stara.items()}
+        kod, out, tekst = self.cykl('gzip-legacy', minuty=1)
+        self.bramka.widok = {}
+        self.assertEqual(kod, 4, tekst)
+        self.zepsuta()
+        self.assertIn('nie wiadomo', out['error'])
+
+    def test_drugi_zapisal_po_naszych_czesciach(self):
+        """Nadpisał je z powrotem swoimi, więc jego baza jest cała i komunikat tak mówi."""
+        for uklad in ('xz-ab', 'gzip-legacy'):
+            with self.subTest(uklad=uklad):
+                self.bramka.store.clear()
+                self.dobre(3, uklad)
+                przed = dict(self.bramka.store)
+                self.dobre(1, uklad, komputer='b')
+                po_drugim = dict(self.bramka.store)
+                self.bramka.store.clear()
+                self.bramka.store.update(przed)
+
+                def drugi(chwila, metoda, klucz):
+                    if (chwila, metoda, klucz) == ('przed', 'PUT', META):
+                        self.wtraca = None
+                        self.bramka.store.update(po_drugim)
+                self.wtraca = drugi
+                kod, out, tekst = self.cykl(uklad)
+                self.assertEqual(kod, 4, tekst)
+                self.baza()
+                self.assertIn('nienaruszona', out['error'])
+
+    def test_odczyt_po_konflikcie_zawodzi(self):
+        self.dobre(3, 'xz-ab')
+        current, get = self.meta(), mock.Mock(side_effect=KVError('odczyt'))
+        klucz = current['store']['parts'][0]['key']
+        nowa = {'sha256': 'n', 'generation': current['generation'] - 1}
+        self.assertIn('nie wiadomo', cycle.conflict_effect(get, current, current['generation'] - 2, nowa, [klucz]))
+        self.assertIn('nienaruszona', cycle.conflict_effect(get, current, current['generation'] - 2, nowa, ['gi/db/inny/0.xz']))
+
+    def test_komunikat_sprawdza_te_baze_o_ktorej_mowi(self):
+        """Magazyn po odmowie pokazał nową metę, a zaraz potem znów dawną, z jej całą bazą w drugim slocie."""
+        self.dobre(2, 'xz-ab')
+        dawna = self.bramka.store[META]
+        self.dobre(1, 'xz-ab')
+        current, magazyn = self.meta(), {**self.bramka.store, META: dawna}
+        klucz = current['store']['parts'][0]['key']
+        nowa = {'sha256': 'n', 'generation': current['generation'] - 1}
+        magazyn[klucz] = b'nadpisane'
+        self.assertIn('nadpisana', cycle.conflict_effect(magazyn.get, current, current['generation'] - 2, nowa, [klucz]))
+
     def test_gzip_zmiana_samej_mety(self):
         """Obca meta opisuje nadal bazę startową: cykl ją przywraca, więc nic nie zginęło."""
         self.dobre(3, 'gzip-legacy')
@@ -381,7 +455,7 @@ class DwajPiszacy(r49.Magazyn):
         nowa = {'generation': 5, 'sha256': 'a' * 64}
         for current in (None, {'generation': 9, 'sha256': 'b' * 64, 'store': {}}):
             with self.subTest(current=current):
-                self.assertIn('nie wiadomo', cycle.conflict_effect(current, 4, nowa, ['gi/db/A/0.xz']))
+                self.assertIn('nie wiadomo', cycle.conflict_effect({}.get, current, 4, nowa, ['gi/db/A/0.xz']))
 
     def test_wlasna_meta_po_zgubionym_potwierdzeniu(self):
         """Odpowiedź na zapis mety ginie, ponowienie dostaje odmowę, a odczyt zwrotny pokazuje raz jeszcze starą. Zapis się udał."""

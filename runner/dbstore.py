@@ -587,7 +587,7 @@ def restore_prev_meta(meta, now, which='prev'):
 
 def fall_back(get, now, nature=GI_NATURE):
     """Bieżąca baza xz-ab trwale niezgodna z metą, a poprzednia w drugim slocie cała: (meta, surowa baza, numer poprzedniej) do dalszej
-    pracy cyklu. To samo co restore-prev (sumy, check_gi_db, próg ciągłości wydań), tylko bez zapisu: numer generacji zostaje, więc
+    pracy cyklu. Jak restore-prev (sumy, check_gi_db, próg z mety), tylko bez zapisu i bez --not-before: numer generacji zostaje, więc
     zapis cyklu przechodzi zwykłą kontrolę, a trafia do slotu z uszkodzoną bazą. Inconsistent z powodem, gdy decyduje człowiek."""
     blob = get(META)
     meta = parse_meta(blob or b'')
