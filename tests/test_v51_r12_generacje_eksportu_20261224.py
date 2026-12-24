@@ -129,7 +129,7 @@ class WriterLeavesOneCompleteSet(unittest.TestCase):
             self.assertEqual({p.relative_to(out): p.read_bytes() for p in (out / first["path"]).rglob("*.json")}, before)
             self.assertEqual(json.loads((out / "snapshot.json").read_bytes())["generation"], first["generation"] + 1)
 
-    def test_only_the_current_and_the_previous_generation_are_kept_and_nothing_else_is_touched(self):
+    def test_generations_are_kept_and_nothing_else_is_touched(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as elsewhere:
             out = Path(tmp)
             write(result("A", T1, ["PL"]), out)
@@ -141,8 +141,9 @@ class WriterLeavesOneCompleteSet(unittest.TestCase):
             for tag in "BCDE":
                 summary = write(result(tag, T2, ["PL"]), out)
             kept = sorted(p.name for p in (out / "generations").iterdir())
-            self.assertEqual(kept, sorted(["4", "5", "notatka.txt", "007"] + (["0"] if sys.platform != "win32" else [])))
-            self.assertEqual(summary["snapshot"]["removed_generations"], 1)
+            # R17 (G3): bez retencji nic nie jest usuwane — wszystkie generacje i cudze pliki zostają (retencja: delta G3b)
+            self.assertEqual(kept, sorted(["1", "2", "3", "4", "5", "notatka.txt", "007"] + (["0"] if sys.platform != "win32" else [])))
+            self.assertNotIn("removed_generations", summary["snapshot"])
             self.assertTrue((Path(elsewhere) / "plik.json").exists())
 
     def test_each_export_has_its_own_generation_in_every_file_and_the_contract_name_is_unchanged(self):

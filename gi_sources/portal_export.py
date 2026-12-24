@@ -21,7 +21,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import time
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
@@ -191,7 +190,6 @@ def write_export(result: dict[str, Any], out: Path, *, generation: int | None = 
                "largest_country_bytes": max(sizes or [0]), "overview": len(result["overview"]),
                "sources": len(result["sources"])} | generation_field | ({"countries_refused": refused} if refused else {})
     if snapshot:
-        previous = _snapshot_generation(out)
         committed = _commit_generation(out, staged_dir, generation, result["generated_at"], texts)
         summary["snapshot"] = {"status": committed, "path": GENERATIONS + "/" + str(generation)}
         if committed != "COMMITTED":        # nowszą generację zatwierdził już inny zapis: jej plików w katalogu głównym nie cofamy
@@ -201,24 +199,9 @@ def write_export(result: dict[str, Any], out: Path, *, generation: int | None = 
     for code in countries:
         _replace(targets[code], texts["countries/%s.json" % code])
     _replace(out / "index.json", texts["index.json"])
-    if snapshot:
-        summary["snapshot"]["removed_generations"] = _prune(out, previous)
+    # V51 R17 (grupa G3): eksport niczego nie usuwa — starsze generacje zostają. Retencja (co i kiedy usuwać) jest osobną
+    # deltą G3b po decyzji S2; do tego czasu katalog rośnie o jeden zestaw na eksport (pomiar R16: ok. 0,7 MB przy 60 krajach).
     return summary
-
-
-def _prune(out: Path, previous: int | None) -> int:
-    """Zostają: bieżąca generacja, poprzednia pełna (wskazana przed tym zapisem) i nowsze od niej (np. zapis w toku). Starsze
-    katalogi generations/<n> (same cyfry, nie dowiązania) są usuwane: dysk nie rośnie bez końca, a dane źródła, któremu cofnięto
-    zgodę na pokazywanie, nie zostają w starych generacjach dłużej niż jeden eksport. Nieusunięte (np. plik otwarty) — następnym razem."""
-    if previous is None:
-        return 0
-    removed = 0
-    for path in (out / GENERATIONS).iterdir():
-        if path.name.isdigit() and path.name == str(int(path.name)) and int(path.name) < previous \
-                and not path.is_symlink() and path.is_dir():
-            shutil.rmtree(path, ignore_errors=True)
-            removed += not path.exists()
-    return removed
 
 
 def _new_generation(out: Path) -> tuple[int, Path]:
