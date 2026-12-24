@@ -418,7 +418,9 @@ def main() -> int:
                 ' Ok. 10 % miejsca zwalnia GI_DB_COMPACT=1 (DEC-17 krok 2, decyzja właściciela).')
         print(f'::error::Magazyn GI: {dbstore.refusal_text(meta, note)}. {whole}{then}.{room}')
         print(json.dumps({**summary, **fallen, 'size_state': 'refused', 'save_refused': {**note, 'next_try': next_try}, 'generation': gen,
-                          'layout': want_layout, **effects()}))
+                          'layout': want_layout, **effects(),
+                          # dziennik powrotów także przy odmowie: bez niego alarm zamknąłby zgłoszenie powrotu, jakby minęły 72 h
+                          **{key: meta[key] for key in ('fell_back_log',) if key in meta}}))
         return 7
 
     def refuse(reason):

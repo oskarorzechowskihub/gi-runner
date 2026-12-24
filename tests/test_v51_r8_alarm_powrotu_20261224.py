@@ -15,6 +15,7 @@ TESTY = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTY.parent), str(TESTY)]
 import test_claude_r49_generacje_20261223 as r49  # noqa: E402
 import test_claude_r57_slot_bazy_20261224 as r57  # noqa: E402
+from runner import dbstore  # noqa: E402
 from test_dbstore import load_tool  # noqa: E402
 
 watch = load_tool('gi_dispatcher_watch')
@@ -50,6 +51,13 @@ class AlarmPowrotu(r49.Magazyn):
         nastepny = self.dobre(1, 'xz-ab')
         self.assertNotIn('fell_back', nastepny)
         self.assertEqual(nastepny['fell_back_log'], [wpis])
+
+    def test_odmowa_zapisu_po_powrocie_niesie_dziennik(self):
+        wpis = self.powrot()
+        with mock.patch.object(dbstore, 'stage_xz', side_effect=dbstore.TooLarge('próba')):
+            kod, out, tekst = self.cykl('xz-ab')
+        self.assertEqual((kod, out['size_state']), (7, 'refused'), tekst)
+        self.assertEqual(out['fell_back_log'], [wpis])
 
     def test_drugi_powrot_nie_zaslania_pierwszego(self):
         pierwszy = self.powrot()
@@ -107,7 +115,7 @@ class OsobneZgloszenie(unittest.TestCase):
         self.gh.comment = lambda nr, tekst: self.kroki.append(('komentarz', numery[nr]))
         self.gh.resolve = lambda nr, tekst: (self.otwarte.pop(numery[nr]), self.kroki.append(('zamknięte', numery[nr])))
 
-    def sprawdz(self, size_state, *powroty, po=timedelta(0)):
+    def sprawdz(self, size_state, *powroty, po=timedelta(0), bledy=0):
         teraz = self.TERAZ + po
         self.gh.runs.return_value = [{'id': 7, 'event': 'schedule', 'status': 'completed', 'conclusion': 'success',
                                       **dict.fromkeys(('created_at', 'updated_at'), (teraz - timedelta(minutes=5)).isoformat())}]
@@ -117,7 +125,7 @@ class OsobneZgloszenie(unittest.TestCase):
         wydruk = io.StringIO()
         with mock.patch.dict(os.environ, {'GI_DRIVE_FIRST_CLOUD_EDITION': ''}):
             self.assertEqual(watch.main([], now=teraz, github=self.gh, out=wydruk), 0)
-        self.assertNotIn('nie wykonał sprawdzenia', wydruk.getvalue())
+        self.assertEqual(wydruk.getvalue().count('nie wykonał sprawdzenia'), bledy)
         return [k for k in self.kroki if k[1] != watch.TITLE]
 
     def test_miejsce_i_powrot_nie_zaslaniaja_sie(self):
@@ -132,6 +140,16 @@ class OsobneZgloszenie(unittest.TestCase):
         self.assertEqual(self.sprawdz('refused', b, a), [('komentarz', powrot)], 'nowy powrót to nowa utrata danych')
         self.assertEqual(self.sprawdz('refused', b, a, po=timedelta(hours=71, minutes=15)), [], 'późniejszy powrót jest jeszcze w oknie')
         self.assertEqual(self.sprawdz('refused', b, a, po=timedelta(hours=73)), [('zamknięte', powrot)])
+
+    def test_blad_jednego_zgloszenia_nie_zatrzymuje_drugiego(self):
+        otworz = self.gh.create
+
+        def awaria(body, title=watch.TITLE):
+            if title == watch.STORAGE_TITLE:
+                raise OSError('przerwane połączenie')
+            otworz(body, title)
+        self.gh.create = awaria
+        self.assertEqual(self.sprawdz('refused', '2026-12-08T09:00:00Z', bledy=1), [('otwarte', watch.FELL_BACK_TITLE)])
 
 
 if __name__ == '__main__':

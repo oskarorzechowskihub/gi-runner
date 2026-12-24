@@ -142,7 +142,7 @@ class BusyFileOnWindows(unittest.TestCase):
             pe.write_export(result("B", T2, ["PL"]), self.out, snapshot=True)
         self.assertEqual(len(calls), 1)
 
-    @unittest.skipUnless(sys.platform == "win32", "prawdziwy zajęty plik: tylko Windows (zadanie windows w CI)")
+    @unittest.skipUnless(sys.platform == "win32", "prawdziwy zajęty plik: tylko Windows")
     def test_windows_reader_holding_the_pointer_open(self):
         handle = open(self.out / "snapshot.json", "rb")
         timer = threading.Timer(0.5, handle.close)

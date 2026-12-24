@@ -602,8 +602,12 @@ def main(argv=None, now=None, github=None, out=None):
         # Miejsce i powrót do poprzedniej kopii: dwa zgłoszenia, bo jedno zna tylko stany miejsca (told) i nie powiadomiłoby o drugim
         issues = {title: {**storage, 'alarms': [a for a in storage['alarms'] if a['code'] == code]}
                   for title, code in ((STORAGE_TITLE, 'STORAGE_SIZE'), (FELL_BACK_TITLE, 'STORAGE_FELL_BACK'))}
-        done = [act(issue, github, dry_run=args.dry_run, title=title) if storage['checked'] else 'none' for title, issue in issues.items()]
-        storage['action'], storage['fell_back_action'] = done
+        for title, key in ((STORAGE_TITLE, 'action'), (FELL_BACK_TITLE, 'fell_back_action')):
+            try:
+                storage[key] = act(issues[title], github, dry_run=args.dry_run, title=title) if storage['checked'] else 'none'
+            except Exception as error:  # noqa: BLE001 — błąd jednego zgłoszenia nie zatrzymuje drugiego
+                storage[key] = f'error: {type(error).__name__}'
+                print(f'::warning::Alarm magazynu nie wykonał sprawdzenia: {type(error).__name__}', file=out)
     except Exception as error:  # noqa: BLE001 — alarm nigdy nie przerywa przebiegu; typ błędu trafia do logu
         print(f'::warning::Alarm magazynu nie wykonał sprawdzenia: {type(error).__name__}', file=out)
         print(json.dumps({'checked_at': iso(now), 'storage_error': type(error).__name__}), file=out)
