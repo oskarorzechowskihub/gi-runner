@@ -155,15 +155,26 @@ def write_export(result: dict[str, Any], out: Path, *, generation: int | None = 
     for code, target in targets.items():                  # checked before anything is written
         if target.resolve().parent != root:
             raise ValueError("EXPORT_PATH_OUTSIDE_COUNTRIES:" + code)
-    (out / "index.json").write_text(_dump(index), encoding="utf-8")
+    # V51 R11: każdy plik podmieniany w całości, index.json na końcu. Przerwany zapis nie zostawia uciętego pliku ani indeksu
+    # z krajem, którego pliku jeszcze nie ma; kraje z innej generacji niż indeks odbiorca poznaje po generated_at w pliku kraju.
     sizes = []
     for code, data in countries.items():
         text = _dump({"contract": CONTRACT, "generated_at": result["generated_at"], "country": code, **generation_field, **data})
-        targets[code].write_text(text, encoding="utf-8")
+        _replace(targets[code], text)
         sizes.append(len(text.encode("utf-8")))
+    _replace(out / "index.json", _dump(index))
     return {"index_bytes": len(_dump(index).encode("utf-8")), "countries": len(sizes),
             "largest_country_bytes": max(sizes or [0]), "overview": len(result["overview"]),
             "sources": len(result["sources"])} | generation_field | ({"countries_refused": refused} if refused else {})
+
+
+def _replace(target: Path, text: str) -> None:
+    staged = target.with_name("." + target.name + ".tmp")
+    try:
+        staged.write_text(text, encoding="utf-8")
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def _dump(value: Any) -> str:
