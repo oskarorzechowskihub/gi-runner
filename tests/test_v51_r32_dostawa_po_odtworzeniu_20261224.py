@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -29,7 +30,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(ROOT / "tools"), str(R
 
 import gi_local_delivery as local  # noqa: E402
 from CloudGiWindow import CUTOFF, WARSAW, planned_window  # noqa: E402
-from runner import local_runtime  # noqa: E402
+from runner import local_copies, local_runtime  # noqa: E402
 from runner.local_copies import make  # noqa: E402
 from runner.local_runtime import LocalRuntime  # noqa: E402
 from test_claude_r46_dostawa_lokalna_20261222 import OK, FakeScheduler  # noqa: E402
@@ -119,6 +120,30 @@ class DeliveryAfterRestore(unittest.TestCase):
         self.assertEqual(self.titles(self.base / "B" / "dostawy"), ["Komunikat r32-1", "Komunikat r32-2"])
         code, reports = self.deliver(B, self.base / "B" / "dostawy")
         self.assertEqual((code, reports[-1]["delivery"]), (0, "READY"))
+
+    def test_a_second_restore_does_not_hide_the_first(self):
+        self.original(copy_after_second=False)
+        B, C = self.base / "B" / "dane", self.base / "C" / "dane"
+        self.restore(B)
+        first = LocalRuntime.last_results(B)["restore"]
+        self.assertEqual(self.slot(B, -0.25, "r32-3"), "SUCCESS")                 # B pracuje dalej i robi własną kopię, już po zamknięciu
+        self.assertEqual(make(B, self.base / "kopie", hours=0, keep=2)["copy"], "SAVED")
+        (C.parent / "dostawy").mkdir(parents=True, mode=0o700)
+        self.assertEqual(self.restore(C), 0)
+        code, reports = self.deliver(C, C.parent / "dostawy")                    # przed poprawką: DELIVERED, 1 z 2 komunikatów
+        self.assertEqual((code, reports[-1]["delivery"], reports[-1]["restored_copy"]), (3, "RESTORE_UNCONFIRMED", first["name"]))
+        self.assertFalse((C.parent / "dostawy" / self.edition.isoformat()).exists())
+
+    def test_there_is_no_restored_store_without_its_note(self):
+        self.original(copy_after_second=False)
+        B = self.base / "B" / "dane"
+        with mock.patch.object(local_copies, "_note_restore", side_effect=sqlite3.OperationalError("database or disk is full")):
+            self.assertNotEqual(self.restore(B), 0)
+        self.assertEqual([path.name for path in B.parent.iterdir()], ["dostawy"])   # ani bazy, ani niedokończonego katalogu
+        with mock.patch.object(local_runtime, "remember"):                        # proces przerwany zaraz po odtworzeniu
+            self.assertEqual(self.restore(B), 0)
+        code, reports = self.deliver(B, self.base / "B" / "dostawy")
+        self.assertEqual((code, reports[-1]["delivery"]), (3, "RESTORE_UNCONFIRMED"), reports)
 
 
 if __name__ == "__main__":

@@ -157,12 +157,13 @@ def archive_gaps(folder):
 def restored_before(directory, since, cutoff):
     """V51 R32: baza odtworzona (local_runtime restore) z kopii, której ostatni kwadrans skończył się przed zamknięciem wydania, a samo
     odtworzenie było po początku jego okna: odczytów z przerwy między kopią a odtworzeniem w tej bazie nie ma, choć na pierwotnym
-    komputerze mogły być. Wpis 'restore' w dzienniku (last_results) albo None."""
-    restored = LocalRuntime.last_results(directory).get('restore')
-    if not restored or not restored.get('name'):
-        return None
-    covered = taken_at(restored['name']) + timedelta(seconds=SLOT_SECONDS)
-    return restored if covered <= cutoff and datetime.fromisoformat(restored['at'].replace('Z', '+00:00')) > since else None
+    komputerze mogły być. Wpis 'restore' w dzienniku (last_results; zapisuje go samo odtworzenie), także wcześniejszy, albo None."""
+    last = LocalRuntime.last_results(directory).get('restore')
+    for restored in [last, *reversed(last.get('earlier', []))] if last else []:
+        covered = taken_at(restored['name']) + timedelta(seconds=SLOT_SECONDS)
+        if covered <= cutoff and datetime.fromisoformat(restored['at'].replace('Z', '+00:00')) > since:
+            return restored
+    return None
 
 
 def deliver(args, edition, last, temp, lost=None):
