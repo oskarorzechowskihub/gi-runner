@@ -72,7 +72,7 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install -r tests/requirements-ci.txt
       - run: python -m unittest discover -s tests -v
-  windows: # IND-008/009/010 na systemie komputera właściciela: tylko testy lokalnego harmonogramu, kopii, dostawy i katalogu eksportu portalu
+  windows: # IND-008/009/010 na systemie komputera właściciela: tylko testy lokalnego harmonogramu, kopii i dostawy
     if: github.event_name == 'pull_request'
     runs-on: windows-2025
     timeout-minutes: 15
@@ -89,6 +89,5 @@ jobs:
           python -m unittest -v test_codex_local_runtime test_claude_ind008_sigterm_20261220
           test_claude_r42_czas_lokalny_20261221 test_claude_r46_dostawa_lokalna_20261222
           test_claude_v51_kopie_lokalne_20261222 test_claude_v51_windows_20261222
-          test_v51_r12_generacje_eksportu_20261224 test_v51_r14_wspolbieznosc_20261224
         env:
           PYTHONPATH: tests
