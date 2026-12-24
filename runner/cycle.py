@@ -8,8 +8,9 @@ Kroki i zabezpieczenia:
   deduplikacji (stałe identyfikatory rekordów) i ponowień z odstępem po błędach źródeł;
 - przed zapisem pełny checkpoint WAL (busy=0, log=checkpointed), PRAGMA integrity_check, a na dokładnych bajtach do zapisu
   dbstore.check_gi_db (integrity, pusty foreign_key_check, wersja i komplet schematu gi_sources, data_nature) — inaczej kod 5
-  bez zapisu bazy; poprzednia baza zostaje jako gi/db.prev.sqlite3.gz; pierwszy zapis najwcześniej KV_VISIBLE_AFTER s po starcie
-  i po ponownym odczycie mety, bo tyle magazyn może pokazywać stan sprzed poprzedniego cyklu; meta zapisywana warunkowo
+  bez zapisu bazy; poprzednia baza zostaje jako gi/db.prev.sqlite3.gz; bazę i pakiet dnia
+  cykl zapisuje najwcześniej dbstore.KV_VISIBLE_AFTER s po starcie i po ponownym odczycie mety, bo tyle magazyn może pokazywać
+  stan sprzed poprzedniego cyklu; meta zapisywana warunkowo
   (If-Generation = generacja z początku cyklu; inny zapisujący → 409 → meta nie zmieniona);
 - ślad skutków (kv_written / kv_written_keys): każdy komunikat o porażce po pierwszym zapisie wymienia zapisane klucze
   (bez wartości) — „nic nie zapisano” tylko przy zerze zapisów;
@@ -77,10 +78,6 @@ CYCLE_BUDGET, SAVE_RESERVE, RUN_TIMEOUT, BRIEF_TIMEOUT, BRIEF_MIN = 1500, 240, 1
 # zapytanie wyjdzie poza własne granice (wynik takiego zabicia: brak statusów źródeł i czerwony cykl bez wskazania źródła)
 RUN_MARGIN = 30
 KV_GRACE = 180
-# KV pokazuje zapis z opóźnieniem (zwykle do 60 s). Cykl, który rusza zaraz po poprzednim, widzi jeszcze starą metę, a „wolny” slot
-# według niej to ten, w którym leży nowa baza (24 XII 2026: nadpisana generacja 2365). Zadania stoją w kolejce `gi-cycle`, więc
-# po tylu sekundach od startu widać na pewno zapis poprzedniego — i dopiero wtedy wolno cokolwiek nadpisać.
-KV_VISIBLE_AFTER = 120
 # GI-019: `run --due` nie startuje, gdy po rezerwie na zapis (i pakiet) zostaje mniej niż RUN_MIN s — dawny wymuszony minimum
 # 60 s potrafił przekroczyć budżet cyklu (limit zadania gi.yml zabija wtedy zapis w połowie części)
 RUN_MIN = 60
@@ -272,6 +269,24 @@ def current_generation(kv):
         return None
 
 
+def conflict_effect(current, gen, new_meta, written, restored=False):
+    """Co konflikt zostawił w magazynie, według mety odczytanej po odmowie (None: nieczytelna). KV pokazuje ją z opóźnieniem, więc
+    komunikat rozróżnia, co wiadomo, a czego nie; rozstrzyga następny cykl, który czyta całą bazę z sumami."""
+    if current is None:
+        return 'mety nie da się teraz odczytać, więc nie wiadomo, czy wskazywana baza jest cała'
+    if current.get('sha256') == new_meta['sha256'] and current.get('generation') == new_meta['generation']:
+        return 'magazyn pokazuje już metę tego cyklu, więc zapis się udał, tylko potwierdzenie zginęło'
+    if current.get('generation', 0) == gen and not restored:
+        return 'magazyn pokazuje jeszcze metę sprzed konfliktu, więc nie wiadomo, czy wskazywana baza jest cała'
+    try:
+        keys = {KEY_DB} if dbstore.layout(current) == 'gzip-legacy' else {p['key'] for p in current['store']['parts']}
+    except dbstore.Inconsistent:
+        return 'obowiązująca meta ma nieznany opis bazy, więc nie wiadomo, czy baza jest cała'
+    if keys & set(written) and not restored:
+        return 'meta nie zmieniona przez ten cykl, ale jej baza nadpisana danymi tego cyklu'
+    return 'meta nie zmieniona przez ten cykl, wskazywana baza nienaruszona'
+
+
 class BriefNotPublished(Exception):
     """Para JSON/MD pakietu nie potwierdzona odczytem zwrotnym: meta nie wskaże pakietu tej daty (GI-012/013)."""
 
@@ -383,17 +398,19 @@ def main() -> int:
         print(f'::warning::Magazyn GI: bieżąca baza (generacja {meta["generation"]}) jest uszkodzona ({e}). Cykl pracuje dalej na '
               f'poprzedniej, sprawdzonej (generacja {fell_back}, dane z {meta["data_at"]}); brakujące zbierze ze źródeł od nowa')
     gen = int(meta.get('generation', 0))
+    fallen = {} if fell_back is None else {'fell_back': {'damaged': gen, 'to': fell_back}}
     conditions, last_refusal = save_conditions(want_layout), dbstore.read_refusal(kv.get, meta)
 
     def refused(summary, note, next_try):
         """Kod 7: ::error:: dla człowieka, wiersz podsumowania z size_state dla alarmu magazynu (tools/gi_dispatcher_watch.py)."""
-        whole = 'Zapisane dane są całe. ' if gen and fell_back is None else ''   # load_consistent przeczytał je wyżej razem z sumami
+        whole = '' if not gen else 'Zapisane dane są całe. ' if fell_back is None else \
+            f'Jest uszkodzona, cała jest poprzednia ({fell_back}). '            # przeczytane wyżej razem z sumami
         then = (f'Do {next_try} cykle nie pytają źródeł, chyba że zmieni się kod, limit albo przełącznik' if next_try else
                 'Zapis notatki o tym nie jest potwierdzony, więc następny cykl może zapytać źródła od nowa')
         room = ('' if conditions['compact'] or want_layout == 'gzip-legacy' else
                 ' Ok. 10 % miejsca zwalnia GI_DB_COMPACT=1 (DEC-17 krok 2, decyzja właściciela).')
         print(f'::error::Magazyn GI: {dbstore.refusal_text(meta, note)}. {whole}{then}.{room}')
-        print(json.dumps({**summary, 'size_state': 'refused', 'save_refused': {**note, 'next_try': next_try}, 'generation': gen,
+        print(json.dumps({**summary, **fallen, 'size_state': 'refused', 'save_refused': {**note, 'next_try': next_try}, 'generation': gen,
                           'layout': want_layout, **effects()}))
         return 7
 
@@ -445,9 +462,7 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             # zakończone jednostki są już zatwierdzone w lokalnej bazie: sprawdzić (integrity_check) i zapisać, nie wyrzucać
             r = subprocess.CompletedProcess(run_args, 124, stdout='', stderr=f'przekroczony limit {round(run_timeout)} s')
-    summary = {'exit': r.returncode, 'seconds': round(time.time() - t0, 1)}
-    if fell_back is not None:
-        summary['fell_back'] = {'damaged': gen, 'to': fell_back}
+    summary = {'exit': r.returncode, 'seconds': round(time.time() - t0, 1), **fallen}
     if run_skipped:
         summary['run_skipped'] = {'reason': 'TIME_BUDGET', 'run_seconds_left': max(0, math.floor(run_timeout)),
                                   'min_seconds': RUN_MIN}
@@ -603,13 +618,18 @@ def main() -> int:
         print(json.dumps({**summary, 'note': nothing_written('błąd cyklu bez zmian w bazie'), **effects()})); return 1
 
     def outdated(visible=False):
-        """Czy obowiązuje już inna generacja niż wczytana. visible: czeka, aż magazyn na pewno pokazuje zapis poprzedniego cyklu."""
-        wait = KV_VISIBLE_AFTER - (time.monotonic() - started) if visible and kv.mock is None else 0
+        """Czy nie wolno nadpisywać: obowiązuje inna generacja niż wczytana albo (visible) bieżąca, uznana na starcie za uszkodzoną,
+        jest jednak cała. visible: najpierw czeka, aż magazyn pokaże zapis poprzedniego cyklu."""
+        wait = dbstore.KV_VISIBLE_AFTER - (time.monotonic() - started) if visible and kv.mock is None else 0
         if wait > 0:
             time.sleep(wait)
-        if current_generation(kv) == gen:
+        if current_generation(kv) != gen:
+            why = 'ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'
+        elif visible and fallen and dbstore.whole(kv.get):
+            why = 'bieżąca baza jest już widoczna w całości — nie nadpisuję'
+        else:
             return False
-        print(json.dumps({**summary, 'error': nothing_written('ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'), **effects()}))
+        print(json.dumps({**summary, 'error': nothing_written(why), **effects()}))
         return True
     if outdated():          # szybka odmowa; rozstrzyga ponowny odczyt tuż przed pierwszym zapisem
         return 4
@@ -726,20 +746,18 @@ def main() -> int:
         try:
             current = dbstore.parse_meta(kv.get(KEY_META) or b'{}')
         except dbstore.Inconsistent:
-            current = {}            # nieczytelna cudza meta: nie przywracamy niczego na ślepo
+            current = None          # nieczytelna cudza meta: nie przywracamy niczego na ślepo
         # przywróć bazę tylko wtedy, gdy cudza meta nadal opisuje NASZĄ bazę startową (obca zmiana samej meta); jeśli inny
         # zapisujący zatwierdził własną bazę, gi/db.sqlite3.gz jest jego — nadpisanie zniszczyłoby spójny stan
         # (w xz-ab części w drugim slocie nie są przez nikogo wskazane)
-        if want_layout == 'gzip-legacy' and blob is not None and current.get('sha256') == meta.get('sha256'):
+        restored = want_layout == 'gzip-legacy' and blob is not None and current is not None and current.get('sha256') == meta.get('sha256')
+        if restored:
             put(KEY_DB, blob)
         if entry is not None:
             summary['pending_listed'] = pending.remember(entry)
         # GI-014: brak promocji ≠ brak zapisów — lista kluczy zapisanych przed konfliktem (części, pakiet, archiwum)
-        shared = {p['key'] for s in (current.get('store'), new_meta.get('store')) for p in (s or {}).get('parts', ())
-                  if (current.get('store') or {}).get('slot') == (new_meta.get('store') or {}).get('slot')}
-        print(json.dumps({**summary, 'error': 'konflikt generacji przy zapisie meta — meta nie zmieniona przez ten cykl, '
-                                              + ('ale jej baza nadpisana częściami tego cyklu: następny cykl wróci do poprzedniej'
-                                                 if shared & set(written) else 'wskazywana baza nienaruszona'), **effects()})); return 4
+        print(json.dumps({**summary, 'error': 'konflikt generacji przy zapisie meta — '
+                                              + conflict_effect(current, gen, new_meta, written, restored), **effects()})); return 4
     if entry is not None:
         shown = generations.visible(kv.get, pointer, new_meta)
         if shown is False:

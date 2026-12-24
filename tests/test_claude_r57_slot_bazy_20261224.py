@@ -1,12 +1,13 @@
 """V51 R57: cykl ruszony zaraz po poprzednim widział jeszcze starą metę i nadpisał slot z nową bazą (24 XII 2026, 02:54 UTC).
 
 Meta wskazywała potem bazę, której już nie było, więc każdy następny cykl stawał z kodem 3. Dwie części poprawki:
-- nic nie jest nadpisywane, zanim magazyn na pewno pokaże zapis poprzedniego cyklu (cycle.KV_VISIBLE_AFTER);
+- nic nie jest nadpisywane, zanim magazyn na pewno pokaże zapis poprzedniego cyklu (dbstore.KV_VISIBLE_AFTER);
 - gdy bieżąca baza jest trwale uszkodzona, a poprzednia w drugim slocie cała, cykl pracuje dalej na poprzedniej
   (dbstore.fall_back) na tych samych warunkach co ręczne restore-prev.
 Prawdziwy cykl i klient KV na bramce w pamięci z testów R49; zegar i czekanie podstawione, bez sieci i prawdziwych danych.
 python -m unittest tests.test_claude_r57_slot_bazy_20261224 -v"""
-import itertools, json, sys, time, unittest
+import contextlib, io, itertools, json, sys, time, unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -14,6 +15,9 @@ TESTY = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTY.parent), str(TESTY)]
 from runner import cycle, dbstore  # noqa: E402
 import test_claude_r49_generacje_20261223 as r49  # noqa: E402
+from test_dbstore import load_tool  # noqa: E402
+
+CZEKANIE, WIEK = dbstore.KV_VISIBLE_AFTER, dbstore.FALL_BACK_AFTER      # przed podstawieniem w testach
 
 META = dbstore.META
 
@@ -37,7 +41,7 @@ class StaraMeta(r49.Magazyn):
         def czekaj(sekundy):
             self.przerwy.append(sekundy)
             self.bramka.widok = {}
-        with mock.patch.object(cycle, 'KV_VISIBLE_AFTER', 120), mock.patch.object(time, 'sleep', side_effect=czekaj):
+        with mock.patch.object(dbstore, 'KV_VISIBLE_AFTER', 120), mock.patch.object(time, 'sleep', side_effect=czekaj):
             wynik = self.cykl(uklad, minuty=1, **env)
         return obowiazuje, wynik
 
@@ -62,11 +66,50 @@ class StaraMeta(r49.Magazyn):
         self.assertEqual((kod, len(pakiet)), (4, 2), tekst)
         self.assertEqual({k: self.bramka.store[k] for k in pakiet}, {k: obowiazuje[k] for k in pakiet})
 
+    def test_zapas_jest_dluzszy_niz_opoznienie_magazynu(self):
+        """Cloudflare podaje 60 s lub więcej; pozostałe testy podstawiają tu własne wartości."""
+        self.assertEqual((CZEKANIE, WIEK), (120, 600))
+
+    def test_czas_cyklu_wlicza_sie_w_czekanie(self):
+        self.dobre(2, 'xz-ab')
+        zegar, zbierz, dodane = time.monotonic, self.zbierz, [0]
+
+        def dlugo(*args, timeout=0):
+            dodane[0] = 100
+            return zbierz(*args, timeout=timeout)
+        with mock.patch.object(dbstore, 'KV_VISIBLE_AFTER', 120), mock.patch.object(time, 'sleep', side_effect=self.przerwy.append), \
+                mock.patch.object(time, 'monotonic', side_effect=lambda: zegar() + dodane[0]), \
+                mock.patch.object(cycle, 'gi', side_effect=dlugo):
+            self.dobre(1, 'xz-ab')
+        self.assertEqual(len(self.przerwy), 1)
+        self.assertTrue(0 < self.przerwy[0] <= 20, self.przerwy)
+
+    def test_reczne_odtworzenie_z_pliku_tez_czeka(self):
+        self.dobre(3, 'xz-ab')
+        stara = self.bramka.store[META]
+        self.dobre(1, 'xz-ab')
+        plik, obowiazuje = self.tmp / 'kopia.sqlite3', dict(self.bramka.store)
+        plik.write_bytes(self.baza('prev'))
+        polecenie = ['restore-file', str(plik), '--apply', '--allow-older']
+        self.bramka.widok = {META: itertools.repeat(stara)}
+
+        def czekaj(sekundy):
+            self.przerwy.append(sekundy)
+            self.bramka.widok = {}
+        with mock.patch.object(dbstore, 'KV_VISIBLE_AFTER', 120), mock.patch.object(time, 'sleep', side_effect=czekaj), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, 'nic nie zapisano'):
+                dbstore.main(polecenie)
+            self.assertEqual(self.bramka.store, obowiazuje)
+            dbstore.main(polecenie)
+        self.assertEqual([60 < x <= 120 for x in self.przerwy], [True, True])
+        self.assertEqual(self.baza(), plik.read_bytes())
+
     def test_bez_zbednego_czekania(self):
         """Cykl, który trwał dłużej, i cykl na folderze (jeden komputer, bez opóźnień) nie czekają."""
         with mock.patch.object(time, 'sleep', side_effect=self.przerwy.append):
             self.dobre(2, 'xz-ab')
-            with mock.patch.object(cycle, 'KV_VISIBLE_AFTER', 120):
+            with mock.patch.object(dbstore, 'KV_VISIBLE_AFTER', 120):
                 self.dobre(2, 'xz-ab', KV_MOCK_DIR=str(self.tmp / 'folder'))
         self.assertEqual(self.przerwy, [])
 
@@ -148,6 +191,51 @@ class Powrot(r49.Magazyn):
         self.assertEqual((kod, 'fell_back' in out), (0, True), tekst)
         self.nadpisana()
 
+    def test_cala_po_czekaniu_zostaje(self):
+        """Długa wysyłka: meta ma już ponad 10 minut, a magazyn pokazuje jeszcze dawną część. Po czekaniu widać, że bieżąca jest cała."""
+        self.dobre(3, 'xz-ab')
+        czesc = dbstore.part_key('B' if self.meta()['store']['slot'] == 'A' else 'A', 0)
+        dawna = self.bramka.store[czesc]
+
+        def wolno(chwila, metoda, klucz):
+            if (chwila, metoda, klucz) == ('przed', 'PUT', czesc):
+                self.teraz += timedelta(minutes=11)
+        self.wtraca = wolno
+        self.dobre(1, 'xz-ab')
+        self.wtraca, obowiazuje = None, dict(self.bramka.store)
+        self.bramka.widok = {czesc: itertools.repeat(dawna)}
+        self.bramka.zapisy.clear()
+        with mock.patch.object(dbstore, 'KV_VISIBLE_AFTER', 120), \
+                mock.patch.object(time, 'sleep', side_effect=lambda _s: self.bramka.widok.clear()):
+            kod, out, tekst = self.cykl('xz-ab', minuty=0)
+        self.assertEqual((kod, self.bramka.zapisy, self.bramka.store), (4, [], obowiazuje), tekst)
+        self.assertIn('widoczna w całości', out['error'])
+        self.assertNotIn('fell_back', self.dobre(1, 'xz-ab'))
+
+    def test_brak_czasu_poprzedniej_liczy_sie_z_bazy(self):
+        self.uszkodz()
+        poprzednia = self.meta()['prev_store']
+        czas = poprzednia.pop('data_at')
+        self.zmien_mete(prev_store=poprzednia)
+        self.dobre(1, 'xz-ab')
+        self.nadpisana()
+        self.assertEqual(self.meta()['prev_store']['data_at'], czas)
+        self.bramka.store.clear()
+        self.uszkodz()
+        self.zmien_mete(prev_store={k: v for k, v in self.meta()['prev_store'].items() if k != 'data_at'}, last_brief_until=self.meta()['at'])
+        self.staje('decyzja właściciela')
+
+    def test_produkcja_nie_przyjmuje_danych_probnych(self):
+        """Baza testowa w miejscu poprzedniej: na magazynie w sieci odmowa jak przy zwykłym zapisie."""
+        self.uszkodz()
+        self.podstaw_poprzednia(self.baza('prev').replace(b'REAL_PUBLIC_SOURCES', b'TEST_FIXTURE_ONLY__'))
+        self.staje('charakter danych')
+
+    def podstaw_poprzednia(self, raw):
+        store, parts = dbstore.manifest(self.meta()['prev_store']['slot'], [dbstore.compress(raw, 'xz')])
+        self.bramka.store.update(parts)
+        self.zmien_mete(prev_store={**self.meta()['prev_store'], **store, 'sha256': dbstore.sha(raw), 'bytes': len(raw)})
+
     def test_decyduje_czlowiek(self):
         def wydanie():
             self.zmien_mete(last_brief_until=self.meta()['at'])
@@ -162,15 +250,20 @@ class Powrot(r49.Magazyn):
             self.zmien_mete(prev_store={**self.meta()['store'], 'generation': 1, 'sha256': 'a' * 64, 'bytes': 1, 'data_at': None})
 
         def obca_baza():
-            raw = self.baza('prev').replace(b'REAL_PUBLIC_SOURCES', b'CUDZE_PUBLIC_SOURCE')
-            store, parts = dbstore.manifest(self.meta()['prev_store']['slot'], [dbstore.compress(raw, 'xz')])
-            self.bramka.store.update(parts)
-            self.zmien_mete(prev_store={**self.meta()['prev_store'], **store, 'sha256': dbstore.sha(raw), 'bytes': len(raw)})
+            self.podstaw_poprzednia(self.baza('prev').replace(b'REAL_PUBLIC_SOURCES', b'CUDZE_PUBLIC_SOURCE'))
         for nazwa, zmien, powod in (
                 ('wydanie obejmuje nowsze dane', wydanie, 'decyzja właściciela'), ('brak poprzedniej', bez_poprzedniej, 'brak poprzedniej'),
                 ('poprzednia też uszkodzona', poprzednia_tez, 'niezgodna z manifestem'), ('jeden slot', ten_sam_slot, 'slotach A i B'),
                 ('to nie baza GI', obca_baza, 'charakter danych'), ('czas zapisu nieczytelny', lambda: self.zmien_mete(at='wczoraj'), 'czas'),
-                ('zostały generacje xz-gen', lambda: self.zmien_mete(retired=[]), 'xz-gen')):
+                ('czas zapisu bez strefy', lambda: self.zmien_mete(at='2026-12-05T10:00:00'), 'czas'),
+                ('czasu zapisu brak', lambda: self.zmien_mete(at=None), 'czas'),
+                ('czas zapisu to liczba', lambda: self.zmien_mete(at=5), 'czas'),
+                ('meta z przyszłości', lambda: self.zmien_mete(at='2027-01-01T00:00:00Z'), 'z opóźnieniem'),
+                ('czas wydania nieczytelny', lambda: self.zmien_mete(last_brief_until='wczoraj'), 'czas'),
+                ('zostały generacje xz-gen', lambda: self.zmien_mete(retired=[]), 'xz-gen'),
+                ('trzecia generacja', lambda: self.zmien_mete(third_store={}), 'xz-gen'),
+                ('odtworzona przez człowieka', lambda: self.zmien_mete(restored_generation=1), 'odtworzył człowiek'),
+                ('odtworzona z pliku', lambda: self.zmien_mete(restored_from='file'), 'odtworzył człowiek')):
             with self.subTest(nazwa):
                 self.bramka.store.clear()
                 self.uszkodz()
@@ -199,12 +292,21 @@ class Powrot(r49.Magazyn):
         self.nadpisana()
 
     def test_odmowa_miejsca_nie_nazywa_danych_calymi(self):
+        """Ani cykl, ani publiczne zgłoszenie alarmu magazynu, które powstaje z jego podsumowania."""
         self.uszkodz()
+        numer, zapisana, watch = self.meta()['generation'], self.meta()['at'], load_tool('gi_dispatcher_watch')
         with mock.patch.object(dbstore, 'stage_xz', side_effect=dbstore.TooLarge('próba')):
             for _ in range(2):          # sama odmowa i cykl, który przy niej czeka
                 kod, _out, tekst = self.cykl('xz-ab')
                 self.assertEqual(kod, 7, tekst)
                 self.assertNotIn('dane są całe', tekst)
+                self.assertIn(f'generacja {numer} z {zapisana}. Jest uszkodzona, cała jest poprzednia ({numer - 1})', tekst)
+                github = mock.Mock()
+                github.jobs.return_value = [{'name': 'cycle', 'id': 1}]
+                github.job_log.return_value = '\n'.join(f'2026-12-24T03:00:00.0000000Z {x}' for x in tekst.splitlines())
+                przebieg = {'id': 7, 'status': 'completed', 'conclusion': 'failure', 'created_at': '2026-12-24T03:00:00Z'}
+                alarm, = watch.evaluate_storage(github, [przebieg], datetime.fromisoformat('2026-12-24T04:00:00+00:00'))['alarms']
+                self.assertIn(f'generacja {numer} jest uszkodzona, cała jest poprzednia ({numer - 1})', alarm['detail'])
 
 
 class DwajPiszacy(r49.Magazyn):
@@ -225,12 +327,77 @@ class DwajPiszacy(r49.Magazyn):
         self.assertIn('nadpisana', out['error'])
         self.assertNotIn('nienaruszona', out['error'])
         self.bramka.bledy.clear()
-        with self.assertRaises(dbstore.Inconsistent):
-            self.baza()
+        self.zepsuta()
         out = self.dobre(1, 'xz-ab')
         self.assertEqual((out['fell_back'], self.generacje(), self.baza('prev')),
                          ({'damaged': numer + 1, 'to': numer}, [numer + 2, numer], dobra))
         self.bramka.bledy.clear()
+
+    def zepsuta(self):
+        with self.assertRaises(dbstore.Inconsistent):
+            self.baza()
+
+    def test_gzip_nadpisana_cudza_baza(self):
+        self.dobre(3, 'gzip-legacy')
+
+        def drugi(chwila, metoda, klucz):
+            if (chwila, metoda, klucz) == ('przed', 'PUT', dbstore.LEGACY_DB):
+                self.wtraca = None
+                self.dobre(1, 'gzip-legacy', minuty=0, komputer='b')
+        self.wtraca = drugi
+        kod, out, tekst = self.cykl('gzip-legacy')
+        self.assertEqual(kod, 4, tekst)
+        self.zepsuta()
+        self.assertIn('nadpisana', out['error'])
+
+    def test_gzip_zmiana_samej_mety(self):
+        """Obca meta opisuje nadal bazę startową: cykl ją przywraca, więc nic nie zginęło."""
+        self.dobre(3, 'gzip-legacy')
+
+        def drugi(chwila, metoda, klucz):
+            if (chwila, metoda, klucz) == ('przed', 'PUT', META):
+                self.wtraca = None
+                self.bramka.store[META] = json.dumps({**self.meta(), 'generation': 9}).encode()
+        self.wtraca = drugi
+        kod, out, tekst = self.cykl('gzip-legacy')
+        self.assertEqual(kod, 4, tekst)
+        self.baza()
+        self.assertIn('nienaruszona', out['error'])
+
+    def test_stara_meta_po_odmowie(self):
+        """24 XII: warunek zapisu widział nową metę, a odczyt po odmowie jeszcze starą. Baza była nadpisana."""
+        self.dobre(3, 'xz-ab')
+        stara = self.bramka.store[META]
+        self.dobre(1, 'xz-ab')
+        self.bramka.widok = {META: itertools.repeat(stara)}         # czekanie za krótkie: magazyn wciąż pokazuje dawny stan
+        kod, out, tekst = self.cykl('xz-ab', minuty=1)
+        self.bramka.widok = {}
+        self.assertEqual(kod, 4, tekst)
+        self.zepsuta()
+        self.assertIn('nie wiadomo', out['error'])
+        self.bramka.bledy.clear()
+
+    def test_nieczytelna_meta_po_odmowie(self):
+        nowa = {'generation': 5, 'sha256': 'a' * 64}
+        for current in (None, {'generation': 9, 'sha256': 'b' * 64, 'store': {}}):
+            with self.subTest(current=current):
+                self.assertIn('nie wiadomo', cycle.conflict_effect(current, 4, nowa, ['gi/db/A/0.xz']))
+
+    def test_wlasna_meta_po_zgubionym_potwierdzeniu(self):
+        """Odpowiedź na zapis mety ginie, ponowienie dostaje odmowę, a odczyt zwrotny pokazuje raz jeszcze starą. Zapis się udał."""
+        self.dobre(3, 'xz-ab')
+        stara, razy = self.bramka.store[META], itertools.count()
+
+        def zrywa(*zadanie):
+            if zadanie != ('po', 'PUT', META) or next(razy):
+                return False
+            self.bramka.widok[META] = iter([stara])
+            return True
+        self.bramka.zrywa = zrywa
+        kod, out, tekst = self.cykl('xz-ab')
+        self.assertEqual(kod, 4, tekst)
+        self.assertIn(str(self.numer), r49.przebiegi(self.baza()))
+        self.assertIn('zapis się udał', out['error'])
 
     def test_zwykly_konflikt_nie_rusza_bazy(self):
         """Ktoś zmienił samą metę albo wrócił do poprzedniej: jego baza leży w innym slocie niż części tego cyklu."""

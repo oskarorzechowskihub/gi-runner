@@ -338,7 +338,9 @@ def evaluate_storage(github, runs, now):
             note = summary.get('save_refused') or {}
             waiting = (f'nie pytają źródeł do {note["next_try"]}, chyba że zmieni się kod, limit albo przełącznik'
                        if note.get('next_try') else 'mogą pytać źródła na darmo, bo zapis notatki o odmowie nie jest potwierdzony')
-            saved = f'ostatnia zapisana generacja {state["generation"]} jest cała' if state['generation'] else 'magazyn jest pusty'
+            fallen = summary.get('fell_back')
+            saved = 'magazyn jest pusty' if not state['generation'] else f'ostatnia zapisana generacja {state["generation"]} jest ' + (
+                f'uszkodzona, cała jest poprzednia ({fallen.get("to")})' if isinstance(fallen, dict) else 'cała')
             state['alarms'].append({'code': 'STORAGE_SIZE',
                                     'detail': f'baza nie mieści się w magazynie i nie jest zapisywana od {note.get("since")} '
                                               f'({note.get("reason")}); {saved}. Nowych danych nie ma, a dostawy staną, gdy skończą '
