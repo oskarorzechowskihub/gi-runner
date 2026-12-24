@@ -153,7 +153,7 @@ class Magazyn(unittest.TestCase):
                   mock.patch.object(cycle, 'brief_clock', side_effect=lambda: zegar(self.teraz)),
                   mock.patch.object(time, 'gmtime', side_effect=lambda s=None: gmtime(self.teraz.timestamp() if s is None else s)),
                   mock.patch.object(generations, 'READBACK_WAITS', (0, 0, 0)),
-                  mock.patch.object(cycle, 'KV_VISIBLE_AFTER', 0),
+                  mock.patch.object(dbstore, 'KV_VISIBLE_AFTER', 0),
                   mock.patch.object(dbstore, 'stage_xz', side_effect=czesci(self.CZESCI)),
                   mock.patch.object(dbstore, 'compress', side_effect=lambda raw, kodowanie, preset=6: pakuj(
                       raw, kodowanie, preset if self.PRESET is None else self.PRESET)),
@@ -376,7 +376,7 @@ def osobny_cykl():
     def zbierz(*_args, timeout=0):
         return dopisz_przebieg(f'proces-{os.getpid()}', time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
     with mock.patch.object(cycle, 'gi', side_effect=zbierz), mock.patch.object(dbstore, 'stage_xz', side_effect=czesci(2)), \
-            mock.patch.object(cycle, 'KV_VISIBLE_AFTER', 0), \
+            mock.patch.object(dbstore, 'KV_VISIBLE_AFTER', 0), \
             mock.patch.object(time, 'gmtime', side_effect=lambda s=None: gmtime(teraz if s is None else s)):
         sys.exit(cycle.cli())
 

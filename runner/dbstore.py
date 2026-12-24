@@ -48,6 +48,10 @@ REFUSAL = 'save_refused'       # pole w podsumowaniu cyklu i w raportach: notatk
 REFUSAL_KEY = 'gi/lease.json'
 REFUSAL_RETRY = 30 * 60, 6 * 3600    # s: przerwa po pierwszej odmowie i najdłuższa; podwajana jak przerwa źródła po błędach
 FALL_BACK_AFTER = 600        # s od zapisu mety: wcześniej niezgodna część może być tylko opóźnioną widocznością KV
+# KV pokazuje zapis z opóźnieniem (Cloudflare podaje 60 s lub więcej). Kto zaczyna zaraz po poprzednim cyklu, widzi jeszcze starą
+# metę, a „wolny” slot według niej to ten, w którym leży nowa baza (24 XII 2026: nadpisana generacja 2365). Zadania stoją w kolejce
+# `gi-cycle`, więc po tylu sekundach od startu widać zapis poprzedniego — i dopiero wtedy wolno zastąpić bazę, metę albo pakiet dnia.
+KV_VISIBLE_AFTER = 120
 
 
 class Inconsistent(Exception):
@@ -592,23 +596,37 @@ def fall_back(get, now, nature=GI_NATURE):
         raise Inconsistent('bieżąca i poprzednia baza nie leżą w slotach A i B')
     if 'retired' in meta or 'third_store' in meta:
         raise Inconsistent('magazyn ma jeszcze generacje xz-gen')
+    if 'restored_generation' in meta or 'restored_from' in meta:
+        raise Inconsistent('bieżącą odtworzył człowiek, więc poprzednia to ta, którą wycofał')
     try:
         age = (_when(now) - _when(meta['at'])).total_seconds()
-        until = meta.get('last_brief_until')
-        older = bool(until) and _when(p['data_at']) < _when(until)
     except (AttributeError, KeyError, TypeError, ValueError) as e:
         raise Inconsistent('nieczytelny czas w mecie') from e
     if age < FALL_BACK_AFTER:
         raise Inconsistent(f'meta ma {round(age)} s, a magazyn pokazuje zapisy z opóźnieniem — następny cykl sprawdzi jeszcze raz')
-    if older:
-        raise Inconsistent(f'dane poprzedniej sięgają {p["data_at"]}, a ostatnie wydanie {until}: potrzebna decyzja właściciela')
     raw = read_db(get, p)
     check_gi_db(raw, nature)
+    data_at, until = p['data_at'] or data_time(raw), meta.get('last_brief_until')
+    try:
+        older = bool(until) and _when(data_at) < _when(until)
+    except (AttributeError, TypeError, ValueError) as e:
+        raise Inconsistent('nieczytelny czas danych albo wydania w mecie') from e
+    if older:
+        raise Inconsistent(f'dane poprzedniej sięgają {data_at}, a ostatnie wydanie {until}: potrzebna decyzja właściciela')
     if get(META) != blob:
         raise Inconsistent('meta zmieniła się w trakcie odczytu')
-    base = {**restore_prev_meta(meta, now), 'generation': meta['generation']}
+    base = {**restore_prev_meta(meta, now), 'generation': meta['generation'], 'at': meta['at'], 'data_at': data_at}
     del base['prev_store']          # uszkodzona: żadna meta nie może jej już wskazać jako dobrej
     return base, raw, p['generation']
+
+
+def whole(get):
+    """Czy meta i baza, na którą wskazuje, są teraz całe — jeden odczyt, bez ponawiania."""
+    try:
+        read_db(get, parse_meta(get(META) or b''))
+    except Inconsistent:
+        return False
+    return True
 
 
 def restore_file_plan(raw, meta, now, nature=GI_NATURE):
@@ -731,7 +749,7 @@ def main(argv=None):
     import os, sys
     from pathlib import Path
     from .kv import KV
-    args = argv if argv is not None else sys.argv[1:]
+    args, started = argv if argv is not None else sys.argv[1:], time.monotonic()
     empty, lost = '--empty-store' in args, args[:1] == ['restore-meta']
     last = args[args.index('--last-generation') + 1:][:1] if '--last-generation' in args else None
     if not args or args[0] not in ('check', 'check-all', 'export', 'restore-prev', 'restore-third', 'restore-file', 'restore-meta') \
@@ -838,6 +856,10 @@ def main(argv=None):
             raise SystemExit(f"w {args[1]} dane sięgają {new.get('data_at')}, a nowsza cała baza leży w: "
                              + ', '.join(f'{slot} ({at})' for slot, at in newer.items()) + ' — wybierz ją albo świadomie starszą '
                              '(--take-older): następne cykle zastąpiłyby nowszą; nic nie zapisano')
+        if puts and not empty and kv.mock is None:      # ostatni cykl mógł skończyć się przed chwilą: „wolny” slot trzyma wtedy jego bazę
+            time.sleep(max(0, KV_VISIBLE_AFTER - (time.monotonic() - started)))
+            if kv.get(META) != blob:
+                raise SystemExit('gi/meta.json zmieniła się po starcie polecenia (zapis ostatniego cyklu) — powtórz je; nic nie zapisano')
         for key, data in puts:
             kv.put(key, data)
         if lost and kv.get(META) != blob:       # odczyt sprzed sprawdzania bazy mógł być chwilowo zły albo ktoś metę już naprawił

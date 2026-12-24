@@ -417,12 +417,15 @@ tego miesiąca: rekordy i serie zostają, głosy można pobrać ponownie, wcześ
 24 grudnia 2026 cykl ruszył osiem sekund po poprzednim. Magazyn pokazał mu jeszcze starą metę, więc zapisał bazę do slotu,
 w którym leżała już nowa. Meta wskazywała potem bazę, której nie było, i każdy następny cykl stawał z kodem 3. Od tej zmiany:
 
-- Cykl w chmurze nadpisuje cokolwiek najwcześniej 120 s po swoim starcie (`KV_VISIBLE_AFTER`) i dopiero po ponownym odczycie mety.
-  Zadania czekają na siebie w kolejce, więc zapis poprzedniego jest wtedy widoczny. Zwykły cykl i tak trwa tyle lub więcej.
+- Cykl w chmurze zapisuje bazę, metę i pakiet dnia najwcześniej 120 s po swoim starcie (`KV_VISIBLE_AFTER`) i po ponownym odczycie
+  mety. Zadania czekają na siebie w kolejce, więc zapis poprzedniego powinien być wtedy widoczny. Najkrótsze cykle trwają przez to
+  ok. 2 minuty zamiast pół. Tak samo czeka ręczne `restore-file`.
 - Gdy bieżąca baza dalej nie zgadza się z metą po 10 minutach od zapisu, a poprzednia jest cała, cykl pracuje na poprzedniej.
-  Zgłasza to ostrzeżeniem i polem `fell_back` w podsumowaniu. Sprawdza to samo co ręczne `restore-prev`: sumy, schemat i to, czy
-  dane nie są starsze niż ostatnie wydanie. Brakujący kwadrans źródła oddają jeszcze raz.
-- Kod 3 zostaje, gdy poprzedniej też brakuje, gdy wydanie objęło nowsze dane albo gdy włączone są generacje `xz-gen`. Powód jest
+  Zgłasza to ostrzeżeniem i polem `fell_back` w podsumowaniu. Sprawdza sumy, schemat i to, czy dane nie są starsze niż koniec okna
+  ostatniego pakietu dnia zapisany w mecie. Tuż przed zapisem czyta bieżącą jeszcze raz i zostawia ją, gdy jest jednak cała.
+  Brakujący kwadrans źródła oddają jeszcze raz.
+- Kod 3 zostaje, gdy poprzedniej też brakuje, gdy pakiet dnia objął nowsze dane, gdy bieżącą odtworzył człowiek albo gdy włączone są
+  generacje `xz-gen`. Powód jest
   w komunikacie, a dalej prowadzi następny rozdział.
 
 #### Baza z chmury: sprawdzenie, kopia na dysk i odtworzenie
