@@ -210,6 +210,30 @@ class LocalCopies(Store):
         self.make(keep=2)
         self.assertFalse(oldest.exists())
 
+    def test_a_kept_newest_copy_does_not_count_and_its_damage_shows(self):
+        self.three_copies()
+        newest, middle, oldest = copies(self.folder)
+        (newest / "ZACHOWAJ").touch()
+        self.slot()
+        self.assertNotIn("damaged", self.make(keep=2))
+        self.assertEqual([copy.name for copy in copies(self.folder)][1:], [newest.name, middle.name])      # dwie zwykłe i zachowana
+        self.damage(newest)
+        for _ in range(3):                                       # zwykła po takim czasie by zniknęła, a ta zostaje i jest zgłaszana
+            self.slot()
+            told = self.make(keep=2)
+        self.assertEqual(told["damaged"], [newest.name])
+        self.assertEqual([copy.name for copy in copies(self.folder)][2:], [newest.name])
+
+    def test_nothing_goes_while_the_newest_copy_is_damaged_even_if_kept(self):
+        self.three_copies()
+        newest = copies(self.folder)[0]
+        (newest / "ZACHOWAJ").touch()
+        self.damage(newest)
+        before = self.names()
+        self.slot()
+        self.make(keep=2)
+        self.assertEqual(self.names()[1:], before)
+
     def changed(self, copy, name, script):
         """Dobra kopia, którą zrobiła inna wersja programu: inna treść i zgodna z nią suma."""
         with closing(sqlite3.connect(copy / name)) as db:
@@ -237,6 +261,11 @@ class LocalCopies(Store):
                 self.assertEqual(refused.exception.names, [newest.name])
                 self.assertIn(said, refused.exception.help)
                 self.assertFalse((self.base / "nowe").exists())
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    code = local_runtime.main(["--data-dir", str(self.data), "--copies-to", str(self.folder), "status"])
+                report = json.loads(output.getvalue())           # właściciel dowiaduje się o tym teraz, a nie po awarii
+                self.assertEqual((code, report["copies"][newest.name], report["newest_copy"]["state"]), (1, "SCHEMA_UNSUPPORTED", "SCHEMA_UNSUPPORTED"))
 
     def test_a_store_without_its_full_schema_is_neither_taken_over_nor_run(self):
         taken = self.base / "przejęta"
@@ -248,6 +277,20 @@ class LocalCopies(Store):
             self.runtime(taken, initialize=True).__enter__()
         self.assertIn("fetch_receipts_no_update", local_runtime.named(refused.exception)["help"])
         self.assertFalse((taken / LEDGER).exists())
+        with closing(sqlite3.connect(taken / DB_NAME)) as db:
+            db.execute("PRAGMA user_version=2")
+        with self.assertRaisesRegex(local_runtime.LocalRuntimeError, "^LOCAL_RUNTIME_SOURCE_SCHEMA$") as refused:
+            self.runtime(taken, initialize=True).__enter__()
+        self.assertIn("inna wersja programu", local_runtime.named(refused.exception)["help"])
+
+    def test_a_ledger_of_another_version_is_refused_unchanged(self):
+        with closing(sqlite3.connect(self.data / LEDGER)) as db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("PRAGMA user_version=2")
+        before = (self.data / LEDGER).read_bytes()
+        with self.assertRaisesRegex(local_runtime.LocalRuntimeError, "^LOCAL_RUNTIME_LEDGER_VERSION$"):
+            self.runtime(self.data).__enter__()
+        self.assertEqual((self.data / LEDGER).read_bytes(), before)
 
     @unittest.skipUnless(sys.platform == "linux", "tylko na Linuksie ścieżka może mieć bajty spoza UTF-8")
     def test_a_folder_with_any_name_gets_copies(self):

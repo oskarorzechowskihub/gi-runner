@@ -274,7 +274,7 @@ def verdict(copy, unread="DAMAGED"):
 def states(directory, folder):
     """Stan każdej kopii do pokazania, od najnowszej; OTHER_STORE i NO_ACCESS zatrzymują kopiowanie. Gdy bazy już nie ma, porównanie
     jest z najnowszą dobrą kopią, tak jak przy odtwarzaniu. Gdy jest, ale jej dziennika nie da się odczytać, nie ma z czym porównać
-    dobrych kopii ani z czego robić nowych: STORE_UNREADABLE."""
+    dobrych kopii ani z czego robić nowych: STORE_UNREADABLE. SCHEMA_UNSUPPORTED: cała, ale z innej wersji programu; `restore` jej odmówi."""
     with permitted("LOCAL_COPY_NO_ACCESS"):
         present = copies(Path(folder).resolve())
     ledger, state, history = data_dir(str(directory)) / LEDGER, {copy: verdict(copy) for copy in present}, None
@@ -287,8 +287,8 @@ def states(directory, folder):
             if usable and not ledger.exists():
                 with _reading(usable[0]), _open(usable[0] / LEDGER) as db:
                     history = _history(db)
-    return {copy.name: state[copy] if copy not in usable else "STORE_UNREADABLE" if history is None else _state(copy, history)
-            for copy in present}
+    told = {copy: state[copy] if copy not in usable else "STORE_UNREADABLE" if history is None else _state(copy, history) for copy in present}
+    return {copy.name: _restorable(copy) if told[copy] == "OK" else told[copy] for copy in present}
 
 
 def _rotate(folder, keep, history):
@@ -297,8 +297,9 @@ def _rotate(folder, keep, history):
     i tego, czego nie dało się usunąć."""
     present, stuck = copies(folder), []
     ours = [copy for copy in present if _ours(copy, history)]
-    state = {copy: verdict(copy) for copy in present if copy not in ours[2:]}
-    for old in [copy for copy in ours if not kept(copy)][keep:] if all(state[copy] == "OK" for copy in ours[:2]) else []:
+    stay = [copy for copy in ours if kept(copy)]                 # ta zostaje na lata, więc jej uszkodzenie też musi być widoczne
+    state = {copy: verdict(copy) for copy in present if copy not in ours[2:] or copy in stay}
+    for old in [copy for copy in ours if copy not in stay][keep:] if all(state[copy] == "OK" for copy in ours[:2]) else []:
         try:
             _rename(old, old.with_name(f".{old.name}.czesc"))    # najpierw nazwa, potem pliki: po przerwaniu nic nie wygląda jak kopia
         except OSError:
@@ -365,14 +366,27 @@ def make(directory, folder, *, hours, keep):
             **({"not_removed": left} if left else {})}
 
 
+def _schema_problem(copy):
+    with _reading(copy), _open(copy / DB_NAME) as db, _open(copy / LEDGER) as ledger:
+        if (version := ledger.execute("PRAGMA user_version").fetchone()[0]) != LEDGER_VERSION:
+            return f"dziennik kwadransów ma wersję {version}, obsługiwana {LEDGER_VERSION}"
+        return schema_problem(db)
+
+
+def _restorable(copy):
+    """Stan dobrej kopii: czy ten program ją otworzy. Mogła się też zamknąć przed tym kontem od poprzedniego odczytu."""
+    try:
+        return "SCHEMA_UNSUPPORTED" if _schema_problem(copy) else "OK"
+    except CopyError as error:
+        return str(error).removeprefix("LOCAL_COPY_")
+    except UNREADABLE:
+        return verdict(copy)
+
+
 def _require_schema(copy):
     """Kopia z innej wersji programu jest dobra, ale ten program by jej nie otworzył: odmowa, zanim zastąpi czyjąś działającą bazę.
     Starsza kopia nie może jej po cichu wyręczyć, bo właściciel straciłby nowsze dane, nie wiedząc o tym."""
-    with _reading(copy), _open(copy / DB_NAME) as db, _open(copy / LEDGER) as ledger:
-        problem = schema_problem(db)
-        if (version := ledger.execute("PRAGMA user_version").fetchone()[0]) != LEDGER_VERSION:
-            problem = f"dziennik kwadransów ma wersję {version}, obsługiwana {LEDGER_VERSION}"
-    if problem:
+    if problem := _schema_problem(copy):
         raise CopyError("LOCAL_COPY_SCHEMA_UNSUPPORTED", [copy.name],
                         f"Kopia jest cała, ale nie pasuje do tej wersji programu: {problem}. Niczego nie odtworzono. Użyj wersji, która ją zrobiła, albo nowszej.")
 

@@ -200,7 +200,8 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   Gdy ta sama nazwa wraca po każdej kopii, prawdopodobnie założyło ją inne konto: nadaj sobie prawa do folderu kopii (niżej:
   „Nowy komputer albo Windows od nowa”, krok 2).
 - Ważną kopię zachowasz na stałe, zakładając w jej katalogu pusty plik `ZACHOWAJ` (w Eksploratorze Windows: nowy dokument tekstowy o tej
-  nazwie). Nie znika wtedy nigdy i nie liczy się do ośmiu, a `status` wymienia ją w `kept_copies`. Usunięcie pliku cofa ochronę.
+  nazwie). Nie znika wtedy nigdy i nie liczy się do ośmiu, `status` wymienia ją w `kept_copies`, a jej uszkodzenie jest zgłaszane przy każdej
+  następnej kopii. Usunięcie pliku cofa ochronę.
 - Uszkodzona kopia, która nie jest wcześniejszym stanem tej bazy (np. nowsza od tej, z której odtworzono) albo której dziennika
   nie da się sprawdzić, nie znika sama: każda nowa kopia wymienia ją w `damaged` z kodem 1. Usuń ją dopiero, gdy `status` mówi przy
   niej `DAMAGED`, a przy nowszej `OK`. `NO_ACCESS` to nie uszkodzenie, tylko brak prawa odczytu (niżej: „Nowy komputer albo Windows
@@ -214,7 +215,8 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
 - Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który przestał odpowiadać i nie zgłasza błędu,
   zatrzymuje też pobieranie.
 - Program porównuje cały schemat bazy (tabele, kolumny, indeksy, wyzwalacze), a nie tylko numer jego wersji. Kopia, której by nie otworzył,
-  daje `LOCAL_COPY_SCHEMA_UNSUPPORTED` z powodem i niczego nie zastępuje; starsza jej po cichu nie wyręcza. Bazy bez pełnego schematu
+  daje `LOCAL_COPY_SCHEMA_UNSUPPORTED` z powodem i niczego nie zastępuje; starsza jej po cichu nie wyręcza. `status` pokazuje to
+  wcześniej: `SCHEMA_UNSUPPORTED` przy kopii, a gdy dotyczy najnowszej, także w `newest_copy` i kodem 1. Bazy bez pełnego schematu
   harmonogram nie przejmuje i na niej nie pracuje (`LOCAL_RUNTIME_SOURCE_SCHEMA`).
 - `restore` bierze najnowszą dobrą kopię, wymienia nowsze uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
   istniejących danych. Podaj podkatalog dysku, a nie sam punkt montowania. Gdy brakuje miejsca (`LOCAL_RUNTIME_DISK_FULL`),
