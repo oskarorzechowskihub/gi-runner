@@ -269,21 +269,26 @@ def current_generation(kv):
         return None
 
 
-def conflict_effect(current, gen, new_meta, written, restored=False):
+def conflict_effect(get, current, gen, new_meta, written, restored=False):
     """Co konflikt zostawił w magazynie, według mety odczytanej po odmowie (None: nieczytelna). KV pokazuje ją z opóźnieniem, więc
     komunikat rozróżnia, co wiadomo, a czego nie; rozstrzyga następny cykl, który czyta całą bazę z sumami."""
     if current is None:
         return 'mety nie da się teraz odczytać, więc nie wiadomo, czy wskazywana baza jest cała'
     if current.get('sha256') == new_meta['sha256'] and current.get('generation') == new_meta['generation']:
         return 'magazyn pokazuje już metę tego cyklu, więc zapis się udał, tylko potwierdzenie zginęło'
-    if current.get('generation', 0) == gen and not restored:
+    if current.get('generation', 0) == gen:                 # odmowa znaczy, że obowiązuje już inna
         return 'magazyn pokazuje jeszcze metę sprzed konfliktu, więc nie wiadomo, czy wskazywana baza jest cała'
     try:
         keys = {KEY_DB} if dbstore.layout(current) == 'gzip-legacy' else {p['key'] for p in current['store']['parts']}
     except dbstore.Inconsistent:
         return 'obowiązująca meta ma nieznany opis bazy, więc nie wiadomo, czy baza jest cała'
     if keys & set(written) and not restored:
-        return 'meta nie zmieniona przez ten cykl, ale jej baza nadpisana danymi tego cyklu'
+        try:
+            whole = dbstore.whole(get)                      # drugi mógł zapisać swoje części już po naszych
+        except KVError:
+            return 'meta nie zmieniona przez ten cykl, a jej bazy nie da się teraz odczytać, więc nie wiadomo, czy jest cała'
+        if not whole:
+            return 'meta nie zmieniona przez ten cykl, ale jej baza nadpisana danymi tego cyklu'
     return 'meta nie zmieniona przez ten cykl, wskazywana baza nienaruszona'
 
 
@@ -757,7 +762,7 @@ def main() -> int:
             summary['pending_listed'] = pending.remember(entry)
         # GI-014: brak promocji ≠ brak zapisów — lista kluczy zapisanych przed konfliktem (części, pakiet, archiwum)
         print(json.dumps({**summary, 'error': 'konflikt generacji przy zapisie meta — '
-                                              + conflict_effect(current, gen, new_meta, written, restored), **effects()})); return 4
+                                              + conflict_effect(kv.get, current, gen, new_meta, written, restored), **effects()})); return 4
     if entry is not None:
         shown = generations.visible(kv.get, pointer, new_meta)
         if shown is False:
