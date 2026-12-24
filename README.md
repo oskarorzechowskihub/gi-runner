@@ -154,6 +154,11 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
   (dostawę zaczęto z innej bazy i ta nie ma z czego jej dokończyć), `NO_RIGHTS_CATALOG` (zaległe wydanie 13–22 XII bez
   katalogu praw) albo `FAILED`. Wydania, których foldery założyło inne konto (np. na poprzednim komputerze), wymienia razem
   ostatni wiersz, `NO_ACCESS`: nie wiadomo, czy są gotowe, a nowe powstają dalej. Ostatnie wiersze pokazuje też `status`, w `last`.
+- Dostarczone wcześniej wydanie, którego folderu nie ma już w całości, jest zgłaszane w każdym przebiegu (kod 3), dopóki folder
+  nie wróci z Twojej kopii: `ARCHIVE_MISSING` (brak folderu albo pokwitowania; `attested_by` to wydanie, które porównano z nim
+  przy dostawie) albo `ARCHIVE_DAMAGED` (plik niezgodny z pokwitowaniem; nie jest poprawiany). Dotyczy też wydań przeniesionych
+  gdzie indziej. Wydanie zbudowane od nowa w miejsce zaginionego ma w pakiecie `replaces_lost_delivery` i w MD uwagę, że nie jest
+  dostarczonym oryginałem. Nie wykrywa utraty najnowszych wydań, z którymi nie porównano jeszcze żadnego późniejszego.
 - Pakiet powstaje z bazy dokładnie z chwili zamknięcia, bo dostawa rusza przed pierwszym pobraniem po 20:45: wieczorem, a po
   nocy z wyłączonym komputerem rano. Gdy ta próba się nie uda (np. pełny dysk), następna niesie te same wydarzenia i dane, ale
   terminy skreślone przez źródło po zamknięciu i odłożone szczegóły są według nowszej bazy; pakiet to podaje
@@ -222,6 +227,8 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   istniejących danych. Podaj podkatalog dysku, a nie sam punkt montowania. Gdy brakuje miejsca (`LOCAL_RUNTIME_DISK_FULL`),
   nic nie zostawia: zwolnij tyle, ile zajmuje kopia, i powtórz. Kwadranse po kopii są potem widoczne jako
   pominięte, a wydarzenia pobrane ponownie po odtworzeniu starszej kopii mogą jeszcze raz trafić do najbliższego wydania.
+  Historia rekordu w odtworzonej bazie (`/records/history`) kończy się na stanie kopii: wersja dostarczona później (np. korekta)
+  może w niej nie występować. O tym, co dostarczono, rozstrzyga folder dostaw — kopiuj go razem z kopiami bazy.
 - Jeden folder należy do jednej bazy. Dobra kopia z inną historią zatrzymuje kopiowanie (`LOCAL_COPY_FOLDER_OF_ANOTHER_STORE`)
   i odtwarzanie (`LOCAL_COPY_FOLDER_OF_SEVERAL_STORES`), a `copies` wymienia jej nazwę. Tak jest też, gdy dwie bazy wyszły
   z jednej kopii: odtworzona na próbę pracuje obok oryginału, harmonogram wrócił na stary katalog po pracy na odtworzonym
