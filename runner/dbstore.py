@@ -15,7 +15,7 @@ Generacja przywrócona (restore-prev / restore-file) ma w meta `data_at` = czas 
 porównują z nim. Zwykły cykl usuwa pola przywrócenia (`restored_*`, `data_at`); prev_store niesie `data_at` swojej generacji.
 Tylko biblioteka standardowa.
 """
-import gzip, hashlib, io, json, lzma, re, time, zlib
+import functools, gzip, hashlib, io, json, lzma, re, time, zlib
 
 LEGACY_DB, LEGACY_PREV, META = 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/meta.json'
 FORMAT = 'gi-db/2'
@@ -429,6 +429,45 @@ def _schema_tokens(sql):
                  for token in _SQL_TOKENS.findall(sql or ''))
 
 
+@functools.cache
+def _schema():
+    """Obiekty i kolumny schematu GI: ({(rodzaj, nazwa): (tabela, definicja)}, {tabela: kolumny})."""
+    import sqlite3
+    from gi_sources.store import SCHEMA
+    ref = sqlite3.connect(':memory:')
+    try:
+        ref.executescript(SCHEMA)
+        objects = {(kind, name): (table, _schema_tokens(sql)) for kind, name, table, sql in
+                   ref.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+        return objects, {name: ref.execute(f'PRAGMA table_info("{name}")').fetchall() for (kind, name) in objects if kind == 'table'}
+    finally:
+        ref.close()
+
+
+def schema_problem(con):
+    """Czym otwarta baza różni się od schematu GI: PRAGMA user_version, każda tabela z tymi samymi kolumnami (nazwa, typ, NOT NULL,
+    domyślna, klucz), indeksy i wyzwalacze, nieznane wyzwalacze na tabelach GI. None: zgodna. Sam numer wersji nie wystarcza: baza bez
+    wyzwalacza APPEND_ONLY albo indeksu działa dalej i nikt się o tym nie dowiaduje."""
+    from gi_sources.store import SCHEMA_VERSION
+    objects, columns = _schema()
+    version = con.execute('PRAGMA user_version').fetchone()[0]
+    if version != SCHEMA_VERSION:
+        return f'kopia ma wersję schematu {version}, obsługiwana {SCHEMA_VERSION}'
+    have = {(kind, name): (table, _schema_tokens(sql)) for kind, name, table, sql in
+            con.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+    missing = sorted(f'{kind}:{name}' for (kind, name), table in objects.items() if have.get((kind, name)) != table)
+    if missing:
+        return 'kopii brakuje elementów schematu GI lub zmieniono ich definicje: ' + ', '.join(missing[:8])
+    extra_triggers = sorted(name for (kind, name), (table, _) in have.items()
+                            if kind == 'trigger' and (kind, name) not in objects and table in columns)
+    if extra_triggers:
+        return 'nieznane triggery na tabelach GI: ' + ', '.join(extra_triggers[:8])
+    for name, cols in columns.items():
+        if [tuple(row) for row in con.execute(f'PRAGMA table_info("{name}")')] != cols:
+            return f'tabela {name} ma inne kolumny niż schemat GI'
+    return None
+
+
 def check_gi_db(raw, nature=GI_NATURE):
     """Kopia przywracana musi być bazą gi_sources (GI-009/018), sprawdzana na kopii tymczasowej tylko do odczytu, zanim cokolwiek
     zostanie zapisane: PRAGMA user_version = gi_sources.store.SCHEMA_VERSION, każda tabela schematu z tymi samymi kolumnami
@@ -437,15 +476,6 @@ def check_gi_db(raw, nature=GI_NATURE):
     schemat — cała historia zniknęłaby po cichu. Zwraca raport zgodności {user_version, tables: {nazwa: wiersze}, extra_tables}."""
     import sqlite3, tempfile
     from pathlib import Path
-    from gi_sources.store import SCHEMA, SCHEMA_VERSION
-    ref = sqlite3.connect(':memory:')
-    try:
-        ref.executescript(SCHEMA)
-        objects = {(kind, name): (table, _schema_tokens(sql)) for kind, name, table, sql in
-                   ref.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
-        columns = {name: ref.execute(f'PRAGMA table_info("{name}")').fetchall() for (kind, name) in objects if kind == 'table'}
-    finally:
-        ref.close()
     with tempfile.TemporaryDirectory() as t:
         p = Path(t) / 'kopia.sqlite3'
         p.write_bytes(raw)
@@ -454,21 +484,8 @@ def check_gi_db(raw, nature=GI_NATURE):
         except sqlite3.Error as e:
             raise Inconsistent(f'kopia nie otwiera się jako SQLite ({type(e).__name__})') from e
         try:
-            version = con.execute('PRAGMA user_version').fetchone()[0]
-            if version != SCHEMA_VERSION:
-                raise Inconsistent(f'kopia ma wersję schematu {version}, obsługiwana {SCHEMA_VERSION}')
-            have = {(kind, name): (table, _schema_tokens(sql)) for kind, name, table, sql in
-                    con.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
-            missing = sorted(f'{kind}:{name}' for key, table in objects.items() for kind, name in [key] if have.get(key) != table)
-            if missing:
-                raise Inconsistent('kopii brakuje elementów schematu GI lub zmieniono ich definicje: ' + ', '.join(missing[:8]))
-            extra_triggers = sorted(name for (kind, name), (table, _) in have.items()
-                                    if kind == 'trigger' and (kind, name) not in objects and table in columns)
-            if extra_triggers:
-                raise Inconsistent('nieznane triggery na tabelach GI: ' + ', '.join(extra_triggers[:8]))
-            for name, cols in columns.items():
-                if con.execute(f'PRAGMA table_info("{name}")').fetchall() != cols:
-                    raise Inconsistent(f'tabela {name} ma inne kolumny niż schemat GI')
+            if problem := schema_problem(con):
+                raise Inconsistent(problem)
             check = con.execute('PRAGMA integrity_check').fetchone()[0]
             if check != 'ok':
                 raise Inconsistent('kopia nie przechodzi PRAGMA integrity_check')
@@ -478,8 +495,9 @@ def check_gi_db(raw, nature=GI_NATURE):
             allowed = (nature,) if isinstance(nature, str) else tuple(nature)   # cykl na atrapie KV: także TEST_FIXTURE
             if not row or row[0] not in allowed:
                 raise Inconsistent(f'charakter danych kopii {row[0] if row else None!r} zamiast {" / ".join(allowed)}')
-            tables = {name: con.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in sorted(columns)}
-            extra = sorted(name for kind, name in have if kind == 'table' and name not in columns)
+            tables = {name: con.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in sorted(_schema()[1])}
+            extra = sorted({name for name, in con.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")} - tables.keys())
+            version = con.execute('PRAGMA user_version').fetchone()[0]
         except sqlite3.Error as e:
             raise Inconsistent(f'kopii nie da się sprawdzić ({type(e).__name__})') from e
         finally:

@@ -199,6 +199,8 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   otwarta w innym programie), zostaje do następnego razu: nowe powstają dalej, a wynik wymienia ją w `not_removed` z kodem 1.
   Gdy ta sama nazwa wraca po każdej kopii, prawdopodobnie założyło ją inne konto: nadaj sobie prawa do folderu kopii (niżej:
   „Nowy komputer albo Windows od nowa”, krok 2).
+- Ważną kopię zachowasz na stałe, zakładając w jej katalogu pusty plik `ZACHOWAJ` (w Eksploratorze Windows: nowy dokument tekstowy o tej
+  nazwie). Nie znika wtedy nigdy i nie liczy się do ośmiu, a `status` wymienia ją w `kept_copies`. Usunięcie pliku cofa ochronę.
 - Uszkodzona kopia, która nie jest wcześniejszym stanem tej bazy (np. nowsza od tej, z której odtworzono) albo której dziennika
   nie da się sprawdzić, nie znika sama: każda nowa kopia wymienia ją w `damaged` z kodem 1. Usuń ją dopiero, gdy `status` mówi przy
   niej `DAMAGED`, a przy nowszej `OK`. `NO_ACCESS` to nie uszkodzenie, tylko brak prawa odczytu (niżej: „Nowy komputer albo Windows
@@ -211,6 +213,9 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   najnowsza akurat wtedy się nie czyta, trzeba ją zabrać. Starsza od czytelnej kopii tej bazy nie zatrzymuje nigdy.
 - Nieudana kopia to `FAILED` i kod 1, a pobieranie źródeł trwa dalej. Dysk, który przestał odpowiadać i nie zgłasza błędu,
   zatrzymuje też pobieranie.
+- Program porównuje cały schemat bazy (tabele, kolumny, indeksy, wyzwalacze), a nie tylko numer jego wersji. Kopia, której by nie otworzył,
+  daje `LOCAL_COPY_SCHEMA_UNSUPPORTED` z powodem i niczego nie zastępuje; starsza jej po cichu nie wyręcza. Bazy bez pełnego schematu
+  harmonogram nie przejmuje i na niej nie pracuje (`LOCAL_RUNTIME_SOURCE_SCHEMA`).
 - `restore` bierze najnowszą dobrą kopię, wymienia nowsze uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
   istniejących danych. Podaj podkatalog dysku, a nie sam punkt montowania. Gdy brakuje miejsca (`LOCAL_RUNTIME_DISK_FULL`),
   nic nie zostawia: zwolnij tyle, ile zajmuje kopia, i powtórz. Kwadranse po kopii są potem widoczne jako

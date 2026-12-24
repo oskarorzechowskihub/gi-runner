@@ -190,6 +190,66 @@ class LocalCopies(Store):
             check(copy)
 
     @unittest.skipUnless(sys.platform == "linux", "tylko na Linuksie ścieżka może mieć bajty spoza UTF-8")
+    def test_a_copy_kept_by_the_owner_never_goes_and_does_not_count(self):
+        self.three_copies()
+        newest, middle, oldest = copies(self.folder)
+        (oldest / "zachowaj.txt").touch()                        # tak nazwie plik Eksplorator Windows
+        for _ in range(3):
+            self.slot()
+            self.make(keep=2)
+        self.assertEqual([copy.name for copy in copies(self.folder)][2:], [oldest.name])
+        self.assertFalse(newest.exists() or middle.exists())
+        self.assertEqual(set(states(self.data, self.folder).values()), {"OK"})
+        with mock.patch.object(local_copies.os, "listdir", side_effect=OSError(errno.EIO, "nośnik")):
+            self.assertTrue(local_copies.kept(newest))           # nie wiadomo, czy ma znak: zostaje
+        output = io.StringIO()
+        with redirect_stdout(output):
+            local_runtime.main(["--data-dir", str(self.data), "--copies-to", str(self.folder), "status"])
+        self.assertEqual(json.loads(output.getvalue())["kept_copies"], [oldest.name])
+        (oldest / "zachowaj.txt").unlink()
+        self.slot()
+        self.make(keep=2)
+        self.assertFalse(oldest.exists())
+
+    def changed(self, copy, name, script):
+        """Dobra kopia, którą zrobiła inna wersja programu: inna treść i zgodna z nią suma."""
+        with closing(sqlite3.connect(copy / name)) as db:
+            db.executescript(script)
+        manifest = json.loads((copy / MANIFEST).read_text(encoding="utf-8"))
+        manifest["sha256"][name] = local_copies._digest(copy / name, written=True)
+        (copy / MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_a_copy_that_this_program_would_not_open_is_refused_and_not_passed_over(self):
+        self.three_copies()
+        newest = copies(self.folder)[0]
+        good = self.base / "wzór"
+        shutil.copytree(newest, good)
+        for name, script, said in ((DB_NAME, "DROP TRIGGER fetch_receipts_no_update", "trigger:fetch_receipts_no_update"),
+                                   (DB_NAME, "DROP INDEX records_changed", "index:records_changed"),
+                                   (DB_NAME, "ALTER TABLE records ADD COLUMN nowa TEXT", "table:records"),
+                                   (DB_NAME, "PRAGMA user_version=2", "wersję schematu 2"), (LEDGER, "PRAGMA user_version=2", "dziennik kwadransów ma wersję 2")):
+            with self.subTest(script=script):
+                shutil.rmtree(newest)
+                shutil.copytree(good, newest)
+                self.changed(newest, name, script)
+                self.assertEqual(check(newest)["schema"], local_copies.SCHEMA)       # same sumy i spójność tego nie pokazują
+                with self.assertRaisesRegex(CopyError, "^LOCAL_COPY_SCHEMA_UNSUPPORTED$") as refused:
+                    restore(self.folder, self.base / "nowe")
+                self.assertEqual(refused.exception.names, [newest.name])
+                self.assertIn(said, refused.exception.help)
+                self.assertFalse((self.base / "nowe").exists())
+
+    def test_a_store_without_its_full_schema_is_neither_taken_over_nor_run(self):
+        taken = self.base / "przejęta"
+        taken.mkdir(mode=0o700)
+        shutil.copyfile(self.data / DB_NAME, taken / DB_NAME)
+        with closing(sqlite3.connect(taken / DB_NAME)) as db:
+            db.execute("DROP TRIGGER fetch_receipts_no_update")
+        with self.assertRaisesRegex(local_runtime.LocalRuntimeError, "^LOCAL_RUNTIME_SOURCE_SCHEMA$") as refused:
+            self.runtime(taken, initialize=True).__enter__()
+        self.assertIn("fetch_receipts_no_update", local_runtime.named(refused.exception)["help"])
+        self.assertFalse((taken / LEDGER).exists())
+
     def test_a_folder_with_any_name_gets_copies(self):
         self.folder = self.folder.with_name(os.fsdecode("kopie-ż-".encode() + b"\xff"))
         self.folder.mkdir()
