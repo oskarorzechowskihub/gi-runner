@@ -22,6 +22,8 @@ import json
 import os
 import re
 import shutil
+import time
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Collection, Mapping
@@ -47,6 +49,11 @@ SNAPSHOT_FILE = "snapshot.json"
 GENERATIONS = "generations"
 _SNAPSHOT_NAME = re.compile(r"index\.json|countries/[A-Z0-9-]{2,10}\.json")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# V51 R14: jeden zapisujący naraz (blokada systemu na .export.lock) i krótkie ponowienie podmiany pliku, który Windows chwilowo
+# trzyma otwarty u czytelnika (winerror 5/32). Prawdziwa odmowa dostępu (bez winerror) nie jest ponawiana.
+LOCK_FILE = ".export.lock"
+LOCK_WAIT_SECONDS = 120.0
+REPLACE_WAIT_SECONDS = 2.0
 
 
 def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, now: datetime, permitted: Collection[str],
@@ -148,9 +155,11 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
             "companies": projection["companies"], "companies_note": projection["companies_note"]}
 
 
-def write_export(result: dict[str, Any], out: Path, *, generation: int | None = None, snapshot: bool = False) -> dict[str, Any]:
+def write_export(result: dict[str, Any], out: Path, *, generation: int | None = None, snapshot: bool = False,
+                 lock_wait: float = LOCK_WAIT_SECONDS, locked: bool = False) -> dict[str, Any]:
     """index.json + countries/<ISO>.json (one small file per page). snapshot=True (lokalny eksport aplikacji, V51 R12): najpierw
-    zatwierdzona generacja w generations/<N>/ + snapshot.json, potem te same pliki w katalogu głównym."""
+    zatwierdzona generacja w generations/<N>/ + snapshot.json, potem te same pliki w katalogu głównym. Od R14 cały zapis snapshot
+    trwa pod blokadą katalogu (locked=True: blokadę trzyma już wywołujący, np. main razem z v2)."""
     if generation is not None and (type(generation) is not int or not 1 <= generation < 2**53):
         raise ValueError("Invalid public GI generation")
     if snapshot and generation is not None:
@@ -165,6 +174,9 @@ def write_export(result: dict[str, Any], out: Path, *, generation: int | None = 
     for code, target in targets.items():                  # checked before anything is written
         if target.resolve().parent != root:
             raise ValueError("EXPORT_PATH_OUTSIDE_COUNTRIES:" + code)
+    if snapshot and not locked:
+        with _export_lock(out, lock_wait):
+            return write_export(result, out, snapshot=True, locked=True)
     if snapshot:
         generation, staged_dir = _new_generation(out)
     generation_field = {} if generation is None else {"generation": generation}
@@ -263,11 +275,49 @@ def _commit_generation(out: Path, staged_dir: Path, generation: int, generated_a
             stream.write(_dump(pointer).encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(staged, out / SNAPSHOT_FILE)
+        _replace_file(staged, out / SNAPSHOT_FILE)
     finally:
         staged.unlink(missing_ok=True)
     _sync_dir(out)
     return "COMMITTED"
+
+
+@contextmanager
+def _export_lock(out: Path, wait: float):
+    """Jak runner.local_runtime.process_lock: flock (POSIX) albo bajt pliku (Windows), które system zwalnia przy śmierci procesu —
+    bez czasu ważności i bez PID, plik nigdy nie jest usuwany. Czeka najwyżej wait sekund, potem EXPORT_BUSY (nic nie zapisano)."""
+    out.mkdir(parents=True, exist_ok=True)
+    fd = os.open(out / LOCK_FILE, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError) as error:      # Linux, Windows
+                if time.monotonic() >= deadline:
+                    raise ValueError("EXPORT_BUSY: inny eksport do tego katalogu trwa") from error
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _replace_file(staged: Path, target: Path) -> None:
+    deadline = time.monotonic() + REPLACE_WAIT_SECONDS
+    while True:
+        try:
+            os.replace(staged, target)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
 
 
 def _sync_dir(path: Path) -> None:
@@ -435,7 +485,7 @@ def _replace(target: Path, text: str) -> None:
     staged = target.with_name("." + target.name + ".tmp")
     try:
         staged.write_text(text, encoding="utf-8")
-        os.replace(staged, target)
+        _replace_file(staged, target)
     finally:
         staged.unlink(missing_ok=True)
 
@@ -487,36 +537,39 @@ def main(argv: list[str] | None = None) -> int:
                 relation_error = str(error) if isinstance(error, ValueError) else "RELATIONS_UNAVAILABLE"
     finally:
         store.close()
-    if args.v2_out:
-        args.v2_out.mkdir(parents=True, exist_ok=True)
-        target = args.v2_out / "current.json"
-        # This is the app's local export, not the runner's shared KV promotion.
-        # Withhold old v2 before updating v1, including interruption/failure cases.
-        target.unlink(missing_ok=True)
-    summary = write_export(result, args.out, snapshot=True)
-    if args.v2_out and summary["snapshot"]["status"] != "COMMITTED":
-        summary["v2"] = {"status": "SKIPPED_SUPERSEDED"}           # nowszy zapis zatwierdził swoją generację i pisze swoje v2
-    elif args.v2_out:
-        from .portal_contract_v2 import upgrade
-        try:
-            if relation_error is not None:
-                raise ValueError(relation_error)
-            # V51 R12: z zatwierdzonej generacji (niezmiennej), nie z index.json, który mógł już podmienić inny zapis
-            v2 = upgrade(json.loads((args.out / summary["snapshot"]["path"] / "index.json").read_bytes()), relations=relations,
-                         public_revisions=set(args.public_revision))
-        except ValueError as error:
-            # v1 tej generacji jest już zapisane. Starsze v2 nie może przy nim zostać (odbiorca wybrałby je zamiast nowszego v1),
-            # więc znika: odbiorca czyta v1, a odmowa jest widoczna w podsumowaniu.
+    # V51 R14: usunięcie starego v2, zapis v1 i nowe v2 pod jedną blokadą katalogu eksportu: równoległy, starszy eksport
+    # nie podmieni v2 nowszego ani nie usunie mu generacji, z której v2 powstaje.
+    with _export_lock(args.out, LOCK_WAIT_SECONDS):
+        if args.v2_out:
+            args.v2_out.mkdir(parents=True, exist_ok=True)
+            target = args.v2_out / "current.json"
+            # This is the app's local export, not the runner's shared KV promotion.
+            # Withhold old v2 before updating v1, including interruption/failure cases.
             target.unlink(missing_ok=True)
-            summary["v2"] = {"status": "REFUSED", "reason": str(error)[:200]}
-        else:
-            staged = args.v2_out / ".current.json.tmp"       # odbiorca widzi stary albo nowy plik, nigdy połowę
+        summary = write_export(result, args.out, snapshot=True, locked=True)
+        if args.v2_out and summary["snapshot"]["status"] != "COMMITTED":
+            summary["v2"] = {"status": "SKIPPED_SUPERSEDED"}           # nowszy zapis zatwierdził swoją generację i pisze swoje v2
+        elif args.v2_out:
+            from .portal_contract_v2 import upgrade
             try:
-                staged.write_text(_dump(v2), encoding="utf-8")
-                os.replace(staged, target)
-            finally:
-                staged.unlink(missing_ok=True)
-            summary["v2"] = {"status": "WRITTEN", "relations_public": len(v2["relations"]["items"]), "valid_until": v2["valid_until"]}
+                if relation_error is not None:
+                    raise ValueError(relation_error)
+                # V51 R12: z zatwierdzonej generacji (niezmiennej), nie z index.json, który mógł już podmienić inny zapis
+                v2 = upgrade(json.loads((args.out / summary["snapshot"]["path"] / "index.json").read_bytes()), relations=relations,
+                             public_revisions=set(args.public_revision))
+            except ValueError as error:
+                # v1 tej generacji jest już zapisane. Starsze v2 nie może przy nim zostać (odbiorca wybrałby je zamiast nowszego v1),
+                # więc znika: odbiorca czyta v1, a odmowa jest widoczna w podsumowaniu.
+                target.unlink(missing_ok=True)
+                summary["v2"] = {"status": "REFUSED", "reason": str(error)[:200]}
+            else:
+                staged = args.v2_out / ".current.json.tmp"       # odbiorca widzi stary albo nowy plik, nigdy połowę
+                try:
+                    staged.write_text(_dump(v2), encoding="utf-8")
+                    _replace_file(staged, target)
+                finally:
+                    staged.unlink(missing_ok=True)
+                summary["v2"] = {"status": "WRITTEN", "relations_public": len(v2["relations"]["items"]), "valid_until": v2["valid_until"]}
     print(json.dumps(summary))
     return 0
 

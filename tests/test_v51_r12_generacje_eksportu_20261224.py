@@ -155,7 +155,7 @@ class WriterLeavesOneCompleteSet(unittest.TestCase):
                 self.assertEqual({json.loads(f.read_bytes())["generation"] for f in files}, {gens[-1]})
                 self.assertEqual({json.loads(f.read_bytes())["contract"] for f in files}, {"gi-portal-current/1"})
             self.assertEqual(gens, [1, 2, 3])
-            self.assertEqual(sorted(p.name for p in out.iterdir()), ["countries", "generations", "index.json", "snapshot.json"])
+            self.assertEqual(sorted(p.name for p in out.iterdir()), [".export.lock", "countries", "generations", "index.json", "snapshot.json"])
             self.assertEqual([p.name for p in out.rglob("*.tmp")], [])
 
     def test_durable_before_visible(self):
