@@ -329,7 +329,8 @@ def evaluate_storage(github, runs, now):
         if job is None:
             continue
         summary = cycle_summary(github.job_log(job['id']))
-        if summary is None:
+        # V51 R18: stan spoza ok/warn/alarm/refused (np. null) to brak odczytu, nie pomiar — jak cykl bez podsumowania
+        if summary is None or summary.get('size_state') not in ('ok',) + STORAGE_STATES:
             continue
         state.update(checked=True, run=run.get('id'), generation=summary.get('generation'), layout=summary.get('layout'),
                      stored_bytes=summary.get('stored_bytes'), largest_value=summary.get('largest_value'),
