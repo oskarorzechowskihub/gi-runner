@@ -99,6 +99,21 @@ def previous_changes(package, path, edition, compare, status=None):
         return {'previous_date': None, 'note': 'poprzedni pakiet nieczytelny (%s)' % type(error).__name__}
 
 
+def previous_repeats(package, path, edition, repeated):
+    """P2-1 (V51): zdarzenia z poprzedniego dostarczonego pakietu, które wracają jako NEW albo jako ta sama korekta. Brak albo
+    nieczytelny poprzedni pakiet daje pustą listę: tę sytuację pakiet opisuje już w changes_vs_previous.note."""
+    if path is None:
+        return []
+    try:
+        previous = json.loads(path.read_bytes())
+        previous_date = date.fromisoformat(previous['edition_date'])
+        if not previous_date < edition:
+            return []
+        return repeated(package, {e['canonical_id']: (previous_date.isoformat(), e) for e in previous.get('events', [])})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
 def main():
     parser = argparse.ArgumentParser(description='Buduje prywatny pakiet redakcyjny z autorytatywnej bazy GI w KV.')
     parser.add_argument('--date', type=date.fromisoformat, required=True)
@@ -119,6 +134,8 @@ def main():
     parser.add_argument('--rights-catalog', type=Path)
     parser.add_argument('--previous-package', type=Path,
                         help='Zweryfikowany GI_PAKIET.json poprzedniego wydania (Deliver-GiDrive.py --fetch-previous); tylko do porównania.')
+    parser.add_argument('--delivered-folder', type=Path,
+                        help='P2-1 (V51): lokalny folder dostaw; powtórzenia liczone wobec wydań z ostatnich 7 dni, a nie tylko poprzedniego. Tylko odczyt.')
     parser.add_argument('--previous-status', choices=sorted(PREVIOUS_STATUS_NOTES),
                         help='Wynik --fetch-previous bez pliku do porównania; pakiet podaje powód braku porównania.')
     parser.add_argument('--rights-catalog-sha256')
@@ -160,7 +177,7 @@ def main():
     from gi_sources.registry import build_adapters
     from gi_sources.runner import freshness_limit
     from gi_sources.store import SourceStore
-    from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render
+    from gi_editorial_handoff import _LOCAL_PATH, build, compare_packages, deliver, render, repeated_events, repeated_from_earlier
 
     adapters = build_adapters()
     public_sources = None
@@ -244,6 +261,8 @@ def main():
         package['unrecovered_details_error'] = unrecovered_error
     package['changes_vs_previous'] = previous_changes(package, args.previous_package, args.date, compare_packages,
                                                      args.previous_status)
+    package['repeated_from_earlier'] = (repeated_from_earlier(package, args.delivered_folder, args.date.isoformat()) if args.delivered_folder
+                                        else previous_repeats(package, args.previous_package, args.date, repeated_events))
     if args.acceptance:
         package['delivery_label'] = 'CLOUD_ACCEPTANCE'
     package['delivery_snapshot'] = {

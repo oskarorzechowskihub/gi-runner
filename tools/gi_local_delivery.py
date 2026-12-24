@@ -133,7 +133,7 @@ def deliver(args, edition, last, temp):
     status = json.loads(tool('Deliver-GiDrive.py', *target, '--fetch-previous', before).stdout)['status']
     previous = ['--previous-package', before] if status == 'PREVIOUS_VERIFIED' else ['--previous-status', status]
     tool('Build-CloudGiPackage.py', '--date', edition, '--planned-window', '--repo', TOOLS.parent, '--tools', TOOLS,
-         '--local-data', args.data_dir, '--out', package, *build_rights, *previous)
+         '--local-data', args.data_dir, '--out', package, '--delivered-folder', args.folder, *build_rights, *previous)
     tool('Deliver-GiDrive.py', *target, '--package', package, *expected)
     built = json.loads((package / 'GI_PAKIET.json').read_bytes())
     quality = json.loads(tool('gi_package_quality.py', '--dir', package, '--previous', before).stdout.splitlines()[0])
