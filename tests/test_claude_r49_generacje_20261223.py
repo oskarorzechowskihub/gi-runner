@@ -153,6 +153,7 @@ class Magazyn(unittest.TestCase):
                   mock.patch.object(cycle, 'brief_clock', side_effect=lambda: zegar(self.teraz)),
                   mock.patch.object(time, 'gmtime', side_effect=lambda s=None: gmtime(self.teraz.timestamp() if s is None else s)),
                   mock.patch.object(generations, 'READBACK_WAITS', (0, 0, 0)),
+                  mock.patch.object(cycle, 'KV_VISIBLE_AFTER', 0),
                   mock.patch.object(dbstore, 'stage_xz', side_effect=czesci(self.CZESCI)),
                   mock.patch.object(dbstore, 'compress', side_effect=lambda raw, kodowanie, preset=6: pakuj(
                       raw, kodowanie, preset if self.PRESET is None else self.PRESET)),
@@ -375,6 +376,7 @@ def osobny_cykl():
     def zbierz(*_args, timeout=0):
         return dopisz_przebieg(f'proces-{os.getpid()}', time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
     with mock.patch.object(cycle, 'gi', side_effect=zbierz), mock.patch.object(dbstore, 'stage_xz', side_effect=czesci(2)), \
+            mock.patch.object(cycle, 'KV_VISIBLE_AFTER', 0), \
             mock.patch.object(time, 'gmtime', side_effect=lambda s=None: gmtime(teraz if s is None else s)):
         sys.exit(cycle.cli())
 
@@ -704,7 +706,7 @@ class Doba(Magazyn):
     def test_koszt_cyklu(self):
         for ile in (1, 2, 3):
             dbstore.stage_xz.side_effect = czesci(ile)
-            for uklad, koszt in (('xz-ab', (ile + 1, 0, ile + 4)), ('xz-gen', (ile + 2, ile, 2 * ile + 7))):
+            for uklad, koszt in (('xz-ab', (ile + 1, 0, ile + 5)), ('xz-gen', (ile + 2, ile, 2 * ile + 8))):
                 with self.subTest(czesci=ile, uklad=uklad):
                     self.dobre(5, uklad)
                     self.liczby()
@@ -730,7 +732,7 @@ class Doba(Magazyn):
             trzecie.append(self.meta()['third_store']['generation'])
         zapisy, usuniecia, odczyty = self.liczby()
         self.assertEqual(list(self.meta()['brief_refs']), ['2026-12-06'])
-        self.assertEqual((zapisy, usuniecia, odczyty), (112 * 5 + 2, 112 * 3, 112 * 13 + 2 + 3),
+        self.assertEqual((zapisy, usuniecia, odczyty), (112 * 5 + 2, 112 * 3, 112 * 14 + 2 + 3),
                          'poza cyklami: para pakietu z odczytem zwrotnym i jeden odczyt przy wyborze trzeciej')
         self.assertLess(zapisy + 96, 700, 'razem z biletami dostawy, które pisze sama bramka')
         self.assertEqual(max(naraz), 5, 'trzy wymienione, jedna do usunięcia i nowa')
@@ -874,7 +876,7 @@ class Wylaczony(Magazyn):
             wczytanie = [META, META, 'gi/db.sqlite3.gz', 'gi/db.prev.sqlite3.gz', 'gi/db/A/0.xz', 'gi/db/B/0.xz', NOTATKA, 'gi/db.sqlite3.gz'] \
                 if nr == 1 else [META, *(p['key'] for p in stara['store']['parts']), META, NOTATKA]
             self.assertEqual([(m, k) for m, k, _ in self.bramka.zadania],
-                             [('GET', k) for k in (*wczytanie, META)] + [('PUT', k) for k in (*zapis, META)])
+                             [('GET', k) for k in (*wczytanie, META, META)] + [('PUT', k) for k in (*zapis, META)])
             self.assertEqual(out['layout'], 'xz-ab')
 
 

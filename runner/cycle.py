@@ -2,12 +2,14 @@
 
 python -m runner.cycle      (zmienne: GI_STORE_URL, GI_STORE_TOKEN)
 Kroki i zabezpieczenia:
-- pobierz bazę + meta; zgodność sumy SHA-256 z meta (inaczej STOP, nic nie zapisuje);
+- pobierz bazę + meta; zgodność sumy SHA-256 z meta. Gdy bieżąca jest trwale niezgodna, a poprzednia w drugim slocie cała,
+  cykl pracuje dalej na poprzedniej (summary.fell_back, ostrzeżenie; dbstore.fall_back); w innym razie STOP, nic nie zapisuje;
 - `gi_sources run --due` — gi_sources sam pilnuje terminów źródeł (wznowienie po przerwie = zaległe źródła są „due”),
   deduplikacji (stałe identyfikatory rekordów) i ponowień z odstępem po błędach źródeł;
 - przed zapisem pełny checkpoint WAL (busy=0, log=checkpointed), PRAGMA integrity_check, a na dokładnych bajtach do zapisu
   dbstore.check_gi_db (integrity, pusty foreign_key_check, wersja i komplet schematu gi_sources, data_nature) — inaczej kod 5
-  bez zapisu bazy; poprzednia baza zostaje jako gi/db.prev.sqlite3.gz; meta zapisywana warunkowo
+  bez zapisu bazy; poprzednia baza zostaje jako gi/db.prev.sqlite3.gz; pierwszy zapis najwcześniej KV_VISIBLE_AFTER s po starcie
+  i po ponownym odczycie mety, bo tyle magazyn może pokazywać stan sprzed poprzedniego cyklu; meta zapisywana warunkowo
   (If-Generation = generacja z początku cyklu; inny zapisujący → 409 → meta nie zmieniona);
 - ślad skutków (kv_written / kv_written_keys): każdy komunikat o porażce po pierwszym zapisie wymienia zapisane klucze
   (bez wartości) — „nic nie zapisano” tylko przy zerze zapisów;
@@ -75,6 +77,10 @@ CYCLE_BUDGET, SAVE_RESERVE, RUN_TIMEOUT, BRIEF_TIMEOUT, BRIEF_MIN = 1500, 240, 1
 # zapytanie wyjdzie poza własne granice (wynik takiego zabicia: brak statusów źródeł i czerwony cykl bez wskazania źródła)
 RUN_MARGIN = 30
 KV_GRACE = 180
+# KV pokazuje zapis z opóźnieniem (zwykle do 60 s). Cykl, który rusza zaraz po poprzednim, widzi jeszcze starą metę, a „wolny” slot
+# według niej to ten, w którym leży nowa baza (24 XII 2026: nadpisana generacja 2365). Zadania stoją w kolejce `gi-cycle`, więc
+# po tylu sekundach od startu widać na pewno zapis poprzedniego — i dopiero wtedy wolno cokolwiek nadpisać.
+KV_VISIBLE_AFTER = 120
 # GI-019: `run --due` nie startuje, gdy po rezerwie na zapis (i pakiet) zostaje mniej niż RUN_MIN s — dawny wymuszony minimum
 # 60 s potrafił przekroczyć budżet cyklu (limit zadania gi.yml zabija wtedy zapis w połowie części)
 RUN_MIN = 60
@@ -358,20 +364,30 @@ def main() -> int:
     want_layout = os.environ.get('GI_DB_LAYOUT') or 'gzip-legacy'   # pusta zmienna = domyślnie
     if want_layout not in ('gzip-legacy', 'xz-ab', 'xz-gen'):
         print(json.dumps({'error': f'nieznany GI_DB_LAYOUT={want_layout}'})); return 2
+    # produkcyjne KV przyjmuje tylko REAL_PUBLIC_SOURCES; atrapa KV_MOCK_DIR w testach także TEST_FIXTURE
+    nature = dbstore.GI_NATURE if kv.mock is None else (dbstore.GI_NATURE, 'TEST_FIXTURE')
     try:
         # pusty start tylko jawnie (GI_BOOTSTRAP=1) i tylko przy magazynie bez śladów historii; brak meta = HOLD (GI-007)
         meta, prev_raw = dbstore.load_consistent(kv.get, wait=float(os.environ.get('GI_CONSISTENCY_WAIT', '20')),
                                                  bootstrap=os.environ.get('GI_BOOTSTRAP') == '1')
         if not meta and want_layout == 'xz-gen' and kv.get(dbstore.PENDING) is not None:
             raise dbstore.Inconsistent('brak gi/meta.json przy śladach istniejącej bazy')
+        fell_back = None
     except dbstore.Inconsistent as e:
-        print(json.dumps({'error': f'baza w KV niespójna z meta ({e}) — nic nie zapisuję'})); return 3
+        try:
+            if want_layout != 'xz-ab':
+                raise dbstore.Inconsistent(f'układ {want_layout}')
+            meta, prev_raw, fell_back = dbstore.fall_back(kv.get, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), nature)
+        except dbstore.Inconsistent as why:
+            print(json.dumps({'error': f'baza w KV niespójna z meta ({e}) — nic nie zapisuję; poprzednia bez użycia: {why}'})); return 3
+        print(f'::warning::Magazyn GI: bieżąca baza (generacja {meta["generation"]}) jest uszkodzona ({e}). Cykl pracuje dalej na '
+              f'poprzedniej, sprawdzonej (generacja {fell_back}, dane z {meta["data_at"]}); brakujące zbierze ze źródeł od nowa')
     gen = int(meta.get('generation', 0))
     conditions, last_refusal = save_conditions(want_layout), dbstore.read_refusal(kv.get, meta)
 
     def refused(summary, note, next_try):
         """Kod 7: ::error:: dla człowieka, wiersz podsumowania z size_state dla alarmu magazynu (tools/gi_dispatcher_watch.py)."""
-        whole = 'Zapisane dane są całe. ' if gen else ''        # load_consistent przeczytał je wyżej razem z sumami
+        whole = 'Zapisane dane są całe. ' if gen and fell_back is None else ''   # load_consistent przeczytał je wyżej razem z sumami
         then = (f'Do {next_try} cykle nie pytają źródeł, chyba że zmieni się kod, limit albo przełącznik' if next_try else
                 'Zapis notatki o tym nie jest potwierdzony, więc następny cykl może zapytać źródła od nowa')
         room = ('' if conditions['compact'] or want_layout == 'gzip-legacy' else
@@ -430,6 +446,8 @@ def main() -> int:
             # zakończone jednostki są już zatwierdzone w lokalnej bazie: sprawdzić (integrity_check) i zapisać, nie wyrzucać
             r = subprocess.CompletedProcess(run_args, 124, stdout='', stderr=f'przekroczony limit {round(run_timeout)} s')
     summary = {'exit': r.returncode, 'seconds': round(time.time() - t0, 1)}
+    if fell_back is not None:
+        summary['fell_back'] = {'damaged': gen, 'to': fell_back}
     if run_skipped:
         summary['run_skipped'] = {'reason': 'TIME_BUDGET', 'run_seconds_left': max(0, math.floor(run_timeout)),
                                   'min_seconds': RUN_MIN}
@@ -583,9 +601,18 @@ def main() -> int:
     raw = DB.read_bytes()
     if r.returncode and hashlib.sha256(raw).hexdigest() == meta.get('sha256') and pending_brief is None:
         print(json.dumps({**summary, 'note': nothing_written('błąd cyklu bez zmian w bazie'), **effects()})); return 1
-    if current_generation(kv) != gen:
-        print(json.dumps({**summary, 'error': nothing_written('ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'),
-                          **effects()})); return 4
+
+    def outdated(visible=False):
+        """Czy obowiązuje już inna generacja niż wczytana. visible: czeka, aż magazyn na pewno pokazuje zapis poprzedniego cyklu."""
+        wait = KV_VISIBLE_AFTER - (time.monotonic() - started) if visible and kv.mock is None else 0
+        if wait > 0:
+            time.sleep(wait)
+        if current_generation(kv) == gen:
+            return False
+        print(json.dumps({**summary, 'error': nothing_written('ktoś zapisał bazę w trakcie cyklu — nie nadpisuję'), **effects()}))
+        return True
+    if outdated():          # szybka odmowa; rozstrzyga ponowny odczyt tuż przed pierwszym zapisem
+        return 4
     if compact and want_layout != 'gzip-legacy':   # po sprawdzeniu „bez zmian” (porównuje bajty bazy, nie kopii po VACUUM)
         try:
             raw = retention.compact(DB)
@@ -595,8 +622,7 @@ def main() -> int:
     try:
         # GI-017/018: kontrola dokładnie tych bajtów, które pójdą do KV — integrity_check, pusty foreign_key_check,
         # wersja schematu gi_sources, komplet tabel/indeksów/wyzwalaczy i data_nature; sieroty nie są naprawiane ani usuwane
-        # (produkcyjne KV przyjmuje tylko REAL_PUBLIC_SOURCES; atrapa KV_MOCK_DIR w testach także TEST_FIXTURE)
-        dbstore.check_gi_db(raw, dbstore.GI_NATURE if kv.mock is None else (dbstore.GI_NATURE, 'TEST_FIXTURE'))
+        dbstore.check_gi_db(raw, nature)
     except dbstore.Inconsistent as e:
         print(json.dumps({**summary, 'error': nothing_written(f'obraz bazy odrzucony przed zapisem ({e})'), **effects()}))
         return 5
@@ -616,6 +642,8 @@ def main() -> int:
             store, parts = dbstore.stage_xz(raw, meta, preset=retention.COMPACT_PRESET if summary.get('compacted') else 6)
         except dbstore.TooLarge as e:
             return refuse(str(e))
+        if outdated(visible=True):
+            return 4
         if want_layout == 'xz-gen':
             try:
                 pending = read_pending()
@@ -635,7 +663,8 @@ def main() -> int:
         new_meta['store'] = store
         new_meta.pop('prev', None)      # w xz-ab proweniencję poprzedniej generacji niesie prev_store
         if meta.get('store'):
-            new_meta['prev_store'] = {**meta['store'], 'generation': gen, 'sha256': meta.get('sha256'), 'bytes': meta.get('bytes'),
+            new_meta['prev_store'] = {**meta['store'], 'generation': gen if fell_back is None else fell_back,
+                                      'sha256': meta.get('sha256'), 'bytes': meta.get('bytes'),
                                       'data_at': meta.get('data_at') or meta.get('at'),
                                       'cursors': dbstore.generation_cursors(meta)}   # kursory tej generacji (GI-010)
         else:
@@ -650,6 +679,8 @@ def main() -> int:
                           'niemożliwy, potrzebny układ xz-ab')
         if len(raw) > dbstore.RAW_READ_LIMIT:                   # jak stage_xz: większej bazy nikt nie odczyta
             return refuse(f'{len(raw)} B rozpakowanej bazy > {dbstore.RAW_READ_LIMIT} B limitu odczytu')
+        if outdated(visible=True):
+            return 4
         if blob is not None:
             put(KEY_PREV, blob)
         elif prev_gz is not None:       # powrót z xz-ab: poprzednia generacja jako gzip, czytelnicy legacy znów mają prev
@@ -704,8 +735,11 @@ def main() -> int:
         if entry is not None:
             summary['pending_listed'] = pending.remember(entry)
         # GI-014: brak promocji ≠ brak zapisów — lista kluczy zapisanych przed konfliktem (części, pakiet, archiwum)
+        shared = {p['key'] for s in (current.get('store'), new_meta.get('store')) for p in (s or {}).get('parts', ())
+                  if (current.get('store') or {}).get('slot') == (new_meta.get('store') or {}).get('slot')}
         print(json.dumps({**summary, 'error': 'konflikt generacji przy zapisie meta — meta nie zmieniona przez ten cykl, '
-                                              'wskazywana baza nienaruszona', **effects()})); return 4
+                                              + ('ale jej baza nadpisana częściami tego cyklu: następny cykl wróci do poprzedniej'
+                                                 if shared & set(written) else 'wskazywana baza nienaruszona'), **effects()})); return 4
     if entry is not None:
         shown = generations.visible(kv.get, pointer, new_meta)
         if shown is False:
