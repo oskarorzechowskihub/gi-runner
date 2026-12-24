@@ -363,8 +363,21 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
     }
 
 
+REVISED_MARK = " — KOREKTA wcześniejszej informacji"
+
+
+def marked_title(case: dict, revised: set) -> str:
+    """Q-02 (V51): sprawa ze zdarzeniem REVISED jest w MD odróżnialna od nowej informacji (JSON ma change_kind, MD go nie miał)."""
+    return case["title"] + (REVISED_MARK if revised & set(case.get("items") or []) else "")
+
+
+def revised_ids(pkg: dict) -> set:
+    return {e["canonical_id"] for e in pkg.get("events", []) if e.get("change_kind") == "REVISED"}
+
+
 def render(pkg: dict) -> str:
-    cases = {c["case_id"]: c for c in pkg["cases"]}
+    revised = revised_ids(pkg)
+    cases = {c["case_id"]: dict(c, title=marked_title(c, revised)) for c in pkg["cases"]}
     w = pkg["window"]
     lines = [f"# GI → redakcja: pakiet na wydanie {pkg['edition_date']}", "",
              f"Okno {w['since']} → {w['until']} (UTC), cutoff {w['cutoff_local']}. Stan planu: **{pkg['plan_status']}**. "
@@ -478,7 +491,9 @@ def changes_vs_previous(pkg: dict, packages_root: Path, date_text: str) -> dict:
 def compare_packages(pkg: dict, prev: dict, previous_date: str, *, ended_titles: bool = True) -> dict:
     """Porównanie z poprzednim pakietem po stałych case_id. ended_titles=False: bez tytułów spraw z poprzedniego pakietu
     (dostawa chmurowa — tamte tytuły przeszły bramkę praw poprzedniego dnia, nie dzisiejszą); zostają liczby, kody krajów i tematy."""
-    cur_cases, prev_cases = {c["case_id"]: c for c in pkg["cases"]}, {c["case_id"]: c for c in prev.get("cases", [])}
+    revised = revised_ids(pkg)
+    cur_cases = {c["case_id"]: dict(c, title=marked_title(c, revised)) for c in pkg["cases"]}
+    prev_cases = {c["case_id"]: c for c in prev.get("cases", [])}
     geo = lambda cases: {g for c in cases.values() for g in c.get("geo") or []}  # noqa: E731
     topics = lambda cases: {c.get("topic") for c in cases.values() if c.get("topic")}  # noqa: E731
     # Klucz z case_id: przy równej wadze kolejność zbioru zależy od PYTHONHASHSEED, a ponowienie musi dać ten sam pakiet.
