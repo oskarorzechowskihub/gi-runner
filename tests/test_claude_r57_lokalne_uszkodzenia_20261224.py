@@ -99,7 +99,8 @@ class KopiaZepsutaPrzedZapisem(Baza):
         with mock.patch.object(local_copies, "_sync", lambda path: (kolejno.append(Path(path).name), zapisz(path))[1]), \
                 mock.patch.object(local_copies, "_rename", lambda skad, dokad: (kolejno.append("NAZWA"), nazwij(skad, dokad))[1]):
             restore(self.folder, self.base / "nowy")
-        self.assertEqual(kolejno[:2] + [kolejno[2].endswith(".czesc")] + kolejno[3:], [*FILES, True, "NAZWA", self.base.name])
+        # dziennik drugi raz: po dopisaniu, z której kopii powstała ta baza
+        self.assertEqual(kolejno[:3] + [kolejno[3].endswith(".czesc")] + kolejno[4:], [*FILES, LEDGER, True, "NAZWA", self.base.name])
 
     def test_spis_z_blednymi_liczbami(self):
         self.three_copies()
