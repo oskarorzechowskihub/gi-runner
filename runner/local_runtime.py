@@ -548,6 +548,8 @@ def main(argv=None):
             result = restore(args.copies_to, args.data_dir)
             print(json.dumps(result))
             remember(args.data_dir, "copy", {**result, "copies_to": os.path.abspath(args.copies_to)})       # kopie pominięte teraz nie zatrzymają nowych
+            # V51 R32: osobny, trwały wpis (kolejne kopie nadpisują "copy"): dostawa wydań zamkniętych po tej kopii nie potwierdzi kompletności
+            remember(args.data_dir, "restore", {"restore": result["restore"], "name": result["name"]})
             return 0
         if args.command == "status":
             if args.initialize:

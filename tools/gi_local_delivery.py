@@ -12,7 +12,7 @@ przerwę. Gdy ta próba się nie uda, a baza ma już późniejsze odczyty, wydar
 
 Wynik: jeden wiersz JSON na wydanie, od najstarszego. Kod 1 = błąd (tego wydania nie uznano za gotowe), 3 = któreś wydanie nie
 jest gotowe z innego powodu: trwa przebieg sprzed zamknięcia (WAITING), brak odczytów w oknie (EMPTY), dostawa zaczęta z innej
-bazy (UNFINISHED), zaległe wydanie 13-22 XII bez katalogu praw (NO_RIGHTS_CATALOG) albo dostarczone wcześniej wydanie, którego
+bazy (UNFINISHED), baza odtworzona z kopii sprzed zamknięcia wydania (RESTORE_UNCONFIRMED, V51 R32), zaległe wydanie 13-22 XII bez katalogu praw (NO_RIGHTS_CATALOG) albo dostarczone wcześniej wydanie, którego
 folderu nie ma już w całości (ARCHIVE_MISSING / ARCHIVE_DAMAGED, R6-I1), 0 = dostarczone albo już gotowe. Wydania,
 do których folderów to konto nie ma dostępu, są razem w ostatnim wierszu (NO_ACCESS, kod 1).
 """
@@ -34,8 +34,8 @@ from private_editorial_scope import CATALOG_SHA256, in_scope
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS.parent))
-from runner.local_copies import permitted  # noqa: E402
-from runner.local_runtime import NO_ACCESS_HELP, LocalRuntime  # noqa: E402
+from runner.local_copies import permitted, taken_at  # noqa: E402
+from runner.local_runtime import NO_ACCESS_HELP, SLOT_SECONDS, LocalRuntime  # noqa: E402
 
 STEP_SECONDS = 300
 LOOKBACK_DAYS = 31
@@ -43,6 +43,10 @@ LOCAL_NOTES = ('collection_breaks', 'read_after_cutoff')
 ARCHIVE_HELP = ('Dostarczonego wydania nie ma w folderze dostaw w całości i nie zostało odzyskane. Przywrócić jego folder z własnej '
                 'kopii; regeneracja z bazy nie odtwarza oryginału (informacji usuniętych od tamtej pory ze źródła ani danych '
                 'sprzed odtworzenia bazy ze starszej kopii).')
+RESTORE_HELP = ('Baza odtworzona z kopii zrobionej przed zamknięciem tego wydania: odczytów z czasu między kopią a odtworzeniem w niej '
+                'nie ma, więc kompletności pakietu nie da się potwierdzić i nie jest on budowany. Przywrócić oryginalny folder wydania '
+                'z własnej kopii (w całości, z ukrytymi plikami) — wtedy zostanie potwierdzony. Zbudowanie wydania z odtworzonej bazy '
+                'wymaga decyzji właściciela.')
 WRITER = '.sd_writer'           # Deliver-GiDrive.py oznacza tak folder wydania, który założyło; cudzy o nazwie daty go nie ma
 stopped, working = [], []       # kod wyjścia po sygnale zatrzymania; działające narzędzie
 
@@ -150,6 +154,17 @@ def archive_gaps(folder):
     return gaps
 
 
+def restored_before(directory, since, cutoff):
+    """V51 R32: baza odtworzona (local_runtime restore) z kopii, której ostatni kwadrans skończył się przed zamknięciem wydania, a samo
+    odtworzenie było po początku jego okna: odczytów z przerwy między kopią a odtworzeniem w tej bazie nie ma, choć na pierwotnym
+    komputerze mogły być. Wpis 'restore' w dzienniku (last_results) albo None."""
+    restored = LocalRuntime.last_results(directory).get('restore')
+    if not restored or not restored.get('name'):
+        return None
+    covered = taken_at(restored['name']) + timedelta(seconds=SLOT_SECONDS)
+    return restored if covered <= cutoff and datetime.fromisoformat(restored['at'].replace('Z', '+00:00')) > since else None
+
+
 def deliver(args, edition, last, temp, lost=None):
     """Raport o wydaniu albo None: wcześniejsze wydanie, w którego oknie komputer nie pracował, nie ma czego oddać, chyba że jego
     dostawę zaczęto z innej bazy. Ta kończy się z plików już zapisanych albo jest zgłaszana."""
@@ -179,6 +194,9 @@ def deliver(args, edition, last, temp, lost=None):
         return {**report, 'delivery': 'WAITING'}
     if not collected:
         return {**report, 'delivery': 'UNFINISHED' if started else 'EMPTY'}
+    if (restored := restored_before(args.data_dir, since, cutoff)) is not None:
+        return {**report, 'delivery': 'RESTORE_UNCONFIRMED', 'restored_copy': restored['name'], 'restored_at': restored['at'],
+                'help': RESTORE_HELP}
     package, before = Path(temp) / 'package', Path(temp) / 'GI_PAKIET.json'
     status = json.loads(tool('Deliver-GiDrive.py', *target, '--fetch-previous', before).stdout)['status']
     previous = ['--previous-package', before] if status == 'PREVIOUS_VERIFIED' else ['--previous-status', status]
