@@ -100,6 +100,7 @@ QUALITY_LOOKBACK = timedelta(hours=30)          # dostawa budująca pakiet jest 
 # przebiegów w 30 h (9 z harmonogramu, 5 z cykli w oknie wydania), a przebieg budujący pakiet był 7. od końca już o 02:00 UTC.
 MAX_QUALITY_LOOKUPS = 40
 FAILED_LOOKBACK = timedelta(hours=24)
+FELL_BACK_ALARM = timedelta(hours=72)   # powrót cyklu do poprzedniej generacji (dbstore.fall_back): zgłoszenie przez 3 doby (przerwy harmonogramu)
 FAILED_JOB = ('failure', 'timed_out')   # 'cancelled' to ręczne przerwanie, nie awaria
 
 
@@ -353,6 +354,18 @@ def evaluate_storage(github, runs, now):
                                               f'({used}generacja {state["generation"]}, {state["layout"]}, razem '
                                               f'{state["stored_bytes"]} B, największa wartość {state["largest_value"]} B, '
                                               f'rozpakowana baza {state["db_bytes"]} B)'})
+        log = summary.get('fell_back_log')
+        for item in log if isinstance(log, list) else []:
+            try:
+                when = parse_time(item['at'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if timedelta(0) <= now - when <= FELL_BACK_ALARM:
+                state['alarms'].append({'code': 'STORAGE_FELL_BACK',
+                                        'detail': f'{item["at"]}: generacja {item.get("damaged")} (zapisana {item.get("damaged_at")}) była '
+                                                  f'uszkodzona, cykl pracuje dalej na poprzedniej ({item.get("to")}, dane z '
+                                                  f'{item.get("to_data_at")}). Dane zebrane między tymi chwilami przepadły; źródła oddają '
+                                                  'brakujące ponownie tylko w swoim zakresie wstecz — sprawdzić luki źródeł'})
         return state
     return state
 
