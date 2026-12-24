@@ -85,6 +85,17 @@ class P21RepeatsAreNamed(unittest.TestCase):
                          ["- T x (`x`, NEW) — było w wydaniu 2026-12-03", "- T y (`y`, REVISED) — było w wydaniu 2026-12-03, ta sama treść korekty"])
         self.assertFalse(any("UWAGA" in x for x in handoff.render({**BASE, "repeated_from_earlier": []}).splitlines()))
 
+    def test_the_named_cause_fits_the_kind_of_the_repeat(self) -> None:
+        """23 XII 2026: trzy akty z ELI poprawione w źródle drugi raz poza polami pakietu. Bazy nie odtwarzano, więc samo
+        „odtworzenie z kopii” byłoby nieprawdą."""
+        def causes(kind: str) -> list[str]:
+            row = {"canonical_id": "a", "title": "T a", "change_kind": kind, "earlier_edition": "2026-12-22"}
+            return [x for x in handoff.render({**BASE, "repeated_from_earlier": [row]}).splitlines() if x.startswith("- Ponowna ")]
+        [correction], [news] = causes("REVISED"), causes("NEW")
+        self.assertIn("źródło zmieniło pole, którego pakiet nie pokazuje", correction)
+        self.assertIn("baza odtworzona z kopii starszej", news)
+        self.assertNotIn("źródło zmieniło", news)
+
 
 if __name__ == "__main__":
     unittest.main()

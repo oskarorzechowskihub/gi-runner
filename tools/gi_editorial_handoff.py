@@ -390,8 +390,12 @@ def render(pkg: dict) -> str:
     repeated = pkg.get("repeated_from_earlier") or []
     if repeated:        # P2-1 (V51): po odtworzeniu starszej kopii bazy zdarzenie albo korekta już dostarczone wracają w pakiecie
         lines += ["## UWAGA: zdarzenia już dostarczone we wcześniejszym wydaniu (%d)" % len(repeated), "",
-                  "- Prawdopodobna przyczyna: odtworzenie bazy z kopii starszej niż zamknięcie wcześniejszego wydania (README IND-009). "
-                  "Nie podawać ich ponownie jako nowości ani ponownie jako korekty: usunąć z planu albo opisać jako kontynuację."]
+                  "- Nie podawać ich ponownie jako nowości ani ponownie jako korekty: usunąć z planu albo opisać jako kontynuację."]
+        # Prawdziwe dane z 22 i 23 XII: trzy akty z ELI poprawione drugi raz w polu spoza pakietu, bez żadnego odtworzenia bazy
+        lines += [text for kind, text in (
+            ("NEW", "- Ponowna nowość: prawdopodobnie baza odtworzona z kopii starszej niż zamknięcie wcześniejszego wydania (README IND-009)."),
+            ("REVISED", "- Ponowna korekta bez widocznej różnicy: źródło zmieniło pole, którego pakiet nie pokazuje, albo bazę odtworzono "
+                        "ze starszej kopii.")) if any(r["change_kind"] == kind for r in repeated)]
         lines += ["- %s (`%s`, %s) — było w wydaniu %s%s" % (r["title"], r["canonical_id"], r["change_kind"], r["earlier_edition"],
                                                          ", ta sama treść korekty" if r["change_kind"] == "REVISED" else "")
                   for r in repeated] + [""]
