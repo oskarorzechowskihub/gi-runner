@@ -45,7 +45,7 @@ _COUNTRY_FILE = re.compile(r"[A-Z0-9-]{2,10}")
 SNAPSHOT_CONTRACT = "gi-portal-snapshot/1"
 SNAPSHOT_FILE = "snapshot.json"
 GENERATIONS = "generations"
-_SNAPSHOT_NAME = re.compile(r"index.json|countries/[A-Z0-9-]{2,10}.json")
+_SNAPSHOT_NAME = re.compile(r"index\.json|countries/[A-Z0-9-]{2,10}\.json")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -304,7 +304,8 @@ def read_export(out: Path, *, now: datetime | None = None, last_generation: int 
         return {"state": state, "problems": sorted(set(problems))[:20]}
     mode, number, index, pages = found
     at = _utc_parse(index["generated_at"])
-    if (last_generation is not None and number is not None and number < last_generation) or             (last_generated_at is not None and at < _utc_parse(last_generated_at)):
+    if (last_generation is not None and number is not None and number < last_generation) or \
+            (last_generated_at is not None and at < _utc_parse(last_generated_at)):
         return {"state": "STARSZY", "mode": mode, "generation": number, "generated_at": index["generated_at"]}
     stale = (now or datetime.now(timezone.utc)) > at + VALID_FOR
     return {"state": "STALE" if stale else "OK", "mode": mode, "generation": number, "generated_at": index["generated_at"],
@@ -403,6 +404,11 @@ def _read_legacy(out: Path, problems: list[str]):
     index, bad = _load_page(data, problems, "index.json"), len(problems)
     if index is None:
         return None
+    number = index.get("generation")
+    # Zapis bez generacji (sprzed R12 albo po cofnięciu do R11): przy tym samym generated_at dwóch eksportów mieszanki nie widać.
+    if type(number) is not int or not 1 <= number < 2**53:
+        problems.append("index.json: brak generation — jednej generacji nie da się potwierdzić")
+        return None
     codes = index.get("countries_available")
     if not isinstance(codes, list) or not all(isinstance(c, str) and _COUNTRY_FILE.fullmatch(c) for c in codes):
         problems.append("index.json: countries_available")
@@ -416,13 +422,13 @@ def _read_legacy(out: Path, problems: list[str]):
             continue
         if page is None:
             continue
-        if page.get("generated_at") != index.get("generated_at") or page.get("generation") != index.get("generation")                 or page.get("country") != code:
+        if page.get("generated_at") != index.get("generated_at") or page.get("generation") != number or page.get("country") != code:
             problems.append(code + ": inna generacja")
             continue
         pages[code] = page
     if len(problems) != bad:
         return None
-    return "legacy", index.get("generation"), index, pages
+    return "legacy", number, index, pages
 
 
 def _replace(target: Path, text: str) -> None:

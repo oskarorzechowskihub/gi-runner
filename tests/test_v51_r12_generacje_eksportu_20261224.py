@@ -19,7 +19,7 @@ from unittest import mock
 
 from gi_sources import portal_export as pe
 
-T1, T2 = "2026-12-24T10:00:00Z", "2026-12-24T11:00:00Z"
+T1, T2, T3 = "2026-12-24T10:00:00Z", "2026-12-24T11:00:00Z", "2026-12-24T11:10:00Z"
 NOW = datetime(2026, 12, 24, 11, 30, tzinfo=timezone.utc)
 SNAPSHOT = "snapshot" in inspect.signature(pe.write_export).parameters
 
@@ -261,11 +261,25 @@ class ReaderContract(unittest.TestCase):
                 r = self.read()
                 self.assertEqual((r["state"], sorted(r["countries"])), ("OK", sorted(codes)))
 
-    def test_rollback_to_a_writer_without_snapshots_is_read_not_hidden(self):
-        """Po cofnięciu kodu do R11 eksport pisze tylko katalog główny: odbiorca nie może utknąć na starym snapshot.json."""
+    def test_rollback_to_a_writer_without_snapshots_is_neither_hidden_nor_shown_as_complete(self):
+        """Po cofnięciu kodu do R11 eksport pisze tylko katalog główny, bez generacji: odbiorca nie pokazuje starego snapshot.json
+        jako aktualnego, a nowego zapisu nie może potwierdzić jako jednej generacji — NIEPELNY (zostaje przy ostatnim pełnym)."""
         pe.write_export(result("R", T2, ["DE"]), self.out)            # zapis jak w R11 (bez generacji)
         r = self.read()
-        self.assertEqual((r["state"], r["mode"], tags(r["countries"])), ("OK", "legacy", {"R"}))
+        self.assertEqual(r["state"], "NIEPELNY")
+        self.assertNotIn("countries", r)
+        write(result("S", T3, ["DE"]), self.out)                       # powrót do R12: znowu pełny zestaw
+        r = self.read()
+        self.assertEqual((r["state"], tags(r["countries"])), ("OK", {"S"}))
+
+    def test_an_export_without_generation_is_not_confirmed_as_one_set(self):
+        """Eksport sprzed R12 (bez generacji): przy tym samym generated_at mieszanki nie da się wykryć, więc nie ma stanu OK."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            pe.write_export(result("A", T1, ["JP", "PL"]), out)
+            r = pe.read_export(out, now=NOW, attempts=1)
+            self.assertEqual(r["state"], "NIEPELNY")
+            self.assertTrue(any("generation" in p for p in r["problems"]), r)
 
     def test_older_stale_missing(self):
         self.assertEqual(self.read(last_generation=2)["state"], "STARSZY")
