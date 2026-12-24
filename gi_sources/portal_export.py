@@ -17,9 +17,11 @@ published by this module: it writes one JSON file where the caller says (e.g. th
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shutil
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Collection, Mapping
@@ -36,6 +38,15 @@ from .store import SourceStore, utc_text
 CONTRACT = "gi-portal-current/1"
 LEGISLATION_LIMIT = 40          # most recently changed Sejm processes in the portal file (index stays small)
 _COUNTRY_FILE = re.compile(r"[A-Z0-9-]{2,10}")
+# V51 R12: zatwierdzona generacja lokalnego eksportu. Pliki generacji powstają raz w generations/<N>/ i nie są potem zmieniane;
+# snapshot.json (podmieniany w całości) wskazuje ostatnią kompletną generację z sumą każdego pliku. Odbiorca, który czyta przez
+# snapshot.json (read_export), dostaje poprzedni albo nowy pełny zestaw, nigdy mieszankę. index.json i countries/ w katalogu
+# głównym zostają dla dotychczasowych czytelników (ten sam układ; od R12 z polem generation).
+SNAPSHOT_CONTRACT = "gi-portal-snapshot/1"
+SNAPSHOT_FILE = "snapshot.json"
+GENERATIONS = "generations"
+_SNAPSHOT_NAME = re.compile(r"index.json|countries/[A-Z0-9-]{2,10}.json")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, now: datetime, permitted: Collection[str],
@@ -137,35 +148,281 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
             "companies": projection["companies"], "companies_note": projection["companies_note"]}
 
 
-def write_export(result: dict[str, Any], out: Path, *, generation: int | None = None) -> dict[str, Any]:
-    """index.json + countries/<ISO>.json (one small file per page)."""
+def write_export(result: dict[str, Any], out: Path, *, generation: int | None = None, snapshot: bool = False) -> dict[str, Any]:
+    """index.json + countries/<ISO>.json (one small file per page). snapshot=True (lokalny eksport aplikacji, V51 R12): najpierw
+    zatwierdzona generacja w generations/<N>/ + snapshot.json, potem te same pliki w katalogu głównym."""
     if generation is not None and (type(generation) is not int or not 1 <= generation < 2**53):
         raise ValueError("Invalid public GI generation")
-    generation_field = {} if generation is None else {"generation": generation}
+    if snapshot and generation is not None:
+        raise ValueError("snapshot: numer generacji nadaje eksport lokalny")
     folder = out / "countries"
     folder.mkdir(parents=True, exist_ok=True)
     # A country code names a file: one that is not a plain code (upstream data) is refused, never written elsewhere.
     countries = {code: data for code, data in result["countries"].items() if isinstance(code, str) and _COUNTRY_FILE.fullmatch(code)}
     refused = sorted(str(code) for code in result["countries"] if code not in countries)
-    index = {k: v for k, v in result.items() if k not in ("countries", "areas")} | generation_field
-    index["countries_available"] = sorted(countries)
-    index["areas"] = result["areas"]
     root = folder.resolve()
     targets = {code: folder / (code + ".json") for code in countries}
     for code, target in targets.items():                  # checked before anything is written
         if target.resolve().parent != root:
             raise ValueError("EXPORT_PATH_OUTSIDE_COUNTRIES:" + code)
+    if snapshot:
+        generation, staged_dir = _new_generation(out)
+    generation_field = {} if generation is None else {"generation": generation}
+    index = {k: v for k, v in result.items() if k not in ("countries", "areas")} | generation_field
+    index["countries_available"] = sorted(countries)
+    index["areas"] = result["areas"]
+    texts = {"countries/%s.json" % code: _dump({"contract": CONTRACT, "generated_at": result["generated_at"], "country": code,
+                                                 **generation_field, **data}) for code, data in countries.items()}
+    texts["index.json"] = _dump(index)
+    sizes = [len(text.encode("utf-8")) for name, text in texts.items() if name != "index.json"]
+    summary = {"index_bytes": len(texts["index.json"].encode("utf-8")), "countries": len(sizes),
+               "largest_country_bytes": max(sizes or [0]), "overview": len(result["overview"]),
+               "sources": len(result["sources"])} | generation_field | ({"countries_refused": refused} if refused else {})
+    if snapshot:
+        previous = _snapshot_generation(out)
+        committed = _commit_generation(out, staged_dir, generation, result["generated_at"], texts)
+        summary["snapshot"] = {"status": committed, "path": GENERATIONS + "/" + str(generation)}
+        if committed != "COMMITTED":        # nowszą generację zatwierdził już inny zapis: jej plików w katalogu głównym nie cofamy
+            return summary
     # V51 R11: każdy plik podmieniany w całości, index.json na końcu. Przerwany zapis nie zostawia uciętego pliku ani indeksu
-    # z krajem, którego pliku jeszcze nie ma; kraje z innej generacji niż indeks odbiorca poznaje po generated_at w pliku kraju.
-    sizes = []
-    for code, data in countries.items():
-        text = _dump({"contract": CONTRACT, "generated_at": result["generated_at"], "country": code, **generation_field, **data})
-        _replace(targets[code], text)
-        sizes.append(len(text.encode("utf-8")))
-    _replace(out / "index.json", _dump(index))
-    return {"index_bytes": len(_dump(index).encode("utf-8")), "countries": len(sizes),
-            "largest_country_bytes": max(sizes or [0]), "overview": len(result["overview"]),
-            "sources": len(result["sources"])} | generation_field | ({"countries_refused": refused} if refused else {})
+    # z krajem, którego pliku jeszcze nie ma; inną generację niż indeks odbiorca poznaje po generated_at/generation pliku kraju.
+    for code in countries:
+        _replace(targets[code], texts["countries/%s.json" % code])
+    _replace(out / "index.json", texts["index.json"])
+    if snapshot:
+        summary["snapshot"]["removed_generations"] = _prune(out, previous)
+    return summary
+
+
+def _prune(out: Path, previous: int | None) -> int:
+    """Zostają: bieżąca generacja, poprzednia pełna (wskazana przed tym zapisem) i nowsze od niej (np. zapis w toku). Starsze
+    katalogi generations/<n> (same cyfry, nie dowiązania) są usuwane: dysk nie rośnie bez końca, a dane źródła, któremu cofnięto
+    zgodę na pokazywanie, nie zostają w starych generacjach dłużej niż jeden eksport. Nieusunięte (np. plik otwarty) — następnym razem."""
+    if previous is None:
+        return 0
+    removed = 0
+    for path in (out / GENERATIONS).iterdir():
+        if path.name.isdigit() and path.name == str(int(path.name)) and int(path.name) < previous \
+                and not path.is_symlink() and path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+            removed += not path.exists()
+    return removed
+
+
+def _new_generation(out: Path) -> tuple[int, Path]:
+    """Następny numer: większy od wskazanego w snapshot.json i od każdego katalogu w generations/. Katalog tworzony wyłącznie
+    (mkdir), więc dwa równoległe zapisy nie dostaną tego samego numeru; istniejących generacji nic tu nie zmienia ani nie usuwa."""
+    base = out / GENERATIONS
+    base.mkdir(exist_ok=True)
+    if base.is_symlink() or base.resolve().parent != out.resolve():
+        raise ValueError("EXPORT_PATH_OUTSIDE_GENERATIONS")
+    taken = [int(p.name) for p in base.iterdir() if p.name.isdigit() and p.name == str(int(p.name))]
+    current = _snapshot_generation(out)
+    number = max(taken + [current or 0]) + 1
+    while True:
+        if not 1 <= number < 2**53:
+            raise ValueError("Invalid local GI generation")
+        target = base / str(number)
+        try:
+            target.mkdir()
+        except FileExistsError:
+            number += 1
+            continue
+        return number, target
+
+
+def _snapshot_generation(out: Path) -> int | None:
+    try:
+        number = json.loads((out / SNAPSHOT_FILE).read_bytes()).get("generation")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return number if type(number) is int and 1 <= number < 2**53 else None
+
+
+def _commit_generation(out: Path, staged_dir: Path, generation: int, generated_at: str, texts: dict[str, str]) -> str:
+    (staged_dir / "countries").mkdir()
+    files = {}
+    for name, text in texts.items():
+        data = text.encode("utf-8")
+        with open(staged_dir / name, "xb") as stream:        # nowy plik; nigdy nie nadpisuje
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+    _sync_dir(staged_dir / "countries")
+    _sync_dir(staged_dir)
+    current = _snapshot_generation(out)
+    if current is not None and current > generation:
+        return "SUPERSEDED"
+    pointer = {"contract": SNAPSHOT_CONTRACT, "export_contract": CONTRACT, "generation": generation, "generated_at": generated_at,
+               "path": GENERATIONS + "/" + str(generation), "files": dict(sorted(files.items()))}
+    staged = out / ("." + SNAPSHOT_FILE + ".tmp")
+    staged.unlink(missing_ok=True)          # pozostałość po przerwanym zapisie; "xb" nie idzie za dowiązaniem
+    try:
+        with open(staged, "xb") as stream:
+            stream.write(_dump(pointer).encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged, out / SNAPSHOT_FILE)
+    finally:
+        staged.unlink(missing_ok=True)
+    _sync_dir(out)
+    return "COMMITTED"
+
+
+def _sync_dir(path: Path) -> None:
+    try:                                   # POSIX: trwałość nazw w katalogu; Windows nie otwiera katalogów — tam pomijane
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def read_export(out: Path, *, now: datetime | None = None, last_generation: int | None = None,
+                last_generated_at: str | None = None, attempts: int = 3, wait: float = 0.5) -> dict[str, Any]:
+    """Kontrakt odbiorcy lokalnego eksportu v1 (R12). Zwraca state:
+    OK / STALE (pełny zestaw jednej generacji; STALE = po generated_at + 2 h) — wtedy index i countries;
+    NIEPELNY (brak pełnego zestawu jednej generacji po ponowieniach), STARSZY (generacja starsza niż przyjęta wcześniej),
+    BRAK (nie ma eksportu) — wtedy bez danych: odbiorca zostaje przy ostatnim pełnym zestawie, który sam przechował.
+    mode: snapshot (snapshot.json) albo legacy (eksport bez snapshot.json albo nowszy od niego, np. po cofnięciu do R11)."""
+    import time
+    from .portal_contract_v2 import VALID_FOR
+    problems: list[str] = []
+    for attempt in range(max(1, attempts)):
+        if attempt:
+            time.sleep(wait)
+        found = _read_snapshot(out, problems) or _read_legacy(out, problems)
+        if found:
+            break
+    else:
+        state = "BRAK" if problems == ["BRAK"] * len(problems) else "NIEPELNY"
+        return {"state": state, "problems": sorted(set(problems))[:20]}
+    mode, number, index, pages = found
+    at = _utc_parse(index["generated_at"])
+    if (last_generation is not None and number is not None and number < last_generation) or             (last_generated_at is not None and at < _utc_parse(last_generated_at)):
+        return {"state": "STARSZY", "mode": mode, "generation": number, "generated_at": index["generated_at"]}
+    stale = (now or datetime.now(timezone.utc)) > at + VALID_FOR
+    return {"state": "STALE" if stale else "OK", "mode": mode, "generation": number, "generated_at": index["generated_at"],
+            "index": index, "countries": pages}
+
+
+def _utc_parse(text: Any) -> datetime:
+    moment = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        raise ValueError("czas bez strefy")
+    return moment.astimezone(timezone.utc)
+
+
+def _load_page(raw: bytes, problems: list[str], name: str) -> dict[str, Any] | None:
+    try:
+        page = json.loads(raw)
+    except ValueError:
+        problems.append(name + ": JSON")
+        return None
+    if not isinstance(page, dict) or page.get("contract") != CONTRACT:
+        problems.append(name + ": kontrakt")
+        return None
+    return page
+
+
+def _read_snapshot(out: Path, problems: list[str]):
+    try:
+        raw = (out / SNAPSHOT_FILE).read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        problems.append(SNAPSHOT_FILE + ": odczyt")
+        return None
+    try:
+        pointer = json.loads(raw)
+        number, files = pointer["generation"], pointer["files"]
+        ok = (pointer.get("contract") == SNAPSHOT_CONTRACT and pointer.get("export_contract") == CONTRACT
+              and type(number) is int and 1 <= number < 2**53 and pointer.get("path") == GENERATIONS + "/" + str(number)
+              and isinstance(files, dict) and "index.json" in files and len(files) <= 1000
+              and all(isinstance(k, str) and _SNAPSHOT_NAME.fullmatch(k) and isinstance(v, dict)
+                      and isinstance(v.get("sha256"), str) and _SHA256.fullmatch(v["sha256"])
+                      and type(v.get("bytes")) is int and v["bytes"] >= 0 for k, v in files.items()))
+        _utc_parse(pointer["generated_at"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        ok = False
+    if not ok:
+        problems.append(SNAPSHOT_FILE + ": nieprawidłowy")
+        return None
+    try:                                   # eksport zapisany po snapshot.json przez kod bez generacji (np. po cofnięciu do R11)
+        root = json.loads((out / "index.json").read_bytes())
+        if _utc_parse(root["generated_at"]) > _utc_parse(pointer["generated_at"]):
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    folder = out / GENERATIONS / str(number)
+    pages, index, bad = {}, None, len(problems)
+    for name, want in files.items():
+        try:
+            data = (folder / name).read_bytes()
+        except OSError:
+            problems.append(name + ": brak pliku generacji %d" % number)
+            continue
+        if len(data) != want["bytes"] or hashlib.sha256(data).hexdigest() != want["sha256"]:
+            problems.append(name + ": suma niezgodna z snapshot.json")
+            continue
+        page = _load_page(data, problems, name)
+        if page is None:
+            continue
+        if page.get("generation") != number or page.get("generated_at") != pointer["generated_at"]:
+            problems.append(name + ": inna generacja")
+            continue
+        if name == "index.json":
+            index = page
+        else:
+            code = name[len("countries/"):-len(".json")]
+            if page.get("country") != code:
+                problems.append(name + ": kraj")
+                continue
+            pages[code] = page
+    if len(problems) == bad and index is not None and index.get("countries_available") != sorted(pages):
+        problems.append("index.json: countries_available ≠ pliki generacji")
+    if len(problems) != bad or index is None:
+        return False
+    return "snapshot", number, index, pages
+
+
+def _read_legacy(out: Path, problems: list[str]):
+    try:
+        data = (out / "index.json").read_bytes()
+    except FileNotFoundError:
+        problems.append("BRAK")
+        return None
+    except OSError:
+        problems.append("index.json: odczyt")
+        return None
+    index, bad = _load_page(data, problems, "index.json"), len(problems)
+    if index is None:
+        return None
+    codes = index.get("countries_available")
+    if not isinstance(codes, list) or not all(isinstance(c, str) and _COUNTRY_FILE.fullmatch(c) for c in codes):
+        problems.append("index.json: countries_available")
+        return None
+    pages = {}
+    for code in codes:
+        try:
+            page = _load_page((out / "countries" / (code + ".json")).read_bytes(), problems, code)
+        except OSError:
+            problems.append(code + ": brak pliku")
+            continue
+        if page is None:
+            continue
+        if page.get("generated_at") != index.get("generated_at") or page.get("generation") != index.get("generation")                 or page.get("country") != code:
+            problems.append(code + ": inna generacja")
+            continue
+        pages[code] = page
+    if len(problems) != bad:
+        return None
+    return "legacy", index.get("generation"), index, pages
 
 
 def _replace(target: Path, text: str) -> None:
@@ -230,13 +487,17 @@ def main(argv: list[str] | None = None) -> int:
         # This is the app's local export, not the runner's shared KV promotion.
         # Withhold old v2 before updating v1, including interruption/failure cases.
         target.unlink(missing_ok=True)
-    summary = write_export(result, args.out)
-    if args.v2_out:
+    summary = write_export(result, args.out, snapshot=True)
+    if args.v2_out and summary["snapshot"]["status"] != "COMMITTED":
+        summary["v2"] = {"status": "SKIPPED_SUPERSEDED"}           # nowszy zapis zatwierdził swoją generację i pisze swoje v2
+    elif args.v2_out:
         from .portal_contract_v2 import upgrade
         try:
             if relation_error is not None:
                 raise ValueError(relation_error)
-            v2 = upgrade(json.loads((args.out / "index.json").read_bytes()), relations=relations, public_revisions=set(args.public_revision))
+            # V51 R12: z zatwierdzonej generacji (niezmiennej), nie z index.json, który mógł już podmienić inny zapis
+            v2 = upgrade(json.loads((args.out / summary["snapshot"]["path"] / "index.json").read_bytes()), relations=relations,
+                         public_revisions=set(args.public_revision))
         except ValueError as error:
             # v1 tej generacji jest już zapisane. Starsze v2 nie może przy nim zostać (odbiorca wybrałby je zamiast nowszego v1),
             # więc znika: odbiorca czyta v1, a odmowa jest widoczna w podsumowaniu.
