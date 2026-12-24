@@ -418,7 +418,9 @@ def main() -> int:
                 ' Ok. 10 % miejsca zwalnia GI_DB_COMPACT=1 (DEC-17 krok 2, decyzja właściciela).')
         print(f'::error::Magazyn GI: {dbstore.refusal_text(meta, note)}. {whole}{then}.{room}')
         print(json.dumps({**summary, **fallen, 'size_state': 'refused', 'save_refused': {**note, 'next_try': next_try}, 'generation': gen,
-                          'layout': want_layout, **effects()}))
+                          'layout': want_layout, **effects(),
+                          # dziennik powrotów także przy odmowie: bez niego alarm zamknąłby zgłoszenie powrotu, jakby minęły 72 h
+                          **{key: meta[key] for key in ('fell_back_log',) if key in meta}}))
         return 7
 
     def refuse(reason):
@@ -657,6 +659,11 @@ def main() -> int:
                 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'run': os.environ.get('GITHUB_RUN_ID', 'local'), 'summary': summary}
     for k in ('restored_generation', 'restored_from', 'data_at', 'restored_replaced_summary'):   # zwykła generacja = dane bieżące, nie przywrócone
         new_meta.pop(k, None)
+    if fell_back is not None:   # dziennik powrotów przechodzi do kolejnych met: następny powrót nie zasłania wcześniejszego
+        earlier = meta.get('fell_back_log') if isinstance(meta.get('fell_back_log'), list) else []
+        # utracone: dane zebrane po to_data_at (poprzednia) do damaged_at (zapis uszkodzonej)
+        new_meta['fell_back_log'] = [{'damaged': gen, 'damaged_at': meta.get('at'), 'to': fell_back,
+                                      'to_data_at': meta.get('data_at'), 'at': new_meta['at']}, *earlier][:10]
     layout, entry, pending = want_layout, None, None    # układ faktycznego zapisu; xz-gen: własny wpis i spis zapisów w toku
 
     def read_pending():     # tuż przed użyciem: drugi piszący mógł w trakcie cyklu dopisać swój wpis
@@ -780,7 +787,8 @@ def main() -> int:
             summary['brief_compat_error'] = str(e)[:120]
     print(json.dumps({**summary, 'generation': gen + 1, 'db_bytes': len(raw), 'layout': layout, 'stored_bytes': total,
                       'largest_value': largest, 'kv_writes': len(written), 'size_state': state,
-                      'size_used_pct': int(100 * share), 'size_limit': limit}))
+                      'size_used_pct': int(100 * share), 'size_limit': limit,
+                      **({'fell_back_log': new_meta['fell_back_log']} if 'fell_back_log' in new_meta else {})}))
     if state != 'ok':
         print(f'::{"error" if state == "alarm" else "warning"}::Magazyn GI ({layout}): zajęte {int(100 * share)} % '
               f'{dbstore.LIMITS[limit]}; największa wartość {largest} B, razem {total} B, rozpakowana baza {len(raw)} B — '

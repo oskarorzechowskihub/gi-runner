@@ -12,12 +12,14 @@ przerwę. Gdy ta próba się nie uda, a baza ma już późniejsze odczyty, wydar
 
 Wynik: jeden wiersz JSON na wydanie, od najstarszego. Kod 1 = błąd (tego wydania nie uznano za gotowe), 3 = któreś wydanie nie
 jest gotowe z innego powodu: trwa przebieg sprzed zamknięcia (WAITING), brak odczytów w oknie (EMPTY), dostawa zaczęta z innej
-bazy (UNFINISHED) albo zaległe wydanie 13-22 XII bez katalogu praw (NO_RIGHTS_CATALOG), 0 = dostarczone albo już gotowe. Wydania,
+bazy (UNFINISHED), zaległe wydanie 13-22 XII bez katalogu praw (NO_RIGHTS_CATALOG) albo dostarczone wcześniej wydanie, którego
+folderu nie ma już w całości (ARCHIVE_MISSING / ARCHIVE_DAMAGED, R6-I1), 0 = dostarczone albo już gotowe. Wydania,
 do których folderów to konto nie ma dostępu, są razem w ostatnim wierszu (NO_ACCESS, kod 1).
 """
 from argparse import ArgumentParser
 from datetime import datetime, timedelta
 from functools import partial
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,6 +40,9 @@ from runner.local_runtime import NO_ACCESS_HELP, LocalRuntime  # noqa: E402
 STEP_SECONDS = 300
 LOOKBACK_DAYS = 31
 LOCAL_NOTES = ('collection_breaks', 'read_after_cutoff')
+ARCHIVE_HELP = ('Dostarczonego wydania nie ma w folderze dostaw w całości i nie zostało odzyskane. Przywrócić jego folder z własnej '
+                'kopii; regeneracja z bazy nie odtwarza oryginału (informacji usuniętych od tamtej pory ze źródła ani danych '
+                'sprzed odtworzenia bazy ze starszej kopii).')
 WRITER = '.sd_writer'           # Deliver-GiDrive.py oznacza tak folder wydania, który założyło; cudzy o nazwie daty go nie ma
 stopped, working = [], []       # kod wyjścia po sygnale zatrzymania; działające narzędzie
 
@@ -100,7 +105,52 @@ def editions(folder, last, first):
     return [day for day in days if min([*started, first.isoformat()]) <= day.isoformat() and not started.get(day.isoformat())] + [last]
 
 
-def deliver(args, edition, last, temp):
+def delivered_state(path):
+    """Wydanie w folderze dostaw: 'OK' (pokwitowanie i pliki z nim zgodne), 'MISSING' (brak folderu albo pokwitowania), 'DAMAGED'
+    (pokwitowanie nieczytelne albo plik niezgodny z nim lub z manifestem) albo None, gdy nie wolno zajrzeć. Tylko odczyt."""
+    try:
+        ticket = json.loads((path / 'REDAKCJA_READY.json').read_bytes())
+        rows = [('MANIFEST.json', None, ticket['manifest_sha256'])] + [(r['name'], r['bytes'], r['sha256']) for r in ticket['files']]
+        for name, size, digest in rows:
+            data = (path / name).read_bytes()
+            if hashlib.sha256(data).hexdigest() != digest or size not in (None, len(data)):
+                return 'DAMAGED'
+    except FileNotFoundError as error:
+        return 'MISSING' if Path(error.filename or '').name == 'REDAKCJA_READY.json' else 'DAMAGED'
+    except PermissionError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return 'DAMAGED'
+    return 'OK'
+
+
+def archive_gaps(folder):
+    """R6-I1: dostarczone wydania, których folderu dostaw nie ma już w całości. Dostarczone = ma pokwitowanie albo późniejszy
+    dostarczony pakiet porównano z nim (changes_vs_previous.previous_date — Deliver-GiDrive.py porównuje tylko z wydaniem
+    z dokładnym pokwitowaniem). {data: {'archive': 'MISSING', 'attested_by': data pakietu} | {'archive': 'DAMAGED'}}. Dzień bez
+    wydania (komputer nie pracował) nie jest brakiem: żaden pakiet o nim nie świadczy. Nie wykrywa utraty najnowszych wydań, po
+    których nie ma jeszcze żadnego pakietu. Nieczytelny folder = pusty wynik (błąd poda dostawa)."""
+    gaps = {}
+    try:
+        days = sorted(path for path in folder.glob('20??-??-??') if path.is_dir())
+    except OSError:
+        return gaps
+    for path in days:
+        state = delivered_state(path)
+        if state == 'DAMAGED':
+            gaps[path.name] = {'archive': 'DAMAGED'}
+        if state != 'OK':
+            continue
+        try:
+            previous = (json.loads((path / 'GI_PAKIET.json').read_bytes()).get('changes_vs_previous') or {}).get('previous_date')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(previous, str) and previous not in gaps and delivered_state(folder / previous) == 'MISSING':
+            gaps[previous] = {'archive': 'MISSING', 'attested_by': path.name}
+    return gaps
+
+
+def deliver(args, edition, last, temp, lost=None):
     """Raport o wydaniu albo None: wcześniejsze wydanie, w którego oknie komputer nie pracował, nie ma czego oddać, chyba że jego
     dostawę zaczęto z innej bazy. Ta kończy się z plików już zapisanych albo jest zgłaszana."""
     tool, report = partial(run_tool, temp), {'edition': edition.isoformat()}
@@ -132,12 +182,14 @@ def deliver(args, edition, last, temp):
     package, before = Path(temp) / 'package', Path(temp) / 'GI_PAKIET.json'
     status = json.loads(tool('Deliver-GiDrive.py', *target, '--fetch-previous', before).stdout)['status']
     previous = ['--previous-package', before] if status == 'PREVIOUS_VERIFIED' else ['--previous-status', status]
+    replaces = ['--replaces-lost-delivery', lost['attested_by']] if lost and lost['archive'] == 'MISSING' else []
     tool('Build-CloudGiPackage.py', '--date', edition, '--planned-window', '--repo', TOOLS.parent, '--tools', TOOLS,
-         '--local-data', args.data_dir, '--out', package, *build_rights, *previous)
+         '--local-data', args.data_dir, '--out', package, '--delivered-folder', args.folder, *build_rights, *previous, *replaces)
     tool('Deliver-GiDrive.py', *target, '--package', package, *expected)
     built = json.loads((package / 'GI_PAKIET.json').read_bytes())
     quality = json.loads(tool('gi_package_quality.py', '--dir', package, '--previous', before).stdout.splitlines()[0])
-    return {**report, 'delivery': 'DELIVERED', 'previous': status, **{key: built[key] for key in LOCAL_NOTES if key in built}, **quality}
+    return {**report, 'delivery': 'DELIVERED', 'previous': status, **{key: built[key] for key in LOCAL_NOTES if key in built},
+            **({'replaces_lost_delivery': built['replaces_lost_delivery']} if 'replaces_lost_delivery' in built else {}), **quality}
 
 
 def main(argv=None):
@@ -150,16 +202,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if bool(args.rights_ledger) != bool(args.rights_ledger_sha256):
         parser.error('Rejestr praw i jego dokładna suma SHA-256 są wymagane razem.')
-    now, codes, closed = datetime.now(WARSAW), [], []
+    now, codes, closed, done = datetime.now(WARSAW), [], [], set()
     last = now.date() if now.time() > CUTOFF else now.date() - timedelta(days=1)
     try:
         first = LocalRuntime.first_slot(args.data_dir)
     except (OSError, RuntimeError, sqlite3.Error):
         first = None        # powód poda próba ostatniego wydania
+    lost = archive_gaps(args.folder)       # przed dostawami: wydanie zbudowane teraz od nowa nie jest odzyskanym oryginałem
     for edition in editions(args.folder, last, first.astimezone(WARSAW).date() if first else last):
         try:
             with TemporaryDirectory() as temp:
-                report = deliver(args, edition, last, temp)
+                report = deliver(args, edition, last, temp, lost.get(edition.isoformat()))
         except NoAccess:
             closed.append(edition.isoformat())
             continue
@@ -170,6 +223,13 @@ def main(argv=None):
         if report is not None:
             print(json.dumps(report, ensure_ascii=False), flush=True)
             codes.append({'FAILED': 1, 'DELIVERED': 0, 'READY': 0}.get(report['delivery'], 3))
+            if report['delivery'] in ('DELIVERED', 'READY'):
+                done.add(report['edition'])
+    for day, gap in sorted(lost.items()):  # R6-I1: każdy przebieg, dopóki folder wydania nie wróci z kopii
+        if day not in done:
+            print(json.dumps({'edition': day, 'delivery': 'ARCHIVE_' + gap['archive'], **{k: v for k, v in gap.items() if k != 'archive'},
+                              'help': ARCHIVE_HELP}, ensure_ascii=False), flush=True)
+            codes.append(3)
     if closed:
         print(json.dumps({'delivery': 'NO_ACCESS', 'editions': closed, 'help': NO_ACCESS_HELP}, ensure_ascii=False), flush=True)
         codes.append(1)

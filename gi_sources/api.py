@@ -985,8 +985,9 @@ class Api:
                 # A step between two consecutive published values of the same series; no annualisation.
                 # Percent-type series change in p.p., base-100 indices in index points (gi-series-comparison/1).
                 series_rule = comparison.rule(series["measure"], series["unit"])
-                unavailable = comparison.not_comparable(series_rule, latest["period"], previous["period"])   # GI-I41
-                change = comparison.change(series_rule, latest["value_text"], previous["value_text"], latest["period"], previous["period"])
+                flags = (latest["status_flag"], previous["status_flag"])                                      # V51 R15 (H-1)
+                unavailable = comparison.not_comparable(series_rule, latest["period"], previous["period"], *flags)   # GI-I41
+                change = comparison.change(series_rule, latest["value_text"], previous["value_text"], latest["period"], previous["period"], *flags)
                 if change is not None:
                     change.update({"previous_period": previous["period"], "previous_value": previous["value_text"]})
             cards.append({"series": _series(series), "latest": _observation(latest, self.dates(series)) if latest else None,

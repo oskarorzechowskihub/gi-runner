@@ -25,7 +25,7 @@ import re
 import sys
 import tempfile
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -363,8 +363,24 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
     }
 
 
+REVISED_MARK = " — KOREKTA wcześniejszej informacji"
+
+
+def marked_title(case: dict, revised: set) -> str:
+    """Q-02 (V51): sprawa ze zdarzeniem REVISED jest w MD odróżnialna od nowej informacji (JSON ma change_kind, MD go nie miał)."""
+    return case["title"] + (REVISED_MARK if revised & set(case.get("items") or []) else "")
+
+
+def revised_ids(pkg: dict) -> set:
+    """Rekord wykryty i poprawiony w tym samym oknie ma w pakiecie dwa wpisy (NEW i REVISED; 22 i 23 XII: wszystkie nowe ustawy
+    w Ekspresie). Dla redakcji to nowa informacja, nie korekta."""
+    kinds = lambda kind: {e["canonical_id"] for e in pkg.get("events", []) if e.get("change_kind") == kind}  # noqa: E731
+    return kinds("REVISED") - kinds("NEW")
+
+
 def render(pkg: dict) -> str:
-    cases = {c["case_id"]: c for c in pkg["cases"]}
+    revised = revised_ids(pkg)
+    cases = {c["case_id"]: dict(c, title=marked_title(c, revised)) for c in pkg["cases"]}
     w = pkg["window"]
     lines = [f"# GI → redakcja: pakiet na wydanie {pkg['edition_date']}", "",
              f"Okno {w['since']} → {w['until']} (UTC), cutoff {w['cutoff_local']}. Stan planu: **{pkg['plan_status']}**. "
@@ -374,6 +390,18 @@ def render(pkg: dict) -> str:
     if rights:          # INT-002: stan praw wydania widoczny na początku pakietu, także gdy katalogu praw nie przypięto
         lines += ["## Prawa źródeł", "", "- Stan: **%s** — %s" % (rights["status"], rights["note"]), ""]
     lines += ledger_lines(pkg.get("source_rights_ledger"))
+    repeated = pkg.get("repeated_from_earlier") or []
+    if repeated:        # P2-1 (V51): po odtworzeniu starszej kopii bazy zdarzenie albo korekta już dostarczone wracają w pakiecie
+        lines += ["## UWAGA: zdarzenia już dostarczone we wcześniejszym wydaniu (%d)" % len(repeated), "",
+                  "- Nie podawać ich ponownie jako nowości ani ponownie jako korekty: usunąć z planu albo opisać jako kontynuację."]
+        # Prawdziwe dane z 22 i 23 XII: trzy akty z ELI poprawione drugi raz w polu spoza pakietu, bez żadnego odtworzenia bazy
+        lines += [text for kind, text in (
+            ("NEW", "- Ponowna nowość: prawdopodobnie baza odtworzona z kopii starszej niż zamknięcie wcześniejszego wydania (README IND-009)."),
+            ("REVISED", "- Ponowna korekta bez widocznej różnicy: źródło zmieniło pole, którego pakiet nie pokazuje, albo bazę odtworzono "
+                        "ze starszej kopii.")) if any(r["change_kind"] == kind for r in repeated)]
+        lines += ["- %s (`%s`, %s) — było w wydaniu %s%s" % (r["title"], r["canonical_id"], r["change_kind"], r["earlier_edition"],
+                                                         ", bez widocznej różnicy" if r["change_kind"] == "REVISED" else "")
+                  for r in repeated] + [""]
     ch = pkg.get("changes_vs_previous") or {}
     if ch.get("previous_date"):
         lines += ["## Zmiany względem poprzedniego pakietu (%s)" % ch["previous_date"], "",
@@ -403,6 +431,11 @@ def render(pkg: dict) -> str:
         lines += ["## Przerwy w zbieraniu (uzupełnić researchem)", ""]
         lines += ["- %s → %s (UTC): %s" % (b["from"], b["to"], {"NOT_RUNNING": "komputer nie pobierał danych", "NO_ANSWER": "nie odpowiedziało żadne źródło"}[b["cause"]])
                   for b in breaks] + [""]
+    if pkg.get("replaces_lost_delivery"):
+        lines += ["## UWAGA: to nie jest dostarczony oryginał tego wydania", "",
+                  "- Oryginał zaginął z folderu dostaw (był dostarczony: porównano z nim pakiet z %s). Ten pakiet zbudowano od nowa z "
+                  "bazy w chwili budowy: informacji usuniętych od tamtej pory ze źródła ani danych sprzed odtworzenia bazy ze starszej "
+                  "kopii w nim nie ma. Różnice z oryginałem rozstrzyga tylko jego kopia." % pkg["replaces_lost_delivery"]["attested_by"], ""]
     if pkg.get("read_after_cutoff"):
         lines += ["## Pakiet zbudowany po późniejszych odczytach", "",
                   "- Baza ma już odczyty po zamknięciu wydania (ostatni %s, UTC). Wydarzenia i dane są z okna wydania, ale terminy, które "
@@ -475,10 +508,50 @@ def changes_vs_previous(pkg: dict, packages_root: Path, date_text: str) -> dict:
     return compare_packages(pkg, prev, earlier[-1].name)
 
 
+REPEAT_DAYS = 7     # jak porównanie z poprzednim pakietem i sprawdz_powtorzenia.py
+SHOWN_KEYS = ("title", "occurred_at", "published_at", "status", "official_url", "draft_sentence")
+
+
+def repeated_from_earlier(pkg: dict, packages_root: Path, date_text: str, days: int = REPEAT_DAYS) -> list[dict]:
+    """P2-1 (V51): powtórzenia wobec pakietów z poprzednich `days` dni w folderze dostaw (późniejsze wydanie wygrywa).
+    Tylko odczyt; nieczytelny wcześniejszy pakiet jest pomijany, nigdy nie zatrzymuje dostawy."""
+    try:
+        day = date.fromisoformat(date_text)
+    except ValueError:
+        return []
+    earlier: dict[str, tuple[str, dict]] = {}
+    for back in range(days, 0, -1):
+        path = packages_root / (day - timedelta(days=back)).isoformat() / "GI_PAKIET.json"
+        try:
+            events = json.loads(path.read_text(encoding="utf-8")).get("events", []) if path.is_file() else []
+            earlier.update({e["canonical_id"]: (path.parent.name, e) for e in events})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return repeated_events(pkg, earlier)
+
+
+def repeated_events(pkg: dict, earlier: dict[str, tuple[str, dict]]) -> list[dict]:
+    """earlier: canonical_id → (data wcześniejszego wydania, zdarzenie z tamtego pakietu). Powtórzenie: zdarzenie już dostarczone
+    wraca jako NEW albo jako korekta (REVISED) z tymi samymi polami widocznymi co ostatnio dostarczona wersja (odtworzona kopia
+    sprzed korekty). Korekta, która zmienia pole widoczne, nie jest powtórzeniem. Nic nie jest usuwane z pakietu."""
+    found = []
+    for e in pkg["events"]:
+        if e["canonical_id"] not in earlier:
+            continue
+        edition, before = earlier[e["canonical_id"]]
+        if e.get("change_kind") == "REVISED" and any(e.get(k) != before.get(k) for k in SHOWN_KEYS):
+            continue
+        found.append({"canonical_id": e["canonical_id"], "title": e.get("title"), "change_kind": e.get("change_kind"),
+                      "earlier_edition": edition})
+    return found
+
+
 def compare_packages(pkg: dict, prev: dict, previous_date: str, *, ended_titles: bool = True) -> dict:
     """Porównanie z poprzednim pakietem po stałych case_id. ended_titles=False: bez tytułów spraw z poprzedniego pakietu
     (dostawa chmurowa — tamte tytuły przeszły bramkę praw poprzedniego dnia, nie dzisiejszą); zostają liczby, kody krajów i tematy."""
-    cur_cases, prev_cases = {c["case_id"]: c for c in pkg["cases"]}, {c["case_id"]: c for c in prev.get("cases", [])}
+    revised = revised_ids(pkg)
+    cur_cases = {c["case_id"]: dict(c, title=marked_title(c, revised)) for c in pkg["cases"]}
+    prev_cases = {c["case_id"]: c for c in prev.get("cases", [])}
     geo = lambda cases: {g for c in cases.values() for g in c.get("geo") or []}  # noqa: E731
     topics = lambda cases: {c.get("topic") for c in cases.values() if c.get("topic")}  # noqa: E731
     # Klucz z case_id: przy równej wadze kolejność zbioru zależy od PYTHONHASHSEED, a ponowienie musi dać ten sam pakiet.
@@ -581,6 +654,7 @@ def deliver_drive(target: Path, day: str, files: dict, raw: bytes, *, latest=Fal
 def create_package(feed_bytes: bytes, ready: bool, status: dict, local: Path, day: str):
     pkg = build(json.loads(feed_bytes), public_rights())
     pkg["changes_vs_previous"] = changes_vs_previous(pkg, local.parent, day)
+    pkg["repeated_from_earlier"] = repeated_from_earlier(pkg, local.parent, day)
     try:
         pkg["source_gaps"] = source_gaps((pkg.get("window") or {}).get("until"))
     except Exception as exc:  # noqa: BLE001 — the receipt reports unavailable source status
