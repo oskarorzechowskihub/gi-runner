@@ -331,7 +331,8 @@ def read_export(out: Path, *, now: datetime | None = None, last_generation: int 
     for attempt in range(max(1, attempts)):
         if attempt:
             time.sleep(wait)
-        found = _read_snapshot(out, problems) or _read_legacy(out, problems)
+        committed: list[int] = []       # V51 R18: generacja z poprawnego snapshot.json — katalog główny nie może być starszy
+        found = _read_snapshot(out, problems, committed) or _read_legacy(out, problems, committed[0] if committed else None)
         if found:
             break
     else:
@@ -366,7 +367,7 @@ def _load_page(raw: bytes, problems: list[str], name: str) -> dict[str, Any] | N
     return page
 
 
-def _read_snapshot(out: Path, problems: list[str]):
+def _read_snapshot(out: Path, problems: list[str], committed: list[int]):
     try:
         raw = (out / SNAPSHOT_FILE).read_bytes()
     except FileNotFoundError:
@@ -395,6 +396,7 @@ def _read_snapshot(out: Path, problems: list[str]):
             return None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
+    committed.append(number)
     folder = out / GENERATIONS / str(number)
     pages, index, bad = {}, None, len(problems)
     for name, want in files.items():
@@ -427,7 +429,7 @@ def _read_snapshot(out: Path, problems: list[str]):
     return "snapshot", number, index, pages
 
 
-def _read_legacy(out: Path, problems: list[str]):
+def _read_legacy(out: Path, problems: list[str], committed: int | None = None):
     try:
         data = (out / "index.json").read_bytes()
     except FileNotFoundError:
@@ -443,6 +445,12 @@ def _read_legacy(out: Path, problems: list[str]):
     # Zapis bez generacji (sprzed R12 albo po cofnięciu do R11): przy tym samym generated_at dwóch eksportów mieszanki nie widać.
     if type(number) is not int or not 1 <= number < 2**53:
         problems.append("index.json: brak generation — jednej generacji nie da się potwierdzić")
+        return None
+    # V51 R18: zatwierdzona generacja (snapshot.json) jest uszkodzona, a katalog główny został przy starszej (awaria między
+    # wskaźnikiem a katalogiem głównym). Starszy zestaw nie jest pokazywany jako bieżący — może zawierać treść źródła,
+    # któremu nowsza generacja już jej nie pokazuje. Odbiorca zostaje przy ostatnim pełnym zestawie, który sam przechował.
+    if committed is not None and number < committed:
+        problems.append("index.json: generacja %d starsza niż zatwierdzona w snapshot.json (%d)" % (number, committed))
         return None
     codes = index.get("countries_available")
     if not isinstance(codes, list) or not all(isinstance(c, str) and _COUNTRY_FILE.fullmatch(c) for c in codes):
