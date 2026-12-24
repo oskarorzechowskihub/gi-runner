@@ -92,6 +92,7 @@ STORAGE_TITLE = 'Alarm: miejsce w magazynie bazy GI (DEC-17)'
 STORAGE_STATES = ('warn', 'alarm', 'refused')     # coraz gorzej: runner/dbstore.size_alarm i odmowa zapisu (kod 7)
 STORAGE_FORGET = {'raw': 85, 'parts': 85, 'value': 75}     # % zajętości, 5 pod progiem alarmu: niżej alarm jest zapomniany
 STORAGE_LIMITS = {'raw': 'limitu odczytu rozpakowanej bazy', 'parts': 'pułapu części', 'value': 'limitu wartości KV'}
+FELL_BACK_TITLE = 'Alarm: baza GI wróciła do poprzedniej kopii'     # osobno: miejsce w magazynie ma własny stan i powiadomienia
 MAX_LOG_LOOKUPS = 3                     # cykl przerwany przed zapisem nie ma wiersza podsumowania — wtedy poprzedni
 QUALITY_TITLE = 'Alarm: jakość pakietu redakcyjnego GI'
 QUALITY_STEP = 'Samokontrola jakości pakietu'    # prefiks nazwy kroku w gi-drive-daily.yml
@@ -384,6 +385,16 @@ def storage_issue_body(state):
     return '\n'.join(lines)
 
 
+def fell_back_issue_body(state):
+    lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml).', '']
+    for alarm in state['alarms']:
+        lines.append(f'- **{alarm["code"]}**: {alarm["detail"]}')
+    lines += ['', 'Cykl sam wrócił do poprzedniej całej kopii i pracuje dalej. Sprawdzić sekcję luk źródeł w najbliższym pakiecie i '
+                  'uzupełnić researchem to, czego źródła nie oddały ponownie. Kolejny powrót dostaje tu komentarz. Zgłoszenie zamknie '
+                  f'się samo {FELL_BACK_ALARM // timedelta(hours=1)} godziny po ostatnim powrocie.']
+    return '\n'.join(lines)
+
+
 def told(issue, state):
     """(czy powiadomić o pogorszeniu, stan do zapamiętania w zgłoszeniu). GitHub powiadamia o nowym komentarzu, a o zmianie treści
     nie: bez komentarza między ostrzeżeniem (75 %) a odmową zapisu właściciel nie dostałby żadnej wiadomości. Wahanie wokół
@@ -504,6 +515,9 @@ def resolved_text(title, state):
     if title == STORAGE_TITLE:
         return (f'Magazyn w normie ({state["checked_at"]}): size_state {state["size_state"]}, '
                 f'razem {state["stored_bytes"]} B (generacja {state["generation"]}).')
+    if title == FELL_BACK_TITLE:
+        return (f'Od ostatniego powrotu do poprzedniej kopii minęły {FELL_BACK_ALARM // timedelta(hours=1)} godziny '
+                f'({state["checked_at"]}), ostatnia zapisana generacja: {state["generation"]}.')
     return (f'Stan wrócił do normy ({state["checked_at"]}): ostatnia dyspozycja '
             f'{state["last_dispatch"]}, ostatni udany cykl {state["last_success"]}.')
 
@@ -511,7 +525,7 @@ def resolved_text(title, state):
 def act(state, github, dry_run=False, title=TITLE):
     """Jedno zgłoszenie na tytuł: otwórz przy nowym alarmie, aktualizuj w trakcie, zamknij po powrocie do normy."""
     body = {DELIVERY_TITLE: delivery_issue_body, STORAGE_TITLE: storage_issue_body,
-            QUALITY_TITLE: quality_issue_body}.get(title, issue_body)
+            FELL_BACK_TITLE: fell_back_issue_body, QUALITY_TITLE: quality_issue_body}.get(title, issue_body)
     current = github.open_alarm(title)
     if state['alarms']:
         if current is None:
@@ -526,6 +540,10 @@ def act(state, github, dry_run=False, title=TITLE):
                     state = {**state, 'told': known}
                     if worse:                                    # przed zmianą treści: lepiej dwa razy niż wcale
                         github.comment(current['number'], f'Magazyn GI: {state["alarms"][0]["detail"]}.')
+                if title == FELL_BACK_TITLE:                     # nowy powrót to nowa utrata danych, a zmiana treści nie powiadamia
+                    for alarm in state['alarms']:
+                        if alarm['detail'] not in (current.get('body') or ''):
+                            github.comment(current['number'], f'Baza GI: {alarm["detail"]}.')
                 github.update(current['number'], body(state))
     elif current is not None:
         action = 'resolved'
@@ -581,7 +599,11 @@ def main(argv=None, now=None, github=None, out=None):
         if runs is None:
             raise ValueError('Brak listy przebiegów cyklu')
         storage = evaluate_storage(github, runs, now)
-        storage['action'] = act(storage, github, dry_run=args.dry_run, title=STORAGE_TITLE) if storage['checked'] else 'none'
+        # Miejsce i powrót do poprzedniej kopii: dwa zgłoszenia, bo jedno zna tylko stany miejsca (told) i nie powiadomiłoby o drugim
+        issues = {title: {**storage, 'alarms': [a for a in storage['alarms'] if a['code'] == code]}
+                  for title, code in ((STORAGE_TITLE, 'STORAGE_SIZE'), (FELL_BACK_TITLE, 'STORAGE_FELL_BACK'))}
+        done = [act(issue, github, dry_run=args.dry_run, title=title) if storage['checked'] else 'none' for title, issue in issues.items()]
+        storage['action'], storage['fell_back_action'] = done
     except Exception as error:  # noqa: BLE001 — alarm nigdy nie przerywa przebiegu; typ błędu trafia do logu
         print(f'::warning::Alarm magazynu nie wykonał sprawdzenia: {type(error).__name__}', file=out)
         print(json.dumps({'checked_at': iso(now), 'storage_error': type(error).__name__}), file=out)
@@ -591,8 +613,10 @@ def main(argv=None, now=None, github=None, out=None):
             print(f'::warning::{alarm["code"]}: {alarm["detail"]}', file=out)
         if not storage['checked']:
             print('::warning::Alarm magazynu: brak wiersza podsumowania w ostatnich cyklach', file=out)
-        summary.append(storage_issue_body(storage) if storage['alarms'] else
+        summary.append(storage_issue_body(issues[STORAGE_TITLE]) if issues[STORAGE_TITLE]['alarms'] else
                        f'\nMagazyn: size_state {storage["size_state"]}, {storage["stored_bytes"]} B; działanie: {storage["action"]}.\n')
+        if issues[FELL_BACK_TITLE]['alarms']:
+            summary.append(fell_back_issue_body(issues[FELL_BACK_TITLE]))
     # Jakość pakietu: tylko przy włączonej dostawie; zamknięcie zgłoszenia tylko po faktycznym odczycie wyniku.
     if os.environ.get('GI_DRIVE_FIRST_CLOUD_EDITION', '').strip():
         try:

@@ -372,7 +372,10 @@ def marked_title(case: dict, revised: set) -> str:
 
 
 def revised_ids(pkg: dict) -> set:
-    return {e["canonical_id"] for e in pkg.get("events", []) if e.get("change_kind") == "REVISED"}
+    """Rekord wykryty i poprawiony w tym samym oknie ma w pakiecie dwa wpisy (NEW i REVISED; 22 i 23 XII: wszystkie nowe ustawy
+    w Ekspresie). Dla redakcji to nowa informacja, nie korekta."""
+    kinds = lambda kind: {e["canonical_id"] for e in pkg.get("events", []) if e.get("change_kind") == kind}  # noqa: E731
+    return kinds("REVISED") - kinds("NEW")
 
 
 def render(pkg: dict) -> str:
@@ -397,7 +400,7 @@ def render(pkg: dict) -> str:
             ("REVISED", "- Ponowna korekta bez widocznej różnicy: źródło zmieniło pole, którego pakiet nie pokazuje, albo bazę odtworzono "
                         "ze starszej kopii.")) if any(r["change_kind"] == kind for r in repeated)]
         lines += ["- %s (`%s`, %s) — było w wydaniu %s%s" % (r["title"], r["canonical_id"], r["change_kind"], r["earlier_edition"],
-                                                         ", ta sama treść korekty" if r["change_kind"] == "REVISED" else "")
+                                                         ", bez widocznej różnicy" if r["change_kind"] == "REVISED" else "")
                   for r in repeated] + [""]
     ch = pkg.get("changes_vs_previous") or {}
     if ch.get("previous_date"):

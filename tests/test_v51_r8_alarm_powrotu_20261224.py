@@ -6,8 +6,8 @@ Bez tego cały incydent z 24 XII 2026 (nadpisany slot, kod 3, powrót) kończy s
 jednego pola, żeby kolejny powrót nie zasłonił wcześniejszego, z zakresem utraty (to_data_at .. damaged_at); okno 72 h, bo watch
 z harmonogramu GitHuba ma przerwy. Bramka w pamięci z testów R49/R57, bez sieci.
 python -m unittest tests.test_v51_r8_alarm_powrotu_20261224 -v"""
-import json, sys, unittest
-from datetime import datetime
+import io, json, os, sys, unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -88,6 +88,50 @@ class AlarmPowrotu(r49.Magazyn):
         for zly in ('tak', {'at': '2026-12-08T09:00:00Z'}, ['tak', None, 3]):
             with self.subTest(zly=zly):
                 self.assertEqual(alarmy({**podstawa, 'fell_back_log': zly}, teraz), [])
+
+
+class OsobneZgloszenie(unittest.TestCase):
+    """Odbiór paczki K: powrót bazy we wspólnym zgłoszeniu z miejscem zatrzymywał alarm miejsca (ValueError przy stanie ok),
+    a odmowa zapisu i nowy powrót nie dawały powiadomienia (sama zmiana treści)."""
+    TERAZ = datetime.fromisoformat('2026-12-08T10:00:00+00:00')
+
+    def setUp(self):
+        self.otwarte, self.kroki = {}, []       # tytuł → treść; kroki: (działanie, tytuł)
+        numery = [watch.STORAGE_TITLE, watch.FELL_BACK_TITLE, watch.TITLE]
+        self.gh = mock.Mock()
+        self.gh.jobs.return_value = [{'name': 'cycle', 'id': 1}]
+        self.gh.open_alarm = lambda title=watch.TITLE: ({'number': numery.index(title), 'body': self.otwarte[title]} if title in self.otwarte
+                                                        else None)
+        self.gh.create = lambda body, title=watch.TITLE: (self.otwarte.update({title: body}), self.kroki.append(('otwarte', title)))
+        self.gh.update = lambda nr, body: self.otwarte.update({numery[nr]: body})
+        self.gh.comment = lambda nr, tekst: self.kroki.append(('komentarz', numery[nr]))
+        self.gh.resolve = lambda nr, tekst: (self.otwarte.pop(numery[nr]), self.kroki.append(('zamknięte', numery[nr])))
+
+    def sprawdz(self, size_state, *powroty, po=timedelta(0)):
+        teraz = self.TERAZ + po
+        self.gh.runs.return_value = [{'id': 7, 'event': 'schedule', 'status': 'completed', 'conclusion': 'success',
+                                      **dict.fromkeys(('created_at', 'updated_at'), (teraz - timedelta(minutes=5)).isoformat())}]
+        self.gh.job_log.return_value = json.dumps({'exit': 0, 'generation': 9, 'size_state': size_state, 'fell_back_log': [
+            {'damaged': 9, 'to': 8, 'at': at} for at in powroty]})
+        self.kroki.clear()
+        wydruk = io.StringIO()
+        with mock.patch.dict(os.environ, {'GI_DRIVE_FIRST_CLOUD_EDITION': ''}):
+            self.assertEqual(watch.main([], now=teraz, github=self.gh, out=wydruk), 0)
+        self.assertNotIn('nie wykonał sprawdzenia', wydruk.getvalue())
+        return [k for k in self.kroki if k[1] != watch.TITLE]
+
+    def test_miejsce_i_powrot_nie_zaslaniaja_sie(self):
+        miejsce, powrot, a, b = watch.STORAGE_TITLE, watch.FELL_BACK_TITLE, '2026-12-08T09:00:00Z', '2026-12-08T09:30:00Z'
+        self.assertEqual(self.sprawdz('warn'), [('otwarte', miejsce)])
+        self.assertEqual(self.sprawdz('warn', a), [('otwarte', powrot)], 'powrót powiadamia także przy otwartym ostrzeżeniu o miejscu')
+        self.assertNotIn('STORAGE_FELL_BACK', self.otwarte[miejsce])
+        self.assertNotIn('STORAGE_SIZE', self.otwarte[powrot])
+        self.assertEqual(self.sprawdz('warn', a), [], 'ten sam powrót nie powiadamia drugi raz')
+        self.assertEqual(self.sprawdz('ok', a), [('zamknięte', miejsce)], 'miejsce wraca do normy mimo wpisu o powrocie')
+        self.assertEqual(self.sprawdz('refused', a), [('otwarte', miejsce)], 'odmowa zapisu ma własne nowe zgłoszenie')
+        self.assertEqual(self.sprawdz('refused', b, a), [('komentarz', powrot)], 'nowy powrót to nowa utrata danych')
+        self.assertEqual(self.sprawdz('refused', b, a, po=timedelta(hours=71, minutes=15)), [], 'późniejszy powrót jest jeszcze w oknie')
+        self.assertEqual(self.sprawdz('refused', b, a, po=timedelta(hours=73)), [('zamknięte', powrot)])
 
 
 if __name__ == '__main__':

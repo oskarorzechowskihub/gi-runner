@@ -3,16 +3,21 @@ w pakiecie (repeated_from_earlier, sekcja UWAGA w MD). Nic nie jest usuwane z pa
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import unittest
-from datetime import date
+from contextlib import closing, redirect_stdout
+from datetime import date, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT)]
 import gi_editorial_handoff as handoff  # noqa: E402
+from CloudGiWindow import planned_window  # noqa: E402
+from gi_sources.store import Record, SourceStore, utc_text  # noqa: E402
 _spec = importlib.util.spec_from_file_location("build_cloud", ROOT / "tools" / "Build-CloudGiPackage.py")
 
 BASE = {"edition_date": "2026-12-04", "plan_status": "CUTOFF_REACHED", "rules": [], "cases": [],
@@ -42,6 +47,13 @@ class P21RepeatsAreNamed(unittest.TestCase):
         current = pkg("2026-12-04", [ev("x", "NEW"), ev("y", "REVISED", "T y v2"), ev("w", "REVISED", "T w v2"), ev("z", "NEW")])
         self.assertEqual(ids(handoff.repeated_events(current, earlier)), [("x", "2026-12-03"), ("y", "2026-12-03")])
 
+    def test_a_first_correction_without_a_visible_change_is_not_called_the_same_correction(self) -> None:
+        """Rekord był dostarczony jako NEW, a dziś ma korektę bez widocznej różnicy: wcześniejszej korekty nie było."""
+        current = pkg("2026-12-04", [ev("x", "REVISED")])
+        found = handoff.repeated_events(current, {"x": ("2026-12-03", ev("x", "NEW"))})
+        [line] = [x for x in handoff.render({**current, "repeated_from_earlier": found}).splitlines() if "było w wydaniu" in x]
+        self.assertTrue(line.endswith("było w wydaniu 2026-12-03, bez widocznej różnicy"), line)
+
     def test_packages_of_the_last_days_are_read_from_the_folder_and_a_broken_one_is_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             for day, events in (("2026-11-20", [ev("old", "NEW")]), ("2026-12-01", [ev("x", "NEW"), ev("y", "NEW")]),
@@ -70,6 +82,47 @@ class P21RepeatsAreNamed(unittest.TestCase):
                 self.assertEqual(build.previous_repeats(current, previous, date(2026, 12, 4), handoff.repeated_events), [])
             self.assertEqual(build.previous_repeats(current, None, date(2026, 12, 4), handoff.repeated_events), [])
 
+    def test_the_whole_cloud_build_puts_the_repeats_into_both_files(self) -> None:
+        """Od argumentów do plików: ten sam dokument w dostarczonym pakiecie z 3 XII i w bazie jako NEW z 4 XII."""
+        build = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(build)
+        day = date(2026, 12, 4)
+        _, cutoff = planned_window(day)
+        now, at = (cutoff + timedelta(minutes=9)).astimezone(timezone.utc), utc_text(cutoff - timedelta(hours=10))
+        source, cid = "noaa-swpc-geomagnetic", "noaa:fixture:1"
+
+        class Clock(build.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            with closing(SourceStore(root / "kv.sqlite3")) as store:
+                store.start_run(run_id="fixture", source_id=source, trigger="schedule", correlation_id="c", now=at,
+                                app_version="test", parser_version="1")
+                store.record_fetch(run_id="fixture", source_id=source, url="https://services.swpc.noaa.gov/", requested_at=at, attempt=1,
+                                   status=200, outcome="OK", byte_length=1, elapsed_ms=1, response_sha256="a" * 64, etag=None,
+                                   last_modified=None)
+                store.put_record(Record(cid, "noaa_geomagnetic_bulletin", source, "1", {"code": "WARK05", "serial": 1}, "a" * 64,
+                                        title="Ostrzeżenie", occurred_at=at, document_url="https://www.swpc.noaa.gov/1"),
+                                 run_id="fixture", now=at, parser_version="1", rights_ref="fixture")
+                store.finish_run("fixture", now=at, status="OK", duration_ms=1, counters={}, error_code=None, error_detail=None, notes={})
+            (root / "prev.json").write_text(json.dumps(pkg("2026-12-03", [ev(cid, "NEW")])), encoding="utf-8")
+            for previous, expected in ((["--previous-package", str(root / "prev.json")], [(cid, "2026-12-03")]), ([], [])):
+                out = root / f"out{len(expected)}"
+                argv = ["Build-CloudGiPackage.py", "--date", day.isoformat(), "--planned-window", "--out", str(out),
+                        "--repo", str(ROOT), "--tools", str(ROOT / "tools"), *previous]
+                stored = ({"generation": 7, "at": utc_text(now)}, (root / "kv.sqlite3").read_bytes())
+                with patch.object(sys, "argv", argv), patch.object(sys, "path", list(sys.path)), patch.object(build, "datetime", Clock), \
+                        patch.object(build, "load_consistent", return_value=stored), patch("runner.kv.KV.from_env", return_value="kv"), \
+                        redirect_stdout(io.StringIO()):
+                    build.main()
+                package = json.loads((out / "GI_PAKIET.json").read_text(encoding="utf-8"))
+                self.assertEqual([e["canonical_id"] for e in package["events"]], [cid])
+                self.assertEqual(ids(package["repeated_from_earlier"]), expected)
+                self.assertEqual("zdarzenia już dostarczone" in (out / "GI_PAKIET.md").read_text(encoding="utf-8"), bool(expected))
+
     def test_the_local_delivery_gives_the_build_its_delivered_folder(self) -> None:
         """Dostawa lokalna (gi_local_delivery) porównuje z wydaniami z 7 dni w folderze dostaw, nie tylko z poprzednim (próba R6, gałąź C)."""
         source = (ROOT / "tools" / "gi_local_delivery.py").read_text(encoding="utf-8")
@@ -82,7 +135,7 @@ class P21RepeatsAreNamed(unittest.TestCase):
         lines = handoff.render({**BASE, "repeated_from_earlier": repeated}).splitlines()
         self.assertIn("## UWAGA: zdarzenia już dostarczone we wcześniejszym wydaniu (2)", lines)
         self.assertEqual([x for x in lines if "było w wydaniu" in x],
-                         ["- T x (`x`, NEW) — było w wydaniu 2026-12-03", "- T y (`y`, REVISED) — było w wydaniu 2026-12-03, ta sama treść korekty"])
+                         ["- T x (`x`, NEW) — było w wydaniu 2026-12-03", "- T y (`y`, REVISED) — było w wydaniu 2026-12-03, bez widocznej różnicy"])
         self.assertFalse(any("UWAGA" in x for x in handoff.render({**BASE, "repeated_from_earlier": []}).splitlines()))
 
     def test_the_named_cause_fits_the_kind_of_the_repeat(self) -> None:

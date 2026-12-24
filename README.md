@@ -309,6 +309,9 @@ znowu najwcześniej po 30 min, potem coraz rzadziej, aż do 6 h, i od razu po zm
 zajętość spadnie poniżej 75 %. Źródła nadrabiają przerwę, ale nie wróci to, co źródło zdążyło usunąć ze swojej listy.
 Stan magazynu bez zapisywania: `python -m runner.dbstore check`.
 
+Gdy ostatnia zapisana generacja jest uszkodzona, cykl sam wraca do poprzedniej i pracuje dalej. Dostajesz wtedy osobne zgłoszenie
+STORAGE_FELL_BACK z zakresem utraconych danych. Zamyka się ono samo 72 godziny po ostatnim powrocie.
+
 `GI_DB_COMPACT=1` zmniejsza rozpakowaną bazę o ok. 10 % (kopia prawdziwej bazy z grudnia 2026: 84,7 → 76,4 MB), czyli daje kilka
 tygodni. `GI_DB_RETENTION=apply` zwolni miejsce dopiero, gdy bramka magazynu przyjmie nazwy `gi/archive/…`: do tego czasu
 archiwum nie powstaje i nic nie jest usuwane.
