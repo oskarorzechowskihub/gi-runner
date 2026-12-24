@@ -406,14 +406,23 @@ class DwajPiszacy(r49.Magazyn):
                 self.assertIn('nienaruszona', out['error'])
 
     def test_odczyt_po_konflikcie_zawodzi(self):
-        nowa = {'sha256': 'n', 'generation': 5}
-        current = {'sha256': 'o', 'generation': 6, 'store': {'layout': 'xz-ab', 'parts': [{'key': 'gi/db/A/0.xz'}]}}
-        get = mock.Mock(side_effect=KVError('odczyt'))
-        with mock.patch.object(dbstore, 'layout', return_value='xz-ab'):
-            tekst = cycle.conflict_effect(get, current, 4, nowa, ['gi/db/A/0.xz'])
-            bez_kolizji = cycle.conflict_effect(get, current, 4, nowa, ['gi/db/B/0.xz'])
-        self.assertIn('nie wiadomo', tekst)
-        self.assertIn('nienaruszona', bez_kolizji)
+        self.dobre(3, 'xz-ab')
+        current, get = self.meta(), mock.Mock(side_effect=KVError('odczyt'))
+        klucz = current['store']['parts'][0]['key']
+        nowa = {'sha256': 'n', 'generation': current['generation'] - 1}
+        self.assertIn('nie wiadomo', cycle.conflict_effect(get, current, current['generation'] - 2, nowa, [klucz]))
+        self.assertIn('nienaruszona', cycle.conflict_effect(get, current, current['generation'] - 2, nowa, ['gi/db/inny/0.xz']))
+
+    def test_komunikat_sprawdza_te_baze_o_ktorej_mowi(self):
+        """Magazyn po odmowie pokazał nową metę, a zaraz potem znów dawną, z jej całą bazą w drugim slocie."""
+        self.dobre(2, 'xz-ab')
+        dawna = self.bramka.store[META]
+        self.dobre(1, 'xz-ab')
+        current, magazyn = self.meta(), {**self.bramka.store, META: dawna}
+        klucz = current['store']['parts'][0]['key']
+        nowa = {'sha256': 'n', 'generation': current['generation'] - 1}
+        magazyn[klucz] = b'nadpisane'
+        self.assertIn('nadpisana', cycle.conflict_effect(magazyn.get, current, current['generation'] - 2, nowa, [klucz]))
 
     def test_gzip_zmiana_samej_mety(self):
         """Obca meta opisuje nadal bazę startową: cykl ją przywraca, więc nic nie zginęło."""

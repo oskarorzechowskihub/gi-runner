@@ -284,7 +284,9 @@ def conflict_effect(get, current, gen, new_meta, written, restored=False):
         return 'obowiązująca meta ma nieznany opis bazy, więc nie wiadomo, czy baza jest cała'
     if keys & set(written) and not restored:
         try:
-            whole = dbstore.whole(get)                      # drugi mógł zapisać swoje części już po naszych
+            whole = bool(dbstore.read_db(get, current))     # drugi mógł zapisać swoje części już po naszych
+        except dbstore.Inconsistent:
+            whole = False
         except KVError:
             return 'meta nie zmieniona przez ten cykl, a jej bazy nie da się teraz odczytać, więc nie wiadomo, czy jest cała'
         if not whole:

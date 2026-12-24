@@ -35,6 +35,17 @@ def zlam_strony(plik):
     plik.write_bytes(dane)
 
 
+def ukryj_strony(plik):
+    """Strony, do których nic nie prowadzi: każde zapytanie programu działa, a błąd widzi tylko kontrola całości pliku."""
+    with closing(sqlite3.connect(plik)) as db, db:
+        db.execute("CREATE TABLE do_ukrycia (a)")
+        db.executemany("INSERT INTO do_ukrycia VALUES (?)", [("x" * 300,)] * 200)
+        db.execute("PRAGMA writable_schema=ON")
+        db.execute("DELETE FROM sqlite_master WHERE name='do_ukrycia'")
+    with closing(sqlite3.connect(plik)) as db:
+        assert db.execute("PRAGMA quick_check").fetchone()[0] != "ok", "próba nic nie zepsuła"
+
+
 class Baza(lokalne.Store):
     def stan(self, folder):
         return {p.name: p.read_bytes() for p in sorted(folder.iterdir()) if p.is_file()}
@@ -109,13 +120,23 @@ class ZepsutaBazaRobocza(Baza):
             with self.runtime(self.data) as runtime:
                 runtime.run_slot()
         po = self.stan(self.data)
-        self.assertEqual({k: po[k] for k in przed if k in (DB_NAME, LEDGER)}, {k: v for k, v in przed.items() if k in (DB_NAME, LEDGER)})
+        for nazwa in FILES:
+            for plik in (nazwa, nazwa + "-wal"):             # pusty plik -wal to nie zmiana danych
+                self.assertEqual(po.get(plik, b""), przed.get(plik, b""), plik)
         self.assertEqual(len(self.sender.calls), pytania)
         return po
 
     def test_klucze_obce(self):
         zlam_klucze(self.data / DB_NAME)
         self.odmowa("LOCAL_RUNTIME_SOURCE_INTEGRITY")
+
+    def test_ukryte_uszkodzenie_bazy(self):
+        ukryj_strony(self.data / DB_NAME)
+        self.odmowa("LOCAL_RUNTIME_SOURCE_INTEGRITY")
+
+    def test_ukryte_uszkodzenie_dziennika(self):
+        ukryj_strony(self.data / LEDGER)
+        self.odmowa("LOCAL_RUNTIME_LEDGER_INTEGRITY")
 
     def test_zgubiona_baza_nie_powstaje_od_nowa(self):
         (self.data / DB_NAME).unlink()
@@ -146,14 +167,6 @@ class ZepsutaBazaRobocza(Baza):
         with SourceStore(self.data / DB_NAME) as store:
             ustawienia = [store.db.execute(f"PRAGMA {name}").fetchone()[0] for name in ("journal_mode", "synchronous", "foreign_keys")]
         self.assertEqual(ustawienia, ["wal", 2, 1])
-
-    def test_zepsuty_dziennik(self):
-        with closing(sqlite3.connect(self.data / LEDGER)) as db:
-            db.execute("PRAGMA journal_mode=DELETE")
-        zlam_strony(self.data / LEDGER)
-        with self.assertRaises((LocalRuntimeError, sqlite3.DatabaseError)):
-            with self.runtime(self.data) as runtime:
-                runtime.run_slot()
 
     def test_baza_podmieniona_w_trakcie_kwadransa(self):
         """Dziennik nie zapisuje sukcesu, gdy baza znika po starcie: kwadrans jest nieudany i ma powód."""
