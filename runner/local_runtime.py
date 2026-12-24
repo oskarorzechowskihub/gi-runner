@@ -24,14 +24,14 @@ import time
 
 from gi_sources.registry import DB_NAME, build_adapters, data_dir
 from gi_sources.runner import DEFERRED_STATUS, SUCCESS_STATUSES, Scheduler
-from gi_sources.store import SourceStore, utc_text
+from gi_sources.store import SourceStore, StoreError, utc_text
 from runner import local_windows
-from runner.local_copies import LEDGER, CopyError, make, permitted, restore, states, taken_at
+from runner.dbstore import schema_problem
+from runner.local_copies import LEDGER, LEDGER_VERSION, CopyError, copies, kept, make, permitted, restore, states, taken_at
 
 SLOT_SECONDS = 900
 SLOT_OFFSET = 240
 LOCK = "local-runtime.lock"
-SCHEMA_VERSION = 1
 FULL = frozenset(("OK", "OK_NO_CHANGE"))
 PARTIAL = frozenset(("PARTIAL", DEFERRED_STATUS))
 DEFAULT_BUDGET = 750
@@ -47,7 +47,9 @@ NO_ACCESS_HELP = ("System nie daje temu kontu dostępu do tych plików. Zwykle z
 
 
 class LocalRuntimeError(RuntimeError):
-    pass
+    def __init__(self, code, help=""):
+        super().__init__(code)
+        self.help = help
 
 
 class RuntimeBusy(LocalRuntimeError):
@@ -171,14 +173,19 @@ class LocalRuntime:
             if existed:
                 # Read-only validation BEFORE SourceStore could initialize a
                 # zero-version/missing database. Never replace a lost DB.
-                with SourceStore(self.path, readonly=True) as store:
-                    self._verify_source(store)
+                try:
+                    with SourceStore(self.path, readonly=True) as store:
+                        self._verify_source(store)
+                except StoreError as error:                      # sam numer wersji schematu odrzuca już SourceStore
+                    raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_SCHEMA", f"Bazę źródeł zapisała inna wersja programu albo jej plik jest pusty ({error}). Niczego w niej nie zmieniono. Pustą odtworzysz z kopii: restore.") from error
             else:
                 with SourceStore(self.path, data_nature=self.nature) as store:
                     self._verify_source(store)
             fresh_ledger = not self.ledger_path.exists()
             self.journal = sqlite3.connect(self.ledger_path, timeout=5)
             self.journal.row_factory = sqlite3.Row
+            if not fresh_ledger and self.journal.execute("PRAGMA user_version").fetchone()[0] != LEDGER_VERSION:
+                raise LocalRuntimeError("LOCAL_RUNTIME_LEDGER_VERSION")
             self.journal.execute("PRAGMA journal_mode=WAL")
             self.journal.execute("PRAGMA synchronous=FULL")
             if fresh_ledger:
@@ -188,9 +195,7 @@ class LocalRuntime:
                        started_at TEXT NOT NULL, finished_at TEXT,
                        status TEXT NOT NULL, missed_slots INTEGER NOT NULL,
                        counts TEXT NOT NULL, error TEXT)""")
-                    self.journal.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            if self.journal.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                raise LocalRuntimeError("LOCAL_RUNTIME_LEDGER_VERSION")
+                    self.journal.execute(f"PRAGMA user_version={LEDGER_VERSION}")
             if self.journal.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise LocalRuntimeError("LOCAL_RUNTIME_LEDGER_INTEGRITY")
             # Verify schema exists before accepting any work.
@@ -215,6 +220,8 @@ class LocalRuntime:
         row = store.db.execute("SELECT value FROM meta WHERE key='data_nature'").fetchone()
         if not row or row[0] != self.nature:
             raise LocalRuntimeError("LOCAL_RUNTIME_DATA_NATURE_MISMATCH")
+        if problem := schema_problem(store.db):
+            raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_SCHEMA", f"Baza źródeł nie ma pełnego schematu tej wersji programu: {problem}. Niczego w niej nie zmieniono.")
         if not store.integrity() or store.db.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_INTEGRITY")
 
@@ -315,7 +322,7 @@ class LocalRuntime:
                 raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_DB_MISSING")
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as con:
             con.row_factory = sqlite3.Row
-            if con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            if con.execute("PRAGMA user_version").fetchone()[0] != LEDGER_VERSION:
                 raise LocalRuntimeError("LOCAL_RUNTIME_LEDGER_VERSION")
             con.execute("ATTACH ? AS source", (source.as_uri() + "?mode=ro",))
             yield con
@@ -470,15 +477,16 @@ def copy(args):
 
 
 def newest_copy(report, hours):
-    """Najnowsza dobra kopia i jej wiek; NO_ACCESS, gdy najnowszej nie da się otworzyć i nie wiadomo, czy jest dobra. TOO_OLD: minęły dwa
+    """Najnowsza dobra kopia i jej wiek; NO_ACCESS, gdy najnowszej nie da się otworzyć i nie wiadomo, czy jest dobra;
+    SCHEMA_UNSUPPORTED, gdy `restore` by jej odmówił, bo zrobiła ją inna wersja programu. TOO_OLD: minęły dwa
     odstępy między kopiami i godzina na sam kwadrans, więc cała następna przepadła. `cause`: NOT_RUNNING, gdy zestarzała się, kiedy
     harmonogram stał (np. wyłączony komputer); FAILED, gdy ostatnia próba się nie udała (powód w `last`); NOT_ATTEMPTED, gdy po
     ostatnim kwadransie próby nie było, np. zadanie nie ma --copies-to."""
     last = report.get("last", {}).get("copy", {})
     limit = 2 * last.get("copy_hours", hours) + 1                # odstęp, z którym pracuje harmonogram, a nie domyślny z tego wywołania
-    name = next((name for name, state in report["copies"].items() if state in ("OK", "STORE_UNREADABLE", "NO_ACCESS")), None)
-    if name and report["copies"][name] == "NO_ACCESS":
-        return {"name": name, "state": "NO_ACCESS"}
+    name = next((name for name, state in report["copies"].items() if state in ("OK", "STORE_UNREADABLE", "NO_ACCESS", "SCHEMA_UNSUPPORTED")), None)
+    if name and report["copies"][name] in ("NO_ACCESS", "SCHEMA_UNSUPPORTED"):
+        return {"name": name, "state": report["copies"][name]}
     found, age = {"state": "NONE"}, math.inf
     if name:
         age = (now_utc() - taken_at(name)).total_seconds() / 3600
@@ -504,7 +512,7 @@ def error_name(error):
 def named(error):
     """Kopie, o które chodzi, żeby właściciel wiedział, co przenieść, i co zrobić, gdy brakuje tylko prawa dostępu."""
     return {**({"copies": error.names} if getattr(error, "names", None) else {}),
-            **({"help": NO_ACCESS_HELP} if str(error).endswith("_NO_ACCESS") else {})}
+            **({"help": text} if (text := NO_ACCESS_HELP if str(error).endswith("_NO_ACCESS") else getattr(error, "help", "")) else {})}
 
 
 def main(argv=None):
@@ -551,15 +559,16 @@ def main(argv=None):
                 parts["privacy"] = lambda: local_windows.PRIVACY
             if args.copies_to:
                 parts["copies"] = lambda: states(args.data_dir, args.copies_to)
+                parts["kept_copies"] = lambda: [copy.name for copy in copies(args.copies_to) if report["copies"].get(copy.name) != "NO_ACCESS" and kept(copy)]
                 parts["newest_copy"] = lambda: newest_copy(report, args.copy_hours)
             for part, read in parts.items():                     # each on its own: after losing a disk one of them is gone
                 if part in ("breaks", "last", "privacy") and isinstance(report["slots"], dict):
                     continue                                     # the store cannot be read, and `slots` already says why
-                if part == "newest_copy" and "error" in report["copies"]:
+                if part in ("newest_copy", "kept_copies") and "error" in report["copies"]:
                     continue
                 try:
                     report[part] = read()
-                    code |= part == "copies" and any(state != "OK" for state in report[part].values())
+                    code |= part == "copies" and any(state not in ("OK", "SCHEMA_UNSUPPORTED") for state in report[part].values())   # o tym drugim decyduje newest_copy
                     code |= part == "newest_copy" and report[part]["state"] != "OK"
                 except (LocalRuntimeError, CopyError, ValueError, OSError, sqlite3.Error) as error:
                     if part == "slots" and not args.copies_to:
@@ -567,6 +576,8 @@ def main(argv=None):
                     report[part], code = {"error": error_name(error)}, 1
             if not report.get("last"):
                 report.pop("last", None)                         # neither copying nor delivery is in use
+            if not report.get("kept_copies"):
+                report.pop("kept_copies", None)
             if "NO_ACCESS" in json.dumps(report):
                 report["help"] = NO_ACCESS_HELP
             print(json.dumps(report, ensure_ascii=False))

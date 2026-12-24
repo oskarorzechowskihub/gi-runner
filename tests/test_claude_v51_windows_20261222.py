@@ -366,6 +366,7 @@ class AnotherAccount(Store):
                 self.assertEqual((code, report["copies"], report["help"]),
                                  (1, {name: "NO_ACCESS" if name in shut else "OK" for name in names}, local_runtime.NO_ACCESS_HELP))
                 self.assertEqual(report["newest_copy"], {"name": names[0], "state": "NO_ACCESS"})        # a nie: nie ma dobrej
+                self.assertNotIn("kept_copies", report)
                 self.assertEqual((self.names(), list(self.folder.glob(".*")), new.exists()), (names, [], False))
         self.damage(self.folder / names[1])                          # naprawdę uszkodzona zostaje uszkodzona, także obok zamkniętej
         with closed(self.folder / names[0]):

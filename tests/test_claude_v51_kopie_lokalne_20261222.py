@@ -189,6 +189,139 @@ class LocalCopies(Store):
         for copy in copies(self.folder):
             check(copy)
 
+    def test_a_copy_kept_by_the_owner_never_goes_and_does_not_count(self):
+        self.three_copies()
+        newest, middle, oldest = copies(self.folder)
+        (oldest / "zachowaj.txt").touch()                        # tak nazwie plik Eksplorator Windows
+        for _ in range(3):
+            self.slot()
+            self.make(keep=2)
+        self.assertEqual([copy.name for copy in copies(self.folder)][2:], [oldest.name])
+        self.assertFalse(newest.exists() or middle.exists())
+        self.assertEqual(set(states(self.data, self.folder).values()), {"OK"})
+        with mock.patch.object(local_copies.os, "listdir", side_effect=OSError(errno.EIO, "nośnik")):
+            self.assertTrue(local_copies.kept(newest))           # nie wiadomo, czy ma znak: zostaje
+        output = io.StringIO()
+        with redirect_stdout(output):
+            local_runtime.main(["--data-dir", str(self.data), "--copies-to", str(self.folder), "status"])
+        self.assertEqual(json.loads(output.getvalue())["kept_copies"], [oldest.name])
+        (oldest / "zachowaj.txt").unlink()
+        self.slot()
+        self.make(keep=2)
+        self.assertFalse(oldest.exists())
+
+    def test_a_kept_newest_copy_does_not_count_and_its_damage_shows(self):
+        self.three_copies()
+        newest, middle, oldest = copies(self.folder)
+        (newest / "ZACHOWAJ").touch()
+        self.slot()
+        self.assertNotIn("damaged", self.make(keep=2))
+        self.assertEqual([copy.name for copy in copies(self.folder)][1:], [newest.name, middle.name])      # dwie zwykłe i zachowana
+        self.damage(newest)
+        for _ in range(3):                                       # zwykła po takim czasie by zniknęła, a ta zostaje i jest zgłaszana
+            self.slot()
+            told = self.make(keep=2)
+        self.assertEqual(told["damaged"], [newest.name])
+        self.assertEqual([copy.name for copy in copies(self.folder)][2:], [newest.name])
+
+    def test_nothing_goes_while_the_newest_copy_is_damaged_even_if_kept(self):
+        self.three_copies()
+        newest = copies(self.folder)[0]
+        (newest / "ZACHOWAJ").touch()
+        self.damage(newest)
+        before = self.names()
+        self.slot()
+        self.make(keep=2)
+        self.assertEqual(self.names()[1:], before)
+
+    def changed(self, copy, name, script):
+        """Dobra kopia, którą zrobiła inna wersja programu: inna treść i zgodna z nią suma."""
+        with closing(sqlite3.connect(copy / name)) as db:
+            db.executescript(script)
+        manifest = json.loads((copy / MANIFEST).read_text(encoding="utf-8"))
+        manifest["sha256"][name] = local_copies._digest(copy / name, written=True)
+        (copy / MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_a_copy_that_this_program_would_not_open_is_refused_and_not_passed_over(self):
+        self.three_copies()
+        newest = copies(self.folder)[0]
+        good = self.base / "wzór"
+        shutil.copytree(newest, good)
+        for name, script, said in ((DB_NAME, "DROP TRIGGER fetch_receipts_no_update", "trigger:fetch_receipts_no_update"),
+                                   (DB_NAME, "DROP INDEX records_changed", "index:records_changed"),
+                                   (DB_NAME, "ALTER TABLE records ADD COLUMN nowa TEXT", "table:records"),
+                                   (DB_NAME, "PRAGMA user_version=2", "wersję schematu 2"), (LEDGER, "PRAGMA user_version=2", "dziennik kwadransów ma wersję 2")):
+            with self.subTest(script=script):
+                shutil.rmtree(newest)
+                shutil.copytree(good, newest)
+                self.changed(newest, name, script)
+                self.assertEqual(check(newest)["schema"], local_copies.SCHEMA)       # same sumy i spójność tego nie pokazują
+                with self.assertRaisesRegex(CopyError, "^LOCAL_COPY_SCHEMA_UNSUPPORTED$") as refused:
+                    restore(self.folder, self.base / "nowe")
+                self.assertEqual(refused.exception.names, [newest.name])
+                self.assertIn(said, refused.exception.help)
+                self.assertFalse((self.base / "nowe").exists())
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    code = local_runtime.main(["--data-dir", str(self.data), "--copies-to", str(self.folder), "status"])
+                report = json.loads(output.getvalue())           # właściciel dowiaduje się o tym teraz, a nie po awarii
+                self.assertEqual((code, report["copies"][newest.name], report["newest_copy"]["state"]), (1, "SCHEMA_UNSUPPORTED", "SCHEMA_UNSUPPORTED"))
+
+    def test_an_old_kept_copy_of_another_version_is_shown_without_an_alarm(self):
+        self.three_copies()
+        oldest = copies(self.folder)[-1]
+        (oldest / "ZACHOWAJ").touch()
+        self.changed(oldest, DB_NAME, "PRAGMA user_version=2")
+        code, (report,) = self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")
+        self.assertEqual((code, report["copies"][oldest.name], report["kept_copies"]), (0, "SCHEMA_UNSUPPORTED", [oldest.name]))
+
+    def test_a_copy_marked_while_the_others_are_checked_stays(self):
+        self.three_copies()
+        self.slot()
+        oldest, real = copies(self.folder)[-1], local_copies.verdict
+
+        def marking(copy, *args):
+            (oldest / "ZACHOWAJ").touch()
+            return real(copy, *args)
+        with mock.patch.object(local_copies, "verdict", marking):
+            self.make(keep=2)
+        self.assertTrue(oldest.exists())
+
+    def test_a_copy_that_stops_being_readable_before_its_schema_is_read_is_not_shown_as_good(self):
+        self.three_copies()
+        name = self.names()[0]
+
+        def broken(copy):
+            self.damage(copy)
+            raise sqlite3.DatabaseError("disk I/O error")
+        with mock.patch.object(local_copies, "_schema_problem", side_effect=broken):
+            self.assertEqual(states(self.data, self.folder)[name], "DAMAGED")
+
+    def test_a_store_without_its_full_schema_is_neither_taken_over_nor_run(self):
+        taken = self.base / "przejęta"
+        taken.mkdir(mode=0o700)
+        shutil.copyfile(self.data / DB_NAME, taken / DB_NAME)
+        with closing(sqlite3.connect(taken / DB_NAME)) as db:
+            db.execute("DROP TRIGGER fetch_receipts_no_update")
+        with self.assertRaisesRegex(local_runtime.LocalRuntimeError, "^LOCAL_RUNTIME_SOURCE_SCHEMA$") as refused:
+            self.runtime(taken, initialize=True).__enter__()
+        self.assertIn("fetch_receipts_no_update", local_runtime.named(refused.exception)["help"])
+        self.assertFalse((taken / LEDGER).exists())
+        with closing(sqlite3.connect(taken / DB_NAME)) as db:
+            db.execute("PRAGMA user_version=2")
+        with self.assertRaisesRegex(local_runtime.LocalRuntimeError, "^LOCAL_RUNTIME_SOURCE_SCHEMA$") as refused:
+            self.runtime(taken, initialize=True).__enter__()
+        self.assertIn("inna wersja programu", local_runtime.named(refused.exception)["help"])
+
+    def test_a_ledger_of_another_version_is_refused_unchanged(self):
+        with closing(sqlite3.connect(self.data / LEDGER)) as db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("PRAGMA user_version=2")
+        before = (self.data / LEDGER).read_bytes()
+        with self.assertRaisesRegex(local_runtime.LocalRuntimeError, "^LOCAL_RUNTIME_LEDGER_VERSION$"):
+            self.runtime(self.data).__enter__()
+        self.assertEqual((self.data / LEDGER).read_bytes(), before)
+
     @unittest.skipUnless(sys.platform == "linux", "tylko na Linuksie ścieżka może mieć bajty spoza UTF-8")
     def test_a_folder_with_any_name_gets_copies(self):
         self.folder = self.folder.with_name(os.fsdecode("kopie-ż-".encode() + b"\xff"))

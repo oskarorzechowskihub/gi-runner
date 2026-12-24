@@ -2,7 +2,8 @@
 
 Kopia to katalog `gi-<kwadrans UTC>` z bazą źródeł, dziennikiem kwadransów i spisem KOPIA.json. Powstaje pod nazwą roboczą,
 jest odczytywana z dysku i dopiero sprawdzona dostaje swoją nazwę, więc każdy widoczny katalog jest kompletny. Znika tylko
-wcześniejszy stan tej samej bazy, i to dopiero wtedy, gdy dwie jej najnowsze kopie zgadzają się ze swoimi sumami.
+wcześniejszy stan tej samej bazy, i to dopiero wtedy, gdy dwie jej najnowsze kopie zgadzają się ze swoimi sumami. Kopia, w której
+właściciel położył plik ZACHOWAJ, nie znika nigdy.
 """
 from __future__ import annotations
 
@@ -21,19 +22,22 @@ import sqlite3
 
 from gi_sources.registry import DB_NAME, data_dir
 from runner import local_windows
+from runner.dbstore import schema_problem
 
 LEDGER = "local-runtime.sqlite3"
 MANIFEST = "KOPIA.json"
 SCHEMA = "gi-local-copy/1"
+LEDGER_VERSION = 1
+KEEP = "ZACHOWAJ"
 NAME = re.compile(r"gi-\d{8}T\d{4}Z")
 FILES = (DB_NAME, LEDGER)
 UNREADABLE = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)   # ValueError: także napis, którego po uszkodzeniu nie da się zdekodować
 
 
 class CopyError(RuntimeError):
-    def __init__(self, code, names=()):
+    def __init__(self, code, names=(), help=""):
         super().__init__(code)
-        self.names = list(names)                                 # kopie, o które chodzi
+        self.names, self.help = list(names), help                # kopie, o które chodzi, i co zrobić
 
 
 def no_access(error):
@@ -225,6 +229,15 @@ def copies(folder):
     return sorted((p for p in Path(folder).iterdir() if NAME.fullmatch(p.name) and p.is_dir() and not (p.is_symlink() or p.is_junction())), reverse=True)
 
 
+def kept(copy):
+    """Czy właściciel kazał tę kopię zachować: leży w niej plik ZACHOWAJ (także ZACHOWAJ.txt, bo tak zakłada go Eksplorator Windows).
+    Gdy nie da się tego odczytać, też: usunięcia nie da się cofnąć."""
+    try:
+        return any(name.upper().startswith(KEEP) for name in os.listdir(copy))
+    except OSError:
+        return True
+
+
 def taken_at(name):
     """Kwadrans, którego stan jest w kopii o tej nazwie."""
     return datetime.strptime(name, "gi-%Y%m%dT%H%MZ").replace(tzinfo=timezone.utc)
@@ -261,7 +274,7 @@ def verdict(copy, unread="DAMAGED"):
 def states(directory, folder):
     """Stan każdej kopii do pokazania, od najnowszej; OTHER_STORE i NO_ACCESS zatrzymują kopiowanie. Gdy bazy już nie ma, porównanie
     jest z najnowszą dobrą kopią, tak jak przy odtwarzaniu. Gdy jest, ale jej dziennika nie da się odczytać, nie ma z czym porównać
-    dobrych kopii ani z czego robić nowych: STORE_UNREADABLE."""
+    dobrych kopii ani z czego robić nowych: STORE_UNREADABLE. SCHEMA_UNSUPPORTED: cała, ale z innej wersji programu; `restore` jej odmówi."""
     with permitted("LOCAL_COPY_NO_ACCESS"):
         present = copies(Path(folder).resolve())
     ledger, state, history = data_dir(str(directory)) / LEDGER, {copy: verdict(copy) for copy in present}, None
@@ -274,17 +287,21 @@ def states(directory, folder):
             if usable and not ledger.exists():
                 with _reading(usable[0]), _open(usable[0] / LEDGER) as db:
                     history = _history(db)
-    return {copy.name: state[copy] if copy not in usable else "STORE_UNREADABLE" if history is None else _state(copy, history)
-            for copy in present}
+    told = {copy: state[copy] if copy not in usable else "STORE_UNREADABLE" if history is None else _state(copy, history) for copy in present}
+    return {copy.name: _restorable(copy) if told[copy] == "OK" else told[copy] for copy in present}
 
 
 def _rotate(folder, keep, history):
-    """Zostaje `keep` najnowszych kopii tej bazy i nic z przerwanych. Dopóki dwie najnowsze nie są dobre, żadna nie znika, a kopia,
-    której historii ta baza nie zawiera, nie znika nigdy. Zwraca nazwy uszkodzonych i tego, czego nie dało się usunąć."""
+    """Zostaje `keep` najnowszych kopii tej bazy, każda zachowana przez właściciela (poza tą liczbą) i nic z przerwanych. Dopóki dwie
+    najnowsze nie są dobre, żadna nie znika, a kopia, której historii ta baza nie zawiera, nie znika nigdy. Zwraca nazwy uszkodzonych
+    i tego, czego nie dało się usunąć."""
     present, stuck = copies(folder), []
     ours = [copy for copy in present if _ours(copy, history)]
-    state = {copy: verdict(copy) for copy in present if copy not in ours[2:]}
-    for old in ours[keep:] if all(state[copy] == "OK" for copy in ours[:2]) else []:
+    stay = [copy for copy in ours if kept(copy)]                 # ta zostaje na lata, więc jej uszkodzenie też musi być widoczne
+    state = {copy: verdict(copy) for copy in present if copy not in ours[2:] or copy in stay}
+    for old in [copy for copy in ours if copy not in stay][keep:] if all(state[copy] == "OK" for copy in ours[:2]) else []:
+        if kept(old):                                            # znak położony w czasie sprawdzania pozostałych też działa
+            continue
         try:
             _rename(old, old.with_name(f".{old.name}.czesc"))    # najpierw nazwa, potem pliki: po przerwaniu nic nie wygląda jak kopia
         except OSError:
@@ -351,6 +368,31 @@ def make(directory, folder, *, hours, keep):
             **({"not_removed": left} if left else {})}
 
 
+def _schema_problem(copy):
+    with _reading(copy), _open(copy / DB_NAME) as db, _open(copy / LEDGER) as ledger:
+        if (version := ledger.execute("PRAGMA user_version").fetchone()[0]) != LEDGER_VERSION:
+            return f"dziennik kwadransów ma wersję {version}, obsługiwana {LEDGER_VERSION}"
+        return schema_problem(db)
+
+
+def _restorable(copy):
+    """Stan dobrej kopii: czy ten program ją otworzy. Mogła się też zamknąć przed tym kontem od poprzedniego odczytu."""
+    try:
+        return "SCHEMA_UNSUPPORTED" if _schema_problem(copy) else "OK"
+    except CopyError as error:
+        return str(error).removeprefix("LOCAL_COPY_")
+    except UNREADABLE:
+        return verdict(copy)
+
+
+def _require_schema(copy):
+    """Kopia z innej wersji programu jest dobra, ale ten program by jej nie otworzył: odmowa, zanim zastąpi czyjąś działającą bazę.
+    Starsza kopia nie może jej po cichu wyręczyć, bo właściciel straciłby nowsze dane, nie wiedząc o tym."""
+    if problem := _schema_problem(copy):
+        raise CopyError("LOCAL_COPY_SCHEMA_UNSUPPORTED", [copy.name],
+                        f"Kopia jest cała, ale nie pasuje do tej wersji programu: {problem}. Niczego nie odtworzono. Użyj wersji, która ją zrobiła, albo nowszej.")
+
+
 def restore(folder, directory):
     """Najnowsza dobra kopia do nowego katalogu danych. Uszkodzone są wymieniane i pomijane, istniejące dane nigdy nie są zastępowane."""
     folder, target = Path(folder).resolve(), data_dir(str(directory))
@@ -371,6 +413,7 @@ def restore(folder, directory):
             continue
         with _reading(copy), _open(copy / LEDGER) as db:         # najnowsza mogłaby być z innej bazy niż utracona; wybiera właściciel
             _refuse_foreign([other for other in present if other.name not in damaged], _history(db), "LOCAL_COPY_FOLDER_OF_SEVERAL_STORES")
+        _require_schema(copy)
         with permitted("LOCAL_RUNTIME_NO_ACCESS"):
             target.parent.mkdir(parents=True, exist_ok=True)
             work = _workplace(target.parent, f".{target.name}-")
