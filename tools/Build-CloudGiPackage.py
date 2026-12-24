@@ -136,6 +136,8 @@ def main():
                         help='Zweryfikowany GI_PAKIET.json poprzedniego wydania (Deliver-GiDrive.py --fetch-previous); tylko do porównania.')
     parser.add_argument('--delivered-folder', type=Path,
                         help='P2-1 (V51): lokalny folder dostaw; powtórzenia liczone wobec wydań z ostatnich 7 dni, a nie tylko poprzedniego. Tylko odczyt.')
+    parser.add_argument('--replaces-lost-delivery', type=date.fromisoformat, metavar='DATA',
+                        help='R6-I1: dostarczony oryginał tego wydania zaginął (świadczy o nim pakiet z DATA); pakiet mówi, że nim nie jest.')
     parser.add_argument('--previous-status', choices=sorted(PREVIOUS_STATUS_NOTES),
                         help='Wynik --fetch-previous bez pliku do porównania; pakiet podaje powód braku porównania.')
     parser.add_argument('--rights-catalog-sha256')
@@ -263,6 +265,8 @@ def main():
                                                      args.previous_status)
     package['repeated_from_earlier'] = (repeated_from_earlier(package, args.delivered_folder, args.date.isoformat()) if args.delivered_folder
                                         else previous_repeats(package, args.previous_package, args.date, repeated_events))
+    if args.replaces_lost_delivery:
+        package['replaces_lost_delivery'] = {'attested_by': args.replaces_lost_delivery.isoformat()}
     if args.acceptance:
         package['delivery_label'] = 'CLOUD_ACCEPTANCE'
     package['delivery_snapshot'] = {

@@ -1,0 +1,140 @@
+"""V51 R10 (audytor, R6-I1): dostarczone wydanie, którego folderu nie ma już w całości, jest zgłaszane i nigdy nie udaje odzyskanego.
+Dostarczone = ma dokładne pokwitowanie albo późniejszy pakiet porównano z nim (changes_vs_previous.previous_date). Bez sieci.
+Próba całego obiegu (8 dni, 37 dni, baza ze starszej kopii, uszkodzenie, przerwany zapis, ponowienie): narzedzia_r10/proba_r10_archiwum.py.
+python -m unittest tests.test_v51_r10_archiwum_20261224 -v"""
+import contextlib
+import hashlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+import gi_editorial_handoff as handoff  # noqa: E402
+import gi_local_delivery as delivery  # noqa: E402
+from CloudGiWindow import WARSAW  # noqa: E402
+
+
+def wydanie(folder, day, previous=None, ticket=True):
+    """Folder wydania jak po Deliver-GiDrive.py: pakiet, manifest, pokwitowanie z sumami."""
+    path = folder / day
+    path.mkdir(parents=True)
+    files = {"GI_PAKIET.json": json.dumps({"edition_date": day, "changes_vs_previous": {"previous_date": previous}}).encode(),
+             "GI_PAKIET.md": ("# " + day + "\n").encode()}
+    manifest = json.dumps({"files": [{"name": n, "bytes": len(d), "sha256": hashlib.sha256(d).hexdigest()} for n, d in files.items()]}).encode()
+    for name, data in {**files, "MANIFEST.json": manifest}.items():
+        (path / name).write_bytes(data)
+    if ticket:
+        (path / "REDAKCJA_READY.json").write_text(json.dumps({"manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+                                                              "files": json.loads(manifest)["files"]}))
+    return path
+
+
+class ArchiveGaps(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        wydanie(self.folder, "2026-12-01")
+        wydanie(self.folder, "2026-12-02", "2026-12-01")
+        wydanie(self.folder, "2026-12-04", "2026-12-02")      # 3 XII bez wydania: komputer nie pracował
+        wydanie(self.folder, "2026-12-05", "2026-12-04")
+
+    def test_complete_folder_with_a_day_without_an_edition_has_no_gaps(self):
+        self.assertEqual(delivery.archive_gaps(self.folder), {})
+
+    def test_a_lost_delivered_edition_is_missing_with_its_witness(self):
+        for name in ("GI_PAKIET.json", "GI_PAKIET.md", "MANIFEST.json", "REDAKCJA_READY.json"):
+            (self.folder / "2026-12-02" / name).unlink()
+        (self.folder / "2026-12-02").rmdir()
+        self.assertEqual(delivery.archive_gaps(self.folder), {"2026-12-02": {"archive": "MISSING", "attested_by": "2026-12-04"}})
+
+    def test_a_folder_without_its_ticket_is_missing_and_a_changed_file_is_damaged(self):
+        (self.folder / "2026-12-04" / "REDAKCJA_READY.json").unlink()
+        md = self.folder / "2026-12-01" / "GI_PAKIET.md"
+        md.write_bytes(md.read_bytes() + b" ")
+        self.assertEqual(delivery.archive_gaps(self.folder), {"2026-12-01": {"archive": "DAMAGED"},
+                                                              "2026-12-04": {"archive": "MISSING", "attested_by": "2026-12-05"}})
+        (self.folder / "2026-12-02" / "MANIFEST.json").unlink()
+        self.assertEqual(delivery.delivered_state(self.folder / "2026-12-02"), "DAMAGED")
+        (self.folder / "2026-12-05" / "REDAKCJA_READY.json").write_text("{")
+        self.assertEqual(delivery.delivered_state(self.folder / "2026-12-05"), "DAMAGED")
+
+    def test_an_unreadable_folder_gives_no_gaps(self):
+        self.assertEqual(delivery.archive_gaps(self.folder / "brak"), {})
+
+    def test_each_run_reports_a_gap_that_was_not_recovered_and_names_a_rebuilt_one(self):
+        gaps = {"2026-12-02": {"archive": "MISSING", "attested_by": "2026-12-04"}, "2026-11-20": {"archive": "MISSING", "attested_by": "2026-11-21"},
+                "2026-12-01": {"archive": "DAMAGED"}}
+        seen = []
+
+        def deliver(_args, edition, _last, _temp, lost=None):
+            seen.append((edition.isoformat(), lost))
+            return {"edition": edition.isoformat(), "delivery": "DELIVERED", **({"replaces_lost_delivery": {"attested_by": lost["attested_by"]}} if lost else {})}
+        out = io.StringIO()
+        with mock.patch.object(delivery, "archive_gaps", return_value=gaps), mock.patch.object(delivery, "deliver", side_effect=deliver), \
+                mock.patch.object(delivery, "editions", return_value=[date(2026, 12, 2), date(2026, 12, 5)]), \
+                mock.patch.object(delivery.LocalRuntime, "first_slot", return_value=None), \
+                mock.patch.object(delivery, "datetime", mock.Mock(wraps=datetime, now=lambda _z: datetime(2026, 12, 5, 22, 0, tzinfo=WARSAW))), \
+                contextlib.redirect_stdout(out):
+            code = delivery.main(["--data-dir", str(self.folder / "dane"), "--folder", str(self.folder)])
+        lines = [json.loads(x) for x in out.getvalue().splitlines()]
+        self.assertEqual(seen, [("2026-12-02", gaps["2026-12-02"]), ("2026-12-05", None)])
+        self.assertEqual([(x["edition"], x["delivery"], x.get("attested_by")) for x in lines],
+                         [("2026-12-02", "DELIVERED", None), ("2026-12-05", "DELIVERED", None),
+                          ("2026-11-20", "ARCHIVE_MISSING", "2026-11-21"), ("2026-12-01", "ARCHIVE_DAMAGED", None)])
+        self.assertEqual(lines[0]["replaces_lost_delivery"], {"attested_by": "2026-12-04"})
+        self.assertEqual(code, 3)
+        self.assertTrue(all("nie zostało odzyskane" in x["help"] for x in lines[2:]))
+
+    def test_the_build_of_a_lost_edition_is_told_it_replaces_the_original(self):
+        calls = []
+
+        def tool(_temp, name, *args, accept=(0,)):
+            calls.append((name, [str(a) for a in args]))
+            if name == "Deliver-GiDrive.py" and "--check-existing" in args:
+                return mock.Mock(returncode=3)
+            if name == "Deliver-GiDrive.py" and "--fetch-previous" in args:
+                return mock.Mock(stdout='{"status": "NO_PREVIOUS_DELIVERY"}')
+            if name == "Build-CloudGiPackage.py":
+                out = Path(args[args.index("--out") + 1])
+                out.mkdir()
+                lost = args[args.index("--replaces-lost-delivery") + 1] if "--replaces-lost-delivery" in args else None
+                (out / "GI_PAKIET.json").write_text(json.dumps({"replaces_lost_delivery": {"attested_by": lost}} if lost else {}))
+            return mock.Mock(returncode=0, stdout="{}")
+        args = mock.Mock(folder=self.folder, data_dir=self.folder / "dane", rights_catalog=None, rights_ledger=None)
+        with mock.patch.object(delivery, "run_tool", side_effect=tool), \
+                mock.patch.object(delivery.LocalRuntime, "answered", return_value=True), \
+                mock.patch.object(delivery.LocalRuntime, "collecting", return_value=False):
+            for lost, flag in (({"archive": "MISSING", "attested_by": "2026-12-04"}, ["--replaces-lost-delivery", "2026-12-04"]),
+                               ({"archive": "DAMAGED"}, []), (None, [])):
+                with self.subTest(lost=lost), tempfile.TemporaryDirectory() as temp:
+                    calls.clear()
+                    report = delivery.deliver(args, date(2026, 12, 2), date(2026, 12, 5), temp, lost)
+                    build = next(a for n, a in calls if n == "Build-CloudGiPackage.py")
+                    self.assertEqual(build[len(build) - len(flag):] if flag else [x for x in build if x == "--replaces-lost-delivery"], flag)
+                    self.assertEqual(report.get("replaces_lost_delivery"), {"attested_by": "2026-12-04"} if flag else None)
+
+    def test_a_rebuilt_package_says_it_is_not_the_original(self):
+        base = {"edition_date": "2026-12-02", "plan_status": "CUTOFF_REACHED", "rules": [], "cases": [], "events": [], "sources": [],
+                "window": {"since": "s", "until": "u", "cutoff_local": "20:45"}, "source_gaps": [], "dates_ahead": [],
+                "edition_plan": {"ekspres_candidates": [], "koneser_candidates": []},
+                "statistics": {"releases": [], "revisions_not_news": [], "older_periods_backfilled": 0},
+                "excluded": {"events_without_rights": 0, "cases_with_restricted_items": 0, "statistics_without_rights": 0,
+                             "dates_ahead_without_rights": 0}}
+        lines = handoff.render({**base, "replaces_lost_delivery": {"attested_by": "2026-12-04"}}).splitlines()
+        self.assertIn("## UWAGA: to nie jest dostarczony oryginał tego wydania", lines)
+        self.assertTrue(any("2026-12-04" in x and "zbudowano od nowa" in x for x in lines))
+        self.assertFalse(any("nie jest dostarczony oryginał" in x for x in handoff.render(base).splitlines()))
+        build = (ROOT / "tools" / "Build-CloudGiPackage.py").read_text(encoding="utf-8")
+        self.assertIn("'--replaces-lost-delivery'", build)
+        self.assertIn("package['replaces_lost_delivery']", build)
+
+
+if __name__ == "__main__":
+    unittest.main()

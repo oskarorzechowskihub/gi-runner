@@ -424,6 +424,11 @@ def render(pkg: dict) -> str:
         lines += ["## Przerwy w zbieraniu (uzupełnić researchem)", ""]
         lines += ["- %s → %s (UTC): %s" % (b["from"], b["to"], {"NOT_RUNNING": "komputer nie pobierał danych", "NO_ANSWER": "nie odpowiedziało żadne źródło"}[b["cause"]])
                   for b in breaks] + [""]
+    if pkg.get("replaces_lost_delivery"):
+        lines += ["## UWAGA: to nie jest dostarczony oryginał tego wydania", "",
+                  "- Oryginał zaginął z folderu dostaw (był dostarczony: porównano z nim pakiet z %s). Ten pakiet zbudowano od nowa z "
+                  "bazy w chwili budowy: informacji usuniętych od tamtej pory ze źródła ani danych sprzed odtworzenia bazy ze starszej "
+                  "kopii w nim nie ma. Różnice z oryginałem rozstrzyga tylko jego kopia." % pkg["replaces_lost_delivery"]["attested_by"], ""]
     if pkg.get("read_after_cutoff"):
         lines += ["## Pakiet zbudowany po późniejszych odczytach", "",
                   "- Baza ma już odczyty po zamknięciu wydania (ostatni %s, UTC). Wydarzenia i dane są z okna wydania, ale terminy, które "
