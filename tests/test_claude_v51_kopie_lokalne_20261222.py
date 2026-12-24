@@ -267,6 +267,36 @@ class LocalCopies(Store):
                 report = json.loads(output.getvalue())           # właściciel dowiaduje się o tym teraz, a nie po awarii
                 self.assertEqual((code, report["copies"][newest.name], report["newest_copy"]["state"]), (1, "SCHEMA_UNSUPPORTED", "SCHEMA_UNSUPPORTED"))
 
+    def test_an_old_kept_copy_of_another_version_is_shown_without_an_alarm(self):
+        self.three_copies()
+        oldest = copies(self.folder)[-1]
+        (oldest / "ZACHOWAJ").touch()
+        self.changed(oldest, DB_NAME, "PRAGMA user_version=2")
+        code, (report,) = self.cli("--data-dir", self.data, "--copies-to", self.folder, "status")
+        self.assertEqual((code, report["copies"][oldest.name], report["kept_copies"]), (0, "SCHEMA_UNSUPPORTED", [oldest.name]))
+
+    def test_a_copy_marked_while_the_others_are_checked_stays(self):
+        self.three_copies()
+        self.slot()
+        oldest, real = copies(self.folder)[-1], local_copies.verdict
+
+        def marking(copy, *args):
+            (oldest / "ZACHOWAJ").touch()
+            return real(copy, *args)
+        with mock.patch.object(local_copies, "verdict", marking):
+            self.make(keep=2)
+        self.assertTrue(oldest.exists())
+
+    def test_a_copy_that_stops_being_readable_before_its_schema_is_read_is_not_shown_as_good(self):
+        self.three_copies()
+        name = self.names()[0]
+
+        def broken(copy):
+            self.damage(copy)
+            raise sqlite3.DatabaseError("disk I/O error")
+        with mock.patch.object(local_copies, "_schema_problem", side_effect=broken):
+            self.assertEqual(states(self.data, self.folder)[name], "DAMAGED")
+
     def test_a_store_without_its_full_schema_is_neither_taken_over_nor_run(self):
         taken = self.base / "przejęta"
         taken.mkdir(mode=0o700)

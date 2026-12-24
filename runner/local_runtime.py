@@ -177,7 +177,7 @@ class LocalRuntime:
                     with SourceStore(self.path, readonly=True) as store:
                         self._verify_source(store)
                 except StoreError as error:                      # sam numer wersji schematu odrzuca już SourceStore
-                    raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_SCHEMA", f"Bazę źródeł zapisała inna wersja programu ({error}). Niczego w niej nie zmieniono.") from error
+                    raise LocalRuntimeError("LOCAL_RUNTIME_SOURCE_SCHEMA", f"Bazę źródeł zapisała inna wersja programu albo jej plik jest pusty ({error}). Niczego w niej nie zmieniono. Pustą odtworzysz z kopii: restore.") from error
             else:
                 with SourceStore(self.path, data_nature=self.nature) as store:
                     self._verify_source(store)

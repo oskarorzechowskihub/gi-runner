@@ -300,6 +300,8 @@ def _rotate(folder, keep, history):
     stay = [copy for copy in ours if kept(copy)]                 # ta zostaje na lata, więc jej uszkodzenie też musi być widoczne
     state = {copy: verdict(copy) for copy in present if copy not in ours[2:] or copy in stay}
     for old in [copy for copy in ours if copy not in stay][keep:] if all(state[copy] == "OK" for copy in ours[:2]) else []:
+        if kept(old):                                            # znak położony w czasie sprawdzania pozostałych też działa
+            continue
         try:
             _rename(old, old.with_name(f".{old.name}.czesc"))    # najpierw nazwa, potem pliki: po przerwaniu nic nie wygląda jak kopia
         except OSError:
