@@ -189,7 +189,6 @@ class LocalCopies(Store):
         for copy in copies(self.folder):
             check(copy)
 
-    @unittest.skipUnless(sys.platform == "linux", "tylko na Linuksie ścieżka może mieć bajty spoza UTF-8")
     def test_a_copy_kept_by_the_owner_never_goes_and_does_not_count(self):
         self.three_copies()
         newest, middle, oldest = copies(self.folder)
@@ -250,6 +249,7 @@ class LocalCopies(Store):
         self.assertIn("fetch_receipts_no_update", local_runtime.named(refused.exception)["help"])
         self.assertFalse((taken / LEDGER).exists())
 
+    @unittest.skipUnless(sys.platform == "linux", "tylko na Linuksie ścieżka może mieć bajty spoza UTF-8")
     def test_a_folder_with_any_name_gets_copies(self):
         self.folder = self.folder.with_name(os.fsdecode("kopie-ż-".encode() + b"\xff"))
         self.folder.mkdir()
