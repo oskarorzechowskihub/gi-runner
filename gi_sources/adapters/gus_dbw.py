@@ -276,6 +276,12 @@ class GusDbwIndicators(SourceAdapter):
         incomplete: dict[str, list[int]] = {label: ids for label, ids in (state.get("incomplete") or {}).items() if label in labels}
         queue = {label for label in labels if label not in published and label not in skip} | \
                 {label for label in newest_published if label in labels} | (set(incomplete) if weekly else set())
+        # A weekly check cut by the budget or ended by an error goes on in the next run: an old period it already asked for,
+        # also the one whose request ended the run, waits for the next check. Asked again each time, a period that keeps
+        # failing would stop the whole source and a slow source would never get past the same first gaps.
+        gaps = ({label for label in state["missing"] if label < frontier} | set(incomplete)) - set(newest_published)
+        asked = {label: day for label, day in (state.get("gaps_asked") or {}).items() if day > (today - timedelta(days=7)).isoformat()}
+        queue -= gaps & set(asked)
         queue = sorted(queue, reverse=True)                         # newest first: the reader sees current data early
         cut = False
         for label in queue:
@@ -289,6 +295,11 @@ class GusDbwIndicators(SourceAdapter):
                 raise SchemaError("PERIOD_SYMBOL", symbol)
             url = ("%s/variable/variable-data-section?id-zmienna=%d&id-przekroj=%d&id-rok=%d&id-okres=%d&ile-na-stronie=5000&numer-strony=0&lang=pl"
                    % (API, indicator.variable, indicator.section, year, dictionary[symbol]))
+            if label in gaps:
+                asked[label] = today.isoformat()
+                state["gaps_asked"] = asked
+                with ctx.unit():
+                    ctx.set_checkpoint(state_key, state)
             data, response = ctx.get_json(url, ok_statuses=(200, 404))
             if response.status == 200:
                 # Network and the presentations cache stay outside the write transaction below: no HTTP request
@@ -321,6 +332,7 @@ class GusDbwIndicators(SourceAdapter):
             # the whole queue was read, not when a run cut by its budget (or stopped) stored its first, newest period
             with ctx.unit():
                 state["gaps_checked"] = today.isoformat()
+                state.pop("gaps_asked", None)
                 ctx.set_checkpoint(state_key, state)
         if state.get("incomplete"):
             ctx.notes.setdefault("periods_with_empty_values", {})[indicator.key] = sorted(state["incomplete"])
