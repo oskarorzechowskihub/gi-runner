@@ -272,7 +272,8 @@ class EliLegalActs(SourceAdapter):
                 if not (tracked or recent):
                     skipped += 1
                     continue
-            ctx.put_record(record)
+            if ctx.put_record(record) == "REJECTED":
+                continue                                       # links of a version that was not kept
             for link in links:
                 ctx.put_link(link)
         return skipped
