@@ -102,4 +102,5 @@ class FcdoAdviceUpdates(SourceAdapter):
                 raise SchemaError("FCDO_NO_ADVICE_LINKS", API)
         truncated = total > len(rows) if total is not None else len(rows) == CAPACITY
         if truncated and oldest >= since:
-            ctx.mark_partial("FCDO_RECENT_FEED_LIMIT")
+            # V51 R49-01: the next run asks the same bounded query (no cursor) and cannot read further: no early retry
+            ctx.mark_partial("FCDO_RECENT_FEED_LIMIT", retry_early=False)

@@ -122,4 +122,5 @@ class WorldBankProjects(SourceAdapter):
             ctx.notes["not_single_economy_ids"] = out_of_scope[:NOTE_LIMIT]
         ctx.notes["oldest_date_in_response"] = oldest.isoformat()
         if not reached_end:
-            ctx.mark_partial("WORLD_BANK_PROJECT_PAGE_LIMIT")
+            # V51 R49-01: the next run reads the same two newest pages (no cursor) and cannot reach further: no early retry
+            ctx.mark_partial("WORLD_BANK_PROJECT_PAGE_LIMIT", retry_early=False)

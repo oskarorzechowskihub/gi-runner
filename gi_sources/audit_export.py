@@ -42,8 +42,11 @@ NEXT_ACTION = {"PARTIAL": "CONTINUE_NEXT_RUN", "FAILED_RATE_LIMITED": "WAIT_PROV
                "FAILED_BLOCKED_BY_POLICY": "REVIEW_SOURCE_POLICY", "FAILED_INTERNAL": "REVIEW_APPLICATION_ERROR"}
 # K-1 (agreed with the portal and Sergio): reasons of a partial run with a step of their own; any other keeps the general one.
 # SERIES_WITHOUT_VALUES (R52-GI-131) takes the step of ALL_ROWS_REJECTED: the same trouble in one part of a source.
+# V51 R49-01: a window wider than the adapter's own fixed query (FCDO 250 pages, World Bank 2 × 120 approvals) is not finished by
+# the next run, which asks the same query: closing the gap needs a change of the adapter.
 PARTIAL_ACTION = {"ALL_ROWS_REJECTED": "REVIEW_PARSER", "SERIES_WITHOUT_VALUES": "REVIEW_PARSER", "FEED_WINDOW_GAP": "CHECK_PROVIDER",
-                  "INCONSISTENT_TOTAL": "CHECK_PROVIDER"}
+                  "INCONSISTENT_TOTAL": "CHECK_PROVIDER", "FCDO_RECENT_FEED_LIMIT": "REVIEW_PARSER",
+                  "WORLD_BANK_PROJECT_PAGE_LIMIT": "REVIEW_PARSER"}
 FRESHNESS_STATUS = {"FRESH": "CONNECTED", "STALE": "STALE", "UNAVAILABLE": "OFFLINE", "NEVER_FETCHED": "NOT_CONFIGURED",
                     "FUTURE": "UNKNOWN"}     # GI-I43: a success from the future proves nothing about the channel
 
