@@ -1,6 +1,6 @@
 """Command line: python -B -m gi_sources <command>.
 
-  status                      state of every source
+  status                      state of every source; an existing store only, it never creates one
   run --source ID             one manual run of one source
   run --due [--max N]         run sources that are due, sequentially (N defaults to all)
       [--deadline-seconds S]  ... and start none that could still be running S seconds from now
@@ -111,6 +111,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "schedule" and not math.isfinite(args.tick):
         parser.error("--tick must be finite")
 
+    if args.command == "status" and not path.is_file():      # a mistyped folder must not become a new, empty store
+        raise StoreError("STORE_MISSING")
     scheduler = Scheduler(path, adapters)
     with SourceStore(path) as store:
         scheduler.register(store)
