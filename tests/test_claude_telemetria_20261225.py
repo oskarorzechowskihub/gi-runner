@@ -256,6 +256,12 @@ class Empty(unittest.TestCase):
         self.assertEqual((day['states']['FAILED'], day['own_fault'], day['idle_runs'], day['lost']), (1, 1, 1, 0))
         self.assertEqual((day['exit_zero_in_db'], day['exit_zero']), (2, 3))
 
+    def test_an_unreadable_log_is_said_also_when_the_run_got_an_entry(self):
+        """Dwa zadania w jednej minucie, a log drugiego nieczytelny: wpis mógł należeć do pierwszego, więc wynik nie jest pewny."""
+        runs = [cycle_run(0), cycle_run(1, late=0.2, lasts=0.5), cycle_run(1, late=0.4, lasts=1.1), cycle_run(2)]
+        day, _text = self.measure(runs, [(1, 'S'), (15, 'S'), (31, 'S')], {runs[1]['id']: (3, 15.2, 15.7), runs[2]['id']: (OSError('x'), 15.8, 16.5)})
+        self.assertEqual((day['lost'], day['unread']), (1, 1))
+
     def test_a_shared_entry_whose_runs_could_not_be_read_is_said(self):
         runs = [cycle_run(0, lasts=17), cycle_run(1, lasts=1), cycle_run(2)]
         day, text = self.measure(runs, [(16, 'S'), (31, 'S')], {})

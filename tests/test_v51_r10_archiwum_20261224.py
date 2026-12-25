@@ -2,6 +2,7 @@
 Dostarczone = ma dokładne pokwitowanie albo późniejszy pakiet porównano z nim (changes_vs_previous.previous_date). Bez sieci.
 Próba całego obiegu (8 dni, 37 dni, baza ze starszej kopii, uszkodzenie, przerwany zapis, ponowienie): narzedzia_r10/proba_r10_archiwum.py.
 python -m unittest tests.test_v51_r10_archiwum_20261224 -v"""
+import base64
 import contextlib
 import hashlib
 import io
@@ -44,6 +45,21 @@ class ArchiveGaps(unittest.TestCase):
         wydanie(self.folder, "2026-12-05", "2026-12-04")
 
     def test_complete_folder_with_a_day_without_an_edition_has_no_gaps(self):
+        self.assertEqual(delivery.archive_gaps(self.folder), {})
+
+    def test_an_edition_delivered_under_todays_rules_stays_good_when_the_rules_change(self):
+        """R52-GI-91: archiwum ocenia dawne wydania bieżącymi zasadami pakietu i pokwitowania. Wzorzec to bajty zapisane 25 XII 2026, a nie
+        wynik dzisiejszego programu. Gdy ten test padnie, zmiana zasad robi z dobrych dawnych wydań uszkodzone: nowe zasady mają
+        obowiązywać od swojej daty albo wersji kontraktu, a wzorzec zostaje taki, jaki jest."""
+        saved = json.loads((ROOT / "tests/fixtures/dostawa_wzorzec_20261205.json").read_text(encoding="utf-8"))["files"]
+        ticket = base64.b64decode(saved[drive.EDITORIAL_READY])
+        self.assertEqual(hashlib.sha256(ticket).hexdigest(), "a4ff1f8dfd3858bb7453b83a93b999f9c9125e3a65f1cf981713fd7dcff5279f")
+        path = self.folder / "2026-12-05"
+        for old in path.iterdir():
+            old.unlink()
+        for name, raw in saved.items():
+            (path / name).write_bytes(base64.b64decode(raw))
+        self.assertEqual(delivery.delivered_state(path), "OK")
         self.assertEqual(delivery.archive_gaps(self.folder), {})
 
     def test_ready_cannot_hide_missing_markdown(self):

@@ -566,7 +566,7 @@ def confirmed_runs(runs, telemetry, read=None):
             item['unclear'] = True
             item['mark'] = '!' if item['asked'] else '.'
         item['idle'] = item['mark'] == '.' and item['asked'] == 0
-        item['unread'] = item['unclear'] and (item['id'] not in read or item['mark'] == '.' and item['conclusion'] == 'success' and item['asked'] is None)
+        item['unread'] = item['unclear'] and (item['id'] not in read or item['conclusion'] == 'success' and item['asked'] is None)
         item['state'] = run_state(item['conclusion'], item['mark'])
     return items
 
@@ -705,7 +705,7 @@ def engine_text(engine, sources):
              '', 'Nowe wiersze to inny sposób liczenia, nie poprawa działania: zmianę w czasie pokazuje tylko porównanie tego samego wiersza.', '']
     if engine['before'] > 0:
         lines.insert(-1, f'W dzienniku jest też {engine["before"]} terminów sprzed założenia harmonogramu w chmurze. Nikt nie oczekiwał wtedy cyklu, więc nie ma ich w liczniku ani '
-                         'w mianowniku. Pomiar z 25 XII 2026 (#180) liczył je jako MISSED, dlatego jego wyniku z 30 dni nie można porównywać z tym.')
+                         'w mianowniku. Pomiar z 25 XII 2026 (#180) liczył je jako MISSED i mógł zaliczyć jeden zapis dwóm przebiegom, dlatego jego wyników nie można porównywać z tymi w żadnym oknie.')
     if sources:
         fresh, total = sources['fresh']
         lines.append(f'Kompletność informacji: świeże dane ma teraz {percent(fresh, total)} włączonych źródeł.')
