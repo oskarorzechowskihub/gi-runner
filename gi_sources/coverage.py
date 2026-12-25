@@ -22,7 +22,7 @@ from .store import SourceStore, replaces_database
 # Statistical areas that are not countries: shown in the matrix, never counted as countries.
 AREAS = {"EU", "EA", "EA19", "EA20", "EA21", "U2", "EU27_2020", "WLD"}
 # Non-sovereign territories that appear as separate economies (World Bank list); counted apart from states.
-TERRITORIES = {"AS", "AW", "BM", "VG", "KY", "CW", "FO", "PF", "GI", "GL", "GU", "HK", "IM", "MO", "MP", "NC", "PR", "SX", "MF", "TC",
+TERRITORIES = {"AS", "AW", "BM", "VG", "KY", "CW", "FO", "PF", "GI", "GL", "GU", "HK", "IM", "JG", "MO", "MP", "NC", "PR", "SX", "MF", "TC",
                "VI", "PS", "XK"}
 # Record types that are current events (not reference registers); counted for "current events" coverage.
 EVENT_RECORD_TYPES = ("sejm_voting", "sejm_process", "sejm_print", "legal_act", "government_project", "sejm_interpellation",

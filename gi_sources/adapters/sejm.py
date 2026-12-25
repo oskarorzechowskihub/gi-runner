@@ -953,7 +953,8 @@ class SejmLegislation(_SejmBase):
                 except SchemaError as error:
                     ctx.reject(where, error.code)
                     continue
-                ctx.put_record(record)
+                if ctx.put_record(record) == "REJECTED":
+                    continue                                   # links of a version that was not kept
                 for link in links:
                     ctx.put_link(link)
             ctx.set_checkpoint("prints_fetched_at", now.isoformat())
@@ -1021,12 +1022,12 @@ class SejmMembers(_SejmBase):
                     ctx.reject(where, error.code)
                     continue
                 api_url = "%s/term%d/MP/%d" % (API, term, mp_id)
-                ctx.put_record(Record(
+                kept = ctx.put_record(Record(
                     canonical_id=tid(term, "mp", mp_id), record_type="sejm_mp", source_id=self.source_id,
                     source_record_id="%d/%d" % (term, mp_id), payload=payload, response_sha256=response.sha256,
                     title=name, document_url=api_url, api_url=api_url,
                     status={True: "ACTIVE", False: "INACTIVE"}.get(payload["active"], "UNKNOWN")))
-                if payload["club"]:
+                if payload["club"] and kept != "REJECTED":
                     ctx.put_link(Link(tid(term, "mp", mp_id), "MEMBER_OF_CLUB", tid(term, "club", payload["club"]),
                                       {"basis": "club field of the MP record", "value": payload["club"]}))
         data, response = ctx.get_json("%s/term%d/clubs" % (API, term))

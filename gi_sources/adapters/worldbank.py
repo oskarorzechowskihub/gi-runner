@@ -199,3 +199,5 @@ class WorldBankCoreIndicators(SourceAdapter):
         if not_read:
             ctx.notes["pages_not_read"] = not_read
             ctx.mark_partial("MORE_PAGES")
+        if ctx.counters.rejected and not ctx.processed:
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R40-03: as ECB (R39-03) — values that all fail are not "no change"

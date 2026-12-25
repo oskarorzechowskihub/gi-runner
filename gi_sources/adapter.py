@@ -166,6 +166,8 @@ class RunContext:
         self.observations_metadata = 0     # GI-I27: versions that only filled in or corrected metadata
         # GI-I35: observations of the open outermost unit, by (series, period, response), written when the unit ends
         self._pending: dict[tuple[str, str, str], list[Observation]] | None = None
+        # V51 R40-02: (content digest, stated last change) of every record this run kept, by (canonical_id, response)
+        self._records_put: dict[tuple[str, str], tuple[str, str | None]] = {}
         # (name, holder, ttl_seconds) of the source lease the runner took for this run; renewed while the run works
         self._lease = lease
         self._lease_renewed = now() if lease else None
@@ -241,17 +243,31 @@ class RunContext:
 
     def _tallies(self) -> Any:
         return ({name: getattr(self.counters, name) for name in self._UNIT_COUNTERS}, dict(self._series_updates),
-                self.observations_metadata)
+                self.observations_metadata, dict(self._records_put))
 
     def _restore_tallies(self, saved: Any) -> None:
-        counters, series_updates, self.observations_metadata = saved
+        counters, series_updates, self.observations_metadata, self._records_put = saved
         for name, value in counters.items():
             setattr(self.counters, name, value)
         self._series_updates = series_updates
 
     def put_record(self, record: Record) -> str:
+        # V51 R40-02: one answer, one version of a record (as GI-I35 for observations). The same identifier twice in one
+        # answer with different content (e.g. one link twice in a feed) was stored as two revisions in every run, without
+        # end; the first is kept and the conflicting one is reported. Not a conflict: the same content twice; a version whose
+        # stated last change is later than the kept one's (but not in the future: the store does not trust such a stamp, V51
+        # R36, and the two would alternate in every run); another answer of the same run — an item that changed between two
+        # pages is the newer one, and the cursor moves past it, so a rejected change would never be read again.
+        key, content, stated = (record.canonical_id, record.response_sha256), self.store._content(record)[1], record.source_updated_at
+        kept = self._records_put.get(key)
+        if kept and kept[0] == content:
+            stated = kept[1] and stated and max(kept[1], stated)
+        elif kept and not (kept[1] and stated and kept[1] < stated <= utc_text(self._now() + timedelta(hours=1))):
+            self.reject(record.canonical_id, "CONFLICTING_DUPLICATE")
+            return "REJECTED"
         outcome = self.store.put_record(record, run_id=self.run_id, now=self.now_text(),
                                         parser_version=self.adapter.parser_version, rights_ref=self.adapter.rights.ref)
+        self._records_put[key] = (content, stated)
         self.counters.records_seen += 1
         if outcome == "NEW":
             self.counters.records_new += 1
