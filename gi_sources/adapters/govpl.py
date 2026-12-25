@@ -24,7 +24,7 @@ from typing import Any
 from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text,
                        https_url, warsaw_wall_to_utc)
 from ..store import Record, utc_text
-from ..transport import TransportError
+from ..transport import TransportError, is_markup
 
 _REGISTER = re.compile(r"""["'](/register-file/Rejestr_(\d{4,12})\.csv)["']""")
 _NUMBER = re.compile(r"^[A-Z]{1,5}\d{1,4}$")
@@ -182,6 +182,11 @@ class RmLegislativeAgenda(SourceAdapter):
         url = "https://www.gov.pl" + paths[0]
         response = ctx.get_bytes(url, accept="text/csv")
         ctx.notes["register_url"] = url
+        if is_markup(response.body):
+            # V51 R47-01: an HTML page where the CSV file should be (a firewall or maintenance page answered with HTTP 200) is
+            # the provider refusing, not a changed register format: as transport.is_markup for JSON (CHECK_PROVIDER, not
+            # REVIEW_PARSER), without a retry in this run.
+            raise TransportError("MARKUP_INSTEAD_OF_CSV", status=response.status, attempts=response.attempts)
         if response.sha256 == ctx.checkpoint("register_sha256"):
             ctx.notes["unchanged_export"] = True
             return
