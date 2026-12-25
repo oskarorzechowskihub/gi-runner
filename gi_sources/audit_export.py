@@ -11,13 +11,14 @@ messages. sd-audit/1 has additionalProperties=false, so anything else fails vali
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import os
 import tempfile
 import re
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Generator, Iterable, Mapping
 
 from . import AUDIT_CONTRACT, AUDIT_CONTRACT_V2, MODULE_STATUS_CONTRACT
 from .adapter import SourceAdapter
@@ -262,15 +263,17 @@ def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: s
     return result
 
 
-def export_rows(store: SourceStore, *, since: str | None, schema: str) -> Iterable[dict[str, Any]]:
+def export_rows(store: SourceStore, *, since: str | None, schema: str) -> Generator[dict[str, Any], None, None]:
     """One read snapshot, including receipts. Fetch bounded batches without the API's page limit."""
     if schema not in (AUDIT_CONTRACT, AUDIT_CONTRACT_V2):
         raise ValueError("INVALID_AUDIT_SCHEMA")
     where = " WHERE status!='RUNNING'" + (" AND started_at>=?" if since else "")
     params = (since,) if since else ()
-    cursor = store.db.execute("SELECT * FROM runs" + where + " ORDER BY started_at, rowid", params)
-    while batch := cursor.fetchmany(500):
-        yield from _events(store, [dict(row) for row in batch], "LOCAL", schema=schema)
+    # An exception traceback can outlive the store and keep an unfinished SELECT pinning the WAL.
+    sql = "SELECT * FROM runs" + where + " ORDER BY started_at, rowid"
+    with closing(store.db.execute(sql, params)) as cursor:
+        while batch := cursor.fetchmany(500):
+            yield from _events(store, [dict(row) for row in batch], "LOCAL", schema=schema)
 
 
 def write_jsonl(events: Iterable[Mapping[str, Any]], path: Path) -> int:
