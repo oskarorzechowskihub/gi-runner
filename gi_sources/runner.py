@@ -374,9 +374,11 @@ def coverage(state: Mapping[str, Any] | None) -> str:
     kompletności pobranych danych; wiek samych danych to okres podany przy każdej wartości."""
     if not state or not state.get("last_success_at"):
         return "NONE"
-    full = state.get("last_full_success_at")
-    if full == state["last_success_at"] and state.get("last_success_status") == "PARTIAL":
+    # The run that gave last_success_at decides, not the dates: a full run may share its second or, after the clock was set
+    # back, be dated later. Without that run in the store (archived history) only the dates are left.
+    if state.get("last_success_status") == "PARTIAL":
         return "PARTIAL"
+    full = state.get("last_full_success_at")
     return "FULL" if full and full >= state["last_success_at"] else "PARTIAL"
 
 
