@@ -1,6 +1,7 @@
-"""V51 R48-01 (wydanie): odwołana prognoza NOAA nie jest wydarzeniem ani aktualizacją w wydaniu i w eksporcie dla portalu.
+"""V51 R48-01 (wydanie): odwołana prognoza NOAA nie jest nowym wydarzeniem w wydaniu ani w eksporcie dla portalu.
 
-Wymaganie portalu: ani wśród nowych wydarzeń, ani jako poprawiona; pozycja nie znika po cichu, tylko ma podany powód.
+Pozycja nie znika po cichu, tylko ma podany powód. Gdy prognoza stała już przy poprzednim zamknięciu, redaktor następnego
+wydania dostaje jej odwołanie jako poprawkę (uzgodnione z sesją portalu); czytelnik nie dostaje niczego nowego.
 Wydanie zamknięte przed odwołaniem zostaje takie, jakie było. Dane TEST_FIXTURE, bez sieci.
 """
 from __future__ import annotations
@@ -17,7 +18,7 @@ from test_claude_noaa_correction_cancel_20261219 import FEED, SOURCE, cancel, wa
 from test_claude_review_sources_20261218 import StoreCase, reply  # noqa: E402
 
 from gi_sources.adapters.noaa_space_weather import NoaaSpaceWeather  # noqa: E402
-from gi_sources.newsroom import classify  # noqa: E402
+from gi_sources.newsroom import build_feed, classify  # noqa: E402
 from gi_sources.portal_export import build_export  # noqa: E402
 from gi_sources.store import utc_text  # noqa: E402
 
@@ -68,9 +69,26 @@ class CancelledWatchInTheEdition(StoreCase):
         second = self.read(CANCEL, ISSUED)
         self.assertEqual(before, [("EVENT", None)])
         self.assertEqual(self.places(self.start, first), [("EVENT", None)])              # an edition closed earlier stays
-        self.assertEqual(self.places(first, second), [("BACKFILL", REASON)])
+        self.assertEqual(self.places(first, second), [("EVENT_UPDATE", None)])           # the editors learn it was withdrawn
         third = self.read(CANCEL, ISSUED)
         self.assertEqual(self.places(second, third), [])
+
+    def test_the_day_after_the_editors_see_it_and_readers_do_not(self) -> None:
+        self.read(ISSUED)
+        self.assertIn("burzy geomagnetycznej G3", self.exported())
+        self.clock.advance(86400)
+        self.read(CANCEL, ISSUED)
+        feed = build_feed(self.store, self.adapters, edition=self.clock.now().date(), now=self.clock.now())
+        self.assertEqual([(event["canonical_id"], event["change_kind"], event["status"]) for event in feed["events"]],
+                         [(ID, "REVISED", "WATCH_CANCELLED")])
+        self.assertNotIn("burzy geomagnetycznej G3", self.exported())
+
+    def test_a_later_change_of_a_cancelled_forecast_is_not_an_update(self) -> None:
+        self.read(ISSUED)
+        second = self.read(CANCEL, ISSUED)
+        third = self.read(CANCEL, watch(1143, 3.0, "G4"))
+        self.assertEqual(self.store.record(ID)["revision"], 3)
+        self.assertEqual(self.places(second, third), [("BACKFILL", REASON)])
 
 
 if __name__ == "__main__":
