@@ -79,6 +79,21 @@ class MembersOfParliament(SejmCase):
         self.assertEqual([row[0] for row in self.store.db.execute("SELECT to_id FROM links")], ["sejm:10:club:K1"])
 
 
+class Prints(SejmCase):
+    def test_a_rejected_version_of_a_print_leaves_no_link_and_the_next_print_is_kept(self) -> None:
+        from gi_sources.adapters.sejm import SejmLegislation
+
+        def item(number: str, title: str, process: str) -> dict:
+            return {"number": number, "title": title, "changeDate": "2026-11-24T10:00:00", "deliveryDate": "2026-11-23",
+                    "documentDate": "2026-11-22", "attachments": [number + ".pdf"], "processPrint": [process]}
+        self.source.on(SEJM + r"/term10/processes\?", reply([]))
+        self.source.on(SEJM + r"/term10/prints$", reply([item("100", "A", "100"), item("100", "B", "200"), item("101", "C", "101")]))
+        result = self.run_adapter(SejmLegislation())
+        self.assertEqual((result.counters["rejected"], self.store.record("sejm:10:print:100")["title"]), (1, "A"))
+        links = sorted(tuple(row) for row in self.store.db.execute("SELECT from_id, to_id FROM links"))
+        self.assertEqual(links, [("sejm:10:print:100", "sejm:10:process:100"), ("sejm:10:print:101", "sejm:10:process:101")])
+
+
 class WorldBankValues(wdi.review.StoreCase):
     def go(self, rows) -> tuple:
         adapter = WorldBankCoreIndicators()
