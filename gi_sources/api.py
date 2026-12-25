@@ -3,6 +3,9 @@
 Every answer carries the state of the sources it is built from, so a reader can
 tell "nothing new" apart from "the source could not be reached". Projections are
 computed on request and never written back to the store.
+
+Paged lists (`next_offset`): null means "this was the last page" only without `truncated`. `truncated: true` means that more
+rows exist past the largest accepted offset; the reader has a partial list and asks for a narrower range (`since`).
 """
 from __future__ import annotations
 
@@ -545,10 +548,10 @@ class Api:
 
     @staticmethod
     def _bounded_page(page: dict[str, Any], maximum: int) -> dict[str, Any]:
-        # Only the HTTP API caps these offsets. Keep the underlying exporters
-        # unbounded and preserve total so consumers can detect a partial result.
+        # Only the HTTP API caps these offsets: the exporters below stay unbounded, `total` is kept and the page
+        # says `truncated` by the same rule as _continuation.
         if page["next_offset"] is not None and page["next_offset"] > maximum:
-            return {**page, "next_offset": None}
+            return {**page, "next_offset": None, "truncated": True}
         return page
 
     def ecosystem_module_status(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
