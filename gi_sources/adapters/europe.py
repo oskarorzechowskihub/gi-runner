@@ -88,6 +88,7 @@ class EcbKeyInterestRates(SourceAdapter):
             # a header only, '{}') used to end as OK_NO_CHANGE — the source looked fresh while nothing was read.
             raise SchemaError("EMPTY_RESULT", "ecb")
         newest = last
+        accepted = 0
         keys = {self.key(code): code for code in self.SERIES}
         with ctx.unit():
             # Only after a valid answer: a failed download must not move the series' last_fetched_at.
@@ -119,9 +120,12 @@ class EcbKeyInterestRates(SourceAdapter):
                     continue
                 ctx.put_observation(Observation(series_id=self.SERIES[code][0], period=day, period_start=day, period_end=day,
                                                 value_text=value, response_sha256=response.sha256, status_flag=(row.get("OBS_STATUS") or None)))
+                accepted += 1
                 newest = max(newest or day, day)
             if newest:
                 ctx.set_checkpoint("last_period", newest)
+        if not accepted:
+            ctx.mark_partial("ALL_ROWS_REJECTED")               # V51 R39-03: rows that all fail the series key or value are not "no change"
 
 
 def jsonstat_values(data: dict[str, Any]) -> list[tuple[dict[str, str], Any, str | None]]:
