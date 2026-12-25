@@ -153,7 +153,8 @@ class DeliveryAfterRestore(unittest.TestCase):
                 ("ostatni kwadrans przed zamknięciem w kopii", cutoff - timedelta(minutes=11), cutoff + timedelta(hours=12), False),
                 ("kopia sprzed okna, odtworzenie w oknie", since - timedelta(days=3), since + timedelta(hours=9), True),
                 ("odtworzenie przed oknem: następne wydania są zwykłe", since - timedelta(days=3), since - timedelta(hours=1), False),
-                ("odtworzenie w tym samym kwadransie, bez żadnej przerwy", cutoff - 12 * 4 * quarter, cutoff - 12 * 4 * quarter + timedelta(minutes=6), False)):
+                ("odtworzenie w tym samym kwadransie, bez żadnej przerwy", cutoff - 12 * 4 * quarter, cutoff - 12 * 4 * quarter + timedelta(minutes=6), False),
+                ("zegar cofnięty przed chwilę kopii: nie wiadomo, kiedy było odtworzenie", cutoff - 12 * 4 * quarter, cutoff - 15 * 4 * quarter, True)):
             note = {"name": copy.astimezone(timezone.utc).strftime("gi-%Y%m%dT%H%MZ"), "at": restored.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
             for last in (note, {"name": "gi-20200101T0004Z", "at": "2020-01-01T00:05:00Z", "earlier": [note]}):
                 with self.subTest(text, earlier="earlier" in last), mock.patch.object(LocalRuntime, "last_results", return_value={"restore": last}):

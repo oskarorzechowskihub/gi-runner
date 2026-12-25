@@ -46,7 +46,7 @@ ARCHIVE_HELP = ('Dostarczonego wydania nie ma w folderze dostaw w całości i ni
 RESTORE_HELP = ('Baza odtworzona z kopii zrobionej przed zamknięciem tego wydania: odczytów z czasu między kopią a odtworzeniem w niej '
                 'nie ma, więc kompletności pakietu nie da się potwierdzić i nie jest on budowany. Przywrócić oryginalny folder wydania '
                 'z własnej kopii (w całości, z ukrytymi plikami) — wtedy zostanie potwierdzony. Wydanie z dnia odtworzenia oryginału mieć '
-                'nie musi: jego dane są w bazie, a następne wydania powstają zwyczajnie. Zbudowanie wydania z odtworzonej bazy '
+                'nie musi: to, co pobrał ten komputer, jest w bazie, a następne wydania powstają zwyczajnie. Zbudowanie wydania z odtworzonej bazy '
                 'wymaga decyzji właściciela.')
 WRITER = '.sd_writer'           # Deliver-GiDrive.py oznacza tak folder wydania, który założyło; cudzy o nazwie daty go nie ma
 stopped, working = [], []       # kod wyjścia po sygnale zatrzymania; działające narzędzie
@@ -158,11 +158,12 @@ def archive_gaps(folder):
 def restored_before(directory, since, cutoff):
     """V51 R32: baza odtworzona (local_runtime restore) z kopii, której ostatni kwadrans skończył się przed zamknięciem wydania, a samo
     odtworzenie było po początku jego okna: odczytów z przerwy między kopią a odtworzeniem w tej bazie nie ma, choć na pierwotnym
-    komputerze mogły być. Odtworzenie przed końcem kwadransa kopii nie zostawia takiej przerwy. Wpis 'restore' w dzienniku (last_results; zapisuje go samo odtworzenie), także wcześniejszy, albo None."""
+    komputerze mogły być. Odtworzenie w kwadransie kopii nie zostawia takiej przerwy; wpis starszy niż sama kopia znaczy tylko, że zegar był cofnięty. Wpis 'restore' w dzienniku (last_results; zapisuje go samo odtworzenie), także wcześniejszy, albo None."""
     last = LocalRuntime.last_results(directory).get('restore')
     for restored in [last, *reversed(last.get('earlier', []))] if last else []:
-        covered = taken_at(restored['name']) + timedelta(seconds=SLOT_SECONDS)
-        if covered <= cutoff and datetime.fromisoformat(restored['at'].replace('Z', '+00:00')) > max(since, covered):
+        taken, at = taken_at(restored['name']), datetime.fromisoformat(restored['at'].replace('Z', '+00:00'))
+        covered = taken + timedelta(seconds=SLOT_SECONDS)
+        if covered <= cutoff and at > since and not taken <= at <= covered:
             return restored
     return None
 

@@ -229,8 +229,9 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
 - `restore` bierze najnowszą dobrą kopię, wymienia nowsze uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
   istniejących danych. Podaj podkatalog dysku, a nie sam punkt montowania. Gdy brakuje miejsca (`LOCAL_RUNTIME_DISK_FULL`),
   nic nie zostawia: zwolnij tyle, ile zajmuje kopia, i powtórz. Kwadranse po kopii są potem widoczne jako
-  pominięte. Wydanie z dnia odtworzenia zostaje niepotwierdzone (`RESTORE_UNCONFIRMED`): nie wiadomo, co pierwotny komputer pobrał
-  tego dnia po kopii. Następne powstają zwyczajnie, a wydarzenia pobrane ponownie mogą trafić do nich jeszcze raz.
+  pominięte. Wydanie, w którego oknie było odtworzenie, zostaje niepotwierdzone (`RESTORE_UNCONFIRMED`): nie wiadomo, co pierwotny
+  komputer pobrał po kopii. To, co odtworzony pobrał przed zamknięciem tego wydania, jest w bazie, ale w żadnym pakiecie. Następne
+  wydania powstają zwyczajnie, a wydarzenia pobrane ponownie dopiero wtedy mogą trafić do nich jeszcze raz.
   Historia rekordu w odtworzonej bazie (`/records/history`) kończy się na stanie kopii: wersja dostarczona później (np. korekta)
   może w niej nie występować. O tym, co dostarczono, rozstrzyga folder dostaw — kopiuj go razem z kopiami bazy.
 - Jeden folder należy do jednej bazy. Dobra kopia z inną historią zatrzymuje kopiowanie (`LOCAL_COPY_FOLDER_OF_ANOTHER_STORE`)
