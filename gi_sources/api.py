@@ -343,21 +343,30 @@ class Api:
         if needle is None:
             raise ApiError(400, "INVALID_QUERY", "Wpisz od 2 do 80 znaków.")
         limit, offset = self.page(query, 40)
-        hits, skipped = [], 0
-        for row in store.db.execute(
-                "SELECT canonical_id,record_type,source_id,title,status,occurred_at,published_at,document_url "
-                "FROM records WHERE title IS NOT NULL AND record_type IN "
+        # Only sort the title and key. Resolve the page in one query on the
+        # same snapshot, restoring its order explicitly (IN has no order).
+        keys, skipped = [], 0
+        for key, title in store.db.execute(
+                "SELECT canonical_id,title FROM records WHERE title IS NOT NULL AND record_type IN "
                 "('sejm_process','legal_act','sejm_voting','sejm_interpellation','sejm_print','sejm_mp','government_project') "
                 "ORDER BY COALESCE(source_updated_at,published_at,occurred_at,last_changed_at) DESC, canonical_id"):
-            if matches(row["title"], needle):
-                if skipped < offset:          # GI-042: offset counts matches, in a stable order (ties by canonical_id)
+            if matches(title, needle):
+                if skipped < offset:
                     skipped += 1
                     continue
-                hits.append(dict(row))
-                if len(hits) > limit:
+                keys.append(key)
+                if len(keys) > limit:
                     break
-        return ({"query": query.get("q"), "results": hits[:limit], "limit": limit, "offset": offset,
-                 "next_offset": self.next_offset(offset, limit, len(hits) > limit)}, tuple(self.adapters))
+        page = keys[:limit]
+        hits = []
+        if page:
+            marks = ",".join("?" * len(page))
+            by_id = {row["canonical_id"]: dict(row) for row in store.db.execute(
+                "SELECT canonical_id,record_type,source_id,title,status,occurred_at,published_at,document_url "
+                f"FROM records WHERE canonical_id IN ({marks})", page)}
+            hits = [by_id[key] for key in page]
+        return ({"query": query.get("q"), "results": hits, "limit": limit, "offset": offset,
+                 "next_offset": self.next_offset(offset, limit, len(keys) > limit)}, tuple(self.adapters))
 
     # (kind, record type, order, cap, range condition, single-day condition) — a long range can hold hundreds of committee
     # sittings (207 for 15 XI-30 XII 2026)
