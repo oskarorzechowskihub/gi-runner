@@ -140,4 +140,4 @@ class GusBdlRegional(SourceAdapter):
                                                         value_text=repr(value) if isinstance(value, float) else str(value),
                                                         response_sha256=response.sha256, status_flag=values[attr]))
         if ctx.counters.rejected and not accepted:
-            ctx.mark_partial("ALL_ROWS_REJECTED")           # V51 R40-04: as WDI (R40-03) — values that all fail are not "no change"
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R40-04: as WDI (R40-03) — values that all fail are not "no change"

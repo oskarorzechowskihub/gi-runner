@@ -198,8 +198,8 @@ class WorldBankCoreIndicators(SourceAdapter):
                     ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                     value_text=value_text,
                                                     response_sha256=response.sha256, status_flag=(row.get("obs_status") or None)))
-        if ctx.counters.rejected and not accepted:
-            ctx.mark_partial("ALL_ROWS_REJECTED")           # V51 R40-03: as ECB (R39-03) — values that all fail are not "no change"
         if not_read:
             ctx.notes["pages_not_read"] = not_read
             ctx.mark_partial("MORE_PAGES")
+        if ctx.counters.rejected and not accepted:
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R40-03: as ECB (R39-03) — values that all fail are not "no change"
