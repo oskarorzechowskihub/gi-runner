@@ -113,18 +113,24 @@ def editions(folder, last, first):
 def delivered_state(path):
     """Wydanie w folderze dostaw: 'OK' (pokwitowanie i pliki z nim zgodne), 'MISSING' (brak folderu albo pokwitowania), 'DAMAGED'
     (pokwitowanie nieczytelne albo plik niezgodny z nim lub z manifestem) albo None, gdy nie wolno zajrzeć. Tylko odczyt."""
+    return _checked_delivery(path)[0]
+
+
+def _checked_delivery(path):
+    """Status i dokładnie te bajty JSON, które potwierdziło pokwitowanie."""
     drive = import_module('Deliver-GiDrive')
     try:
         try:
             ticket = (path / drive.EDITORIAL_READY).read_bytes()
         except FileNotFoundError:
-            return 'MISSING'
-        expected = drive.editorial_ticket(drive.read_package(path), date.fromisoformat(path.name), delivered=True)
-        return 'OK' if ticket == expected else 'DAMAGED'
+            return 'MISSING', None
+        parts = drive.read_package(path)
+        expected = drive.editorial_ticket(parts, date.fromisoformat(path.name), delivered=True)
+        return ('OK', parts['GI_PAKIET.json']) if ticket == expected else ('DAMAGED', None)
     except PermissionError:
-        return None
+        return None, None
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
-        return 'DAMAGED'
+        return 'DAMAGED', None
 
 
 def archive_gaps(folder):
@@ -139,13 +145,13 @@ def archive_gaps(folder):
     except OSError:
         return gaps
     for path in days:
-        state = delivered_state(path)
+        state, snapshot = _checked_delivery(path)
         if state == 'DAMAGED':
             gaps[path.name] = {'archive': 'DAMAGED'}
         if state != 'OK':
             continue
         try:
-            previous = (json.loads((path / 'GI_PAKIET.json').read_bytes()).get('changes_vs_previous') or {}).get('previous_date')
+            previous = (json.loads(snapshot).get('changes_vs_previous') or {}).get('previous_date')
         except (OSError, ValueError, AttributeError):
             continue
         if isinstance(previous, str) and previous not in gaps and delivered_state(folder / previous) == 'MISSING':

@@ -1,0 +1,79 @@
+"""V51 R63-01: luka okna Federal Register nie znika, gdy nadrabianie 14 dni nie mieści się w jednym przebiegu.
+
+R61-01 (łatka 0004) zgłasza przerwę aplikacji dłuższą niż 14 dni jako PARTIAL FEED_WINDOW_GAP. Przy realnym wolumenie
+(~100 dokumentów na dzień roboczy, 14 dni = ~1000 > 5 stron × 100 na przebieg) ten sam przebieg kończy się też
+mark_partial("MORE_PAGES"), które nadpisywało powód: zdarzenie audytu i status modułu mówiły CONTINUE_NEXT_RUN, a luka
+zostawała tylko w notatce. Oczekiwanie: powód FEED_WINDOW_GAP (next_action CHECK_PROVIDER) zostaje, ponowienie
+dalszych stron nadal po partial_retry_seconds, a resztę 14 dni czytają kolejne przebiegi. Dane TEST_FIXTURE, bez sieci.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+
+from gi_sources.audit_export import audit_events, module_status  # noqa: E402
+from gi_sources.adapters.governments import FederalRegisterDocuments  # noqa: E402
+import test_v51_r61_01_federal_register_po_przerwie_20261225 as r61  # noqa: E402
+
+SOURCE = r61.SOURCE
+
+
+class GapWithMorePages(r61.FederalRegisterBreak):
+    def first_run_after_a_long_break(self):
+        self.per_day = 100                                                    # 10 weekdays x 100 = 1000 > 500 per run
+        self.run_once()
+        self.clock.advance(20 * 86400)
+        calls = len(self.source.calls)
+        status, notes = self.run_once()
+        return status, notes, len(self.source.calls) - calls
+
+    def test_the_gap_stays_the_reason_when_pages_remain(self) -> None:
+        status, notes, requests = self.first_run_after_a_long_break()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "FEED_WINDOW_GAP"), notes)
+        self.assertIn("feed_window_gap", notes)
+        self.assertLessEqual(requests, FederalRegisterDocuments.limits.max_requests_per_run)
+
+    def test_the_audit_event_and_the_channel_say_check_provider(self) -> None:
+        self.first_run_after_a_long_break()
+        event = audit_events(self.store)[-1]
+        self.assertEqual((event["severity"], event.get("next_action")), ("WARN", "CHECK_PROVIDER"), event)
+        self.assertEqual(module_status(self.store, FederalRegisterDocuments(), "FRESH").get("next_action"), "CHECK_PROVIDER")
+
+    def test_remaining_pages_are_still_retried_early_and_finish_the_14_days(self) -> None:
+        self.first_run_after_a_long_break()
+        state = self.store.source_state(SOURCE)
+        due = datetime.fromisoformat(state["next_due_at"].replace("Z", "+00:00"))
+        self.assertLessEqual(due - self.clock.now(), timedelta(seconds=FederalRegisterDocuments.schedule.partial_retry_seconds + 1))
+        reasons = []
+        for _ in range(4):
+            self.clock.advance(300)
+            status, notes = self.run_once()
+            reasons.append(notes.get("partial_reason"))
+            if status in ("OK", "OK_NO_CHANGE"):
+                break
+        self.assertIn(status, ("OK", "OK_NO_CHANGE"), reasons)
+        self.assertNotIn("FEED_WINDOW_GAP", reasons)                         # reported once
+        today = self.clock.now().date()
+        self.assertLessEqual(self.weekdays(today - timedelta(days=14), today), self.stored_days())
+
+    def test_without_a_gap_more_pages_keep_their_own_reason(self) -> None:
+        self.per_day = 100
+        self.run_once()
+        self.clock.advance(9 * 86400)                                         # 7 weekdays x 100 = 700 > 500, no gap
+        status, notes = self.run_once()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "MORE_PAGES"))
+        self.assertNotIn("feed_window_gap", notes)
+
+
+for _name in [n for n in vars(r61.FederalRegisterBreak) if n.startswith("test")]:
+    setattr(GapWithMorePages, _name, None)                                    # R61-01 cases run in their own module
+
+
+if __name__ == "__main__":
+    unittest.main()

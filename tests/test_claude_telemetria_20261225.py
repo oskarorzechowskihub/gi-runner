@@ -537,7 +537,17 @@ class CycleLine(silent.CycleLine):
     def test_the_line_carries_the_measurement_and_the_exit_code_stays(self):
         code, line = self.line()
         self.assertEqual((code, sorted(line['telemetry'])[:2]), (0, ['cycles', 'fresh']))
-        self.assertLessEqual(line['telemetry']['until'], z(datetime.now(timezone.utc)))         # bieżący cykl nie potwierdza sam siebie
+        self.assert_measurement_not_later(line['telemetry']['until'], datetime.now(timezone.utc))
+
+    def assert_measurement_not_later(self, until, now):
+        # ISO bez ułamka sekundy sortuje się po tej samej sekundzie z ułamkiem ('Z' > '.').
+        self.assertLessEqual(datetime.fromisoformat(until.replace('Z', '+00:00')), now)
+
+    def test_measurement_at_the_start_of_the_same_second(self):
+        now = START + timedelta(microseconds=1)
+        self.assert_measurement_not_later(z(START), now)
+        with self.assertRaises(AssertionError):
+            self.assert_measurement_not_later(z(START + timedelta(seconds=1)), now)
 
     def test_the_measurement_ends_where_the_cycle_began(self):
         """Wpisy bieżącego cyklu nie są jeszcze zapisane, więc nie mogą potwierdzić, że zapis się udał."""
