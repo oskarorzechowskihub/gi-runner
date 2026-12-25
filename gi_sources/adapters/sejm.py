@@ -343,16 +343,16 @@ class SejmVotings(_SejmBase):
 
     def _details(self, ctx: RunContext, term: int) -> None:
         done = 0
+        short: list[list[int]] = []                       # asked in this run, answered with an incomplete sheet
         while done < self.max_details_per_run:
-            priority = ctx.checkpoint("priority_details") or []
-            pending = ctx.checkpoint("pending_details") or []
-            if not priority and not pending:
-                return
+            queued = (ctx.checkpoint("priority_details") or []) + (ctx.checkpoint("pending_details") or [])
+            entry = next((item for item in queued if item[:2] not in short), None)
+            if entry is None:
+                break
             if not ctx.can_fetch():
                 ctx.mark_partial("REQUEST_BUDGET")
                 return
-            from_priority = bool(priority)
-            sitting, number = (priority if from_priority else pending)[0][:2]
+            sitting, number = entry[:2]
             url = "%s/term%d/votings/%d/%d" % (API, term, int(sitting), int(number))
             key = [int(sitting), int(number)]
             try:
@@ -367,8 +367,11 @@ class SejmVotings(_SejmBase):
             if response.status == 200 and self._sheet_short(data):
                 # V51 R37: a list of votes shorter than the result of the same answer is not the sheet: nothing is stored
                 # or erased (replace_votes would drop a complete sheet read before); retried like a failed fetch.
+                # The source did answer, so the other votings are asked in the same run (R52-GI-92).
                 self._park(ctx, key, "VOTES_INCOMPLETE")
-                break
+                short.append(key)
+                done += 1
+                continue
             with ctx.unit():
                 if response.status == 200:
                     try:

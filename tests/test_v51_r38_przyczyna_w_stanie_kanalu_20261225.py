@@ -16,6 +16,7 @@ import jsonschema
 from gi_sources import audit_export
 from gi_sources.adapters.governments import FederalRegisterDocuments
 from gi_sources.runner import freshness
+from gi_sources.store import StoreError
 from gi_sources.transport import TransportError, WireResponse
 from tests.test_claude_review_sources_20261218 import StoreCase, reply
 
@@ -36,6 +37,11 @@ class OffPolicy(FederalRegisterDocuments):
 class OwnLimit(FederalRegisterDocuments):
     def run(self, ctx):
         raise TransportError("BYTE_BUDGET_EXHAUSTED")     # our own limit, before the first record
+
+
+class DamagedStore(FederalRegisterDocuments):
+    def run(self, ctx):
+        raise StoreError("STORE_INTEGRITY_FAILED")
 
 
 class ChannelNamesTheCause(StoreCase):
@@ -84,6 +90,11 @@ class ChannelNamesTheCause(StoreCase):
         self.source.on(PATTERN, WireResponse(429, {"retry-after": "60"}, b"slow down"))
         status, event = self.failed(FederalRegisterDocuments(), "FAILED_RATE_LIMITED")
         self.assertEqual((status["blocker"], status["next_action"]), ("PROVIDER_UNAVAILABLE", event["next_action"]))
+
+    def test_a_damaged_store_points_to_this_program(self) -> None:
+        status, event = self.failed(DamagedStore(), "FAILED_INTERNAL")
+        self.assertEqual((status["blocker"], status["next_action"]), ("FAILED_INTERNAL", "REVIEW_APPLICATION_ERROR"))
+        self.assertEqual((event["error_code"], event["next_action"]), ("STORE_INTEGRITY_FAILED", status["next_action"]))
 
     def test_our_own_limit_is_not_the_providers_fault(self) -> None:
         status, event = self.failed(OwnLimit(), "FAILED_SOURCE_UNAVAILABLE")

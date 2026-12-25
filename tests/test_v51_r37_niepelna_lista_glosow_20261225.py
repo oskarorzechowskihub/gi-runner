@@ -91,6 +91,17 @@ class IncompleteVoteSheet(SejmCase):
         self.assertEqual(self.votes(), 4)
         self.assertEqual(self.store.record(SHEET)["revision"], revision)
 
+    def test_an_incomplete_sheet_does_not_hold_up_the_other_votings(self) -> None:
+        self.detail(answer(2))
+        others = [[69, number] for number in (21, 22)]
+        for _sitting, number in others:
+            self.source.on(SEJM + r"/term10/votings/69/%d$" % number, reply(dict(answer(4), votingNumber=number)))
+        self.store.set_checkpoint("sejm-votings", "pending_details", [[69, 20], *others], self.now_text())
+        self.assertEqual(self.run_once().status, "PARTIAL")
+        self.assertEqual([self.store.record("sejm:10:voting-votes:69:%d" % number) is None for number in (20, 21, 22)], [True, False, False])
+        self.assertEqual(self.store.checkpoint("sejm-votings", "pending_details"), [[69, 20]])
+        self.assertEqual(self.store.checkpoint("sejm-votings", "detail_failures"), {"69/20": 1})       # asked once in a run
+
     def test_absent_rows_do_not_make_up_for_the_missing_votes(self) -> None:
         cut = answer(1)
         cut["votes"] += [{"MP": number, "vote": "ABSENT", "firstName": "Jan", "lastName": "Nieobecny", "club": "K1"} for number in (6, 7, 8)]
