@@ -41,7 +41,9 @@ def rule(measure: str | None, unit: str | None) -> dict[str, Any]:
     if measure.startswith("INDEX"):
         return {"contract": CONTRACT, "rule": "INDEX_LEVEL", "change_unit": "pkt i %", "reading": "Indeks o stałej bazie (%s)." % unit,
                 "between_releases": "różnica w punktach i względna zmiana w %"}
-    if measure in PCT_MEASURES or measure == "RATIO" and "%" in unit or measure == "LEVEL" and unit.startswith("%"):
+    # V51 R39-08: a value in % is percent-type whatever its measure was classified as (GUS DBW: a presentation the dictionary
+    # names other than "wartość"/"relacja" becomes OTHER); its change is never a percent of a percent
+    if measure in PCT_MEASURES or measure == "RATIO" and "%" in unit or unit.startswith("%"):
         return {"contract": CONTRACT, "rule": "PERCENTAGE_POINTS", "change_unit": "p.p.",
                 "reading": "Wartość jest już w procentach (%s)." % unit,
                 "between_releases": "różnica w punktach procentowych (p.p.), nie w %"}

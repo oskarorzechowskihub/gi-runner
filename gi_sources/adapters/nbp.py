@@ -198,6 +198,8 @@ class NbpExchangeRates(_NbpBase):
         """Stores the tables; returns the newest day and, per day, whether every rate of it was stored."""
         if not isinstance(data, list):
             raise SchemaError("ROOT_TYPE", "tables")
+        if not data:
+            raise SchemaError("EMPTY_RESULT", "tables")            # V51 R39-05: NBP answers "no table in this range" with 404
         newest: str | None = None
         days: dict[str, bool] = {}
         for index, item in enumerate(data):
@@ -294,6 +296,8 @@ class NbpGoldPrice(_NbpBase):
                 if response.status == 200:
                     if not isinstance(data, list):
                         raise SchemaError("ROOT_TYPE", "cenyzlota")
+                    if not data:
+                        raise SchemaError("EMPTY_RESULT", "cenyzlota")   # V51 R39-05: "no quotations" is HTTP 404
                     for index, item in enumerate(data):
                         where = "cenyzlota[%d]" % index
                         try:

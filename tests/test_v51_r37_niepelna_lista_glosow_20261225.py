@@ -91,6 +91,35 @@ class IncompleteVoteSheet(SejmCase):
         self.assertEqual(self.votes(), 4)
         self.assertEqual(self.store.record(SHEET)["revision"], revision)
 
+    def many(self, numbers, short) -> None:
+        self.source.on(SEJM + r"/term10/votings/69/(\d+)$",
+                       lambda _url, match: reply(dict(answer(2 if short(int(match.group(1))) else 4), votingNumber=int(match.group(1)))))
+        self.store.set_checkpoint("sejm-votings", "pending_details", [[69, number] for number in numbers], self.now_text())
+
+    def asked(self) -> list[int]:
+        return [int(url.rsplit("/", 1)[1]) for url in self.source.urls(r"/votings/69/\d+$")]
+
+    def test_a_source_cutting_every_sheet_for_a_while_loses_no_voting(self) -> None:
+        """R52-GI-92: the run stops at the first incomplete sheet on purpose. Going on would take one attempt from every
+        voting in the queue in each run, and a fault of the source lasting three runs would empty the queue."""
+        broken = [True]
+        self.many(range(1, 31), lambda _number: broken[0])
+        for _ in range(3):
+            self.source.calls.clear()
+            self.assertEqual(self.run_once().status, "PARTIAL")
+            self.assertEqual(len(self.asked()), 1)
+        broken[0] = False
+        self.run_once()
+        self.assertEqual(self.count("SELECT COUNT(*) FROM records WHERE record_type='sejm_voting_votes'"), 30)
+        self.assertEqual(self.store.checkpoint("sejm-votings", "pending_details"), [])
+
+    def test_a_run_asks_for_a_limited_number_of_votings_priority_first(self) -> None:
+        self.many(range(1, 61), lambda _number: False)
+        self.store.set_checkpoint("sejm-votings", "priority_details", [[69, 50], [69, 55]], self.now_text())
+        self.assertEqual(self.run_once().status, "PARTIAL")
+        asked = self.asked()
+        self.assertEqual((asked[:4], len(asked), len(set(asked))), ([50, 55, 1, 2], SejmVotings.max_details_per_run, len(asked)))
+
     def test_absent_rows_do_not_make_up_for_the_missing_votes(self) -> None:
         cut = answer(1)
         cut["votes"] += [{"MP": number, "vote": "ABSENT", "firstName": "Jan", "lastName": "Nieobecny", "club": "K1"} for number in (6, 7, 8)]

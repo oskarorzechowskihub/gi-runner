@@ -18,6 +18,11 @@ ECONOMY = re.compile(r"[A-Z]{2}")
 # 1W World, P3 Pacific Islands — 19 XII 2026: 6 of 53 approvals in the 30-day window).
 AREA = re.compile(r"[A-Z0-9]{2}")
 NOTE_LIMIT = 25
+# V51 H-R39-a: this catalog still gives some economies the World Bank's old two-letter codes. GZ and ZR came with
+# three approvals of November 2026; RY and TP belong to the same old list. The Bank's country list
+# (api.worldbank.org/v2/country) gives the ISO 3166-1 codes, which every other GI source uses. An approval stored before and
+# already outside the 30-day window keeps the old code: it is not read again.
+OLD_CODES = {"GZ": "PS", "ZR": "CD", "RY": "YE", "TP": "TL"}
 
 
 def approval_date(value: object) -> date | None:
@@ -36,7 +41,7 @@ class WorldBankProjects(SourceAdapter):
     homepage = CATALOG
     documentation_url = API
     allowed_hosts = ("search.worldbank.org",)
-    parser_version = "worldbank-projects/1"
+    parser_version = "worldbank-projects/2"            # /2: ISO codes instead of the old ones (OLD_CODES)
     domain = "development-projects"
     rights = Rights(
         ref="gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#worldbank-projects",
@@ -96,7 +101,7 @@ class WorldBankProjects(SourceAdapter):
                 row = Record(canonical_id="worldbank:project:" + key, record_type="worldbank_project_approval",
                              source_id=self.source_id, source_record_id=key, title=title,
                              document_url=PROFILE + key, api_url=url, occurred_at=approved.isoformat(), status=lifecycle,
-                             payload={"project_id": key, "geo": codes[0], "region": clean_text(item.get("regionname"), 100)},
+                             payload={"project_id": key, "geo": OLD_CODES.get(codes[0], codes[0]), "region": clean_text(item.get("regionname"), 100)},
                              response_sha256=receipt.sha256)
                 previous = seen.get(key)
                 if previous and (previous.title, previous.occurred_at, previous.status, previous.payload) != (
