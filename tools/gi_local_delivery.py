@@ -17,9 +17,9 @@ folderu nie ma już w całości (ARCHIVE_MISSING / ARCHIVE_DAMAGED, R6-I1), 0 = 
 do których folderów to konto nie ma dostępu, są razem w ostatnim wierszu (NO_ACCESS, kod 1).
 """
 from argparse import ArgumentParser
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import partial
-import hashlib
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -40,7 +40,7 @@ from runner.local_runtime import NO_ACCESS_HELP, SLOT_SECONDS, LocalRuntime  # n
 STEP_SECONDS = 300
 LOOKBACK_DAYS = 31
 LOCAL_NOTES = ('collection_breaks', 'read_after_cutoff')
-ARCHIVE_HELP = ('Dostarczonego wydania nie ma w folderze dostaw w całości i nie zostało odzyskane. Przywrócić jego folder z własnej '
+ARCHIVE_HELP = ('Dostarczone wydanie jest niekompletne lub niespójne i nie zostało odzyskane. Przywrócić jego folder z własnej '
                 'kopii; regeneracja z bazy nie odtwarza oryginału (informacji usuniętych od tamtej pory ze źródła ani danych '
                 'sprzed odtworzenia bazy ze starszej kopii).')
 RESTORE_HELP = ('Baza odtworzona z kopii zrobionej przed zamknięciem tego wydania: odczytów z czasu między kopią a odtworzeniem w niej '
@@ -113,20 +113,18 @@ def editions(folder, last, first):
 def delivered_state(path):
     """Wydanie w folderze dostaw: 'OK' (pokwitowanie i pliki z nim zgodne), 'MISSING' (brak folderu albo pokwitowania), 'DAMAGED'
     (pokwitowanie nieczytelne albo plik niezgodny z nim lub z manifestem) albo None, gdy nie wolno zajrzeć. Tylko odczyt."""
+    drive = import_module('Deliver-GiDrive')
     try:
-        ticket = json.loads((path / 'REDAKCJA_READY.json').read_bytes())
-        rows = [('MANIFEST.json', None, ticket['manifest_sha256'])] + [(r['name'], r['bytes'], r['sha256']) for r in ticket['files']]
-        for name, size, digest in rows:
-            data = (path / name).read_bytes()
-            if hashlib.sha256(data).hexdigest() != digest or size not in (None, len(data)):
-                return 'DAMAGED'
-    except FileNotFoundError as error:
-        return 'MISSING' if Path(error.filename or '').name == 'REDAKCJA_READY.json' else 'DAMAGED'
+        try:
+            ticket = (path / drive.EDITORIAL_READY).read_bytes()
+        except FileNotFoundError:
+            return 'MISSING'
+        expected = drive.editorial_ticket(drive.read_package(path), date.fromisoformat(path.name), delivered=True)
+        return 'OK' if ticket == expected else 'DAMAGED'
     except PermissionError:
         return None
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         return 'DAMAGED'
-    return 'OK'
 
 
 def archive_gaps(folder):

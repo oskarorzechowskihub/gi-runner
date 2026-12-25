@@ -45,8 +45,8 @@ Czwarte zgłoszenie dotyczy jakości pakietu redakcyjnego:
 
 - PACKAGE_QUALITY: krok „Samokontrola jakości pakietu” najnowszej dostawy, która zbudowała pakiet (30 h), wypisał
   znaleziska (tools/gi_package_quality.py: kontrole odbioru ręcznego, liczone niezależnie od generatora). Każdy kod to
-  wada generatora powtarzająca się przy danych tego rodzaju, nie pojedynczego wydania; PACKAGE_QUALITY_UNCHECKED —
-  samokontrola się nie wykonała. Zgłoszenie zamyka następny pakiet bez znalezisk.
+  wada generatora powtarzająca się przy danych tego rodzaju, nie pojedynczego wydania, poza sources_without_production_profile
+  (katalog praw nie dopuszcza części źródeł); PACKAGE_QUALITY_UNCHECKED — samokontrola się nie wykonała. Zgłoszenie zamyka następny pakiet bez znalezisk.
 
 Powiadomienie daje samo zgłoszenie (GitHub powiadamia obserwujących repozytorium). Otwarcie zgłoszenia
 i jego zamknięcie po powrocie do normy to dwa powiadomienia; w trakcie trwania alarmu treść jest tylko

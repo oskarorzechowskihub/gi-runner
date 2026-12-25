@@ -459,8 +459,10 @@ def _refuse_misdated(present, after=float("-inf")):
     names = {copy.name: datetime.fromtimestamp(slot, timezone.utc).strftime("gi-%Y%m%dT%H%MZ")
              for copy in present if (slot := _misdated(copy)) is not None and slot > after}
     if names:
+        taken = sorted({was for was in names.values() if (present[0].parent / was).exists()})
         raise CopyError("LOCAL_COPY_NAME_DATE", names, "Ta kopia jest dobra, ale jej katalog ma w nazwie inną datę niż zapisana w środku. Niczego nie "
-                        "odtworzono. Nie usuwaj jej: przywróć nazwę i powtórz. " + "; ".join(f"{now} → {was}" for now, was in names.items()) + ".")
+                        "odtworzono. Nie usuwaj jej: przywróć nazwę i powtórz. " + "; ".join(f"{now} → {was}" for now, was in names.items()) + "."
+                        + (f" Ta nazwa jest zajęta, więc najpierw przenieś poza folder kopii: {', '.join(taken)}." if taken else ""))
 
 
 def _note_restore(ledger, status, name):

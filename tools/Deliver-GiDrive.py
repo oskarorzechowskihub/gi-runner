@@ -32,14 +32,19 @@ def sha(content):
     return hashlib.sha256(content).hexdigest()
 
 
-def verify_package(folder, edition):
+def read_package(folder):
     names = NAMES | {'MANIFEST.json'}
     if (folder / SIDECAR).exists():
         names.add(SIDECAR)
-    return verify_parts({name: (folder / name).read_bytes() for name in names}, edition)
+    return {name: (folder / name).read_bytes() for name in names}
 
 
-def verify_parts(parts, edition):
+def verify_package(folder, edition):
+    return verify_parts(read_package(folder), edition)
+
+
+def verify_parts(parts, edition, *, delivered=False):
+    # delivered: wydanie już dostarczone (przegląd archiwum); cofnięty zegar komputera nie robi z niego uszkodzonego.
     payload_names = NAMES | ({SIDECAR} if SIDECAR in parts else set())
     if set(parts) != payload_names | {'MANIFEST.json'} or not all(isinstance(value, bytes) for value in parts.values()):
         raise ValueError('Niekompletny zestaw plików pakietu.')
@@ -48,7 +53,7 @@ def verify_parts(parts, edition):
     if report.get('contract') != 'gi-editorial-handoff/1' or report.get('edition_date') != edition.isoformat():
         raise ValueError('Niezgodny kontrakt lub data pakietu.')
     cutoff = planned_window(edition)[1]
-    if (datetime.fromisoformat(report['cutoff']) != cutoff or datetime.now(WARSAW) <= cutoff
+    if (datetime.fromisoformat(report['cutoff']) != cutoff or (not delivered and datetime.now(WARSAW) <= cutoff)
             or report.get('edition_status') != 'GI_PACKAGE_READY' or report.get('published') is not False
             or report.get('approval_required') is not True):
         raise ValueError('Pakiet GI nie przeszedł bramki cutoffu i prywatności.')
@@ -322,8 +327,8 @@ def recover_package(snapshot, edition, rights_sidecar=None, markdown=None):
     return verify_parts(parts, edition)
 
 
-def editorial_ticket(parts, edition):
-    verify_parts(parts, edition)
+def editorial_ticket(parts, edition, *, delivered=False):
+    verify_parts(parts, edition, delivered=delivered)
     validate_window(parts, edition)
     manifest_raw = parts['MANIFEST.json']
     manifest = json.loads(manifest_raw)

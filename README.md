@@ -159,8 +159,8 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
   pokazuje też `status`, w `last`.
 - Dostarczone wcześniej wydanie, którego folderu nie ma już w całości, jest zgłaszane w każdym przebiegu (kod 3), dopóki folder
   nie wróci z Twojej kopii: `ARCHIVE_MISSING` (brak folderu albo pokwitowania; `attested_by` to wydanie, które porównano z nim
-  przy dostawie) albo `ARCHIVE_DAMAGED` (plik niezgodny z pokwitowaniem; nie jest poprawiany). Dotyczy też wydań przeniesionych
-  gdzie indziej. Wydanie zbudowane od nowa w miejsce zaginionego ma w pakiecie `replaces_lost_delivery` i w MD uwagę, że nie jest
+  przy dostawie) albo `ARCHIVE_DAMAGED` (brakuje pliku albo treść, manifest, pokwitowanie i data folderu się nie zgadzają; nic nie
+  jest poprawiane). Dotyczy też wydań przeniesionych gdzie indziej. Wydanie zbudowane od nowa w miejsce zaginionego ma w pakiecie `replaces_lost_delivery` i w MD uwagę, że nie jest
   dostarczonym oryginałem. Nie wykrywa utraty najnowszych wydań, z którymi nie porównano jeszcze żadnego późniejszego.
 - Pakiet powstaje z bazy dokładnie z chwili zamknięcia, bo dostawa rusza przed pierwszym pobraniem po 20:45: wieczorem, a po
   nocy z wyłączonym komputerem rano. Gdy ta próba się nie uda (np. pełny dysk), następna niesie te same wydarzenia i dane, ale
