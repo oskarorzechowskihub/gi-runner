@@ -7,6 +7,7 @@ computed on request and never written back to the store.
 from __future__ import annotations
 
 import re
+import sqlite3
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Collection, Mapping, Sequence
 
@@ -15,7 +16,7 @@ from .adapter import WARSAW, SourceAdapter
 from .lifecycle import ELI_SOURCE, GOV_SOURCE, VOTE_SOURCE
 from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT, LABELS as LIFECYCLE_LABELS, PHASES as LIFECYCLE_PHASES, build_lifecycle, latest_stage
 from .runner import coverage, freshness, utc_now
-from .store import SourceStore, StoreError, parse_utc, utc_text
+from .store import SourceStore, StoreError, is_store_failure, parse_utc, utc_text
 
 PREFIX = "/api/gi/v1"
 MAX_LIMIT = 200
@@ -135,7 +136,7 @@ class Api:
             return 404, {"error": "NOT_FOUND"}
         tail = path[len(PREFIX):]
         for pattern, handler, allowed in self.routes:
-            match = pattern.match(tail)
+            match = pattern.fullmatch(tail)
             if not match:
                 continue
             unknown = set(query) - set(allowed)
@@ -143,12 +144,18 @@ class Api:
                 return 400, {"error": "UNKNOWN_PARAMETER", "message": ", ".join(sorted(unknown))}
             try:
                 with SourceStore(self.store_path, readonly=True) as store:
+                    # Keep counts, rows and source metadata on the same WAL snapshot until close.
+                    store.db.execute("BEGIN")
                     data, sources = handler(store, query, *match.groups())
                     return 200, self.envelope(store, data, sources)
             except ApiError as error:
                 return error.status, {"error": error.code, "message": error.message}
             except StoreError as error:
                 return 503, {"error": error.code, "message": "Magazyn danych nie jest jeszcze gotowy."}
+            except sqlite3.DatabaseError as error:
+                if not is_store_failure(error):
+                    raise       # to the server, which logs its type and answers 500
+                return 503, {"error": "STORE_ERROR", "message": "Magazyn danych jest chwilowo niedostępny."}
         return 404, {"error": "NOT_FOUND"}
 
     def envelope(self, store: SourceStore, data: Any, sources: tuple[str, ...]) -> dict[str, Any]:
@@ -288,7 +295,7 @@ class Api:
 
     def history(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         canonical_id = query.get("id", "")
-        if not _ID.match(canonical_id):
+        if not _ID.fullmatch(canonical_id):
             raise ApiError(400, "INVALID_ID")
         record = store.record(canonical_id)
         if record is None:
@@ -303,9 +310,15 @@ class Api:
         was too low (interpellations: 1300 stored on 17 XII 2026, about 45 more a day)."""
         sql = ("SELECT canonical_id, " + ", ".join(fields) + " FROM records WHERE record_type=?"
                + (" AND " + clause if clause else "") + " ORDER BY " + order)
-        found = [row[0] for row in store.db.execute(sql, (record_type, *params))
-                 if any(isinstance(value, str) and matches(value, needle) for value in row[1:])]
-        return len(found), [store.record(canonical_id) for canonical_id in found[offset: offset + limit]]
+        total, page = 0, []
+        for row in store.db.execute(sql, (record_type, *params)):
+            for value in row[1:]:
+                if isinstance(value, str) and matches(value, needle):
+                    if total >= offset and len(page) < limit:
+                        page.append(row[0])
+                    total += 1
+                    break  # one match per record even when several fields match
+        return total, [store.record(canonical_id) for canonical_id in page]
 
     def search(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         needle = self.needle(query)
@@ -756,6 +769,10 @@ class Api:
         if phase and phase not in LIFECYCLE_LABELS:
             raise ApiError(400, "INVALID_PHASE")
         rows = store.records("sejm_process", order="COALESCE(source_updated_at, last_changed_at) DESC", limit=400)
+        # A phase filter needs every cycle. Otherwise only expand the visible page.
+        total = len(rows)
+        if not phase:
+            rows = rows[offset:offset + limit]
         items = []
         for row in rows:
             cycle = process_lifecycle(store, row)
@@ -765,7 +782,8 @@ class Api:
                           **{k: cycle[k] for k in ("current_phase", "current_label", "current_state", "current_date", "governmental")},
                           "phases": [{k: p[k] for k in ("phase", "state", "date", "source_id")} for p in cycle["phases"]]})
         return ({"contract": LIFECYCLE_CONTRACT, "phases": [{"phase": k, "label": v} for k, v in LIFECYCLE_PHASES],
-                 "total": len(items), "items": items[offset:offset + limit]},
+                 "total": len(items) if phase else total,
+                 "items": items[offset:offset + limit] if phase else items},
                 ("sejm-legislative-processes", "sejm-eli-legal-acts", "sejm-votings", GOVERNMENT_SOURCE))
 
     def sejm_mps(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
@@ -912,7 +930,7 @@ class Api:
 
     def government_project(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         canonical_id = query.get("id", "")
-        if not _ID.match(canonical_id) or not canonical_id.startswith("rm:agenda:"):
+        if not _ID.fullmatch(canonical_id) or not canonical_id.startswith("rm:agenda:"):
             raise ApiError(400, "INVALID_ID")
         record = store.record(canonical_id)
         if record is None:
@@ -947,7 +965,7 @@ class Api:
 
     def economy_observations(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         series_id = query.get("id", "")
-        if not _ID.match(series_id):
+        if not _ID.fullmatch(series_id):
             raise ApiError(400, "INVALID_ID")
         series = store.series(series_id)
         if series is None:
