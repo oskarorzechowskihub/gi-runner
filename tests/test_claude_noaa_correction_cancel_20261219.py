@@ -102,7 +102,7 @@ class NoaaCorrectionAndCancellation(StoreCase):
         self.assertEqual(self.store.record("noaa:swpc:WATA20:1143")["published_at"], utc_text(START - timedelta(hours=24.38)))
         notes = self.notes_of_last_run()
         self.assertEqual(notes["superseded_by_correction"], ["WATA20:1143"])
-        self.assertEqual(notes["watch_cancellations"], [{"serial": "1144", "cancels": "1143"}])
+        self.assertEqual(notes["watch_cancellations"], [{"code": "WATA20", "serial": "1144", "cancels": "1143"}])
         self.assertNotIn("rejections", notes)
 
     def test_a_stored_original_becomes_a_revision_of_the_same_bulletin(self) -> None:
@@ -150,7 +150,8 @@ class NoaaCorrectionAndCancellation(StoreCase):
         self.assertEqual(result.counters["rejected"], 1)
         notes = self.notes_of_last_run()
         self.assertEqual([item["code"] for item in notes["rejections"]], ["NOAA_ALERT_ID_OR_SCALE"])
-        self.assertEqual(notes["watch_cancellations"], [{"serial": "1147", "cancels": None}, {"serial": "1144", "cancels": "1143"}])
+        self.assertEqual(notes["watch_cancellations"], [
+            {"code": "WATA20", "serial": "1147", "cancels": None}, {"code": "WATA20", "serial": "1144", "cancels": "1143"}])
         self.assertEqual(self.count("SELECT COUNT(*) FROM records WHERE source_id=?", SOURCE), 0)
 
     def test_the_brief_does_not_call_the_source_incomplete(self) -> None:

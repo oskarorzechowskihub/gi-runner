@@ -6,6 +6,7 @@ Numery są osobne dla każdego kodu. Dane TEST_FIXTURE, bez sieci.
 """
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ from test_claude_noaa_correction_cancel_20261219 import FEED, cancel, watch  # n
 from test_claude_review_sources_20261218 import StoreCase, reply  # noqa: E402
 
 from gi_sources.adapters.noaa_space_weather import NoaaSpaceWeather  # noqa: E402
+from gi_sources.newsroom import build_feed  # noqa: E402
 from gi_sources.portal_export import build_export  # noqa: E402
 
 SOURCE = NoaaSpaceWeather.source_id
@@ -27,6 +29,15 @@ def strong(row: dict, code: str, scale: str, product: str) -> dict:
     for old in ("G1", "G2", "G3"):
         message = message.replace("Category %s Predicted" % old, "Category %s Predicted" % scale)
     return {**row, "product_id": product, "message": message}
+
+
+def walk(value):
+    """Wszystkie teksty z zagnieżdżonej odpowiedzi."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from walk(item)
 
 
 G2 = strong(watch(250, 3.0), "WATA30", "G2", "A30F")
@@ -76,6 +87,31 @@ class StrongWatches(StoreCase):
         for rows in (gone, [G4, G3], [same_number]):                              # the feed drops them in any order
             self.read(*rows)
             self.assertEqual([self.state("WATA50:90"), self.state("WATA99:7"), self.state("WATA20:90")[0]], after)
+
+    def test_two_cancellations_with_one_number_under_two_codes(self) -> None:
+        watches = [G3, watch(1143, 4.0)]
+        gone = [strong(cancel(95, 0.5, 90), "WATA50", "G3", "A50F"), cancel(95, 0.4, 1143)]
+        self.read(*watches)
+        self.read(*gone, *watches)
+        self.assertEqual((self.state("WATA50:90")[0], self.state("WATA20:1143")[0]), ("WATCH_CANCELLED", "WATCH_CANCELLED"))
+        self.assertEqual(json.loads(self.store.runs(SOURCE, 1)[0]["notes_json"])["watch_cancellations"],
+                         [{"code": "WATA50", "serial": "95", "cancels": "90"}, {"code": "WATA20", "serial": "95", "cancels": "1143"}])
+
+    def test_a_forecast_code_gi_does_not_know_is_rejected_not_skipped(self) -> None:
+        for code in ("WATA70", " WATA50"):
+            with self.subTest(code=code):
+                unknown = {**G3, "product_id": "A70F", "message": G3["message"].replace("WATA50", code)}
+                self.assertEqual(self.read(unknown, watch(1143, 4.0)).counters["rejected"], 1)
+
+    def test_the_editors_sentence_gives_the_time_of_the_cancellation(self) -> None:
+        self.read(G3)
+        self.clock.advance(86400)
+        self.read(strong(cancel(91, 0.5, 90), "WATA50", "G3", "A50F"), G3)
+        feed = build_feed(self.store, {SOURCE: NoaaSpaceWeather()}, edition=self.clock.now().date(), now=self.clock.now())
+        sentences = [text for text in walk(feed) if "biuletyn WATA50" in text]
+        self.assertTrue(sentences)
+        for text in sentences:
+            self.assertIn("G3 — odwołana. NOAA SWPC, biuletyn WATA50 nr 90, 2026-11-25 06:00 UTC; odwołany 2026-11-25 07:30 UTC.", text)
 
     def test_a_strong_watch_without_a_category_is_rejected_not_skipped(self) -> None:
         broken = {**G3, "message": G3["message"].replace("Category G3 Predicted", "Category to be determined")}

@@ -14,7 +14,7 @@ TERMS = "https://www.weather.gov/index.php/disclaimer"
 # V51: each forecast category has its own message code: WATA20 (G1), WATA30 (G2), WATA50 (G3), WATA99 (G4 or greater), listed
 # at www.swpc.noaa.gov/content/subscription-services. Serial numbers run separately (WATA30:250 is newer than many WATA20).
 IDENTITY = re.compile(r"^Space Weather Message Code: (WATA(?:20|30|50|99)|ALTK0[5-9])\r?\nSerial Number: ([1-9]\d{0,9})\r?$", re.M)
-WATCH_CODE = re.compile(r"^Space Weather Message Code: WATA(?:20|30|50|99)\b", re.M)
+WATCH_CODE = re.compile(r"^Space Weather Message Code:\s*WATA\d", re.M)      # also a code GI does not know: rejected, never lost silently
 WATCH = re.compile(r"^WATCH: Geomagnetic Storm Category (G[1-5])( or Greater)? Predicted\s*$", re.M | re.I)
 MAX_CONFLICTS = 3  # more conflicting identities than this = the feed itself changed: the whole run fails closed
 OBSERVED = re.compile(r"^NOAA Scale: (G[1-5])(?:\s*[-–]|\s*$)", re.M | re.I)
@@ -89,7 +89,7 @@ class NoaaSpaceWeather(SourceAdapter):
                     withdrawn[own] = max(withdrawn.get(own, entry), entry)
                 notes = ctx.notes.setdefault("watch_cancellations", [])
                 if len(notes) < NOTE_LIMIT:
-                    notes.append({"serial": identity[2], "cancels": cancelled[1] if cancelled else None})
+                    notes.append({"code": identity[1], "serial": identity[2], "cancels": cancelled[1] if cancelled else None})
                 continue
             if not identity or not expected or not scale:
                 ctx.reject(where, "NOAA_ALERT_ID_OR_SCALE")
