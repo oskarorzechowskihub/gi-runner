@@ -21,7 +21,7 @@ import time
 from . import AUDIT_CONTRACT, AUDIT_CONTRACT_V2
 from .registry import build_adapters, store_path
 from .runner import DEFERRED_STATUS, Scheduler, freshness, utc_now
-from .store import SourceStore
+from .store import SourceStore, parse_utc, replaces_database
 
 
 def _print(value) -> None:
@@ -54,6 +54,14 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--port", type=int, default=8911)
     serve.add_argument("--no-auto", action="store_true")
     args = parser.parse_args(argv)
+    if args.command in ("brief", "audit-export") and args.since is not None:
+        # a cutoff that is not a moment compared as text and gave an empty export over the previous good one
+        try:
+            valid = parse_utc(args.since).isoformat().replace("+00:00", "Z") == args.since
+        except ValueError:
+            valid = False
+        if not valid:
+            parser.error("--since must be a valid UTC time, e.g. 2026-11-24T16:15:00Z")
     adapters = build_adapters()
     path = store_path(args.data_dir)
 
@@ -76,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
         from pathlib import Path
 
         from .audit_export import export_rows, write_jsonl
+        if replaces_database(args.out, path):
+            parser.error("--out would replace a SQLite database, its side file or a file that cannot be read to check it")
         with SourceStore(path, readonly=True) as store:
             store.db.execute("BEGIN")
             count = write_jsonl(export_rows(store, since=args.since, schema=args.schema), Path(args.out))

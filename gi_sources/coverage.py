@@ -16,7 +16,7 @@ from typing import Any
 from .adapter import WARSAW
 from .registry import build_adapters, store_path
 from .runner import freshness
-from .store import SourceStore
+from .store import SourceStore, replaces_database
 
 # Fixed jurisdiction of record sources (no per-record geography in the store).
 # Statistical areas that are not countries: shown in the matrix, never counted as countries.
@@ -157,6 +157,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir")
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
+    if replaces_database(args.out, store_path(args.data_dir)):
+        parser.error("--out would replace a SQLite database, its side file or a file that cannot be read to check it")
     store = SourceStore(store_path(args.data_dir))
     try:
         result = coverage_matrix(store)
