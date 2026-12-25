@@ -388,7 +388,8 @@ class SourceStore:
             yield
             self.db.execute("COMMIT")
         except BaseException:
-            self.db.execute("ROLLBACK")
+            if self.db.in_transaction:  # SQLITE_FULL może sam wycofać transakcję
+                self.db.execute("ROLLBACK")
             raise
         finally:
             self._depth = 0
