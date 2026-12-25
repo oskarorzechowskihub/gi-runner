@@ -291,12 +291,15 @@ class RunContext:
     def put_link(self, link: Link) -> None:
         self.store.put_link(link, source_id=self.adapter.source_id, now=self.now_text(), run_id=self.run_id)
 
-    def settle_links(self, anchor: str, side: str, relation: str, keep: Iterable[str], basis: Mapping[str, Any]) -> int:
+    def settle_links(self, anchor: str, side: str, relation: str, keep: Iterable[str], basis: Mapping[str, Any],
+                     stated_by: Callable[[str], str | None] | None = None) -> int:
         """GI-I38: the record `anchor` read just now states its `relation` links in full (side "from": links from it,
         "to": links to it) and their other ends are `keep`; a link this source stated before and not any more stops
-        being current (history kept). Only for a complete list: a field the answer lacks or cut is no retraction."""
+        being current (history kept). Only for a complete list: a field the answer lacks or cut is no retraction.
+        `stated_by`: see SourceStore.retract_links; needed for a relation that another source states as well."""
         retracted = self.store.retract_links(self.adapter.source_id, anchor=anchor, side=side, relation=relation,
-                                             keep=frozenset(keep), now=self.now_text(), run_id=self.run_id, basis=basis)
+                                             keep=frozenset(keep), now=self.now_text(), run_id=self.run_id, basis=basis,
+                                             stated_by=stated_by)
         self.links_retracted += retracted
         return retracted
 

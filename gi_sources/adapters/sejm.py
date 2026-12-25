@@ -14,7 +14,7 @@ from __future__ import annotations
 import dataclasses
 import re
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
 from ..adapter import (_LOCAL_DATETIME, NOT_KEPT, WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter,
@@ -610,6 +610,11 @@ class SejmProceedings(_SejmBase):
 
 # -------------------------------------------------------------------------- legislation
 
+STAGES_LIMIT, STAGES_DEPTH = 160, 4
+PRINTS_KEPT = 10
+_RCL = re.compile(r"^[A-Z]{1,8}(-\d{1,6}){3}$")
+
+
 def flatten_stages(term: int, stages: Any, where: str, depth: int = 0, out: list | None = None) -> list[dict[str, Any]]:
     out = [] if out is None else out
     if stages is None:
@@ -620,7 +625,7 @@ def flatten_stages(term: int, stages: Any, where: str, depth: int = 0, out: list
         spot = "%s[%d]" % (where, position)
         if not isinstance(stage, dict):
             raise SchemaError("FIELD_TYPE", spot)
-        if len(out) >= 160 or depth > 4:
+        if len(out) >= STAGES_LIMIT or depth > STAGES_DEPTH:
             return out
         entry: dict[str, Any] = {"depth": depth, "name": clean_text(require(stage, "stageName", str, spot), 240),
                                  "date": date_text(stage.get("date"), spot + ".date"),
@@ -652,6 +657,8 @@ def flatten_stages(term: int, stages: Any, where: str, depth: int = 0, out: list
                     "majority_votes": non_negative(voting, "majorityVotes", spot, 0)}
             except SchemaError:
                 entry["voting"] = None
+        elif voting is not None:
+            entry["voting"] = None                             # not understood, which is not "no voting"
         out.append(entry)
         flatten_stages(term, stage.get("children"), spot + ".children", depth + 1, out)
     return out
@@ -713,6 +720,37 @@ def process_record(term: int, item: Any, response_sha256: str, where: str, *,
             links.append(Link(canonical, "DECIDED_IN_VOTING", voting["canonical_id"],
                               {"basis": "voting embedded in a process stage", "stage": stage["name"], "date": stage["date"]}))
     return record, links
+
+
+def stated_process_links(record: Record, links: list[Link]) -> dict[str, frozenset[str]]:
+    """GI-I38 for a process record: {relation: ids at the other end} for the relations it states in full. ELI and rclNum
+    hold one value: a new one replaces the old, a record without the field or with another text says nothing. The votings
+    count when the stages are there, are not cut, no voting stage lacks its voting and each voting was understood."""
+    ends = {relation: frozenset(link.to_id for link in links if link.relation == relation)
+            for relation in ("PUBLISHED_AS", "HAS_GOVERNMENT_STAGE", "DECIDED_IN_VOTING")}
+    stages = record.payload["stages"]
+    if not stages or len(stages) >= STAGES_LIMIT or any(
+            stage["depth"] >= STAGES_DEPTH or not stage.get("voting", stage["type"] != "Voting") for stage in stages):
+        del ends["DECIDED_IN_VOTING"]
+    if not _RCL.match(record.payload["rcl_number"] or ""):
+        del ends["HAS_GOVERNMENT_STAGE"]
+    return {relation: ids for relation, ids in ends.items() if ids or relation == "DECIDED_IN_VOTING"}
+
+
+def other_statement(ctx: RunContext, anchor: str, side: str) -> Callable[[str], str | None]:
+    """PUBLISHED_AS is the one relation two sources state: the process (its ELI) and the act (its prints). For
+    settle_links at `anchor`: the source whose stored record at the other end states the link too, or None."""
+    def source(other_id: str) -> str | None:
+        other = ctx.store.record(other_id)
+        if other is None:
+            return None
+        if side == "from":
+            prints = other["payload"].get("prints") or []      # an act record keeps the first PRINTS_KEPT of them
+            states = len(prints) >= PRINTS_KEPT or any(entry.get("process_id") == anchor for entry in prints)
+        else:
+            states = "eli:%s" % other["payload"].get("eli") == anchor
+        return other["source_id"] if states else None
+    return source
 
 
 class SejmLegislation(_SejmBase):
@@ -833,6 +871,13 @@ class SejmLegislation(_SejmBase):
                         if ctx.put_record(record) not in NOT_KEPT:
                             for link in links:
                                 ctx.put_link(link)
+                            # an answer known to be out of date says what it adds, not what the source withdrew since
+                            for relation, keep in ({} if stale else stated_process_links(record, links)).items():
+                                ctx.settle_links(record.canonical_id, "from", relation, keep,
+                                                 {"basis": "Sejm process record", "relation": relation,
+                                                  "response_sha256": response.sha256},
+                                                 other_statement(ctx, record.canonical_id, "from")
+                                                 if relation == "PUBLISHED_AS" else None)
                 if not stale:
                     self._settle(ctx, number)
             if stale:
@@ -957,6 +1002,10 @@ class SejmLegislation(_SejmBase):
                     continue                                   # links of a version that was not kept
                 for link in links:
                     ctx.put_link(link)
+                stated = item.get("processPrint")
+                if isinstance(stated, list) and len(stated) == len(links):      # each entry understood, none cut
+                    ctx.settle_links(record.canonical_id, "from", "PART_OF_PROCESS", {link.to_id for link in links},
+                                     {"basis": "processPrint field of the print record", "response_sha256": response.sha256})
             ctx.set_checkpoint("prints_fetched_at", now.isoformat())
 
     @staticmethod
@@ -972,7 +1021,9 @@ class SejmLegislation(_SejmBase):
                         if isinstance(name, str) and re.match(r"^[0-9A-Za-z._-]{1,80}$", name)},
                        key=lambda name: (name.lower() != number.lower() + ".pdf", not name.lower().endswith(".pdf"), name))
         attachments = [{"name": name, "url": base + "/" + quote(name, safe="")} for name in names[:20]]
-        process_prints = [value for value in item.get("processPrint") or [] if isinstance(value, str) and _NUMBER.match(value)][:10]
+        stated = item.get("processPrint")
+        process_prints = [value for value in (stated if isinstance(stated, list) else ())      # a text is no list of its letters
+                          if isinstance(value, str) and _NUMBER.match(value)][:10]
         payload = {"term": term, "number": number, "document_date": date_text(item.get("documentDate"), where),
                    "delivery_date": delivery, "attachments": attachments, "process_prints": process_prints,
                    "additional_prints": [entry.get("number") for entry in item.get("additionalPrints") or []
