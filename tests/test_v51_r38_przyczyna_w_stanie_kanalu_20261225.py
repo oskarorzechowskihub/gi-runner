@@ -16,7 +16,7 @@ import jsonschema
 from gi_sources import audit_export
 from gi_sources.adapters.governments import FederalRegisterDocuments
 from gi_sources.runner import freshness
-from gi_sources.transport import WireResponse
+from gi_sources.transport import TransportError, WireResponse
 from tests.test_claude_review_sources_20261218 import StoreCase, reply
 
 SOURCE = "us-federal-register"
@@ -31,6 +31,11 @@ class Broken(FederalRegisterDocuments):
 class OffPolicy(FederalRegisterDocuments):
     def run(self, ctx):
         ctx.get_json("https://evil.example/api/v1/documents.json")
+
+
+class OwnLimit(FederalRegisterDocuments):
+    def run(self, ctx):
+        raise TransportError("BYTE_BUDGET_EXHAUSTED")     # our own limit, before the first record
 
 
 class ChannelNamesTheCause(StoreCase):
@@ -79,6 +84,11 @@ class ChannelNamesTheCause(StoreCase):
         self.source.on(PATTERN, WireResponse(429, {"retry-after": "60"}, b"slow down"))
         status, event = self.failed(FederalRegisterDocuments(), "FAILED_RATE_LIMITED")
         self.assertEqual((status["blocker"], status["next_action"]), ("PROVIDER_UNAVAILABLE", event["next_action"]))
+
+    def test_our_own_limit_is_not_the_providers_fault(self) -> None:
+        status, event = self.failed(OwnLimit(), "FAILED_SOURCE_UNAVAILABLE")
+        self.assertEqual((status["blocker"], status["next_action"]), ("BYTE_BUDGET_EXHAUSTED", "CONTINUE_NEXT_RUN"))
+        self.assertEqual((event["error_code"], event["next_action"]), ("BYTE_BUDGET_EXHAUSTED", "CONTINUE_NEXT_RUN"))
 
     def test_a_working_channel_is_unchanged(self) -> None:
         status, _event = self.channel()

@@ -41,6 +41,13 @@ class ServePortTest(unittest.TestCase):
                 with self.assertRaises(OSError):                 # błąd bazy nie udaje zajętego portu
                     serve(store_path(folder), {}, port=0, auto=False)
 
+    def test_other_bind_errors_are_not_a_busy_port(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("socketserver.TCPServer.server_bind", side_effect=PermissionError(errno.EACCES, "bind")):
+                with self.assertRaises(PermissionError):
+                    serve(store_path(folder), {}, port=0, auto=False)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
     def test_a_busy_port_leaves_an_existing_store_untouched(self):
         with tempfile.TemporaryDirectory() as folder, socket.socket() as listener:
             path = store_path(folder)

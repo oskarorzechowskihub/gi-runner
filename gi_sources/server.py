@@ -110,7 +110,8 @@ class Worker(threading.Thread):
 
 
 class PortInUse(OSError):
-    """Another program holds the port: raised by the bind itself, before the store is opened."""
+    """The bind itself found the port taken: by another program, or for about a minute by connections of the previous run.
+    The store is not opened then."""
 
 
 class App(ThreadingHTTPServer):

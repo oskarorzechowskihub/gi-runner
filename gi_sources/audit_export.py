@@ -21,6 +21,7 @@ from typing import Any, Iterable, Mapping
 
 from . import AUDIT_CONTRACT, AUDIT_CONTRACT_V2, MODULE_STATUS_CONTRACT
 from .adapter import SourceAdapter
+from .runner import RUN_BUDGET_ERRORS
 from .store import SourceStore, canonical_json
 
 CONTRACTS = Path(__file__).resolve().parent / "contracts"
@@ -40,6 +41,11 @@ NEXT_ACTION = {"PARTIAL": "CONTINUE_NEXT_RUN", "FAILED_RATE_LIMITED": "WAIT_PROV
                "FAILED_BLOCKED_BY_POLICY": "REVIEW_SOURCE_POLICY", "FAILED_INTERNAL": "REVIEW_APPLICATION_ERROR"}
 FRESHNESS_STATUS = {"FRESH": "CONNECTED", "STALE": "STALE", "UNAVAILABLE": "OFFLINE", "NEVER_FETCHED": "NOT_CONFIGURED",
                     "FUTURE": "UNKNOWN"}     # GI-I43: a success from the future proves nothing about the channel
+
+
+def next_action_of(status: Any, code: Any) -> str | None:
+    """A run stopped by our own limit before the first record continues in the next run; the provider is not at fault."""
+    return "CONTINUE_NEXT_RUN" if status == "FAILED_SOURCE_UNAVAILABLE" and code in RUN_BUDGET_ERRORS else NEXT_ACTION.get(status)
 
 
 def _hex(text: str) -> str:
@@ -155,7 +161,7 @@ def audit_from_run(run: Mapping[str, Any], *, execution: str, environment: str =
     if status in ("FAIL", "BLOCKED", "NOT_RUN") and isinstance(code, str):
         event["error_code"] = code if _CODE.match(code) else "PROVIDER_ERROR"
     if run["status"] in NEXT_ACTION:
-        event["next_action"] = NEXT_ACTION[run["status"]]
+        event["next_action"] = next_action_of(run["status"], code)
     if retries is None:
         event.setdefault("next_action", "VERIFY_RETRY_EVIDENCE")
         if event["severity"] == "INFO":
@@ -224,9 +230,15 @@ def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: s
         # V51 R38: the cause of the last failure, as the audit event of the same run names it; only a failure at the
         # provider is PROVIDER_UNAVAILABLE (a GI defect, a changed answer format or the source policy is not)
         last = state.get("last_status")
-        provider = last in ("FAILED_SOURCE_UNAVAILABLE", "FAILED_RATE_LIMITED") or last not in NEXT_ACTION
-        result["blocker"] = "PROVIDER_UNAVAILABLE" if provider else last
-        result["next_action"] = NEXT_ACTION.get(last, "CHECK_PROVIDER")
+        run = store.db.execute("SELECT error_code FROM runs WHERE source_id=? AND status=? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                               (adapter.source_id, last)).fetchone()
+        code = run["error_code"] if run else None
+        if last == "FAILED_SOURCE_UNAVAILABLE" and code in RUN_BUDGET_ERRORS:
+            result["blocker"] = code
+        else:
+            provider = last in ("FAILED_SOURCE_UNAVAILABLE", "FAILED_RATE_LIMITED") or last not in NEXT_ACTION
+            result["blocker"] = "PROVIDER_UNAVAILABLE" if provider else last
+        result["next_action"] = next_action_of(last, code) or "CHECK_PROVIDER"
     elif freshness_state == "NEVER_FETCHED":
         result["next_action"] = "RUN_FIRST_IMPORT"
     elif freshness_state == "FUTURE":
