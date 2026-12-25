@@ -117,25 +117,75 @@ class FederalRegisterDocuments(SourceAdapter):
     API = "https://www.federalregister.gov/api/v1/documents.json"
     TYPES = {"Presidential Document": "dokument prezydenta", "Rule": "przepis", "Proposed Rule": "projekt przepisu", "Notice": "ogłoszenie"}
     DAYS = 2
+    CATCH_UP_DAYS = 14
 
     def run(self, ctx: RunContext) -> None:
-        since = (ctx.today_warsaw() - timedelta(days=self.DAYS)).isoformat()
+        # Snapshot the day once. A run crossing midnight must keep the same bounds and completion mark.
+        day_now = ctx.today_warsaw()
+        today = day_now.isoformat()
+        since = (day_now - timedelta(days=self.DAYS)).isoformat()
+        floor = (day_now - timedelta(days=self.CATCH_UP_DAYS)).isoformat()
+        resume = ctx.checkpoint("next_page_url")
+        window = self._window_start(resume) if self._page_url(resume) else ""
+        read, gap = ctx.checkpoint("read_through"), None
+        # A first pass cut by the page budget has no completed day. Account for the whole
+        # pending window. Never follow a future/impossible window or subtract from date.min.
+        if resume is not None and (not window or window > today):
+            ctx.notes["invalid_resume_window"] = True
+            ctx.mark_partial("INVALID_RESUME_WINDOW", retry_early=False)
+            since, window = floor, ""
+        if read is not None and (not self._valid_day(read) or read > today):
+            ctx.mark_partial("INVALID_READ_THROUGH", retry_early=False)
+            # With no usable history keep the configured first-run window.
+            # A pending range, if present, still takes precedence.
+            read = None
+            ctx.set_checkpoint("read_through", None)
+        # A first pass has no completed issue yet. Persist its lower bound
+        # BEFORE consuming the URL or fetching page one. A transport failure
+        # must neither lose this range nor advance the completion mark.
+        if not self._valid_day(read):
+            pending = ctx.checkpoint("pending_from")
+            if not self._valid_day(pending) or pending > today:
+                pending = window if window and window <= today else since
+                ctx.set_checkpoint("pending_from", pending)
+            if pending < floor:
+                # The oldest unconfirmed day is inclusive. Older clients
+                # have no pass_started and discard their expired cursor.
+                restart = since if resume and not ctx.checkpoint("pass_started") else floor
+                gap = {"read_through": (date.fromisoformat(pending) - timedelta(days=1)).isoformat(),
+                       "restarted_from": restart}
+                since = restart
+            else:
+                since = min(since, pending)
+        # After a break, re-read the last complete issue. Report any days beyond the 14-day bound.
+        if self._valid_day(read) and read < since:
+            if read < floor:
+                gap = {"read_through": read, "restarted_from": floor}
+            since = max(read, floor)
         params = [("per_page", "100"), ("order", "newest"), ("conditions[publication_date][gte]", since)] + \
                  [("fields[]", f) for f in ("title", "type", "document_number", "html_url", "publication_date", "agencies", "abstract")]
-        url, pages, today = self.API + "?" + urlencode(params), 0, ctx.today_warsaw().isoformat()
+        url, pages = self.API + "?" + urlencode(params), 0
         # Resume point of an unfinished pass (newest first: later inserts only shift older documents further back, so
         # continuing on the next page re-reads some, never skips). Consumed here, so a resume page that keeps failing
         # is not retried forever; rewritten after every page; None once the pass reaches its last page. A pass whose
         # window began long before the current one (the app was closed for days) starts over instead.
-        resume = ctx.checkpoint("next_page_url")
         if resume is not None:
             ctx.set_checkpoint("next_page_url", None)
-            oldest = (ctx.today_warsaw() - timedelta(days=2 * self.DAYS)).isoformat()
-            if self._page_url(resume) and self._window_start(resume) >= oldest:
+            if floor <= window <= today:
                 url = resume
                 ctx.notes["resumed"] = True
+                started = ctx.checkpoint("pass_started")
+                if not self._valid_day(started) or not window <= started <= today:
+                    # Legacy or damaged mark: certify at most the start of the query.
+                    ctx.set_checkpoint("pass_started", window)
             else:
                 ctx.notes["resume_dropped"] = True
+        if url == self.API + "?" + urlencode(params):
+            ctx.set_checkpoint("pass_started", today)                # a new pass: what it reads ends at today's issue
+            if gap:                                                  # V51 R63-01: told by the run that starts the pass, once
+                ctx.notes["feed_window_gap"] = gap
+                ctx.mark_partial("FEED_WINDOW_GAP", retry_early=False)
+        cut = False
         while url and pages < self.limits.max_requests_per_run:
             data, response = ctx.get_json(url)
             pages += 1
@@ -179,14 +229,33 @@ class FederalRegisterDocuments(SourceAdapter):
             url = nxt if self._page_url(nxt) else None
             if nxt and url is None:
                 ctx.reject("fr.next_page_url", "URL")              # not followed and not stored; reported, not silent
+                cut = True                                       # V51 R63-02: the pages after it were not read
             ctx.set_checkpoint("next_page_url", url)
-        if url:
+        if url and ctx.partial_reason == "FEED_WINDOW_GAP":
+            # V51 R63-01: the gap stays the reason (CHECK_PROVIDER, not "the next run finishes it"); the pages left are
+            # still fetched after partial_retry_seconds
+            ctx.notes["more_pages"] = True
+            ctx.mark_partial("FEED_WINDOW_GAP", retry_early=True)
+        elif url:
             ctx.mark_partial("MORE_PAGES")                       # continues next run; never skips silently
+        elif not cut:
+            with ctx.unit():
+                ctx.set_checkpoint("read_through", ctx.checkpoint("pass_started") or today)
+                ctx.set_checkpoint("pending_from", None)
 
     @staticmethod
-    def _window_start(url: str) -> str:
+    def _valid_day(value: object) -> bool:
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return False
+        try:
+            return date.fromisoformat(value) > date.min
+        except ValueError:
+            return False
+
+    @classmethod
+    def _window_start(cls, url: str) -> str:
         values = parse_qs(urlsplit(url).query).get("conditions[publication_date][gte]") or [""]
-        return values[0] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", values[0]) else ""
+        return values[0] if len(values) == 1 and cls._valid_day(values[0]) else ""
 
     @staticmethod
     def _page_url(value: object) -> bool:

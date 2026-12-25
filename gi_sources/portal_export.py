@@ -57,6 +57,19 @@ REPLACE_WAIT_SECONDS = 2.0
 
 def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, now: datetime, permitted: Collection[str],
                  edition: date | None = None, since_at: datetime | None = None) -> dict[str, Any]:
+    # Status źródła i treść muszą pochodzić z tego samego obrazu WAL, także przy równoległym cyklu.
+    own_snapshot = not store.db.in_transaction
+    if own_snapshot:
+        store.db.execute("BEGIN")
+    try:
+        return _build_export(store, adapters, now=now, permitted=permitted, edition=edition, since_at=since_at)
+    finally:
+        if own_snapshot:
+            store.db.rollback()
+
+
+def _build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, now: datetime, permitted: Collection[str],
+                 edition: date | None = None, since_at: datetime | None = None) -> dict[str, Any]:
     # GI-I10: the rights decide before anything is generated. Only a source with the code's public right (ALLOW) and an
     # owner decision for public display (`permitted`) feeds the export at all — the newsroom feed below is built from these
     # sources alone, so no record, case, link or series of another source reaches any part. No such source: no artifact.
@@ -331,7 +344,7 @@ def read_export(out: Path, *, now: datetime | None = None, last_generation: int 
     for attempt in range(max(1, attempts)):
         if attempt:
             time.sleep(wait)
-        committed: list[int] = []       # V51 R18: generacja z poprawnego snapshot.json — katalog główny nie może być starszy
+        committed: list[dict[str, Any]] = []       # V51 R18: generacja z poprawnego snapshot.json — katalog główny nie może być starszy
         found = _read_snapshot(out, problems, committed) or _read_legacy(out, problems, committed[0] if committed else None)
         if found:
             break
@@ -367,7 +380,11 @@ def _load_page(raw: bytes, problems: list[str], name: str) -> dict[str, Any] | N
     return page
 
 
-def _read_snapshot(out: Path, problems: list[str], committed: list[int]):
+def _matches_file(data: bytes, want: dict[str, Any]) -> bool:
+    return len(data) == want["bytes"] and hashlib.sha256(data).hexdigest() == want["sha256"]
+
+
+def _read_snapshot(out: Path, problems: list[str], committed: list[dict[str, Any]]):
     try:
         raw = (out / SNAPSHOT_FILE).read_bytes()
     except FileNotFoundError:
@@ -392,11 +409,14 @@ def _read_snapshot(out: Path, problems: list[str], committed: list[int]):
         return None
     try:                                   # eksport zapisany po snapshot.json przez kod bez generacji (np. po cofnięciu do R11)
         root = json.loads((out / "index.json").read_bytes())
-        if _utc_parse(root["generated_at"]) > _utc_parse(pointer["generated_at"]):
+        # Po cofnięciu zegara i przerwaniu zapisu starszy numer może mieć późniejszą datę.
+        root_number = root.get("generation")
+        covered = type(root_number) is int and 1 <= root_number <= number
+        if not covered and _utc_parse(root["generated_at"]) > _utc_parse(pointer["generated_at"]):
             return None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
-    committed.append(number)
+    committed.append(pointer)
     folder = out / GENERATIONS / str(number)
     pages, index, bad = {}, None, len(problems)
     for name, want in files.items():
@@ -405,7 +425,7 @@ def _read_snapshot(out: Path, problems: list[str], committed: list[int]):
         except OSError:
             problems.append(name + ": brak pliku generacji %d" % number)
             continue
-        if len(data) != want["bytes"] or hashlib.sha256(data).hexdigest() != want["sha256"]:
+        if not _matches_file(data, want):
             problems.append(name + ": suma niezgodna z snapshot.json")
             continue
         page = _load_page(data, problems, name)
@@ -429,7 +449,7 @@ def _read_snapshot(out: Path, problems: list[str], committed: list[int]):
     return "snapshot", number, index, pages
 
 
-def _read_legacy(out: Path, problems: list[str], committed: int | None = None):
+def _read_legacy(out: Path, problems: list[str], committed: dict[str, Any] | None = None):
     try:
         data = (out / "index.json").read_bytes()
     except FileNotFoundError:
@@ -449,17 +469,29 @@ def _read_legacy(out: Path, problems: list[str], committed: int | None = None):
     # V51 R18: zatwierdzona generacja (snapshot.json) jest uszkodzona, a katalog główny został przy starszej (awaria między
     # wskaźnikiem a katalogiem głównym). Starszy zestaw nie jest pokazywany jako bieżący — może zawierać treść źródła,
     # któremu nowsza generacja już jej nie pokazuje. Odbiorca zostaje przy ostatnim pełnym zestawie, który sam przechował.
-    if committed is not None and number < committed:
-        problems.append("index.json: generacja %d starsza niż zatwierdzona w snapshot.json (%d)" % (number, committed))
+    if committed is not None and number < committed["generation"]:
+        problems.append("index.json: generacja %d starsza niż zatwierdzona w snapshot.json (%d)" % (number, committed["generation"]))
         return None
     codes = index.get("countries_available")
     if not isinstance(codes, list) or not all(isinstance(c, str) and _COUNTRY_FILE.fullmatch(c) for c in codes):
         problems.append("index.json: countries_available")
         return None
+    # Kopia tej samej generacji podlega tym samym sumom co pliki w generations/.
+    files = committed["files"] if committed and number == committed["generation"] else None
+    if files and (not _matches_file(data, files["index.json"])
+                  or index.get("generated_at") != committed["generated_at"]
+                  or set(files) != {"index.json", *("countries/%s.json" % c for c in codes)}):
+        problems.append("index.json: kopia niezgodna z snapshot.json")
+        return None
     pages = {}
     for code in codes:
         try:
-            page = _load_page((out / "countries" / (code + ".json")).read_bytes(), problems, code)
+            name = "countries/%s.json" % code
+            raw = (out / name).read_bytes()
+            if files and not _matches_file(raw, files[name]):
+                problems.append(name + ": kopia niezgodna z snapshot.json")
+                continue
+            page = _load_page(raw, problems, code)
         except OSError:
             problems.append(code + ": brak pliku")
             continue
@@ -513,6 +545,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("PUBLIC_RIGHTS_MISSING")
     store = SourceStore(store_path(args.data_dir), readonly=True)
     try:
+        # The CLI owns this read-only connection. Keep its snapshot through the v2 record lookups.
+        # Closing it below ends the read transaction even when the relation input cannot be parsed.
+        store.db.execute("BEGIN")
         result = build_export(store, adapters, now=now, permitted=permitted, edition=args.date, since_at=args.since)
         relations, relation_error = [], None
         if args.v2_out and args.relations:

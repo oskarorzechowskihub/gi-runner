@@ -44,6 +44,44 @@ class ArchiveGaps(unittest.TestCase):
         wydanie(self.folder, "2026-12-04", "2026-12-02")      # 3 XII bez wydania: komputer nie pracował
         wydanie(self.folder, "2026-12-05", "2026-12-04")
 
+    def test_archive_uses_only_the_generation_checked_against_the_ticket(self):
+        module = delivery.import_module("Deliver-GiDrive")
+        original = module.read_package
+        previous = self.folder / "2026-12-02"
+        witness = self.folder / "2026-12-04"
+        target = witness / "GI_PAKIET.json"
+        saved = target.read_bytes()
+        replacement = dict(package(date(2026, 12, 4), [], generation=6),
+                           changes_vs_previous={"previous_date": "2026-12-03"})
+
+        def read_then_interrupt(path):
+            parts = original(path)
+            if path == witness:
+                if missing:
+                    target.rename(self.folder / "interrupted.json")
+                else:
+                    target.write_bytes(json.dumps(replacement).encode())
+            return parts
+
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                target.write_bytes(saved)
+                expected = {}
+                if missing:
+                    previous.rename(self.folder / "lost")
+                    expected = {"2026-12-02": {"archive": "MISSING", "attested_by": witness.name}}
+                with mock.patch.object(module, "read_package", side_effect=read_then_interrupt):
+                    gaps = delivery.archive_gaps(self.folder)
+                self.assertEqual(delivery.delivered_state(self.folder / "2026-12-01"), "OK")
+                self.assertEqual(delivery.delivered_state(previous), "MISSING" if missing else "OK")
+                self.assertEqual(delivery.delivered_state(witness), "DAMAGED")
+                self.assertEqual(gaps, expected)
+
+        # Ta sama data poprzednika, ale generacja 6 bez własnego pokwitowania nie świadczy o dostawie.
+        replacement["changes_vs_previous"]["previous_date"] = previous.name
+        target.write_bytes(json.dumps(replacement).encode())
+        self.assertEqual(delivery.archive_gaps(self.folder), {witness.name: {"archive": "DAMAGED"}})
+
     def test_complete_folder_with_a_day_without_an_edition_has_no_gaps(self):
         self.assertEqual(delivery.archive_gaps(self.folder), {})
 

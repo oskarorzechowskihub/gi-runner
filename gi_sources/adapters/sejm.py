@@ -335,6 +335,21 @@ class SejmVotings(_SejmBase):
                 fresh.sort(key=lambda entry: (entry[2], -entry[1]))
                 merged = [entry[:2] for entry in fresh] + [list(entry[:2]) for entry in pending]
                 ctx.set_checkpoint("pending_details", merged[: self.max_pending])
+                # V51 R54-01: a sitting list shorter than the index read just before is not the whole sitting. Its day
+                # counts are not taken as read, so the sitting is read again; after max_detail_attempts it is given up.
+                short = ctx.checkpoint("short_listings") or {}
+                expected = sum(days[sitting].values())
+                if len(data) < expected:
+                    attempts = int(short.get(str(sitting)) or 0) + 1
+                    if attempts < self.max_detail_attempts:
+                        ctx.set_checkpoint("short_listings", {**short, str(sitting): attempts})
+                        ctx.notes.setdefault("sitting_list_short", []).append(
+                            {"sitting": sitting, "listed": len(data), "index": expected, "attempt": attempts})
+                        ctx.mark_partial("SITTING_LIST_SHORT")
+                        continue
+                    ctx.reject("votings/%d" % sitting, "SITTING_LIST_SHORT:GIVEN_UP")
+                if str(sitting) in short:
+                    ctx.set_checkpoint("short_listings", {key: value for key, value in short.items() if key != str(sitting)})
                 known = ctx.checkpoint("day_counts") or {}
                 for day, count in days[sitting].items():
                     known["%d|%s" % (sitting, day)] = count

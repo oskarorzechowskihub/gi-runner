@@ -247,6 +247,9 @@ class EurostatHicpEuroArea(SourceAdapter):
                 ctx.put_observation(Observation(series_id=f"eurostat:prc_hicp_minr:EA20:TOTAL:{unit}", period=period, period_start=start,
                                                 period_end=end, value_text=repr(value) if isinstance(value, float) else str(value),
                                                 response_sha256=response.sha256, status_flag=flag))
+        # V51 R62-01: a measure under a new code (an index rebased to another year) or a dataset without values is skipped
+        # above without a rejection: the series that had values in the window and got none is not "no change" (R52-GI-131).
+        ctx.check_values({unit: f"eurostat:prc_hicp_minr:EA20:TOTAL:{unit}" for unit in self.UNITS}, since + "-01")
 
 
 EUROSTAT_DATA = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/"

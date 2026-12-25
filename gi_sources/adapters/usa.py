@@ -96,6 +96,10 @@ class UsTreasuryDebtToPenny(SourceAdapter):
                     accepted += 1
         if rows and not accepted and not ctx.partial_reason:
             ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R39-03: days that all fail the format are not "no change"
+        if not ctx.partial_reason:
+            # V51 R57-01: a field renamed at the source reads as "not published" on every day, so its series lost all values
+            # without one rejection while the other two kept the run OK — as the World Bank and GUS BDL (R52-GI-131).
+            ctx.check_values({key: "us-treasury:debt:" + key for key, _name in self.FIELDS.values()}, since)
 
     @classmethod
     def invariant_conflict(cls, amounts: Mapping[str, str]) -> str | None:
