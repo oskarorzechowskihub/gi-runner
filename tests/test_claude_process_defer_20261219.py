@@ -71,6 +71,27 @@ class ProcessDetails(SejmCase):
             raise socket.timeout("timed out")
         return self.source(url, headers, timeout_seconds, max_response_bytes, **kwargs)
 
+    def test_a_detail_older_than_the_listing_is_asked_for_again(self) -> None:
+        """V51 R36: świeża lista, szczegół z nieaktualnej kopii: prawdziwa zmiana nie ginie pod znacznikiem z listy."""
+        self.hanging = set()
+        old = {"100": ["2026-11-25T08:20:00"]}
+        fresh = self.detail
+
+        def stale(url, match):
+            marks = old.get(match.group(1))
+            return reply(dict(process(match.group(1), marks[0]), title="Dawny tytuł")) if marks else fresh(url, match)
+        self.source.on(DETAIL, stale)
+        self.assertEqual(self.run_once().status, "PARTIAL")
+        kept = self.store.record("sejm:10:process:100")
+        self.assertEqual((kept["title"], kept["payload"]["source_change_local"]), ("Dawny tytuł", "2026-11-25T08:20:00"))
+        self.assertEqual(self.store.checkpoint(SOURCE, "deferred_details")["100"]["error"], "DETAIL_OLDER_THAN_LIST")
+        old.clear()
+        self.clock.advance(1800)
+        self.assertEqual(self.run_once().status, "OK")
+        kept = self.store.record("sejm:10:process:100")
+        self.assertEqual((kept["title"], kept["payload"]["source_change_local"]), ("Rządowy projekt ustawy nr 100", self.marks["100"]))
+        self.assertEqual(self.store.checkpoint(SOURCE, "deferred_details"), {})
+
     def run_once(self):
         return run_source(self.store, SejmLegislation(), trigger="schedule", sender=self.sender, now=self.clock.now,
                           sleeper=self.clock.sleep, monotonic=self.clock.monotonic)

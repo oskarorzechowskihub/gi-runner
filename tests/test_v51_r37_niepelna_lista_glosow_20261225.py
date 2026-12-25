@@ -91,9 +91,33 @@ class IncompleteVoteSheet(SejmCase):
         self.assertEqual(self.votes(), 4)
         self.assertEqual(self.store.record(SHEET)["revision"], revision)
 
+    def test_absent_rows_do_not_make_up_for_the_missing_votes(self) -> None:
+        cut = answer(1)
+        cut["votes"] += [{"MP": number, "vote": "ABSENT", "firstName": "Jan", "lastName": "Nieobecny", "club": "K1"} for number in (6, 7, 8)]
+        self.detail(cut)
+        self.queue()
+        self.assertEqual(self.run_once().status, "PARTIAL")
+        self.assertIsNone(self.store.record(SHEET))
+
+    def test_a_cut_reread_of_a_quorum_check_does_not_erase_the_stored_votes(self) -> None:
+        def quorum(rows):
+            data = dict(answer(0), yes=0, no=0, abstain=0, present=2, totalVoted=2)
+            data["votes"] = [{"MP": number, "vote": vote, "firstName": "Jan", "lastName": "Testowy", "club": "K1"}
+                             for number, vote in ((1, "PRESENT"), (2, "PRESENT"), (3, "ABSENT"))][:rows]
+            return data
+        self.detail(quorum(3), quorum(0), quorum(3))
+        self.queue()
+        self.assertIn(self.run_once().status, ("OK", "OK_NO_CHANGE"))
+        self.assertEqual(self.votes(), 3)
+        self.queue("priority_details")
+        self.assertEqual(self.run_once().status, "PARTIAL")
+        self.assertEqual(self.votes(), 3)
+        self.assertIn(self.run_once().status, ("OK", "OK_NO_CHANGE"))
+        self.assertEqual(self.store.checkpoint("sejm-votings", "pending_details"), [])
+
     def test_rows_beyond_the_result_and_other_kinds_are_stored_as_before(self) -> None:
         listed = answer(4)
-        listed.update({"kind": "ON_LIST", "yes": 0, "no": 0, "abstain": 0})
+        listed.update({"kind": "ON_LIST", "yes": 5, "no": 0, "abstain": 0})
         self.detail(listed)
         self.queue()
         self.assertIn(self.run_once().status, ("OK", "OK_NO_CHANGE"))

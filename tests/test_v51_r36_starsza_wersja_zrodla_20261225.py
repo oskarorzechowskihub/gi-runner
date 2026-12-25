@@ -75,6 +75,16 @@ class OlderSourceVersion(unittest.TestCase):
         self.assertEqual(self.put(record("SKIEROWANO DO SENATU", "2026-12-22T09:30:00Z"), "2026-12-22T10:20:00Z"), "REVISED")
         self.assertEqual(self.current(), ("SKIEROWANO DO SENATU", "2026-12-22T09:30:00Z", 3))
 
+    def test_a_return_to_earlier_content_with_the_same_stamp_is_a_change(self):
+        self.assertEqual(self.put(record("W KOMISJI", "2026-12-22T10:00:00Z"), "2026-12-22T10:20:00Z"), "REVISED")
+
+    def test_a_stamp_from_the_future_does_not_outrank_its_correction(self):
+        self.assertEqual(self.put(record("UCHWALONO", "2062-12-22T10:00:00Z"), "2026-12-22T10:20:00Z"), "UNCHANGED")
+        self.assertEqual(self.put(record("UCHWALONO", "2026-12-22T10:10:00Z"), "2026-12-22T10:35:00Z"), "UNCHANGED")
+        self.assertEqual(self.current(), ("UCHWALONO", "2026-12-22T10:10:00Z", 2))
+        self.put(record("UCHWALONO", "2062-12-22T10:00:00Z"), "2026-12-22T10:50:00Z")
+        self.assertEqual(self.put(record("W KOMISJI", "2026-12-22T10:55:00Z"), "2026-12-22T11:00:00Z"), "REVISED")
+
     def test_a_new_reader_may_restate_the_record(self):
         # Nowa wersja czytnika może inaczej przeliczyć chwilę zmiany (np. strefa czasowa): to odczyt od nowa, nie stara kopia.
         self.assertEqual(self.put(record("W KOMISJI", "2026-12-22T09:00:00Z"), "2026-12-22T10:20:00Z", parser="p2"), "REVISED")

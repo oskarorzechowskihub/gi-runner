@@ -647,20 +647,22 @@ class SourceStore:
         return changed
 
     @staticmethod
-    def _stamp_older(before: sqlite3.Row, record: Record, parser_version: str) -> bool:
-        """V51 R36: the source states an earlier last change than the kept version, read by the same reader."""
+    def _stamp_older(before: sqlite3.Row, record: Record, parser_version: str, now: str) -> bool:
+        """V51 R36: the source states an earlier last change than the kept version, read by the same reader. A kept stamp
+        that is still in the future is the source's mistake and does not outrank its correction."""
         if not before["source_updated_at"] or not record.source_updated_at or before["parser_version"] != parser_version:
             return False
         try:
-            return parse_utc(record.source_updated_at) < parse_utc(before["source_updated_at"])
+            kept = parse_utc(before["source_updated_at"])
+            return parse_utc(record.source_updated_at) < kept <= parse_utc(now) + timedelta(hours=1)
         except ValueError:
             return False
 
-    def _older_version(self, before: sqlite3.Row, record: Record, parser_version: str, content_sha: str) -> bool:
+    def _older_version(self, before: sqlite3.Row, record: Record, parser_version: str, content_sha: str, now: str) -> bool:
         """V51 R36: a stale copy at the source — an earlier last change and content GI already kept as an earlier revision.
         New content with an earlier stamp (e.g. two changes inside the repeated hour of the autumn clock change, read from
         Warsaw wall time) is still a revision."""
-        return self._stamp_older(before, record, parser_version) and self.db.execute(
+        return self._stamp_older(before, record, parser_version, now) and self.db.execute(
             "SELECT 1 FROM record_revisions WHERE canonical_id=? AND content_sha256=? AND revision<?",
             (record.canonical_id, content_sha, before["revision"])).fetchone() is not None
 
@@ -696,10 +698,11 @@ class SourceStore:
                 self.db.execute(
                     "UPDATE records SET last_fetched_at=?,source_updated_at=COALESCE(?,source_updated_at),api_url=?,"
                     "parser_version=? WHERE canonical_id=?",
-                    (now, before["source_updated_at"] if self._stamp_older(before, record, parser_version) else record.source_updated_at,
+                    (now, before["source_updated_at"] if self._stamp_older(before, record, parser_version, now)
+                     else record.source_updated_at,
                      record.api_url, parser_version, record.canonical_id))
                 return "UNCHANGED"
-            if self._older_version(before, record, parser_version, content_sha):
+            if self._older_version(before, record, parser_version, content_sha, now):
                 # V51 R36: odpowiedź z nieaktualnej kopii u źródła (wcześniejsza chwila zmiany, treść jednej z dawnych rewizji,
                 # ten sam czytnik) nie cofa rekordu i nie jest korektą; następny aktualny odczyt jest UNCHANGED. Liczona jak bez
                 # zmian (RunContext).
