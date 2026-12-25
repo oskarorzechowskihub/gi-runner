@@ -21,6 +21,7 @@ from .store import SourceStore, StoreError, is_store_failure, parse_utc, utc_tex
 
 PREFIX = "/api/gi/v1"
 MAX_LIMIT = 200
+MAX_OFFSET = 100_000
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 # GI-037: one validator for every `since` — ASCII digits, a real calendar day and time, UTC written as Z (no offsets)
 _SINCE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$")
@@ -199,7 +200,7 @@ class Api:
             offset = int(query.get("offset", 0))
         except ValueError as exc:
             raise ApiError(400, "INVALID_PAGING") from exc
-        if not 1 <= limit <= MAX_LIMIT or not 0 <= offset <= 100_000:
+        if not 1 <= limit <= MAX_LIMIT or not 0 <= offset <= MAX_OFFSET:
             raise ApiError(400, "INVALID_PAGING")
         return limit, offset
 
@@ -235,8 +236,11 @@ class Api:
         return value
 
     @staticmethod
-    def next_offset(offset: int, limit: int, more: bool) -> int | None:
-        return offset + limit if more else None
+    def _continuation(offset: int, limit: int, more: bool) -> dict[str, Any]:
+        # Clamping would repeat rows. Distinguish a capped page from exhaustion.
+        if more and offset + limit > MAX_OFFSET:
+            return {"next_offset": None, "truncated": True}
+        return {"next_offset": offset + limit if more else None}
 
     def today(self) -> date:
         return self.now().astimezone(WARSAW).date()
@@ -312,7 +316,7 @@ class Api:
                 row["document_url"] = urls.get(key)
             else:
                 row["title"], row["document_url"] = series_info.get(key, (key, None))
-        return ({"changes": rows, "limit": limit, "offset": offset, "next_offset": self.next_offset(offset, limit, more)},
+        return ({"changes": rows, "limit": limit, "offset": offset, **self._continuation(offset, limit, more)},
                 tuple(self.adapters))
 
     def events(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
@@ -323,7 +327,7 @@ class Api:
         since = self.since(query.get("since"))
         rows = store.events(since=since, log_class=log_class, limit=limit + 1, offset=offset)
         return ({"events": rows[:limit], "limit": limit, "offset": offset,
-                 "next_offset": self.next_offset(offset, limit, len(rows) > limit)}, ())
+                 **self._continuation(offset, limit, len(rows) > limit)}, ())
 
     def history(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         canonical_id = query.get("id", "")
@@ -380,7 +384,7 @@ class Api:
                 f"FROM records WHERE canonical_id IN ({marks})", page)}
             hits = [by_id[key] for key in page]
         return ({"query": query.get("q"), "results": hits, "limit": limit, "offset": offset,
-                 "next_offset": self.next_offset(offset, limit, len(keys) > limit)}, tuple(self.adapters))
+                 **self._continuation(offset, limit, len(keys) > limit)}, tuple(self.adapters))
 
     # (kind, record type, order, cap, range condition, single-day condition) — a long range can hold hundreds of committee
     # sittings (207 for 15 XI-30 XII 2026)
