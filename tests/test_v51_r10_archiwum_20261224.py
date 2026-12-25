@@ -78,10 +78,11 @@ class ArchiveGaps(unittest.TestCase):
 
     def test_a_clock_set_back_does_not_turn_a_good_archive_into_a_damaged_one(self):
         behind = mock.Mock(wraps=datetime, now=lambda _zone=None: datetime(2026, 1, 1, 12, 0, tzinfo=WARSAW))
-        with mock.patch.object(drive, "datetime", behind), mock.patch.object(delivery, "datetime", behind):
+        used = delivery.import_module("Deliver-GiDrive")      # ten egzemplarz modułu czyta delivered_state
+        with mock.patch.object(used, "datetime", behind), mock.patch.object(delivery, "datetime", behind):
             self.assertEqual(delivery.archive_gaps(self.folder), {})
             with self.assertRaises(ValueError):      # dostarczenie nadal czeka na zamknięcie wydania
-                drive.verify_package(self.folder / "2026-12-05", date(2026, 12, 5))
+                used.verify_package(self.folder / "2026-12-05", date(2026, 12, 5))
 
     def test_unexpected_content_of_a_package_file_is_damage_not_a_crash(self):
         path = self.folder / "2026-12-05"
