@@ -76,7 +76,9 @@ class WdiInvariants(Base):
         result, run, notes = self.go(WorldBankCoreIndicators(), {
             population: [wdi_row(population, "2024", -12), wdi_row(population, "2023", 0)],
             access: [wdi_row(access, "2024", 125), wdi_row(access, "2023", 100.0001)]})
-        self.assertEqual(result.status, "OK_NO_CHANGE", run)
+        # R52-GI-131: dostęp do prądu stracił wszystkie wartości, więc to nie „bez zmian”; ludność ma jeszcze rok 2023
+        self.assertEqual((result.status, notes.get("partial_reason"), notes.get("series_without_values")),
+                         ("PARTIAL", "SERIES_WITHOUT_VALUES", [access]), run)
         self.assertEqual(run["rejected"], 3, run)
         self.assertEqual(self.reasons(notes), ["INVARIANT:EG.ELC.ACCS.ZS:0..100", "INVARIANT:EG.ELC.ACCS.ZS:0..100",
                                                "INVARIANT:SP.POP.TOTL:>=0"], notes)
