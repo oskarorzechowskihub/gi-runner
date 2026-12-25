@@ -301,6 +301,10 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
             kept_events.append({**pick(e, EVENT_KEYS), "verification": e["verification"]["status"]})
         else:
             excluded["events_without_rights"] += 1
+    def allowed(sid):
+        return ok(sid) and (production is None or sid in production)
+
+    context_sources = set()
     kept_cases = []
     for c in feed["cases"]:
         members = [events.get(i) or stats_by_id.get(i) for i in c["items"]]
@@ -309,12 +313,29 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
                 or c.get("anchor_public") is False:
             excluded["cases_with_restricted_items"] += 1
             continue
+        sources = c.get("_record_sources")
+        if sources is not None and c.get("anchor") in sources:
+            anchor_source = sources[c["anchor"]]
+            if not allowed(anchor_source):
+                excluded["cases_with_restricted_items"] += 1
+                continue
+            context_sources.add(anchor_source)
         kept = pick(c, ("case_id", "title", "topic", "geo", "importance", "why", "related_earlier", "related_withheld", "verification",
                         "items", "linked_records", "linked_withheld", "draft"))
         if "related_earlier" in kept:   # history: only records of sources this package may carry (rights of the package, not of the feed)
-            shown = [r for r in kept["related_earlier"] if ok(r.get("source_id"))]
+            shown = [r for r in kept["related_earlier"] if allowed(r.get("source_id"))]
             kept["related_withheld"] = kept.get("related_withheld", 0) + len(kept["related_earlier"]) - len(shown)
             kept["related_earlier"] = shown
+            context_sources.update(r["source_id"] for r in shown)
+        if sources is not None and kept.get("linked_records"):
+            links = []
+            for key in kept["linked_records"]:
+                sid = sources.get(key)
+                if allowed(sid):
+                    links.append(key)
+                    context_sources.add(sid)
+            kept["linked_withheld"] = kept.get("linked_withheld", 0) + len(kept["linked_records"]) - len(links)
+            kept["linked_records"] = links
         kept_cases.append(kept)
     kept_ids = {c["case_id"] for c in kept_cases}
     plan = feed["edition_plan"]
@@ -338,7 +359,7 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
         excluded["revisions_without_production_profile"] = sum(1 for s in revisions if s["source_id"] not in production)
         revisions = [s for s in revisions if s["source_id"] in production]
     kept_revisions = stats(revisions)
-    used_sources = sorted({e["source_id"] for e in kept_events} | {s["source_id"] for s in releases if ok(s["source_id"])}
+    used_sources = sorted(context_sources | {e["source_id"] for e in kept_events} | {s["source_id"] for s in releases if ok(s["source_id"])}
                           | {s["source_id"] for s in kept_revisions} | {a["source_id"] for a in ahead})
     return {
         "contract": CONTRACT, "role": "Wejście GI dla redakcji Świata Dzisiaj (właściciel + Claude, czat „gazety”; cutoff 20:45 Europe/Warsaw). Nie jest wydaniem ani pełnym researchem.",
