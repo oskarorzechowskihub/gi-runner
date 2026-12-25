@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import re
 
 from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter
@@ -24,10 +24,34 @@ CORRECTED = re.compile(r"^CORRECTED\s*$", re.M)
 # A watch withdrawn or superseded (WATA20:1144 cancels 1143): its own message type, not a watch without a scale.
 CANCEL = re.compile(r"^CANCEL WATCH: Geomagnetic Storm Category (G[1-5])(?: or Greater)? Predicted\s*$", re.M | re.I)
 CANCEL_SERIAL = re.compile(r"^Cancel Serial Number: ([1-9]\d{0,9})\s*$", re.M)
+# A watch says itself that it replaces the earlier ones "in effect" (template in NWS Instruction 10-1101) and lists the level
+# expected for each of the next days. In effect = until the last day with a storm: a watch that ran out before is left alone.
+REPLACES = re.compile(r"^THIS SUPERSEDES ANY/ALL PRIOR WATCHES IN EFFECT\s*$", re.M | re.I)
+DAYS = re.compile(r"^Highest Storm Level Predicted by Day:\s*\r?\n(.+)$", re.M | re.I)
+DAY = re.compile(r"\b([A-Z][a-z]{2}) +(\d{1,2}) *: *G[1-5]\b")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 NOTE_LIMIT = 25
 WATCH_TITLE = "Prognoza burzy geomagnetycznej "
 CANCELLED_NOTE = " — odwołana"
 WATCH_CANCELLED = "WATCH_CANCELLED"        # V51 R48-01: the state of a watch NOAA withdrew; its earlier versions stay in the history
+SUPERSEDED_NOTE = " — zastąpiona nowszą"
+WATCH_SUPERSEDED = "WATCH_SUPERSEDED"      # V51 GI-154 (owner's decision 14): NOAA issued a newer watch while this one was in effect
+
+
+def last_storm_day(message: str, issued: datetime) -> str | None:
+    """ISO date of the last day for which the watch expects a storm; None when the message does not say it readably."""
+    listed = DAYS.search(message)
+    found = DAY.findall(listed[1]) if listed else []
+    if not found or found[-1][0] not in MONTHS:
+        return None
+    for year in (issued.year, issued.year + 1):        # the message gives no year: "Jan 02" in a watch of 31 December
+        try:
+            day = date(year, MONTHS.index(found[-1][0]) + 1, int(found[-1][1]))
+        except ValueError:
+            continue
+        if 0 <= (day - issued.date()).days <= 7:
+            return day.isoformat()
+    return None
 
 
 class NoaaSpaceWeather(SourceAdapter):
@@ -37,7 +61,7 @@ class NoaaSpaceWeather(SourceAdapter):
     homepage = PRODUCTS
     documentation_url = FEED
     allowed_hosts = ("services.swpc.noaa.gov",)
-    parser_version = "noaa-swpc-geomagnetic/2"     # /2: reads cancellations; the first run with it re-reads 21 days, no news
+    parser_version = "noaa-swpc-geomagnetic/3"     # /2: cancellations, /3: superseded; the first run with it re-reads 21 days, no news
     domain = "space-weather"
     rights = Rights(
         ref="gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#noaa-swpc-geomagnetic",
@@ -54,6 +78,7 @@ class NoaaSpaceWeather(SourceAdapter):
             raise SchemaError("NOAA_ALERTS_SHAPE", FEED)
         now = ctx.now()
         versions: dict[str, list[tuple[datetime, bool, Record, str]]] = {}
+        in_effect: dict[tuple[str, str], tuple[str | None, bool]] = {}     # (identity, moment) -> last storm day, replaces the earlier
         withdrawn: dict[str, tuple[str, str]] = {}          # identity of a cancellation -> (moment, watch), its latest version
         for index, row in enumerate(rows):
             product, message = row.get("product_id"), row.get("message")
@@ -108,6 +133,8 @@ class NoaaSpaceWeather(SourceAdapter):
                 response_sha256=receipt.sha256,
             )
             versions.setdefault(identifier, []).append((moment, bool(CORRECTED.search(message)), candidate, where))
+            if watch:
+                in_effect[identifier, utc_text(moment)] = last_storm_day(message, moment), bool(REPLACES.search(message))
         seen: dict[str, Record] = {}
         conflicts = 0
         for identifier, group in versions.items():
@@ -138,27 +165,32 @@ class NoaaSpaceWeather(SourceAdapter):
         cancellations: dict[str, list[tuple[str, str]]] = {}
         for own, (at, identifier) in withdrawn.items():
             cancellations.setdefault(identifier, []).append((at, own.partition(":")[2]))
+        replacing = sorted((record.published_at, identifier) for identifier, record in seen.items()
+                           if in_effect.get((identifier, record.published_at), (None, False))[1])
         with ctx.unit():
             for identifier in {**seen, **cancellations}:
-                record = self._with_cancellation(ctx, identifier, seen.get(identifier), cancellations.get(identifier, []),
-                                                 receipt.sha256)
+                issued = seen.get(identifier)
+                last = in_effect.get((identifier, issued.published_at), (None, False))[0] if issued else None
+                newer = [entry for entry in replacing if last and issued.published_at < entry[0] and entry[0][:10] <= last]
+                record = self._as_left_by_noaa(ctx, identifier, issued, cancellations.get(identifier, []), newer, receipt.sha256)
                 if record is not None:
                     ctx.put_record(record)
 
-    def _with_cancellation(self, ctx: RunContext, identifier: str, issued: Record | None, cancellations: list[tuple[str, str]],
-                           response_sha256: str) -> Record | None:
-        """V51 R48-01: the bulletin as NOAA leaves it after this answer: as issued, or withdrawn.
+    def _as_left_by_noaa(self, ctx: RunContext, identifier: str, issued: Record | None, cancellations: list[tuple[str, str]],
+                         newer: list[tuple[str, str]], response_sha256: str) -> Record | None:
+        """V51 R48-01, GI-154: the bulletin as NOAA leaves it after this answer: as issued, withdrawn, or replaced by a newer watch.
 
         A cancelled watch is a new version of the same bulletin (the store keeps the earlier ones). The first cancellation
         stored settles it: the feed drops old messages one by one, so a watch still listed without its cancellation does not
         become current again. A version NOAA issued after the cancellation does, until that one is cancelled too.
+        The same holds for the first newer watch issued while this one was in effect. A cancellation says more, so it goes first.
         None: a cancellation of a watch GI never had."""
         stored = ctx.store.record("noaa:swpc:" + identifier) if identifier.startswith("WATA") else None
         if issued is None and stored:
             payload = {name: stored["payload"][name] for name in ("code", "serial", "scale")}
             issued = Record(
                 canonical_id=stored["canonical_id"], record_type=stored["record_type"], source_id=self.source_id,
-                source_record_id=identifier, title=stored["title"].removesuffix(CANCELLED_NOTE), document_url=stored["document_url"],
+                source_record_id=identifier, title=stored["title"].removesuffix(CANCELLED_NOTE).removesuffix(SUPERSEDED_NOTE), document_url=stored["document_url"],
                 api_url=stored["api_url"], occurred_at=stored["occurred_at"], published_at=stored["published_at"], status="WATCH",
                 payload=payload, response_sha256=response_sha256)
         if issued is None:
@@ -167,7 +199,12 @@ class NoaaSpaceWeather(SourceAdapter):
         if stored and stored["status"] == WATCH_CANCELLED:
             known.insert(0, (stored["payload"]["cancelled_at"], stored["payload"]["cancelled_by"]))
         cancellation = next((entry for entry in known if entry[0] >= issued.published_at), None)
-        if cancellation is None:
+        if cancellation is not None:
+            return replace(issued, status=WATCH_CANCELLED, title=issued.title + CANCELLED_NOTE,
+                           payload={**issued.payload, "cancelled_at": cancellation[0], "cancelled_by": cancellation[1]})
+        if stored and stored["status"] == WATCH_SUPERSEDED and stored["payload"]["superseded_at"] >= issued.published_at:
+            newer = [(stored["payload"]["superseded_at"], stored["payload"]["superseded_by"])]
+        if not newer:
             return issued
-        return replace(issued, status=WATCH_CANCELLED, title=issued.title + CANCELLED_NOTE,
-                       payload={**issued.payload, "cancelled_at": cancellation[0], "cancelled_by": cancellation[1]})
+        return replace(issued, status=WATCH_SUPERSEDED, title=issued.title + SUPERSEDED_NOTE,
+                       payload={**issued.payload, "superseded_at": newer[0][0], "superseded_by": newer[0][1]})
