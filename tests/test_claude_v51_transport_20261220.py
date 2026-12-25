@@ -379,7 +379,8 @@ class AttemptBound(unittest.TestCase):
         with mock.patch.object(transport, '_resolve_public', return_value=[]), \
                 mock.patch.object(transport, '_PinnedConnection', Conn), mock.patch.object(transport, '_read_capped', read):
             transport.https_sender('https://api.example.gov.pl/x', {}, 20.0, 100)
-        self.assertLessEqual(seen['read_deadline'] - t0, 20.0 + 0.5)
+        self.assertLessEqual(t0 + 20.0, seen['read_deadline'])
+        self.assertLessEqual(seen['read_deadline'], time.monotonic() + 20.0)     # liczona w trakcie wywołania, ile by ono nie trwało
         self.assertEqual(seen['deadline'], seen['read_deadline'])
 
     def test_redirect_hops_share_the_attempt_limit(self):
@@ -419,32 +420,31 @@ class BoundedDns(unittest.TestCase):
     """GI-035 (R): getaddrinfo w ograniczonej liczbie wątków, czekanie najwyżej do końca limitu próby."""
 
     def test_blocked_resolver_returns_within_the_limit_and_slots_do_not_leak(self):
-        release = threading.Event()
+        release, looking = threading.Event(), threading.Semaphore(0)
         calls = []
 
         def stuck(*a, **k):
             calls.append(1)
+            looking.release()
             release.wait(10)
             return [(2, 1, 6, '', ('93.184.216.34', 443))]
-        t0 = time.monotonic()
         for _ in range(transport.DNS_WORKERS):
-            with self.assertRaises(TransportError) as e:
+            with self.assertRaises(TransportError) as e:       # czekanie bez limitu oddałoby po 10 s adresy, a nie błąd
                 transport._getaddrinfo_bounded('api.example.gov.pl', 0.05, stuck)
             self.assertEqual(e.exception.code, 'DNS_TIMEOUT')
-        with self.assertRaises(TransportError):                # wszystkie miejsca zajęte: bez nowego wątku
-            transport._getaddrinfo_bounded('api.example.gov.pl', 5, stuck)
-        self.assertEqual(len(calls), transport.DNS_WORKERS)
-        self.assertLess(time.monotonic() - t0, 2)
+            self.assertTrue(looking.acquire(timeout=10))       # limit 0,05 s mija też, zanim wątek zdąży zapytać
+        t0 = time.monotonic()
+        with self.assertRaises(TransportError) as e:           # wszystkie miejsca zajęte: bez nowego wątku i bez czekania do limitu
+            transport._getaddrinfo_bounded('api.example.gov.pl', 60, stuck)
+        self.assertLess(time.monotonic() - t0, 30)
+        self.assertEqual((e.exception.code, len(calls)), ('DNS_TIMEOUT', transport.DNS_WORKERS))
         release.set()
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                infos = transport._getaddrinfo_bounded('api.example.gov.pl', 1, lambda *a, **k: [(2, 1, 6, '', ('93.184.216.34', 443))])
-                break
-            except TransportError:
-                time.sleep(0.05)
+        for thread in threading.enumerate():                   # koniec zapytań oddaje miejsca
+            if thread.name == 'gi-dns':
+                thread.join(10)
+        infos = transport._getaddrinfo_bounded('api.example.gov.pl', 20.0, lambda *a, **k: [(2, 1, 6, '', ('93.184.216.34', 443))])
         self.assertEqual(infos[0][4][0], '93.184.216.34')
-        self.assertEqual(transport._resolve_public('api.example.gov.pl', 1, lambda *a, **k: infos)[0][1][0], '93.184.216.34')
+        self.assertEqual(transport._resolve_public('api.example.gov.pl', resolver=lambda *a, **k: infos)[0][1][0], '93.184.216.34')
 
     def test_zero_time_left_starts_no_lookup(self):
         calls = []

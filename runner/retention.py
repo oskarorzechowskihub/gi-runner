@@ -1,6 +1,7 @@
 """DEC-17 krok 2: kompakcja bazy GI i retencja danych operacyjnych. Domyślnie nieaktywne. Tylko biblioteka standardowa.
 
-Pułap magazynu xz-ab to MAX_PARTS × PART_BYTES po kompresji. Pomiar na rzeczywistej generacji 1739 (17 XII 2026):
+Magazyn xz-ab ma dwa pułapy: RAW_READ_LIMIT rozpakowanej bazy (kończy się pierwszy) i MAX_PARTS × PART_BYTES po kompresji.
+Pomiar na rzeczywistej generacji 1739 (17 XII 2026):
 - `compact`: VACUUM INTO + xz preset 9 (słownik 64 MiB zamiast 8 MiB). Te same dane logiczne, 7,09 → 5,77 MB po xz,
   dekompresja bez zmian (0,4 s); czytelnicy niczego nie zmieniają (lzma.decompress czyta parametry z nagłówka strumienia).
 - retencja: `runs`, `fetch_receipts` i `event_log` (tylko klasa operational) starsze niż KEEP_DAYS to ok. 18 % bazy po xz.
@@ -15,6 +16,9 @@ Zasady retencji:
 - chronione przebiegi każdego źródła (od nich zależą luki w pakiecie i Check-GiRunner24h): ostatni, wskazany w
   source_state.last_run_id i ostatni udany (OK / OK_NO_CHANGE) zakończony najpóźniej PROTECT_SUCCESS_BEFORE temu — razem
   z ich potwierdzeniami pobrań; KAŻDY przebieg niezakończony (finished_at IS NULL) razem z potwierdzeniami (GI-055);
+- dowód utrwalonych rewizji (GI-I15): dla każdej pary (źródło, skrót odpowiedzi) rekordu, rewizji albo odczytu serii
+  zostaje najwcześniejsze potwierdzenie pobrania — receipt_bound (status VERIFIED, potwierdzenia między źródłami) daje po
+  retencji ten sam wynik co przed nią;
 - archiwum JSON Lines: rekordy rozdziela wyłącznie LF (GI-023) — U+0085/U+2028/U+2029 w wartościach to treść, nie koniec
   linii; restore rozlicza wiersze wstawione, identyczne i konfliktowe (GI-024), a błąd ograniczenia cofa całość;
 - samo DELETE nie zmniejsza bazy (zwolnione strony zostają w pliku ze starą treścią, secure_delete jest wyłączone),
@@ -43,7 +47,8 @@ MODES = ('off', 'plan', 'apply')
 # tabela, kolumna czasu, klucz (kolejność w archiwum), dodatkowy warunek
 TABLES = (
     ('runs', 'started_at', 'run_id', 'finished_at IS NOT NULL AND run_id NOT IN (SELECT run_id FROM temp.keep_runs)'),
-    ('fetch_receipts', 'requested_at', 'fetch_id', 'run_id NOT IN (SELECT run_id FROM temp.keep_runs)'),
+    ('fetch_receipts', 'requested_at', 'fetch_id', 'run_id NOT IN (SELECT run_id FROM temp.keep_runs) '
+                                                   'AND fetch_id NOT IN (SELECT fetch_id FROM temp.keep_receipts)'),
     ('event_log', 'occurred_at', 'event_id', "log_class = 'operational'"),
 )
 
@@ -110,6 +115,28 @@ def _select(con, now, keep_days):
         FROM (SELECT DISTINCT source_id FROM runs) AS s
     """, (*OK_STATUSES, protect_before))
     con.execute('DELETE FROM temp.keep_runs WHERE run_id IS NULL')
+    # GI-I15: dowód utrwalonych rewizji. receipt_bound (GI-057: verify, confirmation, evidence.receipt) uznaje skrót odpowiedzi
+    # rekordu, jego rewizji albo odczytu serii tylko z potwierdzeniem pobrania tego źródła zapisanym najpóźniej w chwili
+    # `until`. Dla każdej takiej pary (źródło, skrót) zostaje więc najwcześniejsze potwierdzenie — rozstrzyga każdą chwilę
+    # tak samo jak przed retencją. Późniejsze duplikaty skrótu i potwierdzenia bez utrwalonych danych idą do archiwum.
+    con.execute('CREATE TEMP TABLE IF NOT EXISTS evidence(source_id TEXT NOT NULL, digest TEXT NOT NULL, '
+                'PRIMARY KEY(source_id, digest)) WITHOUT ROWID')
+    con.execute('DELETE FROM temp.evidence')
+    con.execute('INSERT OR IGNORE INTO temp.evidence SELECT source_id, response_sha256 FROM records')
+    con.execute('INSERT OR IGNORE INTO temp.evidence SELECT r.source_id, v.response_sha256 FROM record_revisions AS v '
+                'JOIN records AS r ON r.canonical_id = v.canonical_id')
+    con.execute('INSERT OR IGNORE INTO temp.evidence SELECT s.source_id, o.response_sha256 FROM observations AS o '
+                'JOIN series AS s ON s.series_id = o.series_id')
+    con.execute('CREATE TEMP TABLE IF NOT EXISTS keep_receipts(fetch_id INTEGER PRIMARY KEY)')
+    con.execute('DELETE FROM temp.keep_receipts')
+    con.execute("""
+        INSERT OR IGNORE INTO temp.keep_receipts
+        SELECT fetch_id FROM (
+            SELECT f.fetch_id, ROW_NUMBER() OVER (PARTITION BY f.source_id, f.response_sha256
+                                                  ORDER BY f.requested_at, f.fetch_id) AS n
+            FROM fetch_receipts AS f JOIN temp.evidence AS e ON e.source_id = f.source_id AND e.digest = f.response_sha256)
+        WHERE n = 1
+    """)
     return cutoff
 
 
@@ -128,9 +155,11 @@ def plan(con, now, keep_days=KEEP_DAYS):
         rows = {name: con.execute(f'SELECT COUNT(*) FROM {name} WHERE {_where(name)[0]}', (cutoff,)).fetchone()[0]
                 for name, *_ in TABLES}
         protected = con.execute('SELECT COUNT(*) FROM temp.keep_runs').fetchone()[0]
+        evidence = con.execute('SELECT COUNT(*) FROM temp.keep_receipts').fetchone()[0]
     finally:
         con.rollback()
-    return {'cutoff': cutoff, 'keep_days': keep_days, 'rows': rows, 'protected_runs': protected}
+    return {'cutoff': cutoff, 'keep_days': keep_days, 'rows': rows, 'protected_runs': protected,
+            'protected_receipts': evidence}
 
 
 def build_archive(con, cutoff, header):
@@ -248,6 +277,8 @@ def restore(db_path, blob):
     - klucz istnieje i wszystkie kolumny archiwum są równe → identical (nic nie zapisane);
     - klucz istnieje z inną treścią → conflict: istniejący wiersz zostaje nietknięty, status HOLD_RESTORE_CONFLICT
       (decyzja operatora), a `conflicts` wymienia tabelę i klucz (najwyżej 50);
+    - przebiegi wracają przed wszystkie obecne, od najstarszego: ostatni zapisany (rowid) mówi o przyczynie przerwy i o terminie źródła;
+      kilka archiwów przywracać od najnowszego, wtedy cała kolejność jest zachowana;
     Każde naruszenie ograniczenia (NOT NULL, CHECK, UNIQUE, klucz obcy), nieznana kolumna albo niezgodny odczyt zwrotny =
     ROLLBACK całości i RestoreFailed: baza dokładnie taka jak przed wywołaniem."""
     try:
@@ -265,6 +296,9 @@ def restore(db_path, blob):
         known = {name: {row[1] for row in con.execute(f'PRAGMA table_info("{name}")')} for name in keys}
         report = {'rows': len(rows), 'inserted': 0, 'identical': 0, 'conflict': 0, 'conflicts': []}
         written = []
+        dawne = sorted((item['row'] for item in rows if item['table'] == 'runs'), key=lambda row: (str(row.get('started_at')), str(row.get('run_id'))))
+        pierwszy = con.execute('SELECT MIN(rowid) FROM runs').fetchone()[0] if known['runs'] else None      # bez tabeli odmawia pętla niżej
+        miejsce = {str(row.get('run_id')): (1 if pierwszy is None else pierwszy) - len(dawne) + i for i, row in enumerate(dawne)}
         seen_keys = set()
         for item in rows:
             table, row = item['table'], item['row']
@@ -284,7 +318,10 @@ def restore(db_path, blob):
             current = con.execute(f'SELECT {names} FROM "{table}" WHERE "{key}" = ?', (row[key],)).fetchone()
             if current is None:
                 try:
-                    con.execute(f'INSERT INTO "{table}" ({names}) VALUES ({", ".join("?" * len(columns))})', values)
+                    if table == 'runs':
+                        con.execute(f'INSERT INTO runs (rowid, {names}) VALUES (?, {", ".join("?" * len(columns))})', (miejsce[str(value)], *values))
+                    else:
+                        con.execute(f'INSERT INTO "{table}" ({names}) VALUES ({", ".join("?" * len(columns))})', values)
                 except sqlite3.Error as error:
                     raise RestoreFailed(f'{table} {row[key]}: {type(error).__name__}: {error}') from error
                 written.append((table, key, row[key], names, values))
@@ -333,7 +370,7 @@ def run(db_path, mode, *, compact_enabled, layout, now, put, get, generation, la
                 con.close()
         except (OSError, sqlite3.Error, ValueError) as error:
             return {'status': 'HOLD_PLAN_FAILED', 'reason': type(error).__name__, 'date': today}
-    if not compact_enabled or layout != 'xz-ab':
+    if not compact_enabled or layout == 'gzip-legacy':
         return {'status': 'HOLD_REQUIRES_COMPACT', 'date': None}
     try:
         return {'date': today, **apply(db_path, now, put=put, get=get, generation=generation, sleep=sleep)}

@@ -122,6 +122,7 @@ class Git(unittest.TestCase):
         self.sh("git", "clone", "-q", str(self.origin), str(path))
         self.sh("git", "-C", str(path), "config", "user.name", "test")
         self.sh("git", "-C", str(path), "config", "user.email", "test@example.invalid")
+        self.sh("git", "-C", str(path), "config", "commit.gpgsign", "false")   # niezależnie od podpisu ustawionego u wykonawcy
         return path
 
     def commit(self, repo: Path, name: str, text: str, message: str, when: str) -> str:

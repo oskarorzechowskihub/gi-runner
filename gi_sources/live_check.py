@@ -17,9 +17,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from .registry import build_adapters
+from .registry import build_adapters, store_path
 from .runner import run_source, utc_now
-from .store import SourceStore, utc_text
+from .store import SourceStore, replaces_database, utc_text
 from .transport import HttpClient, TransportError
 
 
@@ -44,9 +44,9 @@ def check_votings(store: SourceStore, adapter: Any) -> list[dict[str, Any]]:
     data, _response = _client(adapter).get_json(row["api_url"])
     payload = json.loads(row["payload_json"])
     pairs = {"yes": "yes", "no": "no", "abstain": "abstain", "notParticipating": "not_participating"}
-    return [{"what": "%s tally" % row["canonical_id"], "source": {key: data[key] for key in pairs},
+    return [{"what": "%s tally" % row["canonical_id"], "source": {key: data.get(key) for key in pairs},
              "stored": {key: payload[value] for key, value in pairs.items()},
-             "match": all(data[key] == payload[value] for key, value in pairs.items())}]
+             "match": all(data.get(key) == payload[value] for key, value in pairs.items())}]
 
 
 def check_processes(store: SourceStore, adapter: Any) -> list[dict[str, Any]]:
@@ -55,7 +55,8 @@ def check_processes(store: SourceStore, adapter: Any) -> list[dict[str, Any]]:
     if row is None:
         return [{"what": "latest process", "source": None, "stored": None, "match": False}]
     data, _response = _client(adapter).get_json(row["api_url"])
-    expected = "PASSED" if data.get("passed") else ("CLOSED_WITHOUT_ADOPTION" if data.get("closureDate") else "IN_PROGRESS")
+    expected = "PASSED" if data.get("passed") else "IN_PROGRESS" if not data.get("closureDate") else \
+        "CLOSED_WITHOUT_ADOPTION" if data.get("passed") is False else "UNKNOWN"
     return [{"what": "%s title and state" % row["canonical_id"], "source": [data["title"][:80], expected],
              "stored": [row["title"][:80], row["status"]], "match": data["title"][:80] == row["title"][:80] and expected == row["status"]}]
 
@@ -102,7 +103,7 @@ def check_members(store: SourceStore, adapter: Any) -> list[dict[str, Any]]:
     payload = json.loads(row["payload_json"])
     return [{"what": "%s club and mandate" % row["canonical_id"], "source": [data.get("club"), data.get("active")],
              "stored": [payload["club"], payload["active"]],
-             "match": data.get("club") == payload["club"] and (data.get("active") is True) == payload["active"]}]
+             "match": data.get("club") == payload["club"] and data.get("active") is payload["active"]}]
 
 
 def check_proceedings(store: SourceStore, adapter: Any) -> list[dict[str, Any]]:
@@ -172,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     unknown = [source_id for source_id in selected if source_id not in adapters]
     if unknown:
         parser.error("unknown source: " + ", ".join(unknown))
+    if replaces_database(args.out, store_path()):
+        parser.error("--out would replace a SQLite database, its side file or a file that cannot be read to check it")
     directory = Path(tempfile.mkdtemp(prefix="gi-sources-live-"))
     report: dict[str, Any] = {"started_at": utc_text(utc_now()), "sources": {}}
     try:

@@ -54,11 +54,14 @@ class UsTreasuryDebtToPenny(SourceAdapter):
             raise SchemaError("ROOT_TYPE", "treasury")
         if meta.get("total-pages") not in (0, 1) or meta.get("total-count") != len(rows):
             raise SchemaError("PAGINATION", "treasury")                # a second page would mean rows were cut off
+        if not rows:
+            raise SchemaError("EMPTY_RESULT", "treasury")              # V51 R39-05: 400 days of a daily series are never empty
         for field, (key, name) in self.FIELDS.items():
             ctx.put_series(Series(series_id="us-treasury:debt:" + key, source_id=self.source_id, source_series_key="debt_to_penny/" + field,
                                   name=name, unit="USD", frequency="D", geo="US", measure="LEVEL", price_basis="NOMINAL", source_url=API,
                                   definition="Debt to the Penny, pole %s (stan na dzień roboczy)." % field, metadata={"human_url": self.homepage}))
         today = ctx.today_warsaw().isoformat()
+        accepted = 0
         with ctx.unit():
             for index, row in enumerate(rows):
                 where = "treasury[%d]" % index
@@ -84,10 +87,15 @@ class UsTreasuryDebtToPenny(SourceAdapter):
                 conflict = self.invariant_conflict(amounts)
                 if conflict:
                     ctx.reject(where, conflict)
+                    if conflict.startswith("INVARIANT:total="):
+                        ctx.mark_partial("INCONSISTENT_TOTAL", retry_early=False)
                     continue
                 for key, text in amounts.items():
                     ctx.put_observation(Observation(series_id="us-treasury:debt:" + key, period=day, period_start=day, period_end=day,
                                                     value_text=text, response_sha256=response.sha256))
+                    accepted += 1
+        if rows and not accepted and not ctx.partial_reason:
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R39-03: days that all fail the format are not "no change"
 
     @classmethod
     def invariant_conflict(cls, amounts: Mapping[str, str]) -> str | None:

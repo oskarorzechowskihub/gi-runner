@@ -94,7 +94,8 @@ class WorldBank(Case):
         adapter = WorldBankCoreIndicators()
         self.script(adapter, {"2022": 100.0, "2024": 120.0})
         self.run_adapter(adapter)
-        export = build_export(self.store, {adapter.source_id: adapter}, now=datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc))
+        export = build_export(self.store, {adapter.source_id: adapter}, permitted={adapter.source_id},
+                              now=datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc))
         entry = next(item for item in export["countries"]["PL"]["indicators"] if item["series_id"] == "worldbank:SP.POP.TOTL:POL")
         self.assertEqual((entry["published_at"], entry["published_at_status"], entry["dataset_updated_at"]),
                          (None, "DATASET_UPDATE_ONLY", DATASET_DAY), entry)

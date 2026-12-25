@@ -37,12 +37,14 @@ _RUN_WIDE_TRANSPORT_ERRORS = frozenset({"REQUEST_BUDGET_EXHAUSTED", "BYTE_BUDGET
 
 _CATALOG = "reference/pinned/system/source_policy/SOURCE_INGESTION_CATALOG_V4.json#sejm-legislative-processes:ALLOW"
 PROCESS_RIGHTS = Rights(
-    ref=_CATALOG, attribution="Źródło: Kancelaria Sejmu, API Sejmu RP", terms_url="https://api.sejm.gov.pl/",
+    ref=_CATALOG, terms_url="https://api.sejm.gov.pl/",
+    attribution="Źródło: Kancelaria Sejmu, API Sejmu RP. Informacja sektora publicznego (ustawa o otwartych danych, Dz.U. 2023 poz. 1524).",
     public_projection="ALLOW",
     note="Official material and public-sector information. Metadata, dates, identifiers and link-outs only.")
 EXTENDED_RIGHTS = Rights(
     ref=_CATALOG + "+scope-extension:owner-order-2026-11-25",
-    attribution="Źródło: Kancelaria Sejmu, API Sejmu RP", terms_url="https://api.sejm.gov.pl/",
+    attribution="Źródło: Kancelaria Sejmu, API Sejmu RP. Informacja sektora publicznego (ustawa o otwartych danych, Dz.U. 2023 poz. 1524).",
+    terms_url="https://api.sejm.gov.pl/",
     public_projection="ALLOW",
     note=("Same legal basis as the reviewed catalog entry (official material, public-sector information). "
           "The pinned entry lists process metadata only; votings, sittings, members, committees and "
@@ -224,10 +226,12 @@ def voting_record(term: int, item: Any, response_sha256: str, where: str) -> Rec
         "voting_number": number, "date_local": local, "kind": kind[:30],
         "title": clean_text(item.get("title"), 500), "topic": clean_text(item.get("topic"), 500),
         "description": clean_text(item.get("description"), 300),
-        "yes": non_negative(item, "yes", where, 0), "no": non_negative(item, "no", where, 0),
-        "abstain": non_negative(item, "abstain", where, 0), "present": non_negative(item, "present", where, 0),
-        "not_participating": non_negative(item, "notParticipating", where, 0),
-        "total_voted": non_negative(item, "totalVoted", where, 0),
+        # The API gives a zero as 0 (also in a quorum check and a vote on a list), so a missing number is unknown: without
+        # yes/no/abstain there is no result to store, without one of the others only that number is unknown.
+        "yes": non_negative(item, "yes", where), "no": non_negative(item, "no", where), "abstain": non_negative(item, "abstain", where),
+        "present": non_negative(item, "present", where) if item.get("present") is not None else None,
+        "not_participating": non_negative(item, "notParticipating", where) if item.get("notParticipating") is not None else None,
+        "total_voted": non_negative(item, "totalVoted", where) if item.get("totalVoted") is not None else None,
         "majority_type": clean_text(item.get("majorityType"), 40),
         "majority_votes": non_negative(item, "majorityVotes", where, 0),
     }
@@ -360,6 +364,11 @@ class SejmVotings(_SejmBase):
                 # max_detail_attempts, so one bad voting never blocks the votes of all the others.
                 self._park(ctx, key, error.code)
                 break
+            if response.status == 200 and self._sheet_short(data):
+                # V51 R37: a list of votes shorter than the result of the same answer is not the sheet: nothing is stored
+                # or erased (replace_votes would drop a complete sheet read before); retried like a failed fetch.
+                self._park(ctx, key, "VOTES_INCOMPLETE")
+                break
             with ctx.unit():
                 if response.status == 200:
                     try:
@@ -406,6 +415,18 @@ class SejmVotings(_SejmBase):
             failures[name] = attempts
             ctx.set_checkpoint("detail_failures", failures)
             ctx.notes.setdefault("details_parked", []).append({"voting": name, "error": code[:60], "attempt": attempts})
+
+    @staticmethod
+    def _sheet_short(data: Any) -> bool:
+        """V51 R37: an electronic voting whose list holds fewer YES, NO or ABSTAIN votes than its own yes/no/abstain; a quorum
+        check (all three are 0, the votes are PRESENT) is compared with its own `present`."""
+        if not isinstance(data, dict) or data.get("kind") != "ELECTRONIC" or not isinstance(data.get("votes"), list):
+            return False
+        cast = [vote.get("vote") for vote in data["votes"] if isinstance(vote, dict)]      # any type: checked row by row later
+        stated = {"YES": data.get("yes"), "NO": data.get("no"), "ABSTAIN": data.get("abstain")}
+        if all(type(count) is int and count == 0 for count in stated.values()):
+            stated = {"PRESENT": data.get("present")}
+        return any(type(count) is int and cast.count(value) < count for value, count in stated.items())
 
     @staticmethod
     def _store_details(ctx: RunContext, term: int, data: Any, response_sha256: str) -> None:
@@ -626,8 +647,8 @@ def flatten_stages(term: int, stages: Any, where: str, depth: int = 0, out: list
                     "canonical_id": tid(term, "voting", sitting, number), "sitting": sitting, "voting_number": number,
                     "date_local": voting.get("date") if isinstance(voting.get("date"), str) else None,
                     "topic": clean_text(voting.get("topic"), 300),
-                    "yes": non_negative(voting, "yes", spot, 0), "no": non_negative(voting, "no", spot, 0),
-                    "abstain": non_negative(voting, "abstain", spot, 0),
+                    "yes": non_negative(voting, "yes", spot), "no": non_negative(voting, "no", spot),
+                    "abstain": non_negative(voting, "abstain", spot),
                     "majority_votes": non_negative(voting, "majorityVotes", spot, 0)}
             except SchemaError:
                 entry["voting"] = None
@@ -644,7 +665,8 @@ def process_record(term: int, item: Any, response_sha256: str, where: str, *,
     title = clean_text(require(item, "title", str, where), 600)
     passed = item.get("passed") if isinstance(item.get("passed"), bool) else None
     closure = date_text(item.get("closureDate"), where + ".closureDate")
-    status = "PASSED" if passed else ("CLOSED_WITHOUT_ADOPTION" if closure else "IN_PROGRESS")
+    # Closed without a word on `passed`: how it ended is not known, and "not adopted" would be a claim of our own.
+    status = "PASSED" if passed else "IN_PROGRESS" if not closure else "CLOSED_WITHOUT_ADOPTION" if passed is False else "UNKNOWN"
     eli = item.get("ELI") if isinstance(item.get("ELI"), str) and _ELI.match(item["ELI"]) else None
     stages = flatten_stages(term, item.get("stages"), where + ".stages")
     rcl_number = clean_text(item.get("rclNum"), 40)
@@ -735,7 +757,9 @@ class SejmLegislation(_SejmBase):
 
     def run(self, ctx: RunContext) -> None:
         term = current_term(ctx)
-        since = ctx.checkpoint("modified_since") or local_stamp(ctx.now() - timedelta(days=self.initial_days))
+        since = ctx.checkpoint("modified_since")
+        if not since or since > wall_ceiling(ctx.now()):        # GI-I43: a cursor of a clock that ran ahead skips real changes
+            since = local_stamp(ctx.now() - timedelta(days=self.initial_days))
         # The list is ordered by print number whatever sort is requested (checked against the
         # live API), so the cursor is the start time of a complete pass, not a position in it.
         pass_started = local_stamp(ctx.now() - timedelta(minutes=10))
@@ -791,19 +815,28 @@ class SejmLegislation(_SejmBase):
                 failed, failed_count = error, failed_count + 1
                 continue
             answered += 1
+            # The detail states its own last change: earlier than the listing's, it is a stale copy at the source. It is kept
+            # under its own mark and asked for again later; under the listing's mark the real change would never be fetched.
+            own = detail.get("changeDate") if response.status == 200 and isinstance(detail, dict) else None
+            stale = (isinstance(own, str) and bool(_LOCAL_DATETIME.match(own)) and bool(_LOCAL_DATETIME.match(mark))
+                     and own[:19] < mark[:19])
             with ctx.unit():
                 if response.status != 200:
                     ctx.reject("process/" + number, "NOT_FOUND")
                 else:
                     try:
-                        record, links = process_record(term, detail, response.sha256, "process", header_mark=mark)
+                        record, links = process_record(term, detail, response.sha256, "process",
+                                                       header_mark=own if stale else mark)
                     except SchemaError as error:
                         ctx.reject("process/" + number, error.code)
                     else:
                         ctx.put_record(record)
                         for link in links:
                             ctx.put_link(link)
-                self._settle(ctx, number)
+                if not stale:
+                    self._settle(ctx, number)
+            if stale:
+                self._defer(ctx, number, mark, "DETAIL_OLDER_THAN_LIST")
         if failed is not None and failed_count >= 2 and not answered:
             # Not one bad process but the details as a whole: the source failed (the deferrals are kept, so the
             # next run does not start with the same detail again).
@@ -896,7 +929,7 @@ class SejmLegislation(_SejmBase):
     def _prints(self, ctx: RunContext, term: int) -> None:
         now = ctx.now()
         last = ctx.checkpoint("prints_fetched_at")
-        if last and (now - datetime.fromisoformat(last)).total_seconds() < self.prints_every_hours * 3600:
+        if last and 0 <= (now - datetime.fromisoformat(last)).total_seconds() < self.prints_every_hours * 3600:      # GI-I43
             return
         if not ctx.can_fetch():
             ctx.mark_partial("REQUEST_BUDGET")
@@ -920,7 +953,8 @@ class SejmLegislation(_SejmBase):
                 except SchemaError as error:
                     ctx.reject(where, error.code)
                     continue
-                ctx.put_record(record)
+                if ctx.put_record(record) == "REJECTED":
+                    continue                                   # links of a version that was not kept
                 for link in links:
                     ctx.put_link(link)
             ctx.set_checkpoint("prints_fetched_at", now.isoformat())
@@ -977,7 +1011,9 @@ class SejmMembers(_SejmBase):
                     # Data minimisation: public mandate facts only (no birth data, e-mail, profession).
                     payload = {"term": term, "id": mp_id, "name": name,
                                "last_first_name": clean_text(item.get("lastFirstName"), 120),
-                               "club": clean_text(item.get("club"), 40), "active": item.get("active") is True,
+                               "club": clean_text(item.get("club"), 40),
+                               # None = the source does not say; only an explicit false means that the mandate has expired
+                               "active": item.get("active") if isinstance(item.get("active"), bool) else None,
                                "district_number": item.get("districtNum") if isinstance(item.get("districtNum"), int) else None,
                                "district_name": clean_text(item.get("districtName"), 80),
                                "voivodeship": clean_text(item.get("voivodeship"), 60),
@@ -986,12 +1022,12 @@ class SejmMembers(_SejmBase):
                     ctx.reject(where, error.code)
                     continue
                 api_url = "%s/term%d/MP/%d" % (API, term, mp_id)
-                ctx.put_record(Record(
+                kept = ctx.put_record(Record(
                     canonical_id=tid(term, "mp", mp_id), record_type="sejm_mp", source_id=self.source_id,
                     source_record_id="%d/%d" % (term, mp_id), payload=payload, response_sha256=response.sha256,
                     title=name, document_url=api_url, api_url=api_url,
-                    status="ACTIVE" if payload["active"] else "INACTIVE"))
-                if payload["club"]:
+                    status={True: "ACTIVE", False: "INACTIVE"}.get(payload["active"], "UNKNOWN")))
+                if payload["club"] and kept != "REJECTED":
                     ctx.put_link(Link(tid(term, "mp", mp_id), "MEMBER_OF_CLUB", tid(term, "club", payload["club"]),
                                       {"basis": "club field of the MP record", "value": payload["club"]}))
                     # GI-I38: the record names the MP's one club now; an earlier club is no current membership. A record

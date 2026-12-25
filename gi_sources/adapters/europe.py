@@ -53,7 +53,7 @@ class EcbKeyInterestRates(SourceAdapter):
     allowed_hosts = ("data-api.ecb.europa.eu",)
     parser_version = "ecb-kr/1"
     domain = "economy"
-    rights = Rights(ref=CATALOG + "ecb-key-interest-rates", attribution="Źródło: Europejski Bank Centralny (ECB Data Portal)",
+    rights = Rights(ref=CATALOG + "ecb-key-interest-rates", attribution="Źródło: Europejski Bank Centralny (ECB Data Portal). Te dane są dostępne bezpłatnie na stronie EBC.",
                     terms_url="https://data.ecb.europa.eu/help/api/data", public_projection="ALLOW",
                     note="Catalog V4: ALLOW, structured values only, raw bodies not stored.")
     schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=5 * 86400)
@@ -71,11 +71,6 @@ class EcbKeyInterestRates(SourceAdapter):
         return "FM.D.U2.EUR.4F.KR.%s.LEV" % code
 
     def run(self, ctx: RunContext) -> None:
-        for code, (series_id, name) in self.SERIES.items():
-            ctx.put_series(Series(series_id=series_id, source_id=self.source_id, source_series_key=f"FM/D.U2.EUR.4F.KR.{code}.LEV",
-                                  name=name, unit="% rocznie", frequency="D", geo="EA", measure="LEVEL", source_url=ECB_API + f"D.U2.EUR.4F.KR.{code}.LEV",
-                                  definition="Poziom stopy obowiązujący w danym dniu roboczym TARGET (nie data decyzji Rady Prezesów).",
-                                  metadata={"human_url": "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/key_ecb_interest_rates/html/index.en.html"}))
         today = ctx.today_warsaw()
         last = ctx.checkpoint("last_period")
         start = (date.fromisoformat(last) - timedelta(days=14)) if last else today - timedelta(days=self.HISTORY_DAYS)
@@ -93,8 +88,15 @@ class EcbKeyInterestRates(SourceAdapter):
             # a header only, '{}') used to end as OK_NO_CHANGE — the source looked fresh while nothing was read.
             raise SchemaError("EMPTY_RESULT", "ecb")
         newest = last
+        accepted = 0
         keys = {self.key(code): code for code in self.SERIES}
         with ctx.unit():
+            # Only after a valid answer: a failed download must not move the series' last_fetched_at.
+            for code, (series_id, name) in self.SERIES.items():
+                ctx.put_series(Series(series_id=series_id, source_id=self.source_id, source_series_key=f"FM/D.U2.EUR.4F.KR.{code}.LEV",
+                                      name=name, unit="% rocznie", frequency="D", geo="EA", measure="LEVEL", source_url=ECB_API + f"D.U2.EUR.4F.KR.{code}.LEV",
+                                      definition="Poziom stopy obowiązujący w danym dniu roboczym TARGET (nie data decyzji Rady Prezesów).",
+                                      metadata={"human_url": "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/key_ecb_interest_rates/html/index.en.html"}))
             for index, row in enumerate(rows):
                 where = "ecb[%d]" % index
                 # GI-I34: the full SDMX key of the series definition (FM.D.U2.EUR.4F.KR.<code>.LEV), not its next-to-last part:
@@ -118,9 +120,12 @@ class EcbKeyInterestRates(SourceAdapter):
                     continue
                 ctx.put_observation(Observation(series_id=self.SERIES[code][0], period=day, period_start=day, period_end=day,
                                                 value_text=value, response_sha256=response.sha256, status_flag=(row.get("OBS_STATUS") or None)))
+                accepted += 1
                 newest = max(newest or day, day)
             if newest:
                 ctx.set_checkpoint("last_period", newest)
+        if not accepted:
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R39-03: rows that all fail the series key or value are not "no change"
 
 
 def jsonstat_values(data: dict[str, Any]) -> list[tuple[dict[str, str], Any, str | None]]:
@@ -190,10 +195,10 @@ class EurostatHicpEuroArea(SourceAdapter):
     allowed_hosts = ("ec.europa.eu",)
     parser_version = "eurostat-hicp/1"
     domain = "economy"
-    rights = Rights(ref=CATALOG + "eurostat-hicp-euro-area", attribution="Źródło: Eurostat, zbiór prc_hicp_minr; data pobrania zapisana przy wartości",
+    rights = Rights(ref=CATALOG + "eurostat-hicp-euro-area", attribution="Źródło: Eurostat, zbiór prc_hicp_minr. Przy liczbie podany jest dzień, od którego GI ją ma.",
                     terms_url="https://ec.europa.eu/eurostat/help/copyright-notice", public_projection="ALLOW",
                     note="Catalog V4: ALLOW for EA20/TOTAL HICP only; structured values, raw bodies not stored.")
-    schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=40 * 86400)
+    schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=5 * 86400)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=40.0, max_requests_per_run=2, max_response_bytes=2_000_000)
     UNITS = {
         "I25": ("INDEX", "indeks, 2025=100", "HICP strefy euro, indeks (2025=100)"),
@@ -214,8 +219,6 @@ class EurostatHicpEuroArea(SourceAdapter):
                       metadata=metadata)
 
     def run(self, ctx: RunContext) -> None:
-        for unit in self.UNITS:
-            ctx.put_series(self.series(unit))
         today = ctx.today_warsaw()
         since = "%d-%02d" % (today.year - 2, today.month)
         data, response = ctx.get_json(EUROSTAT_API + "?geo=EA20&coicop18=TOTAL&sinceTimePeriod=%s&lang=EN" % since)
@@ -224,7 +227,9 @@ class EurostatHicpEuroArea(SourceAdapter):
         updated = clean_text(data.get("updated"), 40)
         with ctx.unit():
             for unit in self.UNITS:
-                ctx.put_series(self.series(unit, updated))         # the dataset's date, kept apart from the values (GI-I36)
+                # The dataset's date, kept apart from the values (GI-I36). Only after a valid answer: a failed download
+                # must not erase the known date nor move the series' last_fetched_at.
+                ctx.put_series(self.series(unit, updated))
             for index, (coords, value, flag) in enumerate(jsonstat_values(data)):
                 where = "eurostat[%d]" % index
                 unit, period = coords.get("unit"), coords.get("time", "")
@@ -298,10 +303,10 @@ class EurostatEuCore(SourceAdapter):
     allowed_hosts = ("ec.europa.eu",)
     parser_version = "eurostat-eu/1"
     domain = "economy"
-    rights = Rights(ref=SUPPLEMENT + "eurostat-eu-core", attribution="Źródło: Eurostat (zbiory prc_hicp_minr, une_rt_m, namq_10_gdp, demo_pjan); data pobrania zapisana przy wartości",
+    rights = Rights(ref=SUPPLEMENT + "eurostat-eu-core", attribution="Źródło: Eurostat (zbiory prc_hicp_minr, une_rt_m, namq_10_gdp, demo_pjan). Przy liczbie podany jest dzień, od którego GI ją ma.",
                     terms_url="https://ec.europa.eu/eurostat/help/copyright-notice", public_projection="ALLOW",
                     note="Eurostat copyright notice: statistical data reusable, also commercially, with source acknowledgement.")
-    schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=120 * 86400)
+    schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=5 * 86400)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=60.0, max_requests_per_run=4, max_response_bytes=4_000_000)
     observation_dates = "DATASET"          # GI-I36: `updated` dates the whole dataset, not each period's value
     # key → (dataset, filter, frequency, months/years of history, measure, unit, name, seasonal adjustment, price basis)

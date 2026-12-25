@@ -21,10 +21,10 @@ import re
 from datetime import date, datetime
 from typing import Any
 
-from ..adapter import (WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text,
-                       https_url)
+from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text,
+                       https_url, warsaw_wall_to_utc)
 from ..store import Record, utc_text
-from ..transport import TransportError
+from ..transport import TransportError, is_markup
 
 _REGISTER = re.compile(r"""["'](/register-file/Rejestr_(\d{4,12})\.csv)["']""")
 _NUMBER = re.compile(r"^[A-Z]{1,5}\d{1,4}$")
@@ -110,6 +110,8 @@ def parse_register(body: bytes) -> tuple[list[dict[str, str]], list[str]]:
             problems.append("row %d" % line)
             continue
         items.append({key: row[position] for key, position in positions.items()})
+    if not items and not problems:
+        raise SchemaError("CSV_EMPTY", "register rows")      # V51 R39-06: a header alone is an empty register, not "no change"
     return items, problems
 
 
@@ -132,9 +134,8 @@ def project_record(source_id: str, item: dict[str, str], response_sha256: str, w
     match = _PUBLISHED.match(item["published"].strip())
     if match:
         try:
-            local = datetime.fromisoformat("%sT%s:%s:00" % match.groups()).replace(tzinfo=WARSAW)
-            published = utc_text(local)
-        except ValueError:
+            published = utc_text(warsaw_wall_to_utc(datetime.fromisoformat("%sT%s:%s:00" % match.groups())))
+        except (ValueError, OverflowError):            # OverflowError: year 0001 is before UTC day one in Warsaw time
             validation = "PARTIAL"
     elif item["published"].strip():
         validation = "PARTIAL"
@@ -181,6 +182,11 @@ class RmLegislativeAgenda(SourceAdapter):
         url = "https://www.gov.pl" + paths[0]
         response = ctx.get_bytes(url, accept="text/csv")
         ctx.notes["register_url"] = url
+        if is_markup(response.body):
+            # V51 R47-01: an HTML page where the CSV file should be (a firewall or maintenance page answered with HTTP 200) is
+            # the provider refusing, not a changed register format: as transport.is_markup for JSON (CHECK_PROVIDER, not
+            # REVIEW_PARSER), without a retry in this run.
+            raise TransportError("MARKUP_INSTEAD_OF_CSV", status=response.status, attempts=response.attempts)
         if response.sha256 == ctx.checkpoint("register_sha256"):
             ctx.notes["unchanged_export"] = True
             return
@@ -201,5 +207,10 @@ class RmLegislativeAgenda(SourceAdapter):
                     continue
                 seen.add(record.canonical_id)
                 ctx.put_record(record)
+            if not seen and (items or problems):
+                # V51 R39-04: an export of which no row was accepted is not the register read: not "no change", and its digest
+                # is not kept, so the same file is read again (e.g. by a corrected parser) instead of being skipped as known.
+                ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)
+                return
             ctx.set_checkpoint("register_sha256", response.sha256)
             ctx.set_checkpoint("register_rows", len(seen))

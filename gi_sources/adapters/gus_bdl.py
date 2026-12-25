@@ -67,7 +67,7 @@ class GusBdlRegional(SourceAdapter):
     parser_version = "gus-bdl/1"
     domain = "poland-regions"
     rights = BDL_RIGHTS
-    schedule = SchedulePolicy(interval_seconds=24 * 3600, freshness_seconds=500 * 86400)
+    schedule = SchedulePolicy(interval_seconds=24 * 3600, freshness_seconds=7 * 86400)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=30.0, max_requests_per_run=9, max_response_bytes=2_000_000)
     # variable id → (measure, unit, name, price basis); meanings verified via /variables/{id} and /subjects/{subjectId} on 2026-11-25
     VARIABLES = {
@@ -137,3 +137,7 @@ class GusBdlRegional(SourceAdapter):
                         ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                         value_text=repr(value) if isinstance(value, float) else str(value),
                                                         response_sha256=response.sha256, status_flag=values[attr]))
+        ctx.check_values({"%d.L%d" % (variable, level): "gus-bdl:%d:PL%s" % (variable, "-*" if level else "")
+                          for variable, level, *_ in checked}, "%d-01-01" % first_year)
+        if ctx.counters.rejected and not ctx.processed:
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R40-04: as WDI (R40-03) — values that all fail are not "no change"

@@ -1,4 +1,5 @@
 import argparse
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta
 import hashlib
 import json
@@ -6,6 +7,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import tempfile
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -28,14 +32,19 @@ def sha(content):
     return hashlib.sha256(content).hexdigest()
 
 
-def verify_package(folder, edition):
+def read_package(folder):
     names = NAMES | {'MANIFEST.json'}
     if (folder / SIDECAR).exists():
         names.add(SIDECAR)
-    return verify_parts({name: (folder / name).read_bytes() for name in names}, edition)
+    return {name: (folder / name).read_bytes() for name in names}
 
 
-def verify_parts(parts, edition):
+def verify_package(folder, edition):
+    return verify_parts(read_package(folder), edition)
+
+
+def verify_parts(parts, edition, *, delivered=False):
+    # delivered: wydanie już dostarczone (przegląd archiwum); cofnięty zegar komputera nie robi z niego uszkodzonego.
     payload_names = NAMES | ({SIDECAR} if SIDECAR in parts else set())
     if set(parts) != payload_names | {'MANIFEST.json'} or not all(isinstance(value, bytes) for value in parts.values()):
         raise ValueError('Niekompletny zestaw plików pakietu.')
@@ -44,7 +53,7 @@ def verify_parts(parts, edition):
     if report.get('contract') != 'gi-editorial-handoff/1' or report.get('edition_date') != edition.isoformat():
         raise ValueError('Niezgodny kontrakt lub data pakietu.')
     cutoff = planned_window(edition)[1]
-    if (datetime.fromisoformat(report['cutoff']) != cutoff or datetime.now(WARSAW) <= cutoff
+    if (datetime.fromisoformat(report['cutoff']) != cutoff or (not delivered and datetime.now(WARSAW) <= cutoff)
             or report.get('edition_status') != 'GI_PACKAGE_READY' or report.get('published') is not False
             or report.get('approval_required') is not True):
         raise ValueError('Pakiet GI nie przeszedł bramki cutoffu i prywatności.')
@@ -135,6 +144,122 @@ class Drive:
         return wire_json(url, 'POST', blob, {**self.headers, 'Content-Type': 'multipart/related; boundary=' + boundary})
 
 
+def patiently(action, *args):
+    """Na Windows program, który właśnie czyta świeży plik (antywirus, indeks wyszukiwania), nie pozwala przez chwilę przenieść
+    ani usunąć pliku lub katalogu, w którym on leży. Gdzie indziej odmowa jest od razu błędem."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return action(*args)
+        except PermissionError:
+            if os.name != 'nt' or time.monotonic() > deadline:
+                raise
+        time.sleep(0.25)
+
+
+class Folder:
+    """IND-010: ten sam interfejs co Drive, ale prywatny folder na dysku — bez sieci i konta Google. Plik pojawia się pod
+    swoją nazwą dopiero w całości, utrwalony, i nigdy nie jest zastępowany. `.NAZWA.sha256` to suma zapisującego (na Drive:
+    sd_sha256), `.sd_writer` oznacza folder tego obiegu. Folder główny musi już istnieć (np. dysk jest podłączony).
+    Suma i plik to dwa zapisy, więc cała dostawa odbywa się pod `writing()`."""
+    WRITER, LOCK = '.sd_writer', '.sd_lock'
+
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.root_folder = str(self.root)
+
+    @contextmanager
+    def writing(self):
+        """Jedna dostawa naraz: druga czeka, a potem potwierdza gotową. Blokadę zwalnia system, także po zabiciu procesu.
+        Windows nie blokuje katalogu, więc tam blokada jest na pliku, który zostaje w folderze."""
+        if not self.root.is_dir():
+            yield
+            return
+        windows = os.name == 'nt'
+        handle = os.open(self.root / self.LOCK, os.O_RDWR | os.O_CREAT) if windows else os.open(self.root, os.O_RDONLY)
+        try:
+            if windows:
+                import msvcrt
+                while True:
+                    try:
+                        msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+                        break
+                    except PermissionError:         # zajęta; flock czeka sam, a tu trzeba pytać
+                        time.sleep(0.25)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(handle)
+
+    def metadata(self, ident):
+        return {'id': ident, 'mimeType': FOLDER_MIME if Path(ident).is_dir() else None,
+                'capabilities': {'canAddChildren': os.access(ident, os.W_OK | os.X_OK)}}
+
+    def by_name(self, parent, name):
+        path = Path(parent) / name
+        if not path.exists():
+            return None
+        key, mark = ('sd_writer', path / self.WRITER) if path.is_dir() else ('sd_sha256', path.with_name(f'.{name}.sha256'))
+        return {'id': str(path), 'mimeType': FOLDER_MIME if path.is_dir() else None, 'parents': [parent],
+                'appProperties': {key: mark.read_text(encoding='ascii')} if mark.is_file() else {}}
+
+    def mkdir(self, name):
+        made = Path(tempfile.mkdtemp(prefix=f'.{name}-', dir=self.root))
+        try:
+            self._write(made / self.WRITER, b'gi-delivery-v1')
+            patiently(os.rename, made, self.root / name)    # widoczny od razu ze znacznikiem, także po przerwaniu
+        except OSError:
+            shutil.rmtree(made, ignore_errors=True)
+            raise
+        self._sync(self.root)
+        return self.by_name(self.root_folder, name)
+
+    def media(self, ident):
+        return Path(ident).read_bytes()
+
+    def put(self, parent, name, data):
+        path = Path(parent) / name
+        if path.exists():
+            raise FileExistsError(path)             # suma istniejącego pliku zostaje nietknięta
+        self._write(path.with_name(f'.{name}.sha256'), sha(data).encode(), replace=True)
+        self._write(path, data)
+        return self.by_name(parent, name)
+
+    @classmethod
+    def _write(cls, path, data, replace=False):
+        handle, temp = tempfile.mkstemp(dir=path.parent, prefix='.', suffix='.czesc')
+        try:
+            with open(handle, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if replace:
+                patiently(os.replace, temp, path)
+            else:
+                try:
+                    os.link(temp, path)             # odmawia, gdy plik już istnieje
+                except FileExistsError:
+                    raise
+                except OSError:                     # dysk bez twardych dowiązań (exFAT, udział sieciowy); jeden zapisujący
+                    if path.exists():
+                        raise FileExistsError(path) from None
+                    patiently(os.rename, temp, path)
+        finally:
+            patiently(Path(temp).unlink, True)      # True: może już go nie być
+        cls._sync(path.parent)
+
+    @staticmethod
+    def _sync(folder):
+        if os.name == 'posix':                      # nazwa pliku ma przetrwać zanik zasilania
+            handle = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(handle)
+            finally:
+                os.close(handle)
+
+
 def destination(drive, folder, create=False):
     parent = drive.root_folder
     root = drive.metadata(parent)
@@ -202,8 +327,8 @@ def recover_package(snapshot, edition, rights_sidecar=None, markdown=None):
     return verify_parts(parts, edition)
 
 
-def editorial_ticket(parts, edition):
-    verify_parts(parts, edition)
+def editorial_ticket(parts, edition, *, delivered=False):
+    verify_parts(parts, edition, delivered=delivered)
     validate_window(parts, edition)
     manifest_raw = parts['MANIFEST.json']
     manifest = json.loads(manifest_raw)
@@ -336,11 +461,14 @@ def fetch_previous(drive, edition, first_edition, lookback=7):
     return None, None
 
 
-def write_previous(path, edition):
+def write_previous(path, edition, folder=None):
     """--fetch-previous: zawsze kod 0. Porównanie jest pomocą dla redakcji, nie warunkiem dostawy."""
     try:
-        drive = Drive(json.loads(os.environ['GI_DRIVE_OAUTH']))
-        day, raw = fetch_previous(drive, edition, date.fromisoformat(os.environ['GI_DRIVE_FIRST_CLOUD_EDITION']))
+        if folder is not None:
+            drive, first = Folder(folder), date.min
+        else:
+            drive, first = Drive(json.loads(os.environ['GI_DRIVE_OAUTH'])), date.fromisoformat(os.environ['GI_DRIVE_FIRST_CLOUD_EDITION'])
+        day, raw = fetch_previous(drive, edition, first)
     except Exception as error:  # noqa: BLE001 — każdy błąd odczytu oznacza tylko brak porównania
         print(json.dumps({'previous_date': None, 'status': 'PREVIOUS_UNAVAILABLE', 'reason': type(error).__name__}))
         return
@@ -363,6 +491,8 @@ def main():
     mode.add_argument('--verify-existing-generation', type=int)
     mode.add_argument('--fetch-previous', type=Path, metavar='PLIK',
                       help='Zapisuje zweryfikowany GI_PAKIET.json ostatniego wcześniejszego wydania (tylko odczyt Drive).')
+    parser.add_argument('--folder', type=Path,
+                        help='IND-010: istniejący prywatny folder na dysku zamiast Google Drive; ten sam obieg, bez sieci.')
     parser.add_argument('--expected-rights-catalog-sha256')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--acceptance', action='store_true',
@@ -371,7 +501,7 @@ def main():
     if args.fetch_previous is not None:
         if args.acceptance or args.dry_run or args.expected_rights_catalog_sha256:
             parser.error('Odczyt poprzedniego pakietu dotyczy zwykłego obiegu i nie przyjmuje innych opcji.')
-        write_previous(args.fetch_previous, args.date)
+        write_previous(args.fetch_previous, args.date, args.folder)
         return
     if args.verify_existing_generation is not None and (
         args.verify_existing_generation < 1 or args.acceptance or args.dry_run
@@ -389,9 +519,17 @@ def main():
     if args.dry_run:
         print(json.dumps({'prepared': {key: sha(data) for key, data in parts.items()}}))
         return
-    if not args.acceptance and args.date < date.fromisoformat(os.environ['GI_DRIVE_FIRST_CLOUD_EDITION']):
-        raise SystemExit('Ta data należy do istniejącego mechanizmu dostawy.')
-    drive = Drive(json.loads(os.environ['GI_DRIVE_OAUTH']))
+    if args.folder is not None:
+        drive = Folder(args.folder)
+    else:
+        if not args.acceptance and args.date < date.fromisoformat(os.environ['GI_DRIVE_FIRST_CLOUD_EDITION']):
+            raise SystemExit('Ta data należy do istniejącego mechanizmu dostawy.')
+        drive = Drive(json.loads(os.environ['GI_DRIVE_OAUTH']))
+    with drive.writing() if args.folder is not None else nullcontext():
+        exchange(args, drive, parts, expected_rights)
+
+
+def exchange(args, drive, parts, expected_rights):
     name = args.date.isoformat()
     if args.acceptance:
         name = 'PROBA_CHMUROWA-' + name

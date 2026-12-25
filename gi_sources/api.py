@@ -3,21 +3,29 @@
 Every answer carries the state of the sources it is built from, so a reader can
 tell "nothing new" apart from "the source could not be reached". Projections are
 computed on request and never written back to the store.
+
+Paged lists (`next_offset`): null means "this was the last page" only without `truncated`. `truncated: true` means that more
+rows exist past the largest accepted offset; the reader has a partial list and asks for a narrower range (`since`).
 """
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 from datetime import date, datetime, timedelta
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from . import APP_VERSION, READ_CONTRACT, comparison
 from .adapter import WARSAW, SourceAdapter
+from .lifecycle import ELI_SOURCE, GOV_SOURCE, VOTE_SOURCE
 from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT, LABELS as LIFECYCLE_LABELS, PHASES as LIFECYCLE_PHASES, build_lifecycle, latest_stage
 from .runner import coverage, freshness, utc_now
-from .store import SourceStore, StoreError, parse_utc, utc_text
+from .store import SourceStore, StoreError, is_store_failure, parse_utc, utc_text
 
 PREFIX = "/api/gi/v1"
 MAX_LIMIT = 200
+MAX_OFFSET = 100_000
+MAX_AUDIT_OFFSET = 1_000_000
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 # GI-037: one validator for every `since` — ASCII digits, a real calendar day and time, UTC written as Z (no offsets)
 _SINCE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$")
@@ -63,18 +71,26 @@ def matches(text: str | None, needle: str) -> bool:
     return needle in (text or "").casefold()
 
 
-def process_lifecycle(store: SourceStore, record: Mapping[str, Any]) -> dict[str, Any]:
+def process_lifecycle(store: SourceStore, record: Mapping[str, Any], *,
+                      permitted: Collection[str] | None = None) -> dict[str, Any]:
     """Phases of one Sejm process from the identifiers its sources give (gi-legislative-lifecycle/1)."""
     links = store.links_from(record["canonical_id"])
+    # GI-I10: the public lifecycle must be computed from eligible inputs, including linked sources.
+    # The unfiltered local API continues to use every link.
+    if permitted is not None:
+        dependencies = {"PUBLISHED_AS": ELI_SOURCE, "HAS_GOVERNMENT_STAGE": GOV_SOURCE, "DECIDED_IN_VOTING": VOTE_SOURCE}
+        links = [link for link in links if link["source_id"] in permitted and dependencies.get(link["relation"]) in permitted]
     government, government_ids = [], []
     for link in links:
         if link["relation"] == "HAS_GOVERNMENT_STAGE":
             target = store.record(link["to_id"])
             if target:
-                government.append(target)
+                if permitted is None or target["source_id"] in permitted:
+                    government.append(target)
             else:
                 government_ids.append(link["evidence"].get("value") or link["to_id"])
-    acts = [act for act in (store.record(link["to_id"]) for link in links if link["relation"] == "PUBLISHED_AS") if act]
+    acts = [act for act in (store.record(link["to_id"]) for link in links if link["relation"] == "PUBLISHED_AS")
+            if act and (permitted is None or act["source_id"] in permitted)]
     votings = [{"canonical_id": link["to_id"], "stage": link["evidence"].get("stage"), "date": link["evidence"].get("date")}
                for link in links if link["relation"] == "DECIDED_IN_VOTING"]
     return build_lifecycle(record, government=government, government_ids=government_ids, acts=acts, votings=votings)
@@ -121,25 +137,45 @@ class Api:
 
     # ------------------------------------------------------------------ plumbing
 
-    def get(self, path: str, query: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
+    def get(self, path: str, query: Mapping[str, str], *,
+            reset: Callable[[], bool] | None = None) -> tuple[int, dict[str, Any]]:
         if not path.startswith(PREFIX):
             return 404, {"error": "NOT_FOUND"}
         tail = path[len(PREFIX):]
         for pattern, handler, allowed in self.routes:
-            match = pattern.match(tail)
+            match = pattern.fullmatch(tail)
             if not match:
                 continue
             unknown = set(query) - set(allowed)
             if unknown:
                 return 400, {"error": "UNKNOWN_PARAMETER", "message": ", ".join(sorted(unknown))}
+            interrupted = False
+
+            def cancelled() -> bool:
+                nonlocal interrupted
+                interrupted = reset is not None and reset()
+                return interrupted
+
             try:
+                if reset is not None and cancelled():
+                    raise ConnectionResetError
                 with SourceStore(self.store_path, readonly=True) as store:
+                    if reset is not None:
+                        store.db.set_progress_handler(cancelled, 10000)
+                    # Keep counts, rows and source metadata on the same WAL snapshot until close.
+                    store.db.execute("BEGIN")
                     data, sources = handler(store, query, *match.groups())
                     return 200, self.envelope(store, data, sources)
             except ApiError as error:
                 return error.status, {"error": error.code, "message": error.message}
             except StoreError as error:
                 return 503, {"error": error.code, "message": "Magazyn danych nie jest jeszcze gotowy."}
+            except sqlite3.DatabaseError as error:
+                if interrupted and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                    raise ConnectionResetError from error
+                if not is_store_failure(error):
+                    raise       # to the server, which logs its type and answers 500
+                return 503, {"error": "STORE_ERROR", "message": "Magazyn danych jest chwilowo niedostępny."}
         return 404, {"error": "NOT_FOUND"}
 
     def envelope(self, store: SourceStore, data: Any, sources: tuple[str, ...]) -> dict[str, Any]:
@@ -155,6 +191,7 @@ class Api:
         state = store.source_state(source_id) or {}
         return {"source_id": source_id, "title": adapter.title, "publisher": adapter.publisher,
                 "freshness": freshness(state, adapter, now), "last_success_at": state.get("last_success_at"),
+                "last_success_rejected": last_success_rejected(store.db, state),
                 "coverage": coverage(state), "last_full_success_at": state.get("last_full_success_at"),
                 "last_attempt_at": state.get("last_attempt_at"), "last_status": state.get("last_status"),
                 "attribution": adapter.cite(state.get("last_success_at")), "terms_url": adapter.rights.terms_url,
@@ -167,7 +204,7 @@ class Api:
             offset = int(query.get("offset", 0))
         except ValueError as exc:
             raise ApiError(400, "INVALID_PAGING") from exc
-        if not 1 <= limit <= MAX_LIMIT or not 0 <= offset <= 100_000:
+        if not 1 <= limit <= MAX_LIMIT or not 0 <= offset <= MAX_OFFSET:
             raise ApiError(400, "INVALID_PAGING")
         return limit, offset
 
@@ -203,8 +240,11 @@ class Api:
         return value
 
     @staticmethod
-    def next_offset(offset: int, limit: int, more: bool) -> int | None:
-        return offset + limit if more else None
+    def _continuation(offset: int, limit: int, more: bool) -> dict[str, Any]:
+        # Clamping would repeat rows. Distinguish a capped page from exhaustion.
+        if more and offset + limit > MAX_OFFSET:
+            return {"next_offset": None, "truncated": True}
+        return {"next_offset": offset + limit if more else None}
 
     def today(self) -> date:
         return self.now().astimezone(WARSAW).date()
@@ -235,6 +275,7 @@ class Api:
                             "last_status": state.get("last_status"), "last_change_at": state.get("last_change_at"),
                             "next_due_at": state.get("next_due_at"), "backoff_until": state.get("backoff_until"),
                             "consecutive_failures": state.get("consecutive_failures", 0),
+                            "last_success_rejected": last_success_rejected(store.db, state),
                             "last_run": _run(runs[0]) if runs else None})
         scheduler = store.lease("scheduler")
         return ({"sources": sources, "counts": store.counts(), "recent_runs": [_run(run) for run in store.runs(None, 15)],
@@ -254,15 +295,32 @@ class Api:
         rows = store.changes(since=since, source_id=source, limit=limit + 1, offset=offset,
                              exclude_types=TECHNICAL_TYPES if query.get("all") != "1" else None)
         more, rows = len(rows) > limit, rows[:limit]
+        # At most MAX_LIMIT keys per lookup. Keep JSON validation, including for
+        # corrupt stores, without building a full record per change.
+        record_ids = {r["entity_id"] for r in rows if r["entity_kind"] == "record"}
+        series_ids = {r["entity_id"] for r in rows if r["entity_kind"] != "record"}
+        urls, series_info = {}, {}
+        if record_ids:
+            marks = ",".join("?" * len(record_ids))
+            for key, url, payload in store.db.execute(
+                    f"SELECT canonical_id, document_url, payload_json FROM records WHERE canonical_id IN ({marks})",
+                    tuple(record_ids)):
+                json.loads(payload)
+                urls[key] = url
+        if series_ids:
+            marks = ",".join("?" * len(series_ids))
+            for key, name, url, metadata in store.db.execute(
+                    f"SELECT series_id, name, source_url, metadata_json FROM series WHERE series_id IN ({marks})",
+                    tuple(series_ids)):
+                json.loads(metadata)
+                series_info[key] = (name, url)
         for row in rows:
+            key = row["entity_id"]
             if row["entity_kind"] == "record":
-                record = store.record(row["entity_id"])
-                row["document_url"] = record["document_url"] if record else None
+                row["document_url"] = urls.get(key)
             else:
-                series = store.series(row["entity_id"])
-                row["title"] = series["name"] if series else row["entity_id"]
-                row["document_url"] = series["source_url"] if series else None
-        return ({"changes": rows, "limit": limit, "offset": offset, "next_offset": self.next_offset(offset, limit, more)},
+                row["title"], row["document_url"] = series_info.get(key, (key, None))
+        return ({"changes": rows, "limit": limit, "offset": offset, **self._continuation(offset, limit, more)},
                 tuple(self.adapters))
 
     def events(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
@@ -273,11 +331,11 @@ class Api:
         since = self.since(query.get("since"))
         rows = store.events(since=since, log_class=log_class, limit=limit + 1, offset=offset)
         return ({"events": rows[:limit], "limit": limit, "offset": offset,
-                 "next_offset": self.next_offset(offset, limit, len(rows) > limit)}, ())
+                 **self._continuation(offset, limit, len(rows) > limit)}, ())
 
     def history(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         canonical_id = query.get("id", "")
-        if not _ID.match(canonical_id):
+        if not _ID.fullmatch(canonical_id):
             raise ApiError(400, "INVALID_ID")
         record = store.record(canonical_id)
         if record is None:
@@ -292,30 +350,45 @@ class Api:
         was too low (interpellations: 1300 stored on 17 XII 2026, about 45 more a day)."""
         sql = ("SELECT canonical_id, " + ", ".join(fields) + " FROM records WHERE record_type=?"
                + (" AND " + clause if clause else "") + " ORDER BY " + order)
-        found = [row[0] for row in store.db.execute(sql, (record_type, *params))
-                 if any(isinstance(value, str) and matches(value, needle) for value in row[1:])]
-        return len(found), [store.record(canonical_id) for canonical_id in found[offset: offset + limit]]
+        total, page = 0, []
+        for row in store.db.execute(sql, (record_type, *params)):
+            for value in row[1:]:
+                if isinstance(value, str) and matches(value, needle):
+                    if total >= offset and len(page) < limit:
+                        page.append(row[0])
+                    total += 1
+                    break  # one match per record even when several fields match
+        return total, [store.record(canonical_id) for canonical_id in page]
 
     def search(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         needle = self.needle(query)
         if needle is None:
             raise ApiError(400, "INVALID_QUERY", "Wpisz od 2 do 80 znaków.")
         limit, offset = self.page(query, 40)
-        hits, skipped = [], 0
-        for row in store.db.execute(
-                "SELECT canonical_id,record_type,source_id,title,status,occurred_at,published_at,document_url "
-                "FROM records WHERE title IS NOT NULL AND record_type IN "
+        # Only sort the title and key. Resolve the page in one query on the
+        # same snapshot, restoring its order explicitly (IN has no order).
+        keys, skipped = [], 0
+        for key, title in store.db.execute(
+                "SELECT canonical_id,title FROM records WHERE title IS NOT NULL AND record_type IN "
                 "('sejm_process','legal_act','sejm_voting','sejm_interpellation','sejm_print','sejm_mp','government_project') "
                 "ORDER BY COALESCE(source_updated_at,published_at,occurred_at,last_changed_at) DESC, canonical_id"):
-            if matches(row["title"], needle):
-                if skipped < offset:          # GI-042: offset counts matches, in a stable order (ties by canonical_id)
+            if matches(title, needle):
+                if skipped < offset:
                     skipped += 1
                     continue
-                hits.append(dict(row))
-                if len(hits) > limit:
+                keys.append(key)
+                if len(keys) > limit:
                     break
-        return ({"query": query.get("q"), "results": hits[:limit], "limit": limit, "offset": offset,
-                 "next_offset": self.next_offset(offset, limit, len(hits) > limit)}, tuple(self.adapters))
+        page = keys[:limit]
+        hits = []
+        if page:
+            marks = ",".join("?" * len(page))
+            by_id = {row["canonical_id"]: dict(row) for row in store.db.execute(
+                "SELECT canonical_id,record_type,source_id,title,status,occurred_at,published_at,document_url "
+                f"FROM records WHERE canonical_id IN ({marks})", page)}
+            hits = [by_id[key] for key in page]
+        return ({"query": query.get("q"), "results": hits, "limit": limit, "offset": offset,
+                 **self._continuation(offset, limit, len(keys) > limit)}, tuple(self.adapters))
 
     # (kind, record type, order, cap, range condition, single-day condition) — a long range can hold hundreds of committee
     # sittings (207 for 15 XI-30 XII 2026)
@@ -427,7 +500,8 @@ class Api:
             raise ApiError(400, "INVALID_DATE", "since i until są wymagane (okno pakietu)")
         limit, offset = self.page(query, 100)
         try:
-            return brief_list(store, self.adapters, name=name, since=since, until=until, offset=offset, limit=limit), tuple(self.adapters)
+            page = brief_list(store, self.adapters, name=name, since=since, until=until, offset=offset, limit=limit)
+            return self._bounded_page(page, MAX_OFFSET), tuple(self.adapters)
         except ValueError as error:
             raise ApiError(400, "INVALID_SINCE", str(error)) from error
 
@@ -467,9 +541,18 @@ class Api:
             offset = int(query.get("offset", 0))
         except ValueError as exc:
             raise ApiError(400, "INVALID_PAGING") from exc
-        if not 1 <= limit <= 5000 or not 0 <= offset <= 1_000_000:
+        if not 1 <= limit <= 5000 or not 0 <= offset <= MAX_AUDIT_OFFSET:
             raise ApiError(400, "INVALID_PAGING")
-        return audit_page(store, since=since, limit=limit, offset=offset, schema=schema), ()
+        page = audit_page(store, since=since, limit=limit, offset=offset, schema=schema)
+        return self._bounded_page(page, MAX_AUDIT_OFFSET), ()
+
+    @staticmethod
+    def _bounded_page(page: dict[str, Any], maximum: int) -> dict[str, Any]:
+        # Only the HTTP API caps these offsets: the exporters below stay unbounded, `total` is kept and the page
+        # says `truncated` by the same rule as _continuation.
+        if page["next_offset"] is not None and page["next_offset"] > maximum:
+            return {**page, "next_offset": None, "truncated": True}
+        return page
 
     def ecosystem_module_status(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         from .audit_export import module_status
@@ -745,6 +828,10 @@ class Api:
         if phase and phase not in LIFECYCLE_LABELS:
             raise ApiError(400, "INVALID_PHASE")
         rows = store.records("sejm_process", order="COALESCE(source_updated_at, last_changed_at) DESC", limit=400)
+        # A phase filter needs every cycle. Otherwise only expand the visible page.
+        total = len(rows)
+        if not phase:
+            rows = rows[offset:offset + limit]
         items = []
         for row in rows:
             cycle = process_lifecycle(store, row)
@@ -754,7 +841,8 @@ class Api:
                           **{k: cycle[k] for k in ("current_phase", "current_label", "current_state", "current_date", "governmental")},
                           "phases": [{k: p[k] for k in ("phase", "state", "date", "source_id")} for p in cycle["phases"]]})
         return ({"contract": LIFECYCLE_CONTRACT, "phases": [{"phase": k, "label": v} for k, v in LIFECYCLE_PHASES],
-                 "total": len(items), "items": items[offset:offset + limit]},
+                 "total": len(items) if phase else total,
+                 "items": items[offset:offset + limit] if phase else items},
                 ("sejm-legislative-processes", "sejm-eli-legal-acts", "sejm-votings", GOVERNMENT_SOURCE))
 
     def sejm_mps(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
@@ -799,13 +887,18 @@ class Api:
             where.append("status=?")
             params.append(query["status"])
         clause = " AND ".join(where)
-        order = "COALESCE(source_updated_at,last_changed_at) DESC"
+        order = "COALESCE(source_updated_at,last_changed_at) DESC, canonical_id"
         needle = self.needle(query)
         if needle:
             total, rows = self._find(store, "sejm_interpellation", clause, params, order, needle, ("title",), limit, offset)
         else:
             total = store.count_records("sejm_interpellation", where=clause, params=params)
-            rows = store.records("sejm_interpellation", where=clause, params=params, order=order, limit=limit, offset=offset)
+            # Sort keys only, even for deep pages. IN does not retain the inner order.
+            page = ("SELECT rowid FROM records WHERE record_type=?" + (" AND " + clause if clause else "")
+                    + " ORDER BY " + order + " LIMIT ? OFFSET ?")
+            rows = [store._record(row) for row in store.db.execute(
+                "SELECT * FROM records WHERE rowid IN (" + page + ") ORDER BY " + order,
+                ("sejm_interpellation", *params, limit, offset))]
         return ({"total": total, "limit": limit, "offset": offset, "interpellations": [
             {**brief(row), **{key: row["payload"].get(key) for key in ("number", "receipt_date", "to", "replies",
                                                                         "answer_delayed_days", "from_mp_ids", "lists_cut")}}
@@ -901,7 +994,7 @@ class Api:
 
     def government_project(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         canonical_id = query.get("id", "")
-        if not _ID.match(canonical_id) or not canonical_id.startswith("rm:agenda:"):
+        if not _ID.fullmatch(canonical_id) or not canonical_id.startswith("rm:agenda:"):
             raise ApiError(400, "INVALID_ID")
         record = store.record(canonical_id)
         if record is None:
@@ -936,7 +1029,7 @@ class Api:
 
     def economy_observations(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         series_id = query.get("id", "")
-        if not _ID.match(series_id):
+        if not _ID.fullmatch(series_id):
             raise ApiError(400, "INVALID_ID")
         series = store.series(series_id)
         if series is None:
@@ -965,17 +1058,16 @@ class Api:
             if series is None:
                 continue
             sources.add(series["source_id"])
-            points = store.observations(series_id, limit=260 if series["frequency"] == "D" else 60)
-            numeric = [row for row in points if row["value"] is not None]
-            latest = numeric[-1] if numeric else None
+            numeric, latest = store.dashboard_points(series_id, limit=260 if series["frequency"] == "D" else 60)
             previous = numeric[-2] if len(numeric) > 1 else None
             change = unavailable = None
             if latest and previous:
                 # A step between two consecutive published values of the same series; no annualisation.
                 # Percent-type series change in p.p., base-100 indices in index points (gi-series-comparison/1).
                 series_rule = comparison.rule(series["measure"], series["unit"])
-                unavailable = comparison.not_comparable(series_rule, latest["period"], previous["period"])   # GI-I41
-                change = comparison.change(series_rule, latest["value_text"], previous["value_text"], latest["period"], previous["period"])
+                flags = (latest["status_flag"], previous["status_flag"])                                      # V51 R15 (H-1)
+                unavailable = comparison.not_comparable(series_rule, latest["period"], previous["period"], *flags)   # GI-I41
+                change = comparison.change(series_rule, latest["value_text"], previous["value_text"], latest["period"], previous["period"], *flags)
                 if change is not None:
                     change.update({"previous_period": previous["period"], "previous_value": previous["value_text"]})
             cards.append({"series": _series(series), "latest": _observation(latest, self.dates(series)) if latest else None,
@@ -986,6 +1078,15 @@ class Api:
 
 def _parse(text: str) -> datetime:
     return parse_utc(text)
+
+
+def last_success_rejected(db: Any, state: Mapping[str, Any]) -> int | None:
+    """Records the source answered with but GI refused, in the run behind last_success_at. PARTIAL alone does not tell them from
+    records left for the next run, and a complete run may refuse some too. None = that run is not kept (retention removes an
+    old PARTIAL run and may leave an older successful one: its number is about other data)."""
+    run = db.execute("SELECT rejected FROM runs WHERE source_id=? AND finished_at=? AND status IN ('OK','OK_NO_CHANGE','PARTIAL') "
+                     "ORDER BY rowid DESC LIMIT 1", (state.get("source_id"), state.get("last_success_at"))).fetchone()
+    return run[0] if run else None
 
 
 def _run(run: Mapping[str, Any]) -> dict[str, Any]:

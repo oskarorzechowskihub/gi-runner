@@ -11,14 +11,18 @@ messages. sd-audit/1 has additionalProperties=false, so anything else fails vali
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
+import os
+import tempfile
 import re
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Generator, Iterable, Mapping
 
 from . import AUDIT_CONTRACT, AUDIT_CONTRACT_V2, MODULE_STATUS_CONTRACT
 from .adapter import SourceAdapter
+from .runner import RUN_BUDGET_ERRORS, coverage
 from .store import SourceStore, canonical_json
 
 CONTRACTS = Path(__file__).resolve().parent / "contracts"
@@ -36,7 +40,26 @@ RUN_STATUS = {"OK": "PASS", "OK_NO_CHANGE": "PASS", "PARTIAL": "PASS", "RUNNING"
 NEXT_ACTION = {"PARTIAL": "CONTINUE_NEXT_RUN", "FAILED_RATE_LIMITED": "WAIT_PROVIDER_BACKOFF", "INTERRUPTED": "RESUME_FROM_CHECKPOINT",
                "FAILED_SOURCE_UNAVAILABLE": "CHECK_PROVIDER", "FAILED_SOURCE_FORMAT": "REVIEW_PARSER",
                "FAILED_BLOCKED_BY_POLICY": "REVIEW_SOURCE_POLICY", "FAILED_INTERNAL": "REVIEW_APPLICATION_ERROR"}
-FRESHNESS_STATUS = {"FRESH": "CONNECTED", "STALE": "STALE", "UNAVAILABLE": "OFFLINE", "NEVER_FETCHED": "NOT_CONFIGURED"}
+# K-1 (agreed with the portal and Sergio): reasons of a partial run with a step of their own; any other keeps the general one.
+# SERIES_WITHOUT_VALUES (R52-GI-131) takes the step of ALL_ROWS_REJECTED: the same trouble in one part of a source.
+# V51 R49-01: a window wider than the adapter's own fixed query (FCDO 250 pages, World Bank 2 × 120 approvals) is not finished by
+# the next run, which asks the same query: closing the gap needs a change of the adapter.
+PARTIAL_ACTION = {"ALL_ROWS_REJECTED": "REVIEW_PARSER", "SERIES_WITHOUT_VALUES": "REVIEW_PARSER", "FEED_WINDOW_GAP": "CHECK_PROVIDER",
+                  "INCONSISTENT_TOTAL": "CHECK_PROVIDER", "FCDO_RECENT_FEED_LIMIT": "REVIEW_PARSER",
+                  "WORLD_BANK_PROJECT_PAGE_LIMIT": "REVIEW_PARSER"}
+FRESHNESS_STATUS = {"FRESH": "CONNECTED", "STALE": "STALE", "UNAVAILABLE": "OFFLINE", "NEVER_FETCHED": "NOT_CONFIGURED",
+                    "FUTURE": "UNKNOWN"}     # GI-I43: a success from the future proves nothing about the channel
+
+
+def next_action_of(status: Any, code: Any, notes_json: Any = None) -> str | None:
+    """A run stopped by our own limit before the first record continues in the next run; the provider is not at fault."""
+    if status == "PARTIAL":
+        try:
+            reason = json.loads(notes_json or "{}")["partial_reason"]
+        except (ValueError, TypeError, KeyError, RecursionError):
+            reason = None
+        return PARTIAL_ACTION.get(reason if isinstance(reason, str) else "", NEXT_ACTION[status])
+    return "CONTINUE_NEXT_RUN" if status == "FAILED_SOURCE_UNAVAILABLE" and code in RUN_BUDGET_ERRORS else NEXT_ACTION.get(status)
 
 
 def _hex(text: str) -> str:
@@ -152,7 +175,7 @@ def audit_from_run(run: Mapping[str, Any], *, execution: str, environment: str =
     if status in ("FAIL", "BLOCKED", "NOT_RUN") and isinstance(code, str):
         event["error_code"] = code if _CODE.match(code) else "PROVIDER_ERROR"
     if run["status"] in NEXT_ACTION:
-        event["next_action"] = NEXT_ACTION[run["status"]]
+        event["next_action"] = next_action_of(run["status"], code, run.get("notes_json"))
     if retries is None:
         event.setdefault("next_action", "VERIFY_RETRY_EVIDENCE")
         if event["severity"] == "INFO":
@@ -218,21 +241,67 @@ def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: s
     if not state.get("enabled", 1):
         result["blocker"] = "DISABLED_BY_OWNER"
     elif freshness_state == "UNAVAILABLE":
-        result["blocker"] = "PROVIDER_UNAVAILABLE"
-        result["next_action"] = "CHECK_PROVIDER"
+        # V51 R38: the cause of the last failure, as the audit event of the same run names it; only a failure at the
+        # provider is PROVIDER_UNAVAILABLE (a GI defect, a changed answer format or the source policy is not)
+        last = state.get("last_status")
+        # The last written run, not the latest by date: a clock set back must not bring back an older cause.
+        run = store.db.execute("SELECT error_code FROM runs WHERE source_id=? AND status=? ORDER BY rowid DESC LIMIT 1",
+                               (adapter.source_id, last)).fetchone()
+        code = run["error_code"] if run else None
+        if last == "FAILED_SOURCE_UNAVAILABLE" and code in RUN_BUDGET_ERRORS:
+            result["blocker"] = code
+        else:
+            provider = last in ("FAILED_SOURCE_UNAVAILABLE", "FAILED_RATE_LIMITED") or last not in NEXT_ACTION
+            result["blocker"] = "PROVIDER_UNAVAILABLE" if provider else last
+        result["next_action"] = next_action_of(last, code) or "CHECK_PROVIDER"
     elif freshness_state == "NEVER_FETCHED":
         result["next_action"] = "RUN_FIRST_IMPORT"
-    elif state.get("last_success_at") and (state.get("last_full_success_at") or "") < state["last_success_at"]:
-        # V51 GI-068: świeże dane z częściowego przebiegu — kanał działa, ale pełne pokrycie wymaga kolejnego przebiegu
-        result["next_action"] = "CONTINUE_NEXT_RUN"
+    elif freshness_state == "FUTURE":
+        result["blocker"] = "CLOCK_INCONSISTENT"
+        result["next_action"] = "CHECK_CLOCK"
+    elif coverage(state) == "PARTIAL":
+        # V51 GI-068: świeże dane z częściowego przebiegu — kanał działa, ale pokrycie nie jest pełne; krok jak w zdarzeniu
+        # audytu przebiegu, który dał last_success_at (K-1), a nie zawsze „następny przebieg dokończy”
+        run = store.db.execute("SELECT notes_json FROM runs WHERE source_id=? AND finished_at=? AND status='PARTIAL' "
+                               "ORDER BY rowid DESC LIMIT 1", (adapter.source_id, state["last_success_at"])).fetchone()
+        result["next_action"] = next_action_of("PARTIAL", None, run["notes_json"] if run else None)
     return result
 
 
-def write_jsonl(events: list[Mapping[str, Any]], path: Path) -> int:
+def export_rows(store: SourceStore, *, since: str | None, schema: str) -> Generator[dict[str, Any], None, None]:
+    """One read snapshot, including receipts. Fetch bounded batches without the API's page limit."""
+    if schema not in (AUDIT_CONTRACT, AUDIT_CONTRACT_V2):
+        raise ValueError("INVALID_AUDIT_SCHEMA")
+    where = " WHERE status!='RUNNING'" + (" AND started_at>=?" if since else "")
+    params = (since,) if since else ()
+    # An exception traceback can outlive the store and keep an unfinished SELECT pinning the WAL.
+    sql = "SELECT * FROM runs" + where + " ORDER BY started_at, rowid"
+    with closing(store.db.execute(sql, params)) as cursor:
+        while batch := cursor.fetchmany(500):
+            yield from _events(store, [dict(row) for row in batch], "LOCAL", schema=schema)
+
+
+def write_jsonl(events: Iterable[Mapping[str, Any]], path: Path) -> int:
     path = path.resolve()
     package_root = Path(__file__).resolve().parent.parent
     if package_root in path.parents:
         raise ValueError("EXPORT_INSIDE_CHECKOUT")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(canonical_json(event) + "\n" for event in events), encoding="utf-8")
-    return len(events)
+    count = 0
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     suffix=".tmp", delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            for event in events:
+                stream.write(canonical_json(event) + "\n")
+                count += 1
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(pending, path)
+        finally:
+            try:
+                stream.close()
+            finally:
+                pending.unlink(missing_ok=True)
+    return count

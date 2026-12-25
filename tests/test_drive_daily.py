@@ -77,7 +77,7 @@ class DailyDeliveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Brak spójnej pary'):
                 build_cloud.load_consistent(inconsistent, cutoff)
             with self.assertRaisesRegex(ValueError, 'poprzedza cutoff'):
-                build_cloud.load_consistent(KV({meta_key: [stale] * 5}), cutoff)
+                build_cloud.load_consistent(KV({meta_key: [stale] * 5, 'gi/lease.json': [None]}), cutoff)   # notatka o odmowie: raz, na końcu
 
     def test_schedule_and_job_conditions(self):
         schedules = WORKFLOW['on']['schedule']

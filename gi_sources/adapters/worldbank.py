@@ -23,10 +23,10 @@ SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
 
 WB_RIGHTS = Rights(
     ref=SUPPLEMENT + "worldbank-wdi-core",
-    attribution="Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Bank Światowy nie popiera tego zastosowania.",
+    attribution="Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Dostawcy danych: krajowe urzędy statystyczne i banki centralne, OECD, ONZ, Eurostat i Bank Światowy. Bank Światowy nie popiera tego zastosowania.",
     terms_url="https://datacatalog.worldbank.org/public-licenses#cc-by",
     public_projection="ALLOW",
-    note="CC BY 4.0 default for World Bank datasets; no endorsement may be implied; only WB-produced national accounts and population.",
+    note="CC BY 4.0 default for World Bank datasets; no endorsement may be implied; national accounts and population only, with the WDI data providers named in the attribution.",
 )
 
 
@@ -98,7 +98,7 @@ class WorldBankCoreIndicators(SourceAdapter):
     parser_version = "worldbank-wdi/1"
     domain = "economy"
     rights = WB_RIGHTS
-    schedule = SchedulePolicy(interval_seconds=24 * 3600, freshness_seconds=400 * 86400)
+    schedule = SchedulePolicy(interval_seconds=24 * 3600, freshness_seconds=7 * 86400)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=60.0, max_requests_per_run=9, max_response_bytes=8_000_000)
     INDICATORS = {
         "SP.POP.TOTL": ("LEVEL", "osoby", "Ludność ogółem", "NOT_APPLICABLE"),
@@ -196,6 +196,9 @@ class WorldBankCoreIndicators(SourceAdapter):
                     ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                     value_text=value_text,
                                                     response_sha256=response.sha256, status_flag=(row.get("obs_status") or None)))
+        ctx.check_values({code: "worldbank:%s:*" % code for code in self.INDICATORS}, "%d-01-01" % first)
         if not_read:
             ctx.notes["pages_not_read"] = not_read
             ctx.mark_partial("MORE_PAGES")
+        if ctx.counters.rejected and not ctx.processed:
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R40-03: as ECB (R39-03) — values that all fail are not "no change"

@@ -12,7 +12,7 @@ PREFIX = "/foreign-travel-advice/"
 API = HOME + "/api/search.json"
 DOCS = HOME + "/help/reuse-govuk-content"
 LICENCE = "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/"
-ATTRIBUTION = "Źródło: Foreign, Commonwealth & Development Office, GOV.UK. Open Government Licence v3.0."
+ATTRIBUTION = "Źródło: Foreign, Commonwealth & Development Office, GOV.UK. Contains public sector information licensed under the Open Government Licence v3.0."
 COUNTRIES = {
     "bangladesh": "BD", "cambodia": "KH", "comoros": "KM", "ecuador": "EC", "ethiopia": "ET",
     "fiji": "FJ", "ghana": "GH", "kenya": "KE", "laos": "LA", "madagascar": "MG", "malawi": "MW",
@@ -57,7 +57,7 @@ class FcdoAdviceUpdates(SourceAdapter):
         now = datetime.fromisoformat(ctx.now_text())
         since = now - timedelta(days=14)
         oldest = now
-        valid = 0
+        valid = advice = 0
         with ctx.unit():
             for index, row in enumerate(rows):
                 where = f"fcdo[{index}]"
@@ -77,10 +77,15 @@ class FcdoAdviceUpdates(SourceAdapter):
                 valid += 1
                 oldest = min(oldest, updated)
                 link, title = row.get("link"), row.get("title")
+                if isinstance(link, str) and link.startswith(PREFIX):
+                    advice += 1
                 if updated < since or not isinstance(link, str) or not link.startswith(PREFIX):
                     continue
                 country = COUNTRIES.get(link[len(PREFIX):])
-                if not country or not isinstance(title, str) or not title.endswith(" travel advice") or len(title) > 120:
+                if not country:
+                    continue                                   # not one of the selected countries
+                if not isinstance(title, str) or not title.endswith(" travel advice") or len(title) > 120:
+                    ctx.reject(where, "TITLE")                 # V51 R39-07: a selected country's update is reported, not skipped
                     continue
                 key = country + ":" + when
                 ctx.put_record(Record(
@@ -92,6 +97,11 @@ class FcdoAdviceUpdates(SourceAdapter):
                 ))
             if not valid:
                 raise SchemaError("FCDO_NO_VALID_TIMESTAMPS", API)
+            if not advice:
+                # V51 R39-07: every country page of the format moved elsewhere: nothing could be matched, not "no update"
+                raise SchemaError("FCDO_NO_ADVICE_LINKS", API)
         truncated = total > len(rows) if total is not None else len(rows) == CAPACITY
         if truncated and oldest >= since:
-            ctx.mark_partial("FCDO_RECENT_FEED_LIMIT")
+            # V51 R49-01: the next run asks the same bounded query (no cursor) and cannot read further: no early retry. An
+            # answer shorter than that query and than its own total is the provider's trouble, not the capacity of the query.
+            ctx.mark_partial("FCDO_RECENT_FEED_LIMIT" if len(rows) == CAPACITY else "INCONSISTENT_TOTAL", retry_early=False)

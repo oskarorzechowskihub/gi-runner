@@ -16,13 +16,13 @@ from typing import Any
 from .adapter import WARSAW
 from .registry import build_adapters, store_path
 from .runner import freshness
-from .store import SourceStore
+from .store import SourceStore, replaces_database
 
 # Fixed jurisdiction of record sources (no per-record geography in the store).
 # Statistical areas that are not countries: shown in the matrix, never counted as countries.
 AREAS = {"EU", "EA", "EA19", "EA20", "EA21", "U2", "EU27_2020", "WLD"}
 # Non-sovereign territories that appear as separate economies (World Bank list); counted apart from states.
-TERRITORIES = {"AS", "AW", "BM", "VG", "KY", "CW", "FO", "PF", "GI", "GL", "GU", "HK", "IM", "MO", "MP", "NC", "PR", "SX", "MF", "TC",
+TERRITORIES = {"AS", "AW", "BM", "VG", "KY", "CW", "FO", "PF", "GI", "GL", "GU", "HK", "IM", "JG", "MO", "MP", "NC", "PR", "SX", "MF", "TC",
                "VI", "PS", "XK"}
 # Record types that are current events (not reference registers); counted for "current events" coverage.
 EVENT_RECORD_TYPES = ("sejm_voting", "sejm_process", "sejm_print", "legal_act", "government_project", "sejm_interpellation",
@@ -157,6 +157,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir")
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
+    if replaces_database(args.out, store_path(args.data_dir)):
+        parser.error("--out would replace a SQLite database, its side file or a file that cannot be read to check it")
     store = SourceStore(store_path(args.data_dir))
     try:
         result = coverage_matrix(store)

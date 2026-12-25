@@ -7,7 +7,6 @@ gi-store z runner/kv.py: PUT z If-Generation = 204 przy zgodnej generacji meta, 
 import json
 import socket
 import threading
-import time
 import unittest
 import urllib.request
 from unittest import mock
@@ -43,19 +42,19 @@ class Server:
 
     def __init__(self, script, store=None):
         self.script, self.requests, self.store = list(script), [], dict(store or {})
-        self.lock = threading.Lock()
+        self.lock, self.closing = threading.Lock(), False
         self.sock = socket.socket()
         self.sock.bind(('127.0.0.1', 0))
         self.sock.listen(16)
         self.url = f'http://127.0.0.1:{self.sock.getsockname()[1]}'
-        threading.Thread(target=self._serve, daemon=True).start()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
 
     def _serve(self):
         while True:
-            try:
-                conn, _ = self.sock.accept()
-            except OSError:
-                return
+            conn, _ = self.sock.accept()
+            if self.closing:
+                return conn.close()
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()   # każde połączenie osobno
 
     def _handle(self, conn):
@@ -72,6 +71,11 @@ class Server:
                 pass
 
     def close(self):
+        """Najpierw koniec wątku, potem gniazdo. Samo zamknięcie zostawiało spóźnione accept(), które trafiało w ten sam numer
+        deskryptora, czyli w serwer następnego testu, i odbierało mu połączenie."""
+        self.closing = True
+        socket.create_connection(self.sock.getsockname()).close()
+        self.thread.join()
         self.sock.close()
 
 
@@ -81,13 +85,6 @@ def send(raw):
 
 def drop(conn, *_):          # połączenie zamknięte bez żadnej odpowiedzi
     return None
-
-
-def stall(seconds, raw=b''):
-    def step(conn, *_):
-        conn.sendall(raw)
-        time.sleep(seconds)
-    return step
 
 
 def gi_store(conn, line, headers, body, store, respond=True):
@@ -151,9 +148,22 @@ class TransportMatrix(unittest.TestCase):
 
     def test_stall_mid_body_times_out_then_full(self):
         head = b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe'
+        gave_up = threading.Event()
+
+        def stall(conn, *_):                 # część treści, potem cisza, aż klient sam zrezygnuje
+            conn.sendall(head)
+            conn.settimeout(10)
+            try:
+                conn.recv(1)
+            except ConnectionError:
+                pass
+            gave_up.set()
+
         with mock.patch.object(kvmod, 'ATTEMPT_TIMEOUT', 0.5):
-            server, kv = self.run_get([stall(2.0, head), send(OK)])
+            server, kv = self.run_get([stall, send(OK)])
+            kv.sleep = lambda _s: setattr(kvmod, 'ATTEMPT_TIMEOUT', 300)     # krótki limit tylko dla próby, która utknęła
             self.assertEqual(kv.get('k'), b'hello')
+        self.assertTrue(gave_up.wait(10))
         self.assertEqual(len(server.requests), 2)
 
     def test_429_with_retry_after_then_full(self):
@@ -182,13 +192,16 @@ class TransportMatrix(unittest.TestCase):
         self.assertEqual(len(server.requests), 1)
 
     def test_deadline_bounds_attempts_and_wait(self):
-        server, kv = self.run_get([drop], deadline=time.monotonic() + 0.3)
-        kv.sleep = time.sleep
-        started = time.monotonic()
+        clock, sleeps = [1000.0], []
+
+        def drop_near_the_deadline(conn, *_):
+            clock[0] += 96                            # do terminu zostają 4 s
+
+        server, kv = self.run_get([drop_near_the_deadline], deadline=1100.0, monotonic=lambda: clock[0])
+        kv.sleep = sleeps.append
         with self.assertRaises(KVTimeout):
             kv.get('k')
-        self.assertLess(time.monotonic() - started, 2.0)
-        self.assertEqual(len(server.requests), 1)     # czekanie 5 s nie mieści się w terminie: bez kolejnej próby
+        self.assertEqual((server.requests, sleeps), (['GET'], []))     # czekanie 5 s się nie mieści: bez snu i bez kolejnej próby
 
 
 class ConditionalWrite(unittest.TestCase):

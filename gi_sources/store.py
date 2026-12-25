@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")       # ASCII lowercase hex, as hashlib writes it
 
@@ -187,8 +187,50 @@ def utc_text(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# GI-I43: a last success later than now by more than this is an inconsistent clock, not fresh data (the same tolerance as
+# Sergio's GI status, SER-I07).
+FUTURE_TOLERANCE_SECONDS = 60
+
+
 def parse_utc(text: str) -> datetime:
     return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+SQLITE_FILES = ("", "-wal", "-shm", "-journal")      # a database and the files SQLite keeps next to it
+
+
+def replaces_database(target: str | Path, database: Path | None = None) -> bool:
+    """V51 Astra R5: whether writing TARGET would destroy a SQLite database or one of its side files. That is DATABASE,
+    also under another spelling, a symlink or a hard link, or any other existing one, for example a saved copy.
+    DATABASE itself is never opened here: closing it would drop the POSIX locks this process may hold on it."""
+    target = Path(target).resolve()
+    store = None if database is None else Path(database).resolve()
+    for suffix in SQLITE_FILES if store is not None else ():
+        try:
+            if target.samefile(str(store) + suffix):        # its own file under any other name, a hard link to -wal too
+                return True
+        except OSError:
+            continue        # one of the two does not exist
+    name = str(target)
+    for suffix in SQLITE_FILES:
+        if not name.lower().endswith(suffix):
+            continue
+        base = Path(name[:len(name) - len(suffix)])
+        if base == store:
+            return True
+        try:
+            if not base.is_file():
+                continue
+            if store is not None and store.is_file() and base.samefile(store):
+                return True
+            with base.open("rb") as stream:
+                if stream.read(16) == b"SQLite format 3\0":
+                    return True
+        except PermissionError:
+            return True     # os.replace needs no right to read what it replaces
+        except OSError:
+            continue        # not a readable file at all: the write itself will say why
+    return False
 
 
 def canonical_json(value: Any) -> str:
@@ -283,9 +325,23 @@ class Link:
 
 
 class StoreError(RuntimeError):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, detail: str = "") -> None:
         super().__init__(code)
-        self.code = code
+        self.code, self.detail = code, detail      # detail: identifiers and field names only, for the run record
+
+
+# BUSY, LOCKED, NOMEM, READONLY, INTERRUPT, IOERR, CORRUPT, FULL, CANTOPEN, PROTOCOL, NOTADB
+STORE_FAILURES = frozenset({5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 26})
+
+
+def is_store_failure(error: sqlite3.Error) -> bool:
+    """V51 Astra R5: the disk or the database file failed. False for a refused query (missing column, wrong parameters):
+    that is a fault of this code and must stay visible as one."""
+    return (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF in STORE_FAILURES
+
+
+# The traits that decide whether two values of a series can be compared (the app's APP-R3-01 list, gi_sources/store.py there).
+COMPARABLE = ("unit", "frequency", "geo", "seasonal_adjustment", "measure", "price_basis")
 
 
 class SourceStore:
@@ -347,22 +403,25 @@ class SourceStore:
     def unit(self) -> Iterator[None]:
         """One atomic unit of work. Nested units join the outer transaction."""
         if self._depth:
+            if not self.db.in_transaction:  # po automatycznym rollbacku zapis byłby niezależny
+                raise sqlite3.OperationalError("TRANSACTION_ABORTED")
             self._depth += 1
             try:
                 yield
             finally:
                 self._depth -= 1
             return
-        self.db.execute("BEGIN IMMEDIATE")
         self._depth = 1
         try:
+            self.db.execute("BEGIN IMMEDIATE")   # w try: sygnał z czasu czekania na blokadę przychodzi tuż po BEGIN
             yield
+            self.db.execute("COMMIT")
         except BaseException:
-            self._depth = 0
-            self.db.execute("ROLLBACK")
+            if self.db.in_transaction:  # SQLITE_FULL może sam wycofać transakcję
+                self.db.execute("ROLLBACK")
             raise
-        self._depth = 0
-        self.db.execute("COMMIT")
+        finally:
+            self._depth = 0
 
     # ------------------------------------------------------------------ journal
 
@@ -384,7 +443,12 @@ class SourceStore:
     # V51 GI-068: last_success_at obejmuje PARTIAL (świeżość części danych); ostatni PEŁNY sukces (OK/OK_NO_CHANGE) jest
     # liczony z przebiegów, bez zmiany schematu magazynu, i podawany obok, żeby odbiorca nie brał PARTIAL za pełne pokrycie.
     _STATE = ("SELECT s.*, (SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id "
-              "AND r.status IN ('OK','OK_NO_CHANGE')) AS last_full_success_at FROM source_state s")
+              "AND r.status IN ('OK','OK_NO_CHANGE')) AS last_full_success_at, "
+              # Seconds can tie on a manual retry. Keep the successful run's status even after a later failure. The order is
+              # that of the store (rowid), not of the start times: a clock set back gives the later run an earlier start.
+              "(SELECT r.status FROM runs r WHERE r.source_id=s.source_id AND r.finished_at=s.last_success_at "
+              "AND r.status IN ('OK','OK_NO_CHANGE','PARTIAL') ORDER BY r.rowid DESC LIMIT 1) "
+              "AS last_success_status FROM source_state s")
 
     def source_state(self, source_id: str) -> dict[str, Any] | None:
         row = self.db.execute(self._STATE + " WHERE s.source_id=?", (source_id,)).fetchone()
@@ -392,6 +456,47 @@ class SourceStore:
 
     def source_states(self) -> list[dict[str, Any]]:
         return [dict(row) for row in self.db.execute(self._STATE + " ORDER BY s.source_id")]
+
+    # GI-I14: stan źródła na chwilę `at` (cutoff zamkniętego wydania) z przebiegów zakończonych do tej chwili — sukces
+    # (z PARTIAL), pełny sukces, status ostatniego przebiegu i jego odroczenie. Późniejsza awaria ani późniejszy powrót
+    # źródła nie zmieniają oceny wydania, a przebudowa tego samego wydania daje tę samą ocenę. Kolejność ostatniego
+    # przebiegu jak w wykazie luk pakietu (Build-CloudGiPackage): finished_at malejąco, potem run_id.
+    _STATE_AT = (
+        "SELECT s.*, latest.run_id AS latest_run_id, latest.status AS latest_status, "
+        "EXISTS(SELECT 1 FROM runs r WHERE r.source_id=s.source_id) AS has_runs, "
+        "(SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=:at "
+        "AND r.status IN ('OK','OK_NO_CHANGE','PARTIAL')) AS run_success_at, "
+        "(SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=:at "
+        "AND r.status IN ('OK','OK_NO_CHANGE')) AS full_success_at "
+        "FROM source_state s LEFT JOIN runs latest ON latest.run_id=(SELECT r.run_id FROM runs r WHERE r.source_id=s.source_id "
+        "AND r.finished_at<=:at ORDER BY r.finished_at DESC, r.run_id LIMIT 1)")
+
+    @staticmethod
+    def _state_at(row: sqlite3.Row, at: str) -> dict[str, Any]:
+        stored = row["last_success_at"]
+        # Zapisany ostatni sukces jest najpóźniejszym w ogóle: gdy nie jest późniejszy niż `at`, jest też ostatnim do `at`
+        # (również gdy przebiegów do niego brak). Inaczej liczy się najpóźniejszy sukces z przebiegów do `at`.
+        success = stored if stored and stored <= at else row["run_success_at"]
+        if row["latest_run_id"] is not None:
+            status = row["latest_status"]
+            backoff = row["backoff_until"] if row["last_run_id"] == row["latest_run_id"] else None
+        elif not row["has_runs"]:
+            # Stan bez historii przebiegów: zapisany status tylko wtedy, gdy nie pochodzi z chwili po `at`.
+            anchor = row["last_attempt_at"] or stored
+            known = anchor is None or anchor <= at
+            status, backoff = (row["last_status"], row["backoff_until"]) if known else (None, None)
+        else:
+            status, backoff = None, None                 # są przebiegi, ale żaden nie zakończył się do `at`
+        return {"source_id": row["source_id"], "enabled": row["enabled"], "interval_seconds": row["interval_seconds"],
+                "last_success_at": success, "last_full_success_at": row["full_success_at"], "last_status": status,
+                "backoff_until": backoff, "last_run_id": row["latest_run_id"], "as_of": at}
+
+    def source_state_at(self, source_id: str, at: str) -> dict[str, Any] | None:
+        row = self.db.execute(self._STATE_AT + " WHERE s.source_id=:source_id", {"at": at, "source_id": source_id}).fetchone()
+        return self._state_at(row, at) if row else None
+
+    def source_states_at(self, at: str) -> list[dict[str, Any]]:
+        return [self._state_at(row, at) for row in self.db.execute(self._STATE_AT + " ORDER BY s.source_id", {"at": at})]
 
     def configure_source(self, source_id: str, *, enabled: bool | None = None, interval_seconds: int | None = None) -> None:
         with self.unit():
@@ -403,11 +508,13 @@ class SourceStore:
                 self.db.execute("UPDATE source_state SET interval_seconds=? WHERE source_id=?", (interval_seconds, source_id))
 
     def acquire_lease(self, name: str, holder: str, now: datetime, ttl_seconds: int) -> bool:
-        """Single-activation guard. An expired lease may be taken over."""
-        stamp = utc_text(now)
+        """Single-activation guard. An expired lease may be taken over, and so may one dated later than now by more than
+        FUTURE_TOLERANCE_SECONDS: its holder's clock ran ahead, so a dead holder would keep everybody out until that date
+        (a working one stamps it anew: RunContext._keep_lease)."""
+        stamp, latest = utc_text(now), utc_text(now + timedelta(seconds=FUTURE_TOLERANCE_SECONDS))
         with self.unit():
-            row = self.db.execute("SELECT holder,expires_at FROM leases WHERE name=?", (name,)).fetchone()
-            if row and row["holder"] != holder and row["expires_at"] > stamp:
+            row = self.db.execute("SELECT holder,acquired_at,expires_at FROM leases WHERE name=?", (name,)).fetchone()
+            if row and row["holder"] != holder and row["expires_at"] > stamp and row["acquired_at"] <= latest:
                 return False
             self.db.execute("INSERT OR REPLACE INTO leases VALUES(?,?,?,?)",
                             (name, holder, stamp, utc_text(now + timedelta(seconds=ttl_seconds))))
@@ -424,8 +531,30 @@ class SourceStore:
     def start_run(self, *, run_id: str, source_id: str, trigger: str, correlation_id: str, now: str,
                   app_version: str, parser_version: str) -> None:
         with self.unit():
-            self.db.execute("UPDATE runs SET status='INTERRUPTED',finished_at=?,error_code='INTERRUPTED' "
-                            "WHERE source_id=? AND status='RUNNING'", (now, source_id))
+            # GI-I09: a run left RUNNING by an interrupted process is closed here, and its end reaches the journal in the
+            # same transaction — once, with the status the runs table gets (the journal had no end for such runs).
+            # GI-I13: the run that ended without its OBSERVATION_NEW entries (interrupted, or its own write of them failed:
+            # series_changes_pending) gets them here, in this transaction, from the observations it stored.
+            for old in self.db.execute("SELECT run_id, trigger, correlation_id FROM runs WHERE source_id=? AND status='RUNNING'",
+                                       (source_id,)).fetchall():
+                self.db.execute("UPDATE runs SET status='INTERRUPTED',finished_at=?,error_code='INTERRUPTED' WHERE run_id=?",
+                                (now, old["run_id"]))
+                recovered = self.add_series_changes(run_id=old["run_id"], source_id=source_id, now=now)
+                detail = {"run_id": old["run_id"], "trigger": old["trigger"], "closed_by_run_id": run_id}
+                if recovered:
+                    detail["series_changes_recovered"] = recovered
+                self.log_event(now=now, log_class="operational", component="gi.sources", action="source.run.finished",
+                               status="INTERRUPTED", correlation_id=old["correlation_id"] or old["run_id"], subject=source_id,
+                               error_code="INTERRUPTED", app_version=app_version, detail=detail)
+            previous = self.db.execute("SELECT run_id, correlation_id, notes_json FROM runs WHERE source_id=? "
+                                       "ORDER BY started_at DESC, rowid DESC LIMIT 1", (source_id,)).fetchone()
+            if previous is not None and json.loads(previous["notes_json"] or "{}").get("series_changes_pending"):
+                recovered = self.add_series_changes(run_id=previous["run_id"], source_id=source_id, now=now)
+                self.log_event(now=now, log_class="operational", component="gi.sources",
+                               action="source.run.series_changes_recovered", status="RECOVERED",
+                               correlation_id=previous["correlation_id"] or previous["run_id"], subject=source_id,
+                               app_version=app_version,
+                               detail={"run_id": previous["run_id"], "recovered_by_run_id": run_id, "series": recovered})
             self.db.execute("INSERT INTO runs(run_id,source_id,trigger,correlation_id,started_at,status,app_version,parser_version) "
                             "VALUES(?,?,?,?,?,'RUNNING',?,?)",
                             (run_id, source_id, trigger, correlation_id, now, app_version, parser_version))
@@ -504,12 +633,25 @@ class SourceStore:
         """GI-057: the digest names a response this source's own fetch receipt recorded no later than `until`."""
         if not isinstance(response_sha256, str) or not _SHA256.fullmatch(response_sha256):
             return False
-        return self.db.execute("SELECT 1 FROM fetch_receipts WHERE source_id=? AND response_sha256=? AND requested_at<=? LIMIT 1",
-                               (source_id, response_sha256, until)).fetchone() is not None
+        # Newest first: the digest asked about is almost always a recent one. The answer (is there any) does not depend on
+        # the order, but from the oldest end the index is read through the source's whole history for every event.
+        return self.db.execute("SELECT 1 FROM fetch_receipts WHERE source_id=? AND response_sha256=? AND requested_at<=? "
+                               "ORDER BY requested_at DESC LIMIT 1", (source_id, response_sha256, until)).fetchone() is not None
 
-    def requests_since(self, source_id: str, since: str) -> int:
-        return self.db.execute("SELECT COUNT(*) FROM fetch_receipts WHERE source_id=? AND requested_at>=?",
-                               (source_id, since)).fetchone()[0]
+    def schedule_set_by(self, source_id: str) -> dict[str, Any] | None:
+        """The run whose end set next_due_at and backoff_until: the last finished one in the order of writing, whatever its
+        dates say. An interrupted run sets neither."""
+        row = self.db.execute("SELECT rowid AS position, finished_at, status, notes_json FROM runs WHERE source_id=? "
+                              "AND status NOT IN ('RUNNING','INTERRUPTED') ORDER BY rowid DESC LIMIT 1", (source_id,)).fetchone()
+        return dict(row) if row else None
+
+    def first_start_after(self, position: int, until: str) -> str | None:
+        """The earliest start, dated by `until`, among the runs of all sources written after the one at `position`."""
+        return self.db.execute("SELECT MIN(started_at) FROM runs WHERE rowid>? AND started_at<=?", (position, until)).fetchone()[0]
+
+    def requests_since(self, source_id: str, since: str, until: str) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM fetch_receipts WHERE source_id=? AND requested_at BETWEEN ? AND ?",
+                               (source_id, since, until)).fetchone()[0]
 
     def add_change(self, *, now: str, run_id: str, source_id: str, kind: str, entity_kind: str, entity_id: str,
                    record_type: str | None, title: str | None, detail: Mapping[str, Any]) -> None:
@@ -517,6 +659,39 @@ class SourceStore:
             "INSERT INTO changes(detected_at,run_id,source_id,kind,entity_kind,entity_id,record_type,title,detail_json) "
             "VALUES(?,?,?,?,?,?,?,?,?)",
             (now, run_id, source_id, kind, entity_kind, entity_id, record_type, title, canonical_json(detail)))
+
+    def add_series_changes(self, *, run_id: str, source_id: str, now: str, series_ids: Iterable[str] | None = None) -> int:
+        """GI-I13: one OBSERVATION_NEW entry per series that run `run_id` gave new observations, derived from what the store
+        holds (revision 1 rows of that run), never from memory: an observation rolled back with its unit gets no entry, and
+        one committed before an interruption or a failure gets one when the run ends or, at the latest, when the next run
+        of the source starts. Idempotent: a series that already has the run's entry is skipped. `series_ids` limits the
+        look-up to the series the run reported (the run's own end); without it every series of the source is read (the
+        recovery of an interrupted run). Returns the number of entries written."""
+        if series_ids is None:
+            candidates = [row[0] for row in self.db.execute("SELECT series_id FROM series WHERE source_id=? ORDER BY series_id",
+                                                            (source_id,))]
+        else:
+            candidates = sorted(set(series_ids))
+        if not candidates:
+            return 0
+        # no bound on detected_at: an entry written under a clock that went back is still found
+        done = {row[0] for row in self.db.execute(
+            "SELECT entity_id FROM changes WHERE run_id=? AND kind='OBSERVATION_NEW'", (run_id,))}
+        written = 0
+        with self.unit():
+            for series_id in candidates:
+                if series_id in done:
+                    continue
+                newest = self.db.execute(
+                    "SELECT period_start, value_text FROM observations WHERE series_id=? AND run_id=? AND revision=1 "
+                    "ORDER BY period_start DESC, period DESC LIMIT 1", (series_id, run_id)).fetchone()
+                if newest is None:
+                    continue
+                self.add_change(now=now, run_id=run_id, source_id=source_id, kind="OBSERVATION_NEW", entity_kind="series",
+                                entity_id=series_id, record_type=None, title=None,
+                                detail={"period_start": newest[0], "value": newest[1]})
+                written += 1
+        return written
 
     # --------------------------------------------------------------- normalized
 
@@ -553,8 +728,29 @@ class SourceStore:
                 changed.append({"field": "payload." + key, "before": clip(old.get(key)), "after": clip(new.get(key))})
         return changed
 
+    @staticmethod
+    def _stamp_older(before: sqlite3.Row, record: Record, parser_version: str, now: str) -> bool:
+        """V51 R36: the source states an earlier last change than the kept version, read by the same reader. A kept stamp
+        that is still in the future is the source's mistake and does not outrank its correction."""
+        if not before["source_updated_at"] or not record.source_updated_at or before["parser_version"] != parser_version:
+            return False
+        try:
+            kept = parse_utc(before["source_updated_at"])
+            return parse_utc(record.source_updated_at) < kept <= parse_utc(now) + timedelta(hours=1)
+        except ValueError:
+            return False
+
+    def _older_version(self, before: sqlite3.Row, record: Record, parser_version: str, content_sha: str, now: str) -> bool:
+        """V51 R36: a stale copy at the source — an earlier last change and content GI already kept as an earlier revision.
+        New content with an earlier stamp (e.g. two changes inside the repeated hour of the autumn clock change, read from
+        Warsaw wall time) is still a revision."""
+        return self._stamp_older(before, record, parser_version, now) and self.db.execute(
+            "SELECT 1 FROM record_revisions WHERE canonical_id=? AND content_sha256=? AND revision<?",
+            (record.canonical_id, content_sha, before["revision"])).fetchone() is not None
+
     def put_record(self, record: Record, *, run_id: str, now: str, parser_version: str, rights_ref: str) -> str:
-        """Idempotent upsert. Returns NEW, REVISED or UNCHANGED; earlier revisions are preserved."""
+        """Idempotent upsert. Returns NEW, REVISED, UNCHANGED or OLDER_VERSION (a stale copy at the source: an earlier stamp and
+        the content of an earlier revision; nothing changes); earlier revisions are preserved."""
         payload, content_sha = self._content(record)
         with self.unit():
             before = self.db.execute("SELECT * FROM records WHERE canonical_id=?", (record.canonical_id,)).fetchone()
@@ -584,8 +780,15 @@ class SourceStore:
                 self.db.execute(
                     "UPDATE records SET last_fetched_at=?,source_updated_at=COALESCE(?,source_updated_at),api_url=?,"
                     "parser_version=? WHERE canonical_id=?",
-                    (now, record.source_updated_at, record.api_url, parser_version, record.canonical_id))
+                    (now, before["source_updated_at"] if self._stamp_older(before, record, parser_version, now)
+                     else record.source_updated_at,
+                     record.api_url, parser_version, record.canonical_id))
                 return "UNCHANGED"
+            if self._older_version(before, record, parser_version, content_sha, now):
+                # V51 R36: odpowiedź z nieaktualnej kopii u źródła (wcześniejsza chwila zmiany, treść jednej z dawnych rewizji,
+                # ten sam czytnik) nie cofa rekordu i nie jest korektą; następny aktualny odczyt jest UNCHANGED. Liczona jak bez
+                # zmian (RunContext).
+                return "OLDER_VERSION"
             changed = self._changed_fields(before, record, payload)
             revision = before["revision"] + 1
             self.db.execute(
@@ -706,6 +909,16 @@ class SourceStore:
 
     def put_series(self, series: Series, *, now: str, parser_version: str, rights_ref: str) -> None:
         with self.unit():
+            previous = self.db.execute("SELECT * FROM series WHERE series_id=?", (series.series_id,)).fetchone()
+            if previous:
+                if (previous["source_id"], previous["source_series_key"]) != (series.source_id, series.source_series_key):
+                    raise StoreError("SERIES_IDENTITY_CONFLICT", series.series_id)
+                # This schema has nowhere to keep the former meaning, so a change that would relabel the values already
+                # stored is refused, as in the app reading the same store. A new dataset date, name, address, wording or
+                # parser version changes no value and is written as before.
+                changed = [name for name in COMPARABLE if previous[name] != getattr(series, name)]
+                if changed:
+                    raise StoreError("LEGACY_SERIES_REDEFINITION", "%s %s" % (series.series_id, ",".join(changed)))
             self.db.execute(
                 "INSERT INTO series VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(series_id) DO UPDATE SET "
                 "name=excluded.name,definition=excluded.definition,unit=excluded.unit,frequency=excluded.frequency,"
@@ -796,7 +1009,11 @@ class SourceStore:
         snapshot = next((revision for revision in reversed(history) if revision["recorded_at"] <= until), None)
         if snapshot is None:
             return None
-        url = record["document_url"]
+        # Fields the revision table does not keep are rolled back through the later revisions' changed_fields, newest
+        # first: what was "before" the first change after the snapshot is the value at the snapshot. GI-I12: validation
+        # status is part of the content (content_sha256), so each of its changes made a revision that names it; without
+        # this the current status leaked into the version of the cutoff.
+        url, validation = record["document_url"], record["validation_status"]
         for revision in reversed(history):
             if revision["revision"] <= snapshot["revision"]:
                 break
@@ -805,7 +1022,10 @@ class SourceStore:
                     before = change["before"]
                     # Long URLs are clipped in the audit history and cannot be recovered exactly.
                     url = before if isinstance(before, str) and not before.endswith("...") else None
-        return {**record, **snapshot, "document_url": url}
+                elif change["field"] == "validation_status":
+                    validation = change["before"]
+        return {**record, **snapshot, "document_url": url, "validation_status": validation,
+                "last_changed_at": snapshot["recorded_at"]}
 
     def records(self, record_type: str, *, where: str = "", params: Sequence[Any] = (), order: str = "occurred_at DESC",
                 limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
@@ -904,6 +1124,22 @@ class SourceStore:
         params.append(limit)
         return self._first_seen([dict(row) for row in self.db.execute(sql, params)][::-1])
 
+    def dashboard_points(self, series_id: str, limit: int) -> tuple[list[sqlite3.Row], dict[str, Any] | None]:
+        """Within the API snapshot, expand only the latest numeric point for publication metadata.
+        Keep the same window as observations(): gaps count towards the limit."""
+        rows = self.db.execute(
+            "SELECT period, revision, value, value_text, status_flag FROM observations "
+            "WHERE series_id=? AND is_current=1 ORDER BY period_start DESC,revision DESC LIMIT ?",
+            (series_id, limit))
+        numeric = [row for row in rows if row["value"] is not None]
+        if not numeric:
+            return [], None
+        numeric.reverse()
+        last = numeric[-1]
+        row = self.db.execute("SELECT * FROM observations WHERE series_id=? AND period=? AND revision=?",
+                              (series_id, last["period"], last["revision"])).fetchone()
+        return numeric, self._first_seen([dict(row)])[0]
+
     def _first_seen(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """GI-I27: `first_seen_at` = when GI first read the number this version holds. A later version that only filled in
         or corrected its date/document keeps the number, so it keeps that moment too (recorded_at is the version's own)."""
@@ -929,18 +1165,37 @@ class SourceStore:
             (series_id, period, revision - 1, revision))}
         return flags.get(revision - 1), flags.get(revision)
 
-    def latest_observations(self, series_id: str, count: int = 2, *, until: str | None = None) -> list[dict[str, Any]]:
+    def unannounced(self, at: str) -> dict[str, str]:
+        """{series_id: run_id} of the runs that by the moment `at` had started but not announced their new readings.
+
+        A reading is stored when the source gives it; its OBSERVATION_NEW entry is written once, when the run ends, or after
+        an interruption when the next run of the source starts (add_series_changes). An edition is made of entries, so a
+        reading stored before the cutoff by a run that crosses it belongs to the next edition and is not known before. Runs
+        of a source follow one another: one run at most per series. A run still open (RUNNING, or ended without its entries:
+        series_changes_pending) has no entry yet; CROSS JOIN = from those runs, usually none, to their series."""
+        return dict(self.db.execute(
+            "SELECT c.entity_id, r.run_id FROM changes c JOIN runs r ON r.run_id=c.run_id "
+            "WHERE c.detected_at>:at AND c.kind='OBSERVATION_NEW' AND r.started_at<=:at "
+            "UNION ALL SELECT s.series_id, r.run_id FROM source_state t CROSS JOIN runs r ON r.run_id=t.last_run_id "
+            "CROSS JOIN series s ON s.source_id=t.source_id WHERE r.started_at<=:at "
+            "AND (r.status='RUNNING' OR json_extract(r.notes_json,'$.series_changes_pending')) "
+            "AND NOT EXISTS (SELECT 1 FROM changes WHERE run_id=r.run_id AND kind='OBSERVATION_NEW')", {"at": at}))
+
+    def latest_observations(self, series_id: str, count: int = 2, *, until: str | None = None,
+                            unannounced: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+        """`until`: as known at that moment — without a period that only a run which had not announced it yet has stored (its
+        revision of an announced period stays). `unannounced` = unannounced(until), read once by a caller with many series."""
         if until is not None:
+            run_id = (self.unannounced(until) if unannounced is None else unannounced).get(series_id)
+            announced = ("AND EXISTS (SELECT 1 FROM known earlier WHERE earlier.period=o.period AND earlier.run_id<>:run_id)"
+                         if run_id else "")
             return self._first_seen([dict(row) for row in self.db.execute(
-                """SELECT o.* FROM observations o
-                   WHERE o.series_id=? AND o.recorded_at<=?
-                     AND NOT EXISTS (
-                       SELECT 1 FROM observations newer
-                       WHERE newer.series_id=o.series_id AND newer.period=o.period
-                         AND newer.revision>o.revision AND newer.recorded_at<=?
-                     )
-                   ORDER BY o.period_start DESC, o.period DESC LIMIT ?""",
-                (series_id, until, until, count))])
+                """WITH known AS (SELECT * FROM observations WHERE series_id=:series_id AND recorded_at<=:until)
+                   SELECT o.* FROM known o
+                   WHERE NOT EXISTS (SELECT 1 FROM known newer WHERE newer.period=o.period AND newer.revision>o.revision)
+                   """ + announced + """
+                   ORDER BY o.period_start DESC, o.period DESC LIMIT :count""",
+                {"series_id": series_id, "until": until, "run_id": run_id, "count": count})])
         return self._first_seen([dict(row) for row in self.db.execute(
             "SELECT * FROM observations WHERE series_id=? AND is_current=1 ORDER BY period_start DESC LIMIT ?",
             (series_id, count))])

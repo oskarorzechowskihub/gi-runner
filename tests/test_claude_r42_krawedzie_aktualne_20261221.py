@@ -20,6 +20,7 @@ Oczekiwanie (zapisane przed poprawką; dane fikcyjne, zegar od 25 XI 2026 09:00 
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import sqlite3
 import sys
@@ -184,6 +185,27 @@ class CurrentEdges(review.StoreCase):
             return [case["case_id"] for case in feed["cases"] if ACT_ID in case["items"]]
         self.assertEqual(cases(date(2026, 11, 25)), ["gi-case:" + PROCESS_ID])     # wydanie sprzed korekty: jak wtedy
         self.assertEqual(cases(date(2026, 11, 26)), ["gi-case:" + ACT_ID])         # po korekcie: akt bez sprawy procesu
+
+    def test_package_names_the_sources_of_the_links_valid_then(self) -> None:
+        """Pakiet dnia bierze źródło powiązania dla rekordu, którego baza nie ma (tu: procesu). Po korekcie już go nie wymienia."""
+        tools = Path(__file__).resolve().parents[1] / "tools"
+        spec = importlib.util.spec_from_file_location("build_cloud_gi_package_i38", tools / "Build-CloudGiPackage.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(tools))
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.remove(str(tools))
+        before = self.eli(act())
+        self.clock.advance(20 * 3600)
+        self.eli(act(prints=[], changeDate="2026-11-26T08:00:00"))
+        after = self.now_text()
+
+        def sources(until: str) -> list[str]:
+            feed = {"window": {"effective_until": until}, "cases": [{"case_id": "gi-case:" + ACT_ID, "linked_records": [PROCESS_ID]}]}
+            return next(iter(module.package_cases(feed, self.store)))["_record_sources"][PROCESS_ID]
+        self.assertEqual(sources(before), ["sejm-eli-legal-acts"])
+        self.assertEqual(sources(after), [])
 
 
 class StoreBeforeTheFix(unittest.TestCase):

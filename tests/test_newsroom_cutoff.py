@@ -7,6 +7,10 @@ import unittest
 
 from gi_sources.newsroom import build_feed, classify
 from gi_sources.store import Link, Observation, Record, Series, SourceStore, utc_text
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_claude_v51_newsroom_20261220 import source  # noqa: E402
 
 START = '2026-12-01T19:45:00Z'
 CUTOFF = '2026-12-02T19:45:00Z'
@@ -14,6 +18,8 @@ AT_CUTOFF = '2026-12-02T19:45:00Z'
 AFTER = '2026-12-02T19:47:00Z'
 NOW = datetime.fromisoformat('2026-12-02T19:54:00Z')
 SOURCE = 'fixture-source'
+# GI-I07: rekordy źródła bez adaptera nie dają treści sprawy (brak praw = nie pokazujemy) — fixture ma prawo ALLOW
+ADAPTERS = {SOURCE: source(SOURCE)}
 
 
 class NewsroomCutoffTests(unittest.TestCase):
@@ -53,7 +59,9 @@ class NewsroomCutoffTests(unittest.TestCase):
             entry = feed['STAT_RELEASE'][0]
             self.assertEqual((entry['period'], entry['value']), ('2026-10', '14'))
             self.assertEqual((entry['previous_period'], entry['previous_value']), ('2026-09', '12'))
-            self.assertEqual(entry['evidence'], {'response_sha256': october.response_sha256})
+            # GI-I05: odczyt niesie wersję z chwili cutoffu i to, czy pokwitowanie źródła zarejestrowało skrót (tu brak pokwitowań)
+            self.assertEqual(entry['evidence'], {'response_sha256': october.response_sha256, 'revision': 1, 'receipt': False})
+            self.assertEqual(entry['validation_status'], 'VALID')
 
 
     def test_closed_case_ignores_later_titles_and_links_during_48_and_72_hour_replay(self):
@@ -88,7 +96,7 @@ class NewsroomCutoffTests(unittest.TestCase):
                     (later_act_id, 'PUBLISHED_AS', after),
                 ):
                     store.put_link(Link(anchor_id, relation, to_id, {}), source_id=SOURCE, now=when)
-                feed = build_feed(store, {}, edition=edition, now=cutoff + timedelta(hours=12),
+                feed = build_feed(store, ADAPTERS, edition=edition, now=cutoff + timedelta(hours=12),
                                   since_at=datetime.fromisoformat(START))
                 case = next(case for case in feed['cases'] if case['anchor'] == anchor_id)
                 self.assertEqual(feed['window']['since'], START)
@@ -100,7 +108,7 @@ class NewsroomCutoffTests(unittest.TestCase):
                         [print_id],
                         [
                             {'id': print_id, 'relation': 'INITIATED_BY_PRINT', 'title': earlier.title,
-                             'date': earlier.published_at},
+                             'source_id': SOURCE, 'date': earlier.published_at},   # GI-I07: źródło wpisu historii
                         ],
                         [anchor_id, voting_id],
                     ),

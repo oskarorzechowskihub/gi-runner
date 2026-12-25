@@ -198,6 +198,8 @@ class NbpExchangeRates(_NbpBase):
         """Stores the tables; returns the newest day and, per day, whether every rate of it was stored."""
         if not isinstance(data, list):
             raise SchemaError("ROOT_TYPE", "tables")
+        if not data:
+            raise SchemaError("EMPTY_RESULT", "tables")            # V51 R39-05: NBP answers "no table in this range" with 404
         newest: str | None = None
         days: dict[str, bool] = {}
         for index, item in enumerate(data):
@@ -270,12 +272,6 @@ class NbpGoldPrice(_NbpBase):
     SERIES_ID = "nbp:gold"
 
     def run(self, ctx: RunContext) -> None:
-        ctx.put_series(Series(
-            series_id=self.SERIES_ID, source_id=self.source_id, source_series_key="cenyzlota",
-            name="NBP: cena 1 g złota", unit="PLN za 1 g", frequency="D", geo="PL", measure="REFERENCE_PRICE",
-            definition="Cena 1 g złota (w próbie 1000) wyliczona w Narodowym Banku Polskim. Dane od 2 stycznia 2013 r.",
-            source_url=API + "/cenyzlota/?format=json",
-            metadata={"human_url": "https://nbp.pl/statystyka-i-sprawozdawczosc/kursy/cena-zlota/"}))
         self._read(ctx)
         self._report_incomplete(ctx, ("gold",))       # also after a REQUEST_BUDGET stop
 
@@ -289,9 +285,19 @@ class NbpGoldPrice(_NbpBase):
             newest: str | None = None
             days: dict[str, bool] = {}
             with ctx.unit():
+                # Only after an answer (404 = no quotations in the range): a failed download must not move the
+                # series' last_fetched_at.
+                ctx.put_series(Series(
+                    series_id=self.SERIES_ID, source_id=self.source_id, source_series_key="cenyzlota",
+                    name="NBP: cena 1 g złota", unit="PLN za 1 g", frequency="D", geo="PL", measure="REFERENCE_PRICE",
+                    definition="Cena 1 g złota (w próbie 1000) wyliczona w Narodowym Banku Polskim. Dane od 2 stycznia 2013 r.",
+                    source_url=API + "/cenyzlota/?format=json",
+                    metadata={"human_url": "https://nbp.pl/statystyka-i-sprawozdawczosc/kursy/cena-zlota/"}))
                 if response.status == 200:
                     if not isinstance(data, list):
                         raise SchemaError("ROOT_TYPE", "cenyzlota")
+                    if not data:
+                        raise SchemaError("EMPTY_RESULT", "cenyzlota")   # V51 R39-05: "no quotations" is HTTP 404
                     for index, item in enumerate(data):
                         where = "cenyzlota[%d]" % index
                         try:

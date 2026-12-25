@@ -286,14 +286,21 @@ def check(pkg: dict, md: str, module_https=None, pl=None, previous=None) -> dict
             if f"- Stan: **{status}** — {rights.get('note')}" not in md:
                 findings["rights_status_missing_in_md"].append(status)
 
+    # --- Wydanie niepełne: źródła, którym katalog praw odebrał profil, nie są w pakiecie. Przyczyna jest w katalogu, nie w generatorze.
+    if outside := pkg.get("excluded", {}).get("sources_without_production_profile"):
+        findings["sources_without_production_profile"] = outside
+
     # --- R39: rejestr praw źródeł — każdy alarm (poza informacyjnymi) podany redakcji w Markdownie
     ledger = pkg.get("source_rights_ledger")
     if ledger is not None:
-        from gi_editorial_handoff import ledger_alert_line
+        from gi_editorial_handoff import ledger_alert_line, ledger_knowledge_line
 
         for alert in ledger.get("alerts", []):
             if alert.get("level") != "info" and ledger_alert_line(alert) not in md:
                 findings["rights_ledger_alert_missing_in_md"].append(alert.get("code"))
+        knowledge = ledger_knowledge_line(ledger)       # GI-I04: chwila wiedzy (i rekonstrukcja) jawnie w Markdownie
+        if knowledge is not None and knowledge not in md:
+            findings["rights_ledger_knowledge_missing_in_md"].append(ledger.get("knowledge"))
 
     # --- v7: porównanie z poprzednim pakietem (gi-runner #32)
     comparison = None
@@ -403,4 +410,5 @@ def main(argv=None, out=None) -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")      # zachodnia strona kodowa Windows nie ma polskich liter
     sys.exit(main())

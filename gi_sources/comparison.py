@@ -41,7 +41,9 @@ def rule(measure: str | None, unit: str | None) -> dict[str, Any]:
     if measure.startswith("INDEX"):
         return {"contract": CONTRACT, "rule": "INDEX_LEVEL", "change_unit": "pkt i %", "reading": "Indeks o stałej bazie (%s)." % unit,
                 "between_releases": "różnica w punktach i względna zmiana w %"}
-    if measure in PCT_MEASURES or measure == "RATIO" and "%" in unit or measure == "LEVEL" and unit.startswith("%"):
+    # V51 R39-08: a value in % is percent-type whatever its measure was classified as (GUS DBW: a presentation the dictionary
+    # names other than "wartość"/"relacja" becomes OTHER); its change is never a percent of a percent
+    if measure in PCT_MEASURES or measure == "RATIO" and "%" in unit or unit.startswith("%"):
         return {"contract": CONTRACT, "rule": "PERCENTAGE_POINTS", "change_unit": "p.p.",
                 "reading": "Wartość jest już w procentach (%s)." % unit,
                 "between_releases": "różnica w punktach procentowych (p.p.), nie w %"}
@@ -50,13 +52,21 @@ def rule(measure: str | None, unit: str | None) -> dict[str, Any]:
             "between_releases": "różnica bezwzględna i względna zmiana w %"}
 
 
-def not_comparable(series_rule: Mapping[str, Any], latest_period: Any = None, previous_period: Any = None) -> str | None:
-    """Powód, dla którego dwóch publikacji nie wolno porównać wprost, albo None. GI-I41: baza zmienia się z rokiem."""
+def not_comparable(series_rule: Mapping[str, Any], latest_period: Any = None, previous_period: Any = None,
+                   latest_flag: Any = None, previous_flag: Any = None) -> str | None:
+    """Powód, dla którego dwóch publikacji nie wolno porównać wprost, albo None. GI-I41: baza zmienia się z rokiem.
+    V51 R15 (H-1): SOURCE_STATUS_DIFFERS, gdy oznaczenie źródła przy obu wartościach jest różne, a co najmniej jedno
+    jest kodem, którego GI nie umie odczytać (np. GUS DBW 0 z no_value=1 po zwykłym 5). Znaczenia kodu nie zgadujemy:
+    takiej różnicy nie podajemy jako zmiany. Ten sam kod przy obu wartościach, flagi znane (wstępna, szacunkowa,
+    ostateczna, dzień notowania) i brak flagi porównują się jak dotąd."""
     if series_rule.get("comparable_between_releases") == "WITHIN_CALENDAR_YEAR":
         if not latest_period or not previous_period:
             return "BASE_UNKNOWN"
         if str(latest_period)[:4] != str(previous_period)[:4]:
             return "BASE_CHANGED"
+    latest_flag, previous_flag = str(latest_flag or "").strip(), str(previous_flag or "").strip()
+    if latest_flag != previous_flag and (_unread(latest_flag) or _unread(previous_flag)):
+        return "SOURCE_STATUS_DIFFERS"
     return None
 
 
@@ -81,13 +91,14 @@ def _number(value: Decimal, places: int) -> float | None:
 
 
 def change(series_rule: Mapping[str, Any], latest: Any, previous: Any,
-           latest_period: Any = None, previous_period: Any = None) -> dict[str, Any] | None:
+           latest_period: Any = None, previous_period: Any = None,
+           latest_flag: Any = None, previous_flag: Any = None) -> dict[str, Any] | None:
     """GI-I26: computed on exact decimals (pass the value_text where there is one); a step that no finite number holds
     is no change (null), a percent that none holds is null - JSON never gets Infinity."""
     latest, previous = exact(latest), exact(previous)
     if latest is None or previous is None:
         return None
-    if not_comparable(series_rule, latest_period, previous_period):
+    if not_comparable(series_rule, latest_period, previous_period, latest_flag, previous_flag):
         return None
     diff = _number(latest - previous, 6)
     if diff is None:
@@ -156,6 +167,11 @@ def flag_label(flag: Any) -> str:
     if raw.startswith("trading_date="):
         return "dzień notowania " + raw.split("=", 1)[1][:20]
     return _FLAG_PL.get(raw.lower()) or "oznaczenie źródła „%s”" % raw[:40]
+
+
+def _unread(flag: str) -> bool:
+    """Kod źródła, którego GI nie odczytuje (flag_label pokazuje go tylko w postaci źródła)."""
+    return flag_label(flag).startswith("oznaczenie źródła")
 
 
 def is_provisional(flag: Any) -> bool:

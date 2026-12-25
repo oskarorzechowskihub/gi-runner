@@ -11,6 +11,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Iterator, Mapping
 from urllib.parse import SplitResult, urlsplit
@@ -70,7 +71,9 @@ class Limits:
 @dataclass(frozen=True)
 class SchedulePolicy:
     interval_seconds: int          # default cadence; the owner can change it per source
-    freshness_seconds: int         # older than this without success => STALE
+    # Longer than this since the last successful check => STALE. A few missed checks at the cadence above, however rarely the
+    # source publishes: annual data stay fresh while the checks succeed, and their age is the period given with each value.
+    freshness_seconds: int
     partial_retry_seconds: int = 300
     dispatch_grace_seconds: int = 0  # eligible slightly early after a complete success
     # Rytm źródła: odstęp na czas, w którym własny kalendarz źródła wyklucza publikację (SourceAdapter.quiet), np.
@@ -159,11 +162,15 @@ class RunContext:
         self.notes: dict[str, Any] = {}
         self.rejections: list[dict[str, str]] = []
         self.partial_reason: str | None = None
+        self.partial_retry_early = True
         self._series_updates: dict[str, tuple[str, str]] = {}
         self.observations_metadata = 0     # GI-I27: versions that only filled in or corrected metadata
         self.links_retracted = 0           # GI-I38: links a complete source record no longer states
         # GI-I35: observations of the open outermost unit, by (series, period, response), written when the unit ends
         self._pending: dict[tuple[str, str, str], list[Observation]] | None = None
+        # V51 R40-02: (content digest, stated last change) of every record this run kept, by (canonical_id, response)
+        self._records_put: dict[tuple[str, str], tuple[str, str | None]] = {}
+        self._series_read: set[str] = set()      # R52-GI-131: series that this run read a value for, new or not
         # (name, holder, ttl_seconds) of the source lease the runner took for this run; renewed while the run works
         self._lease = lease
         self._lease_renewed = now() if lease else None
@@ -203,7 +210,7 @@ class RunContext:
             return
         name, holder, ttl_seconds = self._lease
         moment = self._now()
-        if (moment - self._lease_renewed).total_seconds() < ttl_seconds / 3:
+        if 0 <= (moment - self._lease_renewed).total_seconds() < ttl_seconds / 3:      # below 0: the clock was set back
             return
         if not self.store.acquire_lease(name, holder, moment, ttl_seconds):
             raise StoreError("LEASE_LOST")
@@ -239,17 +246,32 @@ class RunContext:
 
     def _tallies(self) -> Any:
         return ({name: getattr(self.counters, name) for name in self._UNIT_COUNTERS}, dict(self._series_updates),
-                self.observations_metadata, self.links_retracted)
+                self.observations_metadata, dict(self._records_put), set(self._series_read), self.links_retracted)
 
     def _restore_tallies(self, saved: Any) -> None:
-        counters, series_updates, self.observations_metadata, self.links_retracted = saved
+        (counters, series_updates, self.observations_metadata, self._records_put, self._series_read,
+         self.links_retracted) = saved
         for name, value in counters.items():
             setattr(self.counters, name, value)
         self._series_updates = series_updates
 
     def put_record(self, record: Record) -> str:
+        # V51 R40-02: one answer, one version of a record (as GI-I35 for observations). The same identifier twice in one
+        # answer with different content (e.g. one link twice in a feed) was stored as two revisions in every run, without
+        # end; the first is kept and the conflicting one is reported. Not a conflict: the same content twice; a version whose
+        # stated last change is later than the kept one's (but not in the future: the store does not trust such a stamp, V51
+        # R36, and the two would alternate in every run); another answer of the same run — an item that changed between two
+        # pages is the newer one, and the cursor moves past it, so a rejected change would never be read again.
+        key, content, stated = (record.canonical_id, record.response_sha256), self.store._content(record)[1], record.source_updated_at
+        kept = self._records_put.get(key)
+        if kept and kept[0] == content:
+            stated = kept[1] and stated and max(kept[1], stated)
+        elif kept and not (kept[1] and stated and kept[1] < stated <= utc_text(self._now() + timedelta(hours=1))):
+            self.reject(record.canonical_id, "CONFLICTING_DUPLICATE")
+            return "REJECTED"
         outcome = self.store.put_record(record, run_id=self.run_id, now=self.now_text(),
                                         parser_version=self.adapter.parser_version, rights_ref=self.adapter.rights.ref)
+        self._records_put[key] = (content, stated)
         self.counters.records_seen += 1
         if outcome == "NEW":
             self.counters.records_new += 1
@@ -257,6 +279,8 @@ class RunContext:
             self.counters.records_revised += 1
         else:
             self.counters.records_unchanged += 1
+            if outcome == "OLDER_VERSION":               # V51 R36: the record stays, but the stale answer leaves a trace in the run
+                self.notes["older_versions_ignored"] = self.notes.get("older_versions_ignored", 0) + 1
         return outcome
 
     def put_link(self, link: Link) -> None:
@@ -309,6 +333,7 @@ class RunContext:
 
     def _write_observation(self, observation: Observation) -> str:
         outcome = self.store.put_observation(observation, run_id=self.run_id, now=self.now_text())
+        self._series_read.add(observation.series_id)
         if outcome == "NEW":
             self.counters.observations_new += 1
             previous = self._series_updates.get(observation.series_id)
@@ -326,11 +351,25 @@ class RunContext:
         if len(self.rejections) < 25:
             self.rejections.append({"where": where[:120], "code": code[:60]})
 
-    def mark_partial(self, reason: str) -> None:
-        """More work is pending (limits reached); checkpoints already hold the position."""
+    def mark_partial(self, reason: str, *, retry_early: bool = True) -> None:
+        """Retry pending work early. Completed responses with inconsistent totals wait for the next regular run."""
         if reason == "REQUEST_BUDGET" and self.budget.expired:
             reason = "TIME_BUDGET"     # can_fetch() said no because the run's time is up, not its request count
         self.partial_reason = reason
+        self.partial_retry_early = retry_early
+
+    def check_values(self, parts: Mapping[str, str], since: str) -> None:
+        """R52-GI-131: a part of the source (label -> GLOB of its series ids) that had values for a period from `since` on
+        and gave none in this run is not "no change": every row of it was rejected, or a renamed field made the rows look
+        unpublished. The kept values stay. A part that never had a value in these periods, or lost only some, is no alarm.
+        Call it after the last unit and before a reason that says more (a missing page, everything rejected)."""
+        lost = [label for label, pattern in parts.items()
+                if not any(fnmatchcase(series_id, pattern) for series_id in self._series_read)
+                and self.store.db.execute("SELECT 1 FROM observations WHERE series_id GLOB ? AND is_current=1 AND period_start>=?"
+                                          " LIMIT 1", (pattern, since)).fetchone()]
+        if lost:
+            self.notes["series_without_values"] = lost
+            self.mark_partial("SERIES_WITHOUT_VALUES", retry_early=False)
 
     def checkpoint(self, name: str, default: Any = None) -> Any:
         return self.store.checkpoint(self.adapter.source_id, name, default)
@@ -339,16 +378,13 @@ class RunContext:
         self.store.set_checkpoint(self.adapter.source_id, name, value, self.now_text())
 
     def flush_series_changes(self) -> None:
-        """One change-feed entry per series that received new observations in this run."""
+        """One change-feed entry per series that received new observations in this run. GI-I13: the entry is derived from
+        the observations the store holds for this run (store.add_series_changes), so a repeated call, or the recovery of an
+        interrupted run by the next start, never writes it twice; the in-memory tally only says which series to look at."""
         if not self._series_updates:
             return
-        now = self.now_text()
-        with self.store.unit():
-            for series_id, (period_start, value_text) in sorted(self._series_updates.items()):
-                self.store.add_change(now=now, run_id=self.run_id, source_id=self.adapter.source_id,
-                                      kind="OBSERVATION_NEW", entity_kind="series", entity_id=series_id,
-                                      record_type=None, title=None,
-                                      detail={"period_start": period_start, "value": value_text})
+        self.store.add_series_changes(run_id=self.run_id, source_id=self.adapter.source_id, now=self.now_text(),
+                                      series_ids=self._series_updates)
         self._series_updates.clear()
 
 
@@ -405,15 +441,41 @@ def date_text(value: Any, where: str) -> str | None:
     return value
 
 
+def warsaw_wall_to_utc(wall: datetime) -> datetime:
+    """The earliest real instant at which a Warsaw clock showed `wall` (naive) or later, in UTC (GI-I16).
+
+    Two hours a year are not one instant, and both are settled here rather than by zoneinfo's default reading:
+    * the repeated hour (last Sunday of October, 02:00-02:59 shown twice) is its first pass (CEST), the reading the
+      wall-time cursors already assume (sejm.asked_since);
+    * the missing hour (last Sunday of March, 02:00-02:59 never shown) is the moment the clocks jumped (03:00 CEST).
+      The default reading put 02:30 after a real 03:00-03:29 and on the same instant as 03:30, so stored times lost
+      the wall-time order the sources sort and filter by.
+    """
+    wall = wall.replace(tzinfo=None)
+    moment = wall.replace(tzinfo=WARSAW, fold=0).astimezone(timezone.utc)
+    if moment.astimezone(WARSAW).replace(tzinfo=None) == wall:
+        return moment                                   # an ordinary time, or the first pass of the repeated hour
+    # The missing hour: read with the winter offset the instant is already past the jump, read with the summer offset
+    # it is still before it. The jump is the first whole second in between whose wall time is not earlier than `wall`.
+    low = int(wall.replace(tzinfo=WARSAW, fold=1).timestamp())
+    high = int(moment.timestamp())
+    while high - low > 1:
+        middle = (low + high) // 2
+        if datetime.fromtimestamp(middle, WARSAW).replace(tzinfo=None) >= wall:
+            high = middle
+        else:
+            low = middle
+    return datetime.fromtimestamp(high, timezone.utc)
+
+
 def warsaw_local_to_utc(value: Any, where: str) -> str | None:
-    """Sejm/ELI publish local Warsaw wall time without an offset."""
+    """Sejm/ELI publish local Warsaw wall time without an offset (both clock changes: warsaw_wall_to_utc)."""
     if value is None or value == "":
         return None
     if not isinstance(value, str) or not _LOCAL_DATETIME.match(value):
         raise SchemaError("DATETIME_FORMAT", where)
     try:
-        local = datetime.fromisoformat(value.split(".", 1)[0]).replace(tzinfo=WARSAW)
-        return utc_text(local.astimezone(timezone.utc))
+        return utc_text(warsaw_wall_to_utc(datetime.fromisoformat(value.split(".", 1)[0])))
     except (ValueError, OverflowError) as exc:                      # OverflowError: 0001-01-01T00:xx is before UTC day one
         raise SchemaError("DATETIME_FORMAT", where) from exc
 

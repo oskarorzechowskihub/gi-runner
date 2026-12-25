@@ -65,7 +65,7 @@
       "attribution": {
         "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
         "required": true,
-        "text": "Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Bank Światowy nie popiera tego zastosowania."
+        "text": "Źródło: Bank Światowy, World Development Indicators (CC BY 4.0). Dostawcy danych: krajowe urzędy statystyczne i banki centralne, OECD, ONZ, Eurostat i Bank Światowy. Bank Światowy nie popiera tego zastosowania."
       },
       "checkedAt": "2026-11-25T12:40:00+01:00",
       "coverageDomains": [
@@ -103,7 +103,7 @@
       "rawBodyStorageDecision": "DENY",
       "reviewedBy": "Claude (session for the owner, 2026-11-25); owner may revoke by setting decision to REVIEW_REQUIRED",
       "scopeRestrictions": [
-        "Only the eight listed WB-produced indicators; aggregates excluded.",
+        "Only the eight listed indicators; aggregates excluded.",
         "Attribution with licence on every public display; no implied endorsement, no World Bank logo.",
         "Raw responses are not stored; only SHA-256 receipts and normalised facts."
       ],
@@ -177,7 +177,7 @@
       "attribution": {
         "licenseUrl": "https://ec.europa.eu/eurostat/help/copyright-notice",
         "required": true,
-        "text": "Źródło: Eurostat (zbiory prc_hicp_minr, une_rt_m, namq_10_gdp, demo_pjan); data pobrania zapisana przy wartości"
+        "text": "Źródło: Eurostat (zbiory prc_hicp_minr, une_rt_m, namq_10_gdp, demo_pjan). Przy liczbie podany jest dzień, od którego GI ją ma."
       },
       "checkedAt": "2026-11-25T14:20:00+01:00",
       "coverageDomains": [
@@ -446,7 +446,7 @@
       "attribution": {
         "licenseUrl": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
         "required": true,
-        "text": "Źródło: GOV.UK, Crown copyright, Open Government Licence v3.0"
+        "text": "Źródło: GOV.UK, Crown copyright. Contains public sector information licensed under the Open Government Licence v3.0."
       },
       "coverageDomains": [
         "governments",
@@ -892,7 +892,7 @@
       "attribution": {
         "licenseUrl": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
         "required": true,
-        "text": "Źródło: Foreign, Commonwealth & Development Office, GOV.UK. Open Government Licence v3.0."
+        "text": "Źródło: Foreign, Commonwealth & Development Office, GOV.UK. Contains public sector information licensed under the Open Government Licence v3.0."
       },
       "checkedAt": "2026-11-26",
       "coverageDomains": [
@@ -995,7 +995,7 @@
       "attribution": {
         "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
         "required": false,
-        "text": "Źródło: Global LEI Index, GLEIF (CC0 1.0). Agregacja GI."
+        "text": "Źródło: GLEIF, Global LEI Index (CC0 1.0). Agregacja GI."
       },
       "checkedAt": "2026-11-26",
       "coverageDomains": [

@@ -16,6 +16,7 @@ Oczekiwanie (zapisane przed poprawką; dane fikcyjne, zegar 25 XI 2026 09:00 w W
 """
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import sys
 import unittest
@@ -75,7 +76,9 @@ class WdiInvariants(Base):
         result, run, notes = self.go(WorldBankCoreIndicators(), {
             population: [wdi_row(population, "2024", -12), wdi_row(population, "2023", 0)],
             access: [wdi_row(access, "2024", 125), wdi_row(access, "2023", 100.0001)]})
-        self.assertEqual(result.status, "OK_NO_CHANGE", run)
+        # R52-GI-131: dostęp do prądu stracił wszystkie wartości, więc to nie „bez zmian”; ludność ma jeszcze rok 2023
+        self.assertEqual((result.status, notes.get("partial_reason"), notes.get("series_without_values")),
+                         ("PARTIAL", "SERIES_WITHOUT_VALUES", [access]), run)
         self.assertEqual(run["rejected"], 3, run)
         self.assertEqual(self.reasons(notes), ["INVARIANT:EG.ELC.ACCS.ZS:0..100", "INVARIANT:EG.ELC.ACCS.ZS:0..100",
                                                "INVARIANT:SP.POP.TOTL:>=0"], notes)
@@ -134,7 +137,7 @@ class TreasuryInvariants(Base):
         result, run, _ = self.go(debt("110.00", "60.00", "50.00"))
         self.assertEqual((result.status, run["rejected"]), ("OK", 0), run)
         result, run, notes = self.go(debt("100.00", "60.00", "50.00"))
-        self.assertEqual(result.status, "OK_NO_CHANGE", run)
+        self.assertEqual(result.status, "PARTIAL", run)
         self.assertEqual(run["rejected"], 1, run)
         self.assertEqual(self.reasons(notes), ["INVARIANT:total=held_by_public+intragovernmental"], notes)
         self.assertEqual(self.day(), {"total": "110.00", "held_by_public": "60.00", "intragovernmental": "50.00"})
@@ -142,10 +145,30 @@ class TreasuryInvariants(Base):
 
     def test_first_reading_of_a_contradictory_day_stores_nothing(self) -> None:
         result, run, notes = self.go(debt("100.00", "60.00", "50.00"), debt("90.00", "50.00", "40.00", day="2026-11-23"))
-        self.assertEqual(result.status, "OK", run)
+        self.assertEqual((result.status, run["rejected"]), ("PARTIAL", 1), run)
         self.assertEqual(self.reasons(notes), ["INVARIANT:total=held_by_public+intragovernmental"], notes)
         self.assertEqual(self.day(), {"total": None, "held_by_public": None, "intragovernmental": None})
         self.assertEqual(self.day("2026-11-23"), {"total": "90.00", "held_by_public": "50.00", "intragovernmental": "40.00"})
+
+    def test_persistent_mismatch_waits_for_the_regular_source_interval(self) -> None:
+        # The response was complete. Fetching the same 400 days every five minutes cannot fix their arithmetic.
+        good = debt("90.00", "50.00", "40.00")
+        old_bad = debt("100.00", "60.00", "50.00", day="2026-11-23")
+        self.go(good)
+        previous = self.store.source_state(self.SOURCE)["last_full_success_at"]
+        for interval in (12 * 3600, 18 * 3600):
+            self.store.configure_source(self.SOURCE, interval_seconds=interval)
+            result, run, notes = self.go(good, old_bad)
+            state = self.store.source_state(self.SOURCE)
+            self.assertEqual((result.status, run["status"], state["last_status"]), ("PARTIAL",) * 3)
+            self.assertEqual((result.counters["rejected"], run["rejected"], run["requests"]), (1, 1, 1))
+            self.assertEqual(notes["partial_reason"], "INCONSISTENT_TOTAL")
+            self.assertEqual(state["last_full_success_at"], previous)
+            self.assertEqual((datetime.fromisoformat(state["next_due_at"]) -
+                              datetime.fromisoformat(run["finished_at"])).total_seconds(), interval)
+        result, run, _ = self.go(good, debt("110.00", "60.00", "50.00", day="2026-11-23"))
+        self.assertEqual((result.status, run["rejected"]), ("OK", 0))
+        self.assertEqual(self.day("2026-11-23")["total"], "110.00")
 
     def test_consistent_days_pass_within_the_precision_of_the_texts(self) -> None:
         result, run, notes = self.go(debt("36218605311838.06", "28950000000000.00", "7268605311838.06"),

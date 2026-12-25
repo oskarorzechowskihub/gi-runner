@@ -41,7 +41,11 @@ def run_main():
 class CycleBase(Base):
     def setUp(self):
         super().setUp()
-        self.today = cycle.brief_clock(datetime.now(timezone.utc).replace(hour=21))[0]
+        clock, now = cycle.brief_clock, datetime.now(timezone.utc)
+        frozen = mock.patch.object(cycle, 'brief_clock', lambda moment=None: clock(moment or now))   # północ może wypaść w trakcie testu
+        frozen.start()
+        self.addCleanup(frozen.stop)
+        self.today = cycle.brief_clock(now.replace(hour=21))[0]
         self.brief_n = 0
 
     def brief_env(self, **extra):
@@ -67,7 +71,8 @@ class CycleBase(Base):
                 return subprocess.CompletedProcess(args, 0, stdout=cli_run_output(1), stderr='')
             self.brief_n += 1
             since = args[args.index('--since') + 1]
-            until = f'{cycle.brief_clock()[0]}T19:50:{self.brief_n:02d}Z'
+            evening = datetime.fromisoformat(f'{cycle.brief_clock()[0]}T20:50:{self.brief_n:02d}').replace(tzinfo=cycle.WARSAW)
+            until = evening.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
             out.mkdir(exist_ok=True)
             body = {'contract': 'gi-editorial-brief/1', 'publishes_nothing': True, 'counts': {'n': self.brief_n},
                     'sources': [{'source_id': 'test-source'}], 'window': {'since': since, 'until': until}, 'generated_at': until}
@@ -298,6 +303,12 @@ class BriefReader(CycleBase):
         self.kv.put(ref['md']['key'], b'# inna tre\xc5\x9b\xc4\x87\n')
         result = self.check(m['brief_refs'])
         self.assertEqual((result['ok'], result['reason']), (False, 'BRIEF_PAIR_MISMATCH'))
+
+    def test_evening_brief_passes_in_winter_and_in_summer(self):
+        """20:45 w Warszawie to zimą 19:45, a latem 18:45 UTC; dzisiejsza data sprawdza tylko jedną z tych pór roku."""
+        for self.today in ('2027-01-15', '2027-07-15'):
+            with self.subTest(day=self.today), mock.patch.object(cycle, 'brief_clock', return_value=(self.today, True)):
+                self.assertTrue(self.check(self.first_brief()['brief_refs'])['ok'])
 
     def test_missing_half_of_the_pair_is_not_a_pair(self):
         m = self.first_brief()
@@ -652,6 +663,19 @@ class RunBudget(CycleBase):
         self.assertEqual(out['run_skipped']['run_seconds_left'], 59)
         self.assertLessEqual(sum(t for _, t in calls) + cycle.SAVE_RESERVE,
                              cycle.SAVE_RESERVE + cycle.BRIEF_TIMEOUT + 59)
+
+    def test_store_operations_share_the_deadline_of_the_cycle(self):
+        """GI-020: termin magazynu = koniec budżetu cyklu + KV_GRACE. Bez niego zapis czekałby, aż zadanie ubije GitHub."""
+        self.assertEqual(self.cycle('xz-ab'), 0)
+        made, real = [], KV.from_env
+
+        def from_env(**kw):
+            made.append(real(**kw))
+            return made[-1]
+        with mock.patch.object(cycle.KV, 'from_env', side_effect=from_env):
+            code, out, _, _ = self.cycle_with_left(75)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([kv.deadline for kv in made], [500.0 + cycle.SAVE_RESERVE + 75 + cycle.KV_GRACE])
 
 
 if __name__ == '__main__':

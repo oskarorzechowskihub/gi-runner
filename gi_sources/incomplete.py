@@ -16,7 +16,7 @@ nie są tu liczone — to inna klasa (jakość danych źródła, brief: needs_ve
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Collection, Mapping
 
 GIVEN_UP = ":GIVEN_UP"
 LIMIT = 30                       # identyfikatorów na źródło w każdej grupie; reszta tylko w liczbie
@@ -66,14 +66,30 @@ def unrecovered_details(store, since: str, until: str, limit: int = LIMIT) -> li
     return result
 
 
-def for_package(entries: list[dict[str, Any]], adapters) -> list[dict[str, Any]]:
-    """Wpisy do pakietu redakcyjnego: tytuł źródła z adaptera, a dla źródeł bez prawa publicznej projekcji (README
-    pakietu: tylko takie źródła) same liczby, bez identyfikatorów (`withheld`)."""
+WITHHELD_REASONS = ("CODE_RIGHTS", "RIGHTS_LEDGER", "CATALOG_STAGE")
+
+
+def for_package(entries: list[dict[str, Any]], adapters, *, policy: Mapping[str, Mapping[str, Any]],
+                production: Collection[str] | None) -> list[dict[str, Any]]:
+    """Wpisy do pakietu redakcyjnego: tytuł źródła z adaptera; identyfikatory szczegółów (GI-I11) tylko dla źródła, którego
+    rekordy ten pakiet może nieść — ta sama reguła co dla rekordów: `policy[sid]["public"]` (prawo kodu zawężone rejestrem
+    praw, Build-CloudGiPackage) i, przy przypiętym katalogu, profil PRODUCTION (`production`; None = bez katalogu). Dla
+    pozostałych same liczby (`withheld`) z powodem: CODE_RIGHTS (źródło bez prawa publicznej projekcji albo nieznane),
+    RIGHTS_LEDGER (źródło wstrzymane w dostawie przez rejestr praw), CATALOG_STAGE (spoza PRODUCTION)."""
     result = []
     for entry in entries:
-        adapter = adapters.get(entry["source_id"])
-        item = {**entry, "title": adapter.title if adapter is not None else entry["source_id"]}
+        source_id = entry["source_id"]
+        adapter = adapters.get(source_id)
+        item = {**entry, "title": adapter.title if adapter is not None else source_id}
         if adapter is None or adapter.rights.public_projection != "ALLOW":
-            item.update(given_up=[], deferred=[], withheld=True)
+            reason = "CODE_RIGHTS"
+        elif not (policy.get(source_id) or {}).get("public"):
+            reason = "RIGHTS_LEDGER"
+        elif production is not None and source_id not in production:
+            reason = "CATALOG_STAGE"
+        else:
+            reason = None
+        if reason is not None:
+            item.update(given_up=[], deferred=[], withheld=True, withheld_reason=reason)
         result.append(item)
     return result
