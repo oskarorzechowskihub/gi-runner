@@ -304,6 +304,9 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
     def allowed(sid):
         return ok(sid) and (production is None or sid in production)
 
+    def giver(case, key):               # źródło z prawem, od którego pakiet zna ten rekord
+        return next((sid for sid in case["_record_sources"].get(key) or () if allowed(sid)), None)
+
     context_sources = set()
     kept_cases = []
     for c in feed["cases"]:
@@ -315,8 +318,8 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
             continue
         sources = c.get("_record_sources")
         if sources is not None and c.get("anchor") in sources:
-            anchor_source = sources[c["anchor"]]
-            if not allowed(anchor_source):
+            anchor_source = giver(c, c["anchor"])
+            if anchor_source is None:
                 excluded["cases_with_restricted_items"] += 1
                 continue
             context_sources.add(anchor_source)
@@ -330,8 +333,7 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
         if sources is not None and kept.get("linked_records"):
             links = []
             for key in kept["linked_records"]:
-                sid = sources.get(key)
-                if allowed(sid):
+                if sid := giver(c, key):
                     links.append(key)
                     context_sources.add(sid)
             kept["linked_withheld"] = kept.get("linked_withheld", 0) + len(kept["linked_records"]) - len(links)

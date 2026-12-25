@@ -22,7 +22,8 @@ READ_DELAYS = (0, 5, 15, 20, 30)
 
 
 def package_cases(feed, store):
-    """Źródła kotwic i powiązań na cutoff, również poza widoczną dwunastką historii.
+    """Źródła kotwic i powiązań na cutoff, również poza widoczną dwunastką historii. Rekordu, którego baza wtedy nie miała (np. procesu,
+    na który wskazuje nowy druk), brak prawa nie dotyczy: jego numer podało źródło powiązania i to jego prawo rozstrzyga.
     Tylko robocza kopia dla build — oryginalny feed zachowuje swoją sumę.
     """
     for case in feed['cases']:
@@ -32,7 +33,8 @@ def package_cases(feed, store):
         sources = {}
         for key in keys:
             record = store.record_at(key, feed['window']['effective_until'])
-            sources[key] = record['source_id'] if record else None
+            sources[key] = [record['source_id']] if record else sorted({row[0] for row in store.db.execute(
+                'SELECT source_id FROM links WHERE (from_id=? OR to_id=?) AND first_seen_at<=?', (key, key, feed['window']['effective_until']))})
         yield {**case, '_record_sources': sources}
 
 

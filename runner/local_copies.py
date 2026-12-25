@@ -224,12 +224,17 @@ def _readable(folder):
     return present
 
 
+def _foreign(directory):
+    """Czy leży tu coś, czego program nie zapisał."""
+    return any(p.name not in WORK_FILES or p.is_symlink() or not p.is_file() for p in directory.iterdir())
+
+
 def _discard(folder, prefix, *, rotation=False):
     """Sprzątaj tylko pliki GI. Sam prefiks i końcówka .czesc nie dowodzą, że katalog należy do nas."""
     left = []
     for work in folder.glob(f"{glob.escape(prefix)}*.czesc"):
         suffix = work.name[len(prefix):-len(".czesc")]
-        generated = re.fullmatch(r"[0-9a-f]{16}", suffix)
+        generated = re.fullmatch(r"[0-9a-f]{16}|[a-z0-9_]{8}", suffix)            # drugi zapis: wersje do 23 XII 2026 (mkdtemp)
         rotated = rotation and NAME.fullmatch(work.name[1:-len(".czesc")])
         try:
             if work.is_symlink() or work.is_junction() or not work.is_dir():
@@ -238,11 +243,10 @@ def _discard(folder, prefix, *, rotation=False):
                 if rotation and not any(work.iterdir()):
                     work.rmdir()  # pusty katalog po starszej wersji w folderze kopii
                 continue
-            files = list(work.iterdir())
-            if any(p.name not in WORK_FILES or p.is_symlink() or not p.is_file() for p in files):
+            if _foreign(work):
                 left.append(work.name)
                 continue
-            for path in files:
+            for path in list(work.iterdir()):
                 path.unlink()
             work.rmdir()
         except OSError:
@@ -329,6 +333,9 @@ def _rotate(folder, keep, history):
         if kept(old):                                            # znak położony w czasie sprawdzania pozostałych też działa
             continue
         try:
+            if _foreign(old):                                    # zostaje cała, widoczna i zdatna do odtworzenia
+                stuck.append(old.name)
+                continue
             _rename(old, old.with_name(f".{old.name}.czesc"))    # najpierw nazwa, potem pliki: po przerwaniu nic nie wygląda jak kopia
         except OSError:
             stuck.append(old.name)

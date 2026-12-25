@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_claude_r42_prawa_sprawy_20261221 import CaseBase
+from test_claude_r42_prawa_sprawy_20261221 import LINKED, CaseBase, Link
 from test_claude_r42_szczegoly_prawa_20261221 import catalog_view
 from test_claude_v51_newsroom_20261220 import EDITION, NOW
 from test_claude_v51_rights_ledger_20261220 import ROOT, build_cloud, catalog, clock, profile, rights
@@ -53,6 +53,37 @@ class Anchor(Fixture):
         pkg = self.deliver("PRODUCTION")
         self.assertIn("p:src-b:akt", self.case(pkg)["linked_records"])
         self.assertEqual([s["source_id"] for s in pkg["sources"]], ["src-a", "src-b"])
+
+
+class AnchorOutsideTheStore(Fixture):
+    """Druk albo ustawa wskazuje proces, którego baza przy zamknięciu nie miała. Brak rekordu to nie brak prawa: sprawa zostaje (24 XII
+    2026 bez tego znikały cztery sprawy z druków sejmowych), a o numerze rozstrzyga prawo źródła, które go podało."""
+    ANCHOR_SOURCE = "src-a"
+
+    def outside(self, giver, later=None):
+        key = "p:proces:9"
+        self.put(self.press("p:src-a:2", title="Druk bez procesu w bazie"))
+        self.store.put_link(Link("p:src-a:2", "PART_OF_PROCESS", key, {"rule": "fixture"}), source_id=giver, now=LINKED)
+        self.store.put_link(Link(key, "PUBLISHED_AS", "p:nieznany:akt", {"rule": "fixture"}), source_id=giver, now=LINKED)
+        if later:
+            self.put(self.press(key, source_id=later, title="Tytuł zapisany po zamknięciu"), at=f"{EDITION}T21:30:00Z")
+        pkg = self.deliver()
+        self.assertNotIn("Tytuł zapisany po zamknięciu", json.dumps(pkg, ensure_ascii=False) + self.md)
+        return [c for c in pkg["cases"] if "p:src-a:2" in c["items"]], pkg
+
+    def test_case_stays_with_the_title_of_its_event(self):
+        (case,), pkg = self.outside("src-a")
+        self.assertEqual((case["title"], case["linked_records"], case["linked_withheld"]), ("Druk bez procesu w bazie", ["p:nieznany:akt"], 0))
+        self.assertIn("Druk bez procesu w bazie", self.md)
+        self.assertEqual([s["source_id"] for s in pkg["sources"]], ["src-a"])
+
+    def test_record_stored_after_the_closing_changes_nothing(self):
+        self.assertEqual(len(self.outside("src-a", later="src-b")[0]), 1)
+
+    def test_number_known_only_from_a_source_without_rights_is_withheld(self):
+        cases, pkg = self.outside("src-b")
+        self.assertEqual(cases, [])
+        self.assertNotIn("p:proces:9", json.dumps(pkg))
 
 
 class Links(Fixture):

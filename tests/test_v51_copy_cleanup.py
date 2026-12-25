@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_claude_v51_kopie_lokalne_20261222 import Store
-from runner.local_copies import CopyError, FILES, restore
+from runner.local_copies import CopyError, FILES, MANIFEST, restore
 
 
 class Cleanup(Store):
@@ -65,6 +65,37 @@ class Cleanup(Store):
                     self.assertNotIn("not_removed", restore(self.folder, self.base / "nowe"))
                     self.assertEqual([work for work in unfinished if work.exists()], [])
                     shutil.rmtree(self.base / "nowe")
+
+    def test_only_own_unfinished_directories_disappear(self):
+        """Nazwa z wersji do 23 XII znika. Zostaje praca nad sąsiednim celem, dowiązanie i katalog, który pasuje tylko do wzorca glob."""
+        self.make()
+        target = self.base / "no[w]e"
+        old, *stay = [self.base / name for name in (".no[w]e-ab12_xyz.czesc", ".no[w]e-2-0123456789abcdef.czesc", ".nowe-0123456789abcdef.czesc")]
+        for work in (old, *stay):
+            work.mkdir()
+            (work / FILES[0]).write_bytes(b"partial")
+        link = self.base / ".no[w]e-fedcba9876543210.czesc"
+        try:
+            link.symlink_to(stay[0], target_is_directory=True)
+        except OSError:                                          # Windows bez prawa do dowiązań
+            link = stay[0]
+        self.assertNotIn("not_removed", restore(self.folder, target))
+        self.assertFalse(old.exists())
+        self.assertEqual([(work / FILES[0]).read_bytes() for work in (*stay, link)], [b"partial"] * 3)
+
+    def test_copy_with_an_added_file_stays_whole_and_visible(self):
+        self.three_copies()
+        first = sorted(self.folder.iterdir())[0]
+        (first / "desktop.ini").write_bytes(b"synthetic")
+        for _ in range(2):
+            self.slot()
+            made = self.make(keep=2)
+            self.assertEqual((made["copy"], made["not_removed"]), ("SAVED", [first.name]))
+        self.assertEqual({path.name for path in first.iterdir()}, {*FILES, "desktop.ini", MANIFEST})
+        (first / "desktop.ini").unlink()
+        self.slot()
+        self.assertNotIn("not_removed", self.make(keep=2))
+        self.assertFalse(first.exists())
 
     def test_directory_io_failure_stops_before_cleanup(self):
         with patch("runner.local_copies.copies", side_effect=OSError(errno.EIO, "synthetic")), \
