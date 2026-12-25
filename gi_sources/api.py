@@ -6,6 +6,7 @@ computed on request and never written back to the store.
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -272,14 +273,31 @@ class Api:
         rows = store.changes(since=since, source_id=source, limit=limit + 1, offset=offset,
                              exclude_types=TECHNICAL_TYPES if query.get("all") != "1" else None)
         more, rows = len(rows) > limit, rows[:limit]
+        # At most MAX_LIMIT keys per lookup. Keep JSON validation, including for
+        # corrupt stores, without building a full record per change.
+        record_ids = {r["entity_id"] for r in rows if r["entity_kind"] == "record"}
+        series_ids = {r["entity_id"] for r in rows if r["entity_kind"] != "record"}
+        urls, series_info = {}, {}
+        if record_ids:
+            marks = ",".join("?" * len(record_ids))
+            for key, url, payload in store.db.execute(
+                    f"SELECT canonical_id, document_url, payload_json FROM records WHERE canonical_id IN ({marks})",
+                    tuple(record_ids)):
+                json.loads(payload)
+                urls[key] = url
+        if series_ids:
+            marks = ",".join("?" * len(series_ids))
+            for key, name, url, metadata in store.db.execute(
+                    f"SELECT series_id, name, source_url, metadata_json FROM series WHERE series_id IN ({marks})",
+                    tuple(series_ids)):
+                json.loads(metadata)
+                series_info[key] = (name, url)
         for row in rows:
+            key = row["entity_id"]
             if row["entity_kind"] == "record":
-                record = store.record(row["entity_id"])
-                row["document_url"] = record["document_url"] if record else None
+                row["document_url"] = urls.get(key)
             else:
-                series = store.series(row["entity_id"])
-                row["title"] = series["name"] if series else row["entity_id"]
-                row["document_url"] = series["source_url"] if series else None
+                row["title"], row["document_url"] = series_info.get(key, (key, None))
         return ({"changes": rows, "limit": limit, "offset": offset, "next_offset": self.next_offset(offset, limit, more)},
                 tuple(self.adapters))
 
@@ -325,21 +343,30 @@ class Api:
         if needle is None:
             raise ApiError(400, "INVALID_QUERY", "Wpisz od 2 do 80 znaków.")
         limit, offset = self.page(query, 40)
-        hits, skipped = [], 0
-        for row in store.db.execute(
-                "SELECT canonical_id,record_type,source_id,title,status,occurred_at,published_at,document_url "
-                "FROM records WHERE title IS NOT NULL AND record_type IN "
+        # Only sort the title and key. Resolve the page in one query on the
+        # same snapshot, restoring its order explicitly (IN has no order).
+        keys, skipped = [], 0
+        for key, title in store.db.execute(
+                "SELECT canonical_id,title FROM records WHERE title IS NOT NULL AND record_type IN "
                 "('sejm_process','legal_act','sejm_voting','sejm_interpellation','sejm_print','sejm_mp','government_project') "
                 "ORDER BY COALESCE(source_updated_at,published_at,occurred_at,last_changed_at) DESC, canonical_id"):
-            if matches(row["title"], needle):
-                if skipped < offset:          # GI-042: offset counts matches, in a stable order (ties by canonical_id)
+            if matches(title, needle):
+                if skipped < offset:
                     skipped += 1
                     continue
-                hits.append(dict(row))
-                if len(hits) > limit:
+                keys.append(key)
+                if len(keys) > limit:
                     break
-        return ({"query": query.get("q"), "results": hits[:limit], "limit": limit, "offset": offset,
-                 "next_offset": self.next_offset(offset, limit, len(hits) > limit)}, tuple(self.adapters))
+        page = keys[:limit]
+        hits = []
+        if page:
+            marks = ",".join("?" * len(page))
+            by_id = {row["canonical_id"]: dict(row) for row in store.db.execute(
+                "SELECT canonical_id,record_type,source_id,title,status,occurred_at,published_at,document_url "
+                f"FROM records WHERE canonical_id IN ({marks})", page)}
+            hits = [by_id[key] for key in page]
+        return ({"query": query.get("q"), "results": hits, "limit": limit, "offset": offset,
+                 "next_offset": self.next_offset(offset, limit, len(keys) > limit)}, tuple(self.adapters))
 
     # (kind, record type, order, cap, range condition, single-day condition) — a long range can hold hundreds of committee
     # sittings (207 for 15 XI-30 XII 2026)
@@ -828,13 +855,18 @@ class Api:
             where.append("status=?")
             params.append(query["status"])
         clause = " AND ".join(where)
-        order = "COALESCE(source_updated_at,last_changed_at) DESC"
+        order = "COALESCE(source_updated_at,last_changed_at) DESC, canonical_id"
         needle = self.needle(query)
         if needle:
             total, rows = self._find(store, "sejm_interpellation", clause, params, order, needle, ("title",), limit, offset)
         else:
             total = store.count_records("sejm_interpellation", where=clause, params=params)
-            rows = store.records("sejm_interpellation", where=clause, params=params, order=order, limit=limit, offset=offset)
+            # Sort keys only, even for deep pages. IN does not retain the inner order.
+            page = ("SELECT rowid FROM records WHERE record_type=?" + (" AND " + clause if clause else "")
+                    + " ORDER BY " + order + " LIMIT ? OFFSET ?")
+            rows = [store._record(row) for row in store.db.execute(
+                "SELECT * FROM records WHERE rowid IN (" + page + ") ORDER BY " + order,
+                ("sejm_interpellation", *params, limit, offset))]
         return ({"total": total, "limit": limit, "offset": offset, "interpellations": [
             {**brief(row), **{key: row["payload"].get(key) for key in ("number", "receipt_date", "to", "replies",
                                                                         "answer_delayed_days", "from_mp_ids", "lists_cut")}}
