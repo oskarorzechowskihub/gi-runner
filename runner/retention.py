@@ -277,6 +277,7 @@ def restore(db_path, blob):
     - klucz istnieje i wszystkie kolumny archiwum są równe → identical (nic nie zapisane);
     - klucz istnieje z inną treścią → conflict: istniejący wiersz zostaje nietknięty, status HOLD_RESTORE_CONFLICT
       (decyzja operatora), a `conflicts` wymienia tabelę i klucz (najwyżej 50);
+    - przebiegi wracają przed wszystkie obecne, od najstarszego: ostatni zapisany (rowid) mówi o przyczynie przerwy i o terminie źródła;
     Każde naruszenie ograniczenia (NOT NULL, CHECK, UNIQUE, klucz obcy), nieznana kolumna albo niezgodny odczyt zwrotny =
     ROLLBACK całości i RestoreFailed: baza dokładnie taka jak przed wywołaniem."""
     try:
@@ -294,6 +295,9 @@ def restore(db_path, blob):
         known = {name: {row[1] for row in con.execute(f'PRAGMA table_info("{name}")')} for name in keys}
         report = {'rows': len(rows), 'inserted': 0, 'identical': 0, 'conflict': 0, 'conflicts': []}
         written = []
+        dawne = sorted((item['row'] for item in rows if item['table'] == 'runs'), key=lambda row: (str(row.get('started_at')), str(row.get('run_id'))))
+        pierwszy = con.execute('SELECT MIN(rowid) FROM runs').fetchone()[0]
+        miejsce = {str(row.get('run_id')): (1 if pierwszy is None else pierwszy) - len(dawne) + i for i, row in enumerate(dawne)}
         seen_keys = set()
         for item in rows:
             table, row = item['table'], item['row']
@@ -313,7 +317,10 @@ def restore(db_path, blob):
             current = con.execute(f'SELECT {names} FROM "{table}" WHERE "{key}" = ?', (row[key],)).fetchone()
             if current is None:
                 try:
-                    con.execute(f'INSERT INTO "{table}" ({names}) VALUES ({", ".join("?" * len(columns))})', values)
+                    if table == 'runs':
+                        con.execute(f'INSERT INTO runs (rowid, {names}) VALUES (?, {", ".join("?" * len(columns))})', (miejsce[str(value)], *values))
+                    else:
+                        con.execute(f'INSERT INTO "{table}" ({names}) VALUES ({", ".join("?" * len(columns))})', values)
                 except sqlite3.Error as error:
                     raise RestoreFailed(f'{table} {row[key]}: {type(error).__name__}: {error}') from error
                 written.append((table, key, row[key], names, values))
