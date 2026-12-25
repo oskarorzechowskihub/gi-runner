@@ -261,6 +261,9 @@ class Empty(unittest.TestCase):
         runs = [cycle_run(0), cycle_run(1, late=0.2, lasts=0.5), cycle_run(1, late=0.4, lasts=1.1), cycle_run(2)]
         day, _text = self.measure(runs, [(1, 'S'), (15, 'S'), (31, 'S')], {runs[1]['id']: (3, 15.2, 15.7), runs[2]['id']: (OSError('x'), 15.8, 16.5)})
         self.assertEqual((day['lost'], day['unread']), (1, 1))
+        runs[2]['conclusion'] = 'failure'       # tak samo, gdy drugi się nie udał: mógł zabrać wpis udanemu
+        day, _text = self.measure(runs, [(1, 'S'), (15, 'S'), (31, 'S')], {runs[1]['id']: (3, 15.2, 15.7), runs[2]['id']: (OSError('x'), 15.8, 16.5)})
+        self.assertEqual((day['lost'], day['unread']), (1, 1))
 
     def test_a_shared_entry_whose_runs_could_not_be_read_is_said(self):
         runs = [cycle_run(0, lasts=17), cycle_run(1, lasts=1), cycle_run(2)]
