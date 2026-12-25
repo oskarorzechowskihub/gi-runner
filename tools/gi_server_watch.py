@@ -19,8 +19,11 @@ import json
 import os
 import re
 import sys
+import threading
 import time as clock
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from gi_dispatcher_watch import GitHub, iso, minutes, parse_time
@@ -28,7 +31,7 @@ from gi_dispatcher_watch import GitHub, iso, minutes, parse_time
 TITLE = 'Alarm: własny serwer nie odpowiada albo jego alarm milczy'
 STALE = timedelta(hours=3)          # serwer sprawdza się co godzinę; ta sama granica co w jego `swiat stan`
 AHEAD = timedelta(minutes=10)       # późniejsza godzina to zły zegar serwera, a nie świeży znak
-TRIES, PAUSE_S, TIMEOUT_S = 3, 20, 15       # krótki zanik sieci albo ponowne uruchomienie nie otwiera zgłoszenia
+TRIES, PAUSE_S, TIMEOUT_S = 3, 50, 20       # próby rozłożone na prawie 2 min: krótki zanik sieci albo zwykły restart nie otwiera zgłoszenia
 ADVICE = {
     'SERVER_UNREACHABLE': 'Sprawdź u dostawcy, czy maszyna działa, a potem sieć, domenę i certyfikat. Portal i GI na tym serwerze są teraz niedostępne.',
     'SERVER_SILENT': 'Portal może działać, ale serwer nie powiadomi o kłopotach. Na serwerze: `sudo swiat stan`, a potem `journalctl -u swiat-alarm`.',
@@ -47,6 +50,32 @@ def fetch(address):
             return response.status, response.read(64).decode('ascii', 'replace')
     except HTTPError as error:
         return error.code, ''
+
+
+def fetch_in_time(address, get):
+    """Jak `get`, ale nie dłużej niż TIMEOUT_S: limit urllib dotyczy pojedynczego odczytu, więc odpowiedź sącząca się po bajcie trwałaby bez końca."""
+    found = []
+
+    def work():
+        try:
+            found.append((get(address), None))
+        except Exception as error:  # noqa: BLE001 — przekazany dalej do wątku głównego
+            found.append((None, error))
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(TIMEOUT_S)
+    answer, error = found[0] if found else (None, TimeoutError())
+    if error:
+        raise error
+    return answer
+
+
+def good_address(address):
+    try:
+        parts = urlsplit(address)
+        return bool(re.fullmatch(r'https://[^/\s@]+/\S+', address) and parts.hostname and parts.port != 0)
+    except ValueError:                      # zły port albo nawias
+        return False
 
 
 def judge(status, body, now):
@@ -69,15 +98,15 @@ def judge(status, body, now):
 
 def evaluate(address, now, get=fetch, sleep=clock.sleep):
     state = {'checked_at': iso(now), 'alarms': []}
-    if not re.fullmatch(r'https://[^/\s]+/\S+', address):
+    if not good_address(address):
         state['alarms'] = [{'code': 'SERVER_NO_ADDRESS', 'detail': 'czujnik jest włączony, ale nie ma poprawnego adresu https, więc niczego nie sprawdza'}]
         return state
     for attempt in range(TRIES):
         if attempt:
             sleep(PAUSE_S)
         try:
-            detail = judge(*get(address), now)
-        except (OSError, ValueError) as error:
+            detail = judge(*fetch_in_time(address, get), now)
+        except (OSError, ValueError, HTTPException) as error:    # HTTPException: odpowiada coś, co nie mówi po HTTP
             name = type(error.reason if isinstance(error, URLError) and isinstance(error.reason, Exception) else error).__name__
             state['alarms'] = [{'code': 'SERVER_UNREACHABLE', 'detail': f'brak odpowiedzi w {TRIES} próbach ({name})'}]
             continue

@@ -1,7 +1,7 @@
 """Czujnik poza własnym serwerem (tools/gi_server_watch.py, zadanie server-watch w gi.yml; R52-POR-111). Bez zewnętrznej sieci.
 python -m unittest tests.test_claude_czujnik_serwera_20261225 -v
 """
-import io, os, ssl, sys, threading, unittest
+import http.client, io, os, socket, ssl, sys, threading, time, unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -61,12 +61,26 @@ class Evaluate(unittest.TestCase):
                 self.assertEqual(self.found(answer), ['SERVER_SILENT'])
 
     def test_no_answer_is_told_apart_and_only_after_all_tries(self):
-        self.assertEqual((self.found(TimeoutError()), len(self.asked), self.slept), (['SERVER_UNREACHABLE'], 3, [20, 20]))
+        self.assertEqual((self.found(TimeoutError()), len(self.asked), self.slept), (['SERVER_UNREACHABLE'], 3, [50, 50]))
         self.assertEqual((self.found(TimeoutError(), URLError('x'), pulse(1)), len(self.asked)), ([], 3))
         self.assertEqual(self.found(TimeoutError(), TimeoutError(), (502, '')), ['SERVER_SILENT'])
+        self.assertEqual((self.found((502, ''), pulse(1)), len(self.asked)), ([], 2))      # restart za działającym Caddy
+
+    def test_an_answer_that_is_not_http_is_an_alarm_not_a_crash(self):
+        for error in (http.client.BadStatusLine('x'), http.client.LineTooLong('x'), http.client.IncompleteRead(b'')):
+            with self.subTest(error=error):
+                self.assertEqual((self.found(error), len(self.asked)), (['SERVER_UNREACHABLE'], 3))
+
+    def test_a_dripping_answer_has_an_end(self):
+        with mock.patch.object(watch, 'TIMEOUT_S', 0.05):
+            begun = time.monotonic()
+            found = watch.evaluate(SECRET, NOW, lambda url: time.sleep(5), lambda seconds: None)
+        self.assertEqual([alarm['code'] for alarm in found['alarms']], ['SERVER_UNREACHABLE'])
+        self.assertLess(time.monotonic() - begun, 3)
 
     def test_a_missing_or_open_address_is_a_problem_not_a_pass(self):
-        for address in ('', 'http://a.example/puls.txt', 'https://a.example', 'puls.txt', 'https://a.example/puls txt'):
+        for address in ('', 'http://a.example/puls.txt', 'https://a.example', 'puls.txt', 'https://a.example/puls txt', 'https://a.example:port/puls.txt',
+                        'https://a.example:99999/puls.txt', 'https://ktos:haslo@a.example/puls.txt', 'https://[::1/puls.txt', 'https://:443/puls.txt'):
             with self.subTest(address=address):
                 self.assertEqual((self.found(pulse(0), address=address), self.asked), (['SERVER_NO_ADDRESS'], []))
 
@@ -144,6 +158,21 @@ class RealAnswer(unittest.TestCase):
         self.assertEqual(self.get('/puls.txt'), (200, '2026-12-25T12:00:00Z\n'))
         self.assertEqual(self.get('/brak'), (404, ''))
         self.assertEqual((self.get('/dalej'), self.paths[-1]), ((302, ''), '/dalej'))
+
+    def test_rubbish_instead_of_http_opens_the_issue(self):
+        """Na porcie odpowiada coś innego niż serwer WWW: prawdziwy błąd biblioteki, nie podstawiony."""
+        gate = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(gate.close)
+
+        def rubbish():
+            for _ in range(watch.TRIES):
+                client = gate.accept()[0]
+                client.recv(1000)
+                client.sendall(b'SSH-2.0-x\r\n\r\n')
+                client.close()
+        threading.Thread(target=rubbish, daemon=True).start()
+        found = watch.evaluate(SECRET, NOW, lambda url: watch.fetch(f'http://127.0.0.1:{gate.getsockname()[1]}/puls.txt'), lambda seconds: None)
+        self.assertEqual([alarm['code'] for alarm in found['alarms']], ['SERVER_UNREACHABLE'])
 
     def test_a_stopped_server_is_an_exception(self):
         address = f'http://127.0.0.1:{self.server.server_port}/puls.txt'
