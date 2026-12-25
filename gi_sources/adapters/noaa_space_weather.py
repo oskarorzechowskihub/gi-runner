@@ -134,7 +134,11 @@ class NoaaSpaceWeather(SourceAdapter):
             )
             versions.setdefault(identifier, []).append((moment, bool(CORRECTED.search(message)), candidate, where))
             if watch:
-                in_effect[identifier, utc_text(moment)] = last_storm_day(message, moment), bool(REPLACES.search(message))
+                last, replaces = last_storm_day(message, moment), bool(REPLACES.search(message))
+                in_effect[identifier, utc_text(moment)] = last, replaces
+                notes = ctx.notes.get("watch_wording_unknown", [])
+                if not (last and replaces) and identifier not in notes and len(notes) < NOTE_LIMIT:
+                    ctx.notes["watch_wording_unknown"] = [*notes, identifier]        # NOAA may have changed the template: visible in the run
         seen: dict[str, Record] = {}
         conflicts = 0
         for identifier, group in versions.items():
@@ -165,8 +169,14 @@ class NoaaSpaceWeather(SourceAdapter):
         cancellations: dict[str, list[tuple[str, str]]] = {}
         for own, (at, identifier) in withdrawn.items():
             cancellations.setdefault(identifier, []).append((at, own.partition(":")[2]))
-        replacing = sorted((record.published_at, identifier) for identifier, record in seen.items()
-                           if in_effect.get((identifier, record.published_at), (None, False))[1])
+        replacing = []
+        for identifier, record in seen.items():
+            if in_effect.get((identifier, record.published_at), (None, False))[1]:
+                # A correction repeats the words of its first version, so it counts from that one: a late correction of an older
+                # watch must not hide a newer, possibly stronger watch issued in between.
+                known = [version["published_at"] for version in ctx.store.record_history("noaa:swpc:" + identifier)]
+                replacing.append((min([utc_text(version[0]) for version in versions[identifier]] + known), identifier))
+        replacing.sort()
         with ctx.unit():
             for identifier in {**seen, **cancellations}:
                 issued = seen.get(identifier)
@@ -190,8 +200,8 @@ class NoaaSpaceWeather(SourceAdapter):
             payload = {name: stored["payload"][name] for name in ("code", "serial", "scale")}
             issued = Record(
                 canonical_id=stored["canonical_id"], record_type=stored["record_type"], source_id=self.source_id,
-                source_record_id=identifier, title=stored["title"].removesuffix(CANCELLED_NOTE).removesuffix(SUPERSEDED_NOTE), document_url=stored["document_url"],
-                api_url=stored["api_url"], occurred_at=stored["occurred_at"], published_at=stored["published_at"], status="WATCH",
+                source_record_id=identifier, title=stored["title"].removesuffix(CANCELLED_NOTE).removesuffix(SUPERSEDED_NOTE),
+                document_url=stored["document_url"], api_url=stored["api_url"], occurred_at=stored["occurred_at"], published_at=stored["published_at"], status="WATCH",
                 payload=payload, response_sha256=response_sha256)
         if issued is None:
             return None

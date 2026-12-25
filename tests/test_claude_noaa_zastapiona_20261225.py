@@ -115,7 +115,41 @@ class SupersededWatch(NoaaCase):
         self.read(LATER, OLDER)
         self.read(watch(1143, 1.0, "G3", corrected=True), LATER, OLDER)
         self.assertEqual(self.state(), ("WATCH", "Prognoza burzy geomagnetycznej G3", 2))
-        self.assertEqual(self.state(NEWER)[0], "WATCH_SUPERSEDED")                 # its words cover this one as well
+        self.assertEqual(self.state(NEWER)[0], "WATCH")                            # a correction counts from its first version
+
+    def test_a_late_correction_of_an_older_watch_never_hides_a_stronger_one(self) -> None:
+        stronger, corrected = strong(watch(90, 2.0), "WATA50", "G3", "A50F"), watch(1143, 1.9, "G1", corrected=True)
+        for readings in ([[stronger, OLDER], [corrected, stronger, OLDER], [stronger, OLDER], [corrected, stronger]],
+                         [[corrected, stronger, OLDER]], [[stronger, OLDER], [corrected, stronger]]):
+            self.setUp()
+            for number, rows in enumerate(readings):
+                with self.subTest(readings=len(readings), number=number):
+                    self.read(*rows)
+                    self.assertEqual(self.state("noaa:swpc:WATA50:90")[0], "WATCH")
+                    self.assertEqual(self.state()[0], "WATCH" if corrected in rows else "WATCH_SUPERSEDED")
+
+    def test_a_corrected_newer_watch_replaces_the_older_one_from_its_first_version(self) -> None:
+        for readings in ([[watch(1145, 1.9, "G1", corrected=True), LATER, OLDER]],
+                         [[LATER, OLDER], [watch(1145, 1.9, "G1", corrected=True), LATER, OLDER]]):
+            with self.subTest(readings=len(readings)):
+                self.setUp()
+                for rows in readings:
+                    self.read(*rows)
+                self.assertEqual((self.state()[0], self.store.record(ID)["payload"]["superseded_at"]), ("WATCH_SUPERSEDED", "2026-11-25T06:00:00Z"))
+
+    def test_the_first_of_several_newer_watches_is_named(self) -> None:
+        self.read(watch(1147, 0.5), OLDER, watch(1146, 1.0), LATER)
+        self.assertEqual(self.store.record(ID)["payload"]["superseded_by"], "WATA20:1145")
+        self.assertEqual(self.store.record(NEWER)["payload"]["superseded_by"], "WATA20:1146")
+
+    def test_a_changed_template_is_noted_in_the_run(self) -> None:
+        def noted() -> list[str]:
+            return json.loads(self.store.runs(SOURCE, 1)[0]["notes_json"] or "{}").get("watch_wording_unknown", [])
+        self.read(LATER, OLDER)
+        self.assertEqual(noted(), [])
+        silent = {**watch(1146, 0.5), "message": watch(1146, 0.5)["message"].replace(LINE, LINE + ".")}
+        self.read(silent, LATER, days(OLDER, "to be determined"))
+        self.assertEqual(noted(), ["WATA20:1146", "WATA20:1143"])
 
     def test_an_observed_storm_is_never_superseded(self) -> None:
         issued = (self.clock.now() - timedelta(hours=9)).strftime("%Y-%m-%d %H:%M:%S.000")

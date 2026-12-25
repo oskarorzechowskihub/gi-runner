@@ -27,7 +27,7 @@ class Receipt:
 
 class Ctx:
     def __init__(self, rows):
-        self.rows, self.stored, self.rejections = rows, [], []
+        self.rows, self.stored, self.rejections, self.notes = rows, [], [], {}
         self.store = SimpleNamespace(record=lambda _id: None)      # an empty store: the watch's kept state is read (R48-01)
 
     def get_json(self, url):
