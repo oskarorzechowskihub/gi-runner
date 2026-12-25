@@ -5,6 +5,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -40,6 +41,10 @@ class Reset(unittest.TestCase):
                 finally:
                     app.shutdown()
                     thread.join(5)
+            # serve_forever is over, but a daemon handler may still be closing its socket after the client read the answer
+            deadline = time.monotonic() + 5
+            while len(os.listdir("/proc/self/fd")) > initial and time.monotonic() < deadline:
+                time.sleep(0.02)
             self.assertLessEqual(len(os.listdir("/proc/self/fd")), initial)
 
     def reset(self, app, path, before):

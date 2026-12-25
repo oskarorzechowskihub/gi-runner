@@ -48,6 +48,11 @@ Czwarte zgłoszenie dotyczy jakości pakietu redakcyjnego:
   wada generatora powtarzająca się przy danych tego rodzaju, nie pojedynczego wydania, poza sources_without_production_profile
   (katalog praw nie dopuszcza części źródeł); PACKAGE_QUALITY_UNCHECKED — samokontrola się nie wykonała. Zgłoszenie zamyka następny pakiet bez znalezisk.
 
+Na końcu, bez zgłoszenia i bez alarmu, powstaje pomiar ciągłości cykli („continuity” w logu i zdanie w podsumowaniu
+przebiegu): ile cykli z ostatnich 24 h, 7 i 30 dni skończyło się kodem 0, najdłuższa przerwa między udanymi cyklami
+i przyczyna każdego nieudanego cyklu z ostatnich 24 h (źródło i kod z wiersza podsumowania cyklu). Liczby pochodzą
+z przebiegów GitHuba, a czego nie dało się odczytać, jest nazwane.
+
 Powiadomienie daje samo zgłoszenie (GitHub powiadamia obserwujących repozytorium). Otwarcie zgłoszenia
 i jego zamknięcie po powrocie do normy to dwa powiadomienia; w trakcie trwania alarmu treść jest tylko
 aktualizowana, bez kolejnych powiadomień. Zgłoszenia działają niezależnie, a błąd jednego sprawdzenia
@@ -68,6 +73,7 @@ import json
 import os
 import re
 import sys
+import time as clock
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
@@ -102,6 +108,12 @@ QUALITY_LOOKBACK = timedelta(hours=30)          # dostawa budująca pakiet jest 
 MAX_QUALITY_LOOKUPS = 40
 FAILED_LOOKBACK = timedelta(hours=24)
 FELL_BACK_ALARM = timedelta(hours=72)   # powrót cyklu do poprzedniej generacji (dbstore.fall_back): zgłoszenie przez 3 doby (przerwy harmonogramu)
+CONTINUITY_HOURS = (24, 168)
+MAX_CYCLE_PAGES = 10            # GitHub oddaje najwyżej 1000 przebiegów na zapytanie; 7 dni to ok. 700
+MAX_CAUSE_LOOKUPS = 12          # logi nieudanych cykli z 24 h: zwykle 0–9, w najgorszej dobie (19 XII 2026) 21
+COUNT_DAYS, COUNT_PARTS = 10, 3     # 30 dni w trzech częściach: total_count GitHuba zatrzymuje się na 2500, a 30 dni to ok. 2900
+COUNT_CEILING = 2500
+CONTINUITY_DEADLINE_S = 75        # od startu narzędzia: zadanie ma 2 min, a pomiar nie może doprowadzić do przerwania przebiegu
 FAILED_JOB = ('failure', 'timed_out')   # 'cancelled' to ręczne przerwanie, nie awaria
 
 
@@ -320,6 +332,19 @@ def cycle_summary(log_text):
     return found
 
 
+def last_cycle_line(log_text):
+    """Ostatni wiersz wyniku cyklu (runner/cycle.py) w każdej postaci, także odmowa bez size_state, albo None."""
+    found = None
+    for line in log_text.splitlines():
+        start = min((at for at in (line.find('{"exit"'), line.find('{"error"')) if at >= 0), default=-1)
+        try:
+            item = json.loads(line[start:]) if start >= 0 else None
+        except ValueError:
+            continue
+        found = item if isinstance(item, dict) else found
+    return found
+
+
 def evaluate_storage(github, runs, now):
     """Stan magazynu z najnowszego zakończonego cyklu na main, który zapisał generację (ma wiersz podsumowania)."""
     state = {'checked_at': iso(now), 'checked': False, 'run': None, 'generation': None, 'layout': None,
@@ -371,6 +396,76 @@ def evaluate_storage(github, runs, now):
                                                   'brakujące ponownie tylko w swoim zakresie wstecz — sprawdzić luki źródeł'})
         return state
     return state
+
+
+def cycle_window(runs, now, hours):
+    """Cykle utworzone w ostatnich `hours` godzinach: zakończone, udane i najdłuższa przerwa między udanymi (także na brzegach okna)."""
+    since = now - timedelta(hours=hours)
+    done = [r for r in runs if r.get('status') == 'completed' and since <= parse_time(r['created_at']) <= now]
+    ends = sorted(min(now, parse_time(r.get('updated_at') or r['created_at'])) for r in done if r.get('conclusion') == 'success')
+    marks = [since, *ends, now]
+    return {'hours': hours, 'cycles': len(done), 'ok': len(ends),
+            'longest_gap_min': minutes(max(b - a for a, b in zip(marks, marks[1:])))}
+
+
+def failure_cause(github, run):
+    """Przyczyna nieudanego cyklu z jego wiersza wyniku. sources None: wiersza nie ma, więc przyczyna i zapis są nieznane."""
+    found = {'run': run.get('id'), 'created_at': run.get('created_at'), 'conclusion': run.get('conclusion'),
+             'sources': None, 'reason': None, 'saved': None}
+    try:
+        job = next((j for j in github.jobs(run['id']) if j.get('name') == 'cycle'), None)
+        summary = last_cycle_line(github.job_log(job['id'])) if job else None
+    except Exception as error:  # noqa: BLE001 — nieczytelny log jednego cyklu nie zabiera pomiaru; brak odczytu jest nazwany
+        found['error'] = type(error).__name__
+        return found
+    if summary is not None:
+        failed = summary.get('failed')
+        found['sources'] = failed if isinstance(failed, dict) else {}
+        refused = summary.get('save_refused')
+        why = (refused.get('reason') if isinstance(refused, dict) else refused) or summary.get('error') or summary.get('note')
+        found['reason'] = str(why)[:200] if why else None
+        # przy odmowie „generation” to generacja sprzed cyklu, a „exit” to kod samego zbierania (0), nie cyklu
+        found['saved'] = isinstance(summary.get('generation'), int) and found['reason'] is None
+        found['collect_exit'] = summary.get('exit')
+    return found
+
+
+def evaluate_continuity(github, now):
+    """Pomiar ciągłości cykli z przebiegów GitHuba; niczego nie zgłasza."""
+    runs = github.cycle_runs(now - timedelta(hours=max(CONTINUITY_HOURS)), now)
+    day = now - timedelta(hours=24)
+    failed = sorted((r for r in runs if r.get('status') == 'completed' and r.get('conclusion') != 'success'
+                     and day <= parse_time(r['created_at']) <= now), key=lambda r: r['created_at'], reverse=True)
+    parts = [(now - timedelta(days=COUNT_DAYS * (i + 1)), now - timedelta(days=COUNT_DAYS * i, seconds=1 if i else 0))
+             for i in range(COUNT_PARTS)]
+    totals = {status: [github.cycle_count(since, until, status) for since, until in parts] for status in ('completed', 'success')}
+    if any(n >= COUNT_CEILING for counts in totals.values() for n in counts):
+        raise ValueError('Liczba przebiegów doszła do pułapu GitHuba')
+    return {'checked_at': iso(now), 'windows': [cycle_window(runs, now, hours) for hours in CONTINUITY_HOURS],
+            'days': COUNT_DAYS * COUNT_PARTS, 'days_cycles': sum(totals['completed']), 'days_ok': sum(totals['success']),
+            'failed_24h': [failure_cause(github, run) for run in failed[:MAX_CAUSE_LOOKUPS]],
+            'failed_24h_not_read': max(0, len(failed) - MAX_CAUSE_LOOKUPS)}
+
+
+def continuity_text(state):
+    def share(ok, cycles):
+        return f'{ok} z {cycles} z kodem 0' + (f' ({100 * ok / cycles:.1f} %)'.replace('.', ',') if cycles else '')
+    names = {24: '24 h', 168: '7 dni'}
+    lines = [f'\nCiągłość cykli ({state["checked_at"]}):\n']
+    lines += [f'- {names.get(w["hours"], str(w["hours"]) + " h")}: {share(w["ok"], w["cycles"])}, najdłuższa przerwa między udanymi '
+              f'{w["longest_gap_min"]} min' for w in state['windows']]
+    lines.append(f'- {state["days"]} dni: {share(state["days_ok"], state["days_cycles"])}')
+    for item in state['failed_24h']:
+        if item['sources'] is None:
+            cause = 'przyczyna i zapis bazy nieznane, bez wiersza wyniku' + (f' ({item["error"]})' if item.get('error') else '')
+        else:
+            named = [f'{name} {code}' for name, code in sorted(item['sources'].items())] + [item['reason']] * bool(item['reason'])
+            cause = ', '.join(named) or 'cykl nie podał źródła ani powodu'
+            cause += '; baza zapisana' if item['saved'] else '; baza NIEZAPISANA'
+        lines.append(f'- nieudany {item["created_at"]} (przebieg {item["run"]}, {item["conclusion"]}): {cause}')
+    if state['failed_24h_not_read']:
+        lines.append(f'- nieudane bez odczytanej przyczyny: {state["failed_24h_not_read"]}')
+    return '\n'.join(lines) + '\n'
 
 
 def storage_issue_body(state):
@@ -440,12 +535,15 @@ class GitHub:
     def __init__(self, repo, token=None, api=None):
         self.repo, self.token = repo, token
         self.api = (api or os.environ.get('GITHUB_API_URL') or 'https://api.github.com').rstrip('/')
+        self.deadline = None
 
     def call(self, method, path, payload=None):
         body = self.fetch(method, path, payload)
         return json.loads(body) if body else None
 
     def fetch(self, method, path, payload=None):
+        if self.deadline is not None and clock.monotonic() >= self.deadline:
+            raise TimeoutError('czas pomiaru się skończył')
         headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'gi-dispatcher-watch/1',
                    'X-GitHub-Api-Version': '2022-11-28'}
         data = None
@@ -479,6 +577,23 @@ class GitHub:
             if len(items) < 100:
                 return found
         raise ValueError('Za dużo przebiegów dostawy w oknie wydania')
+
+    def cycle_runs(self, since, until):
+        created = quote(f'{iso(since)}..{iso(until)}', safe='')
+        found = {}
+        for page in range(1, MAX_CYCLE_PAGES + 1):
+            result = self.call('GET', f'/repos/{self.repo}/actions/workflows/{WORKFLOW}/runs'
+                                      f'?branch=main&created={created}&per_page=100&page={page}')
+            items = result.get('workflow_runs') or []
+            found.update((item['id'], item) for item in items)      # nowy cykl w trakcie odczytu przesuwa strony: bez powtórzeń
+            if len(items) < 100:
+                return list(found.values())
+        raise ValueError('Za dużo przebiegów cyklu w oknie pomiaru')
+
+    def cycle_count(self, since, until, status):
+        created = quote(f'{iso(since)}..{iso(until)}', safe='')
+        return int(self.call('GET', f'/repos/{self.repo}/actions/workflows/{WORKFLOW}/runs'
+                                    f'?branch=main&created={created}&status={status}&per_page=1')['total_count'])
 
     def jobs(self, run_id):
         result = self.call('GET', f'/repos/{self.repo}/actions/runs/{int(run_id)}/jobs?per_page=100')
@@ -558,6 +673,7 @@ def act(state, github, dry_run=False, title=TITLE):
 def main(argv=None, now=None, github=None, out=None):
     out = out or sys.stdout
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    started = clock.monotonic()
     parser.add_argument('--dry-run', action='store_true', help='tylko ocena, bez zapisu zgłoszenia')
     args = parser.parse_args(argv)
     now = now or datetime.now(timezone.utc)
@@ -637,11 +753,26 @@ def main(argv=None, now=None, github=None, out=None):
             summary.append(quality_issue_body(quality) if quality['alarms'] else
                            f'\nJakość pakietu: {"bez znalezisk, wydanie " + str(quality["edition"]) if quality["checked"] else "brak samokontroli w ostatnich 30 h"}'
                            f'; działanie: {quality["action"]}.\n')
-    path = os.environ.get('GITHUB_STEP_SUMMARY')
-    if path and summary:
-        with open(path, 'a', encoding='utf-8') as handle:
-            handle.write('\n'.join(summary))
+    write_summary(summary)
+    # Pomiar na końcu i po zapisaniu podsumowania alarmów: ma najwięcej zapytań, więc nie może zabrać czasu żadnemu alarmowi.
+    github.deadline = started + CONTINUITY_DEADLINE_S
+    try:
+        continuity = evaluate_continuity(github, now)
+        text = continuity_text(continuity)
+    except Exception as error:  # noqa: BLE001 — pomiar nigdy nie przerywa przebiegu; typ błędu trafia do logu
+        print(f'::warning::Pomiar ciągłości cykli się nie wykonał: {type(error).__name__}', file=out)
+        print(json.dumps({'checked_at': iso(now), 'continuity_error': type(error).__name__}), file=out)
+    else:
+        print(json.dumps({'continuity': continuity}, ensure_ascii=False), file=out)
+        write_summary([text])
     return 0
+
+
+def write_summary(parts):
+    path = os.environ.get('GITHUB_STEP_SUMMARY')
+    if path and parts:
+        with open(path, 'a', encoding='utf-8') as handle:
+            handle.write('\n'.join(parts))
 
 
 if __name__ == '__main__':
