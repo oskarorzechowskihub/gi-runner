@@ -1190,9 +1190,25 @@ class CopyDate(Store):
                 code, (said,) = self.cli("--data-dir", self.base / "nowa", "--copies-to", self.folder, "restore")
                 self.assertEqual((code, said["error"], said["copies"]), (1, "LOCAL_COPY_NAME_DATE", [name]))
                 self.assertIn(f"{name} → {newest.name}", said["help"])
+                self.assertNotIn("zajęta", said["help"])
                 self.assertFalse((self.base / "nowa").exists())
                 moved.rename(newest)
         self.assertEqual(restore(self.folder, self.base / "nowa")["name"], newest.name)
+
+    def test_duplicate_under_another_date_does_not_stop_recovery_from_the_good_original(self):
+        self.three_copies()
+        newest = copies(self.folder)[0]
+        shutil.copytree(newest, self.folder / "gi-20261101T0000Z")
+        self.assertEqual(restore(self.folder, self.base / "nowa")["name"], newest.name)
+
+    def test_help_says_when_the_right_name_is_taken(self):
+        self.three_copies()
+        newest = copies(self.folder)[0]
+        shutil.copytree(newest, self.folder / "gi-20261101T0000Z")
+        (newest / DB_NAME).write_bytes(b"uszkodzona")
+        with self.assertRaisesRegex(CopyError, "LOCAL_COPY_NAME_DATE") as raised:
+            restore(self.folder, self.base / "nowa")
+        self.assertIn(f"najpierw przenieś poza folder kopii: {newest.name}.", raised.exception.help)
 
     def test_only_copy_with_a_changed_date_is_named(self):
         copy = self.folder / self.make()["name"]
