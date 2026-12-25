@@ -259,6 +259,8 @@ class RunContext:
             self.counters.records_revised += 1
         else:
             self.counters.records_unchanged += 1
+            if outcome == "OLDER_VERSION":               # V51 R36: the record stays, but the stale answer leaves a trace in the run
+                self.notes["older_versions_ignored"] = self.notes.get("older_versions_ignored", 0) + 1
         return outcome
 
     def put_link(self, link: Link) -> None:
