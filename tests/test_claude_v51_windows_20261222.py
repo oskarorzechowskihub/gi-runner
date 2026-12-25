@@ -34,7 +34,7 @@ import test_claude_r42_wznowienie_renderer_20261221 as package  # noqa: E402
 from gi_sources import coverage, live_check  # noqa: E402
 from gi_sources.__main__ import main as gi_sources_main  # noqa: E402
 from gi_sources.registry import DB_NAME  # noqa: E402
-from gi_sources.store import SourceStore, utc_text  # noqa: E402
+from gi_sources.store import SourceStore, replaces_database, utc_text  # noqa: E402
 from runner import local_copies, local_runtime, local_windows  # noqa: E402
 from runner.local_copies import LEDGER, CopyError, copies, restore, states  # noqa: E402
 from runner.local_runtime import LocalRuntime, LocalRuntimeError, slot_for  # noqa: E402
@@ -308,8 +308,28 @@ class OutputFile(unittest.TestCase):
         self.refused(self.elsewhere / "raport.jsonl")
         self.refused(self.elsewhere / "raport.jsonl-wal")
 
+    def test_a_damaged_empty_or_missing_database_is_still_the_database(self):
+        wal = Path(str(self.db) + "-wal")
+        wal.write_bytes(b"ostatnie zmiany")
+        os.link(wal, self.elsewhere / "dziennik.jsonl")
+        os.link(self.db, self.elsewhere / "raport.jsonl")
+        with mock.patch.dict(os.environ, {"GI_SOURCES_DATA_DIR": str(self.data)}):
+            for content in (b"\0" * 100, b"", None):
+                self.db.unlink() if content is None else self.db.write_bytes(content)
+                for target in (self.db, wal, self.elsewhere / "dziennik.jsonl", *([] if content is None else [self.elsewhere / "raport.jsonl"])):
+                    self.refused(target)
+
+    def test_a_symbolic_link_to_the_journal(self):
+        Path(str(self.db) + "-wal").write_bytes(b"ostatnie zmiany")
+        self.link(lambda: (self.elsewhere / "raport.jsonl").symlink_to(str(self.db) + "-wal"))
+        self.refused(self.elsewhere / "raport.jsonl")
+
     def test_another_database(self):
         self.refused(self.copy)
+
+    def test_a_file_that_cannot_be_read_is_not_replaced(self):
+        with mock.patch.object(Path, "open", side_effect=PermissionError):      # os.replace nie potrzebuje prawa do tego pliku
+            self.assertTrue(replaces_database(self.copy, self.db))
 
     @only_windows
     def test_names_that_windows_treats_as_the_same_file(self):
@@ -318,6 +338,8 @@ class OutputFile(unittest.TestCase):
         self.refused(str(self.db).replace("\\", "/"))
         self.refused("\\\\?\\" + str(self.db))
         self.refused(str(self.db) + "::$DATA")
+        Path(str(self.db) + "-wal").write_bytes(b"ostatnie zmiany")
+        self.refused(str(self.db) + "-wal::$DATA")
         short = ctypes.create_unicode_buffer(1024)
         if ctypes.windll.kernel32.GetShortPathNameW(str(self.db), short, 1024) and short.value != str(self.db):
             self.refused(short.value)

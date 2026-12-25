@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
 
         from .audit_export import export_rows, write_jsonl
         if replaces_database(args.out, path):
-            parser.error("--out would replace a SQLite database or its side file")
+            parser.error("--out would replace a SQLite database, its side file or a file that cannot be read to check it")
         with SourceStore(path, readonly=True) as store:
             store.db.execute("BEGIN")
             count = write_jsonl(export_rows(store, since=args.since, schema=args.schema), Path(args.out))
