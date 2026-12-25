@@ -646,8 +646,29 @@ class SourceStore:
                 changed.append({"field": "payload." + key, "before": clip(old.get(key)), "after": clip(new.get(key))})
         return changed
 
+    @staticmethod
+    def _stamp_older(before: sqlite3.Row, record: Record, parser_version: str, now: str) -> bool:
+        """V51 R36: the source states an earlier last change than the kept version, read by the same reader. A kept stamp
+        that is still in the future is the source's mistake and does not outrank its correction."""
+        if not before["source_updated_at"] or not record.source_updated_at or before["parser_version"] != parser_version:
+            return False
+        try:
+            kept = parse_utc(before["source_updated_at"])
+            return parse_utc(record.source_updated_at) < kept <= parse_utc(now) + timedelta(hours=1)
+        except ValueError:
+            return False
+
+    def _older_version(self, before: sqlite3.Row, record: Record, parser_version: str, content_sha: str, now: str) -> bool:
+        """V51 R36: a stale copy at the source — an earlier last change and content GI already kept as an earlier revision.
+        New content with an earlier stamp (e.g. two changes inside the repeated hour of the autumn clock change, read from
+        Warsaw wall time) is still a revision."""
+        return self._stamp_older(before, record, parser_version, now) and self.db.execute(
+            "SELECT 1 FROM record_revisions WHERE canonical_id=? AND content_sha256=? AND revision<?",
+            (record.canonical_id, content_sha, before["revision"])).fetchone() is not None
+
     def put_record(self, record: Record, *, run_id: str, now: str, parser_version: str, rights_ref: str) -> str:
-        """Idempotent upsert. Returns NEW, REVISED or UNCHANGED; earlier revisions are preserved."""
+        """Idempotent upsert. Returns NEW, REVISED, UNCHANGED or OLDER_VERSION (a stale copy at the source: an earlier stamp and
+        the content of an earlier revision; nothing changes); earlier revisions are preserved."""
         payload, content_sha = self._content(record)
         with self.unit():
             before = self.db.execute("SELECT * FROM records WHERE canonical_id=?", (record.canonical_id,)).fetchone()
@@ -677,8 +698,15 @@ class SourceStore:
                 self.db.execute(
                     "UPDATE records SET last_fetched_at=?,source_updated_at=COALESCE(?,source_updated_at),api_url=?,"
                     "parser_version=? WHERE canonical_id=?",
-                    (now, record.source_updated_at, record.api_url, parser_version, record.canonical_id))
+                    (now, before["source_updated_at"] if self._stamp_older(before, record, parser_version, now)
+                     else record.source_updated_at,
+                     record.api_url, parser_version, record.canonical_id))
                 return "UNCHANGED"
+            if self._older_version(before, record, parser_version, content_sha, now):
+                # V51 R36: odpowiedź z nieaktualnej kopii u źródła (wcześniejsza chwila zmiany, treść jednej z dawnych rewizji,
+                # ten sam czytnik) nie cofa rekordu i nie jest korektą; następny aktualny odczyt jest UNCHANGED. Liczona jak bez
+                # zmian (RunContext).
+                return "OLDER_VERSION"
             changed = self._changed_fields(before, record, payload)
             revision = before["revision"] + 1
             self.db.execute(

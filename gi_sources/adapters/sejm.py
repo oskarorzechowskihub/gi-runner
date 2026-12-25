@@ -364,6 +364,11 @@ class SejmVotings(_SejmBase):
                 # max_detail_attempts, so one bad voting never blocks the votes of all the others.
                 self._park(ctx, key, error.code)
                 break
+            if response.status == 200 and self._sheet_short(data):
+                # V51 R37: a list of votes shorter than the result of the same answer is not the sheet: nothing is stored
+                # or erased (replace_votes would drop a complete sheet read before); retried like a failed fetch.
+                self._park(ctx, key, "VOTES_INCOMPLETE")
+                break
             with ctx.unit():
                 if response.status == 200:
                     try:
@@ -410,6 +415,18 @@ class SejmVotings(_SejmBase):
             failures[name] = attempts
             ctx.set_checkpoint("detail_failures", failures)
             ctx.notes.setdefault("details_parked", []).append({"voting": name, "error": code[:60], "attempt": attempts})
+
+    @staticmethod
+    def _sheet_short(data: Any) -> bool:
+        """V51 R37: an electronic voting whose list holds fewer YES, NO or ABSTAIN votes than its own yes/no/abstain; a quorum
+        check (all three are 0, the votes are PRESENT) is compared with its own `present`."""
+        if not isinstance(data, dict) or data.get("kind") != "ELECTRONIC" or not isinstance(data.get("votes"), list):
+            return False
+        cast = [vote.get("vote") for vote in data["votes"] if isinstance(vote, dict)]      # any type: checked row by row later
+        stated = {"YES": data.get("yes"), "NO": data.get("no"), "ABSTAIN": data.get("abstain")}
+        if all(type(count) is int and count == 0 for count in stated.values()):
+            stated = {"PRESENT": data.get("present")}
+        return any(type(count) is int and cast.count(value) < count for value, count in stated.items())
 
     @staticmethod
     def _store_details(ctx: RunContext, term: int, data: Any, response_sha256: str) -> None:
@@ -798,19 +815,28 @@ class SejmLegislation(_SejmBase):
                 failed, failed_count = error, failed_count + 1
                 continue
             answered += 1
+            # The detail states its own last change: earlier than the listing's, it is a stale copy at the source. It is kept
+            # under its own mark and asked for again later; under the listing's mark the real change would never be fetched.
+            own = detail.get("changeDate") if response.status == 200 and isinstance(detail, dict) else None
+            stale = (isinstance(own, str) and bool(_LOCAL_DATETIME.match(own)) and bool(_LOCAL_DATETIME.match(mark))
+                     and own[:19] < mark[:19])
             with ctx.unit():
                 if response.status != 200:
                     ctx.reject("process/" + number, "NOT_FOUND")
                 else:
                     try:
-                        record, links = process_record(term, detail, response.sha256, "process", header_mark=mark)
+                        record, links = process_record(term, detail, response.sha256, "process",
+                                                       header_mark=own if stale else mark)
                     except SchemaError as error:
                         ctx.reject("process/" + number, error.code)
                     else:
                         ctx.put_record(record)
                         for link in links:
                             ctx.put_link(link)
-                self._settle(ctx, number)
+                if not stale:
+                    self._settle(ctx, number)
+            if stale:
+                self._defer(ctx, number, mark, "DETAIL_OLDER_THAN_LIST")
         if failed is not None and failed_count >= 2 and not answered:
             # Not one bad process but the details as a whole: the source failed (the deferrals are kept, so the
             # next run does not start with the same detail again).

@@ -71,6 +71,50 @@ class ProcessDetails(SejmCase):
             raise socket.timeout("timed out")
         return self.source(url, headers, timeout_seconds, max_response_bytes, **kwargs)
 
+    def test_a_detail_older_than_the_listing_is_asked_for_again(self) -> None:
+        """V51 R36: świeża lista, szczegół z nieaktualnej kopii: prawdziwa zmiana nie ginie pod znacznikiem z listy."""
+        self.hanging = set()
+        old = {"100": ["2026-11-25T08:20:00"]}
+        fresh = self.detail
+
+        def stale(url, match):
+            marks = old.get(match.group(1))
+            return reply(dict(process(match.group(1), marks[0]), title="Dawny tytuł")) if marks else fresh(url, match)
+        self.source.on(DETAIL, stale)
+        self.assertEqual(self.run_once().status, "PARTIAL")
+        kept = self.store.record("sejm:10:process:100")
+        self.assertEqual((kept["title"], kept["payload"]["source_change_local"]), ("Dawny tytuł", "2026-11-25T08:20:00"))
+        self.assertEqual(self.store.checkpoint(SOURCE, "deferred_details")["100"]["error"], "DETAIL_OLDER_THAN_LIST")
+        old.clear()
+        self.clock.advance(1800)
+        self.assertEqual(self.run_once().status, "OK")
+        kept = self.store.record("sejm:10:process:100")
+        self.assertEqual((kept["title"], kept["payload"]["source_change_local"]), ("Rządowy projekt ustawy nr 100", self.marks["100"]))
+        self.assertEqual(self.store.checkpoint(SOURCE, "deferred_details"), {})
+
+    def test_a_detail_that_stays_older_is_given_up_and_not_fetched_again(self) -> None:
+        self.hanging, self.marks = set(), {"100": self.marks["100"]}
+        self.source.on(DETAIL, lambda _url, match: reply(process(match.group(1), "2026-11-25T08:20:00")))
+        statuses = []
+        for _ in range(60):
+            statuses.append(self.run_once().status)
+            self.clock.advance(900)
+        fetched = sum(1 for call in self.source.calls if re.search(DETAIL, call if isinstance(call, str) else call[0]))
+        self.assertEqual((fetched, statuses.count("PARTIAL")), (SejmLegislation.max_detail_attempts,) * 2)
+        self.assertIn(statuses[-1], ("OK", "OK_NO_CHANGE"))
+        self.assertEqual(self.store.record("sejm:10:process:100")["payload"]["source_change_local"], "2026-11-25T08:20:00")
+
+    def test_only_a_complete_earlier_time_marks_a_detail_as_older(self) -> None:
+        """Pusta chwila zmiany, sama data albo ułamek sekundy tylko na liście to nie starszy szczegół: znacznik daje lista."""
+        self.hanging = set()
+        for mark, own in (("2026-11-25T08:50:00", ""), ("2026-11-25T09:20:00", "2026-11-25"), ("2026-11-25T09:50:00.123", "2026-11-25T09:50:00")):
+            with self.subTest(own=own):
+                self.marks = {"100": mark}
+                self.source.on(DETAIL, lambda _url, match, own=own: reply(process(match.group(1), own)))
+                self.assertIn(self.run_once().status, ("OK", "OK_NO_CHANGE"))
+                self.assertEqual(self.store.record("sejm:10:process:100")["payload"]["source_change_local"], mark)
+                self.clock.advance(1800)
+
     def run_once(self):
         return run_source(self.store, SejmLegislation(), trigger="schedule", sender=self.sender, now=self.clock.now,
                           sleeper=self.clock.sleep, monotonic=self.clock.monotonic)
