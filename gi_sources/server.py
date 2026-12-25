@@ -12,6 +12,7 @@ import json
 import queue
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -25,7 +26,7 @@ from . import APP_VERSION
 from .adapter import SourceAdapter
 from .api import PREFIX, Api
 from .runner import COMPONENT, Scheduler, utc_now
-from .store import SourceStore, StoreError, utc_text
+from .store import SourceStore, StoreError, is_store_failure, utc_text
 
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -76,6 +77,16 @@ class Worker(threading.Thread):
                 return False
             self.queued.add(source_id)
             return True
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Ends the wait for the next request at once and lets the thread give the schedule lease back; left behind, the lease
+        keeps the next start from collecting for up to half an hour. A run in progress is not waited for beyond `timeout`."""
+        self.stop_event.set()
+        try:
+            self.requests.put_nowait(("", ""))
+        except queue.Full:
+            pass                                            # then get() returns at once anyway
+        self.join(timeout)
 
     def run(self) -> None:
         with SourceStore(self.store_path) as store:
@@ -360,6 +371,9 @@ class Handler(BaseHTTPRequestHandler):
             raise
         except Exception as error:  # noqa: BLE001
             print(json.dumps({"failureType": type(error).__name__}), file=sys.stderr, flush=True)
+            if isinstance(error, sqlite3.DatabaseError) and is_store_failure(error):       # as Api.get
+                self.respond(503, {"error": "STORE_ERROR", "message": "Magazyn danych jest chwilowo niedostępny."})
+                return
             self.respond(500, {"error": "INTERNAL_ERROR", "message": "Nie udało się obsłużyć żądania."})
 
     def do_GET(self) -> None:
@@ -406,6 +420,6 @@ def serve(store_path: Path, adapters: Mapping[str, SourceAdapter], *, port: int 
     except KeyboardInterrupt:
         pass
     finally:
-        app.worker.stop_event.set()
         app.server_close()
+        app.worker.stop()
     return 0

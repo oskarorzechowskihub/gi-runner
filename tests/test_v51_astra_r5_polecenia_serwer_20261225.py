@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -85,6 +87,21 @@ class Failures(Temporary):
         self.assertEqual((result.returncode, result.stderr, json.loads(result.stdout)["events"]), (0, "", 0))
         self.assertEqual(list(self.folder.glob("*.tmp")), [])
 
+    def test_every_failure_of_a_path_is_one_line_and_a_port_is_not_a_path(self):
+        for number in (errno.EACCES, errno.ENAMETOOLONG, errno.ENOSPC):
+            with self.subTest(number=number), contextlib.redirect_stderr(io.StringIO()) as said, \
+                    mock.patch.object(cli, "main", side_effect=OSError(number, "x", "/prywatny/folder")):
+                self.assertEqual(cli._command(), 1)
+                self.assertEqual(json.loads(said.getvalue())["error"], "PATH_ERROR")
+                self.assertNotIn("prywatny", said.getvalue())
+        with mock.patch.object(cli, "main", side_effect=PermissionError(errno.EACCES, "bind")), self.assertRaises(PermissionError):
+            cli._command()
+
+    def test_a_folder_inside_the_program_is_named(self):
+        self.folder = ROOT / "dane-w-programie"
+        self.failed(self.run_command("status"), error="DATA_DIR_INSIDE_CHECKOUT")
+        self.assertFalse(self.folder.exists())
+
     def test_a_fault_of_the_program_keeps_its_traceback(self):
         def wrong_query():
             with contextlib.closing(sqlite3.connect(":memory:")) as db:
@@ -121,6 +138,19 @@ class Disconnected(unittest.TestCase):
                 self.assertEqual(said.getvalue(), "")
 
 
+class DamagedStore(Temporary):
+    def test_a_change_to_a_damaged_store_is_answered_as_an_unavailable_one(self):
+        damaged, wrong = sqlite3.DatabaseError("x"), sqlite3.OperationalError("x")
+        damaged.sqlite_errorcode, wrong.sqlite_errorcode = 11, 1
+        for failure, status, code in ((damaged, 503, "STORE_ERROR"), (wrong, 500, "INTERNAL_ERROR")):
+            with self.subTest(code=code), contextlib.redirect_stderr(io.StringIO()):
+                handler = object.__new__(Handler)
+                handler.respond = mock.Mock()
+                handler.dispatch(mock.Mock(side_effect=failure))
+                (said, body), _ = handler.respond.call_args
+                self.assertEqual((said, body["error"]), (status, code))
+
+
 class Stopping(Temporary):
     """Łatka 20."""
 
@@ -145,6 +175,28 @@ class Stopping(Temporary):
                 worker.scheduler.run_one.assert_not_called()
         with SourceStore(path, readonly=True) as reader:
             self.assertIsNone(reader.lease("scheduler"))
+
+    def test_the_lease_is_given_back_at_once(self):
+        path = self.root / DB_NAME
+        SourceStore(path, data_nature="TEST_FIXTURE").close()
+
+        def lease():
+            with SourceStore(path, readonly=True) as reader:
+                return reader.lease("scheduler")
+        worker = Worker(path, {}, auto=True, tick_seconds=0.05)
+        worker.start()
+        try:
+            for _ in range(200):
+                if lease():
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(lease())
+            worker.tick_seconds = 600                      # the next wait would last ten minutes
+            time.sleep(0.2)
+        finally:
+            worker.stop()
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(lease())
 
 
 if __name__ == "__main__":
