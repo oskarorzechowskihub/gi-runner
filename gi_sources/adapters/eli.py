@@ -22,7 +22,7 @@ from urllib.parse import quote
 from ..adapter import (NOT_KEPT, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, capped, clean_text, date_text,
                        optional, require, warsaw_local_to_utc)
 from ..store import Link, Record
-from .sejm import asked_since, local_stamp, tid, wall_ceiling
+from .sejm import asked_since, local_stamp, other_statement, tid, wall_ceiling
 
 API = "https://api.sejm.gov.pl/eli"
 PUBLISHERS = ("DU", "MP")
@@ -308,7 +308,8 @@ class EliLegalActs(SourceAdapter):
             for (side, relation), keep in stated_links(item).items():
                 ctx.settle_links(record.canonical_id, side, relation, keep,
                                  {"basis": "complete list in the ELI act record", "relation": relation,
-                                  "response_sha256": response_sha256})
+                                  "response_sha256": response_sha256},
+                                 other_statement(ctx, record.canonical_id, side) if relation == "PUBLISHED_AS" else None)
         return skipped
 
 

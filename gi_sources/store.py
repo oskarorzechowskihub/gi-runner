@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")       # ASCII lowercase hex, as hashlib writes it
 
@@ -858,12 +858,20 @@ class SourceStore:
                         "closed_run_id=NULL, closed_basis_json=NULL",
                         (*key, source_id, now, run_id))
 
+    def _close_period(self, key: tuple[str, str, str], source_id: str, now: str, run_id: str, basis_json: str) -> None:
+        self.db.execute("UPDATE link_periods SET valid_to=?, closed_run_id=?, closed_basis_json=? WHERE from_id=? "
+                        "AND relation=? AND to_id=? AND source_id=? AND valid_to IS NULL",
+                        (now, run_id, basis_json, *key, source_id))
+
     def retract_links(self, source_id: str, *, anchor: str, side: str, relation: str, keep: set[str] | frozenset[str],
-                      now: str, run_id: str, basis: Mapping[str, Any] | None = None) -> int:
+                      now: str, run_id: str, basis: Mapping[str, Any] | None = None,
+                      stated_by: Callable[[str], str | None] | None = None) -> int:
         """GI-I38: a complete record of `source_id` states every `relation` link at `anchor` (side "from": links from
         it, "to": links to it); the other ends are `keep`. A link the source stated before and not any more is retracted
         for this source (its period closes at `now`). Links of other sources are untouched; the row in `links` stays
         (history). Call it only with a record that states the relation in full: an absent or cut list is no retraction.
+        A link without periods names only its first source, though another one may have stated it before the table
+        existed: `stated_by(other end)` gives that other source (or None), whose statement is then written out first.
         Returns the number of retracted links."""
         if side not in ("from", "to"):
             raise ValueError("side must be 'from' or 'to'")
@@ -883,12 +891,16 @@ class SourceStore:
                 if not periods:
                     if row["source_id"] != source_id:
                         continue
+                    also = stated_by(row[other]) if stated_by is not None else None
+                    if also is not None and also != source_id:
+                        self._state_link(key, row, also, now, run_id)
+                        self._close_period(key, source_id, now, run_id, basis_json)
+                        retracted += 1
+                        continue
                     self.db.execute("INSERT INTO link_periods VALUES(?,?,?,?,?,?,?,?,?)",
                                     (*key, source_id, row["first_seen_at"], now, None, run_id, basis_json))
                 elif any(period["source_id"] == source_id and period["valid_to"] is None for period in periods):
-                    self.db.execute("UPDATE link_periods SET valid_to=?, closed_run_id=?, closed_basis_json=? WHERE from_id=? "
-                                    "AND relation=? AND to_id=? AND source_id=? AND valid_to IS NULL",
-                                    (now, run_id, basis_json, *key, source_id))
+                    self._close_period(key, source_id, now, run_id, basis_json)
                 else:
                     continue
                 retracted += 1
