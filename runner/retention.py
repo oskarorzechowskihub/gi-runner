@@ -278,6 +278,7 @@ def restore(db_path, blob):
     - klucz istnieje z inną treścią → conflict: istniejący wiersz zostaje nietknięty, status HOLD_RESTORE_CONFLICT
       (decyzja operatora), a `conflicts` wymienia tabelę i klucz (najwyżej 50);
     - przebiegi wracają przed wszystkie obecne, od najstarszego: ostatni zapisany (rowid) mówi o przyczynie przerwy i o terminie źródła;
+      kilka archiwów przywracać od najnowszego, wtedy cała kolejność jest zachowana;
     Każde naruszenie ograniczenia (NOT NULL, CHECK, UNIQUE, klucz obcy), nieznana kolumna albo niezgodny odczyt zwrotny =
     ROLLBACK całości i RestoreFailed: baza dokładnie taka jak przed wywołaniem."""
     try:
@@ -296,7 +297,7 @@ def restore(db_path, blob):
         report = {'rows': len(rows), 'inserted': 0, 'identical': 0, 'conflict': 0, 'conflicts': []}
         written = []
         dawne = sorted((item['row'] for item in rows if item['table'] == 'runs'), key=lambda row: (str(row.get('started_at')), str(row.get('run_id'))))
-        pierwszy = con.execute('SELECT MIN(rowid) FROM runs').fetchone()[0]
+        pierwszy = con.execute('SELECT MIN(rowid) FROM runs').fetchone()[0] if known['runs'] else None      # bez tabeli odmawia pętla niżej
         miejsce = {str(row.get('run_id')): (1 if pierwszy is None else pierwszy) - len(dawne) + i for i, row in enumerate(dawne)}
         seen_keys = set()
         for item in rows:

@@ -138,6 +138,25 @@ class RestoredRunsStayInThePast(Folder):
         retention.restore(self.db, blob)
         self.assertEqual(self.order(), ["c-first", "a-second", "b-third"])
 
+    def test_a_file_without_the_runs_table_is_refused_by_name(self) -> None:
+        blob, empty = self.retain(), self.folder / "pusty.sqlite3"
+        empty.write_bytes(b"")
+        with self.assertRaises(retention.RestoreFailed):
+            retention.restore(empty, blob)
+        self.assertEqual(empty.read_bytes(), b"")
+
+    def test_two_archives_restored_from_the_newest_keep_the_order(self) -> None:
+        older = self.retain()
+        with contextlib.closing(SourceStore(self.db)) as store:
+            self.failed(store, "d-fourth", "2026-01-04T10:00:00Z", "NETWORK_ERROR")
+            self.failed(store, "after", "2026-12-21T11:30:00Z", "NETWORK_ERROR")
+        self.objects.clear()
+        summary = retention.apply(self.db, NOW, put=self.objects.__setitem__, get=self.objects.get, generation=8, sleep=lambda _s: None)
+        self.assertEqual(summary["rows"]["runs"], 1)
+        for blob in (next(iter(self.objects.values())), older):
+            retention.restore(self.db, blob)
+        self.assertEqual(self.order(), ["c-first", "a-second", "b-third", "d-fourth", "latest", "after"])
+
 
 if __name__ == "__main__":
     unittest.main()
