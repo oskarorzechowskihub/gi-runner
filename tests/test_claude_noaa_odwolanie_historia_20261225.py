@@ -78,6 +78,38 @@ class CancelledWatch(StoreCase):
         self.read(watch(1143, 0.5, "G3", corrected=True), CANCEL, ISSUED)
         self.assertEqual(self.state(), ("WATCH", "Prognoza burzy geomagnetycznej G3", 2))
 
+    def test_a_version_issued_after_a_cancellation_can_be_cancelled_too(self) -> None:
+        again, second = watch(1143, 0.8, "G3", corrected=True), cancel(1146, 0.5, 1143)
+        self.read(second, again, CANCEL, ISSUED)                                   # all in one answer: never shown as current
+        self.assertEqual((self.state(), self.store.record(ID)["payload"]["cancelled_by"]),
+                         (("WATCH_CANCELLED", "Prognoza burzy geomagnetycznej G3 — odwołana", 1), "1146"))
+
+    def test_the_same_one_reading_after_another(self) -> None:
+        again, second = watch(1143, 0.8, "G3", corrected=True), cancel(1146, 0.5, 1143)
+        steps = [(CANCEL, ISSUED), (again, CANCEL, ISSUED), (second, again, CANCEL, ISSUED), (second, CANCEL)]
+        states = []
+        for rows in steps:
+            self.read(*rows)
+            states.append(self.state()[::2])
+        self.assertEqual(states, [("WATCH_CANCELLED", 1), ("WATCH", 2), ("WATCH_CANCELLED", 3), ("WATCH_CANCELLED", 3)])
+
+    def test_a_corrected_cancellation_counts_for_the_watch_it_names_last(self) -> None:
+        self.read(cancel(1146, 0.4, 1143), cancel(1146, 0.5, 1145), ISSUED, watch(1145, 2.0))
+        self.assertEqual((self.state()[0], self.state("noaa:swpc:WATA20:1145")[0]), ("WATCH_CANCELLED", "WATCH"))
+
+    def test_a_watch_rebuilt_from_the_store_is_the_same_bulletin(self) -> None:
+        self.read(ISSUED)
+        before = self.store.record(ID)
+        cancelled = self.read(CANCEL)                                              # the watch itself is no longer listed
+        after = self.store.record(ID)
+        kept = ("record_type", "source_id", "source_record_id", "document_url", "api_url", "occurred_at", "published_at", "validation_status")
+        self.assertEqual({name: after[name] for name in kept}, {name: before[name] for name in kept})
+        self.assertEqual(after["title"], before["title"] + " — odwołana")
+        self.assertNotEqual(after["response_sha256"], before["response_sha256"])    # the evidence is the answer with the cancellation
+        self.assertTrue(self.store.receipt_bound(SOURCE, after["response_sha256"], self.store.runs(SOURCE, 1)[0]["finished_at"]))
+        self.assertEqual(self.read(CANCEL, ISSUED).counters["records_revised"], 0)
+        self.assertEqual(cancelled.counters["records_revised"], 1)
+
     def test_cancellations_found_by_the_new_reader_are_a_reread(self) -> None:
         with mock.patch.object(NoaaSpaceWeather, "parser_version", "noaa-swpc-geomagnetic/1"):
             self.read(ISSUED, watch(1145, 2.0))

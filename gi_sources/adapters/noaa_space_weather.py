@@ -50,7 +50,7 @@ class NoaaSpaceWeather(SourceAdapter):
             raise SchemaError("NOAA_ALERTS_SHAPE", FEED)
         now = ctx.now()
         versions: dict[str, list[tuple[datetime, bool, Record, str]]] = {}
-        cancellations: dict[str, tuple[str, str]] = {}      # watch identity -> (moment, serial) of its first cancellation read
+        withdrawn: dict[str, tuple[str, str]] = {}          # serial of a cancellation -> (moment, watch), its latest version
         for index, row in enumerate(rows):
             product = row.get("product_id")
             if not isinstance(product, str) or not re.fullmatch(r"A20F|K0[5-9]A", product):
@@ -82,8 +82,8 @@ class NoaaSpaceWeather(SourceAdapter):
                 # watch it names (V51 R48-01). Without a serial number it cannot be tied to any watch and stays a note.
                 cancelled = CANCEL_SERIAL.search(message)
                 if cancelled:
-                    key, entry = "WATA20:" + cancelled[1], (utc_text(moment), identity[2])
-                    cancellations[key] = min(cancellations.get(key, entry), entry)
+                    entry = (utc_text(moment), "WATA20:" + cancelled[1])
+                    withdrawn[identity[2]] = max(withdrawn.get(identity[2], entry), entry)
                 notes = ctx.notes.setdefault("watch_cancellations", [])
                 if len(notes) < NOTE_LIMIT:
                     notes.append({"serial": identity[2], "cancels": cancelled[1] if cancelled else None})
@@ -130,22 +130,24 @@ class NoaaSpaceWeather(SourceAdapter):
             conflicts += 1
             if conflicts > MAX_CONFLICTS:
                 raise SchemaError("NOAA_ALERT_CONFLICT", identifier)
+        cancellations: dict[str, list[tuple[str, str]]] = {}
+        for serial, (at, identifier) in withdrawn.items():
+            cancellations.setdefault(identifier, []).append((at, serial))
         with ctx.unit():
             for identifier in {**seen, **cancellations}:
-                record = self._with_cancellation(ctx, identifier, seen.get(identifier), cancellations.get(identifier), receipt.sha256)
+                record = self._with_cancellation(ctx, identifier, seen.get(identifier), cancellations.get(identifier, []),
+                                                 receipt.sha256)
                 if record is not None:
                     ctx.put_record(record)
 
-    def _with_cancellation(self, ctx: RunContext, identifier: str, issued: Record | None, cancellation: tuple[str, str] | None,
+    def _with_cancellation(self, ctx: RunContext, identifier: str, issued: Record | None, cancellations: list[tuple[str, str]],
                            response_sha256: str) -> Record | None:
         """V51 R48-01: the bulletin as NOAA leaves it after this answer: as issued, or withdrawn.
 
         A cancelled watch is a new version of the same bulletin (the store keeps the earlier ones). The first cancellation
         stored settles it: the feed drops old messages one by one, so a watch still listed without its cancellation does not
-        become current again. A version NOAA issued after the cancellation does. None: a cancellation of a watch GI never had."""
+        become current again. A version NOAA issued after the cancellation does, until that one is cancelled too. None: a cancellation of a watch GI never had."""
         stored = ctx.store.record("noaa:swpc:" + identifier) if identifier.startswith("WATA20:") else None
-        if stored and stored["status"] == WATCH_CANCELLED:
-            cancellation = (stored["payload"]["cancelled_at"], stored["payload"]["cancelled_by"])
         if issued is None and stored:
             payload = {name: stored["payload"][name] for name in ("code", "serial", "scale")}
             issued = Record(
@@ -153,7 +155,13 @@ class NoaaSpaceWeather(SourceAdapter):
                 source_record_id=identifier, title=WATCH_TITLE + payload["scale"], document_url=stored["document_url"],
                 api_url=stored["api_url"], occurred_at=stored["occurred_at"], published_at=stored["published_at"], status="WATCH",
                 payload=payload, response_sha256=response_sha256)
-        if issued is None or cancellation is None or issued.published_at > cancellation[0]:
+        if issued is None:
+            return None
+        known = sorted(cancellations)
+        if stored and stored["status"] == WATCH_CANCELLED:
+            known.insert(0, (stored["payload"]["cancelled_at"], stored["payload"]["cancelled_by"]))
+        cancellation = next((entry for entry in known if entry[0] >= issued.published_at), None)
+        if cancellation is None:
             return issued
         return replace(issued, status=WATCH_CANCELLED, title=issued.title + " — odwołana",
                        payload={**issued.payload, "cancelled_at": cancellation[0], "cancelled_by": cancellation[1]})
