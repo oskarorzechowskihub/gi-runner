@@ -2,8 +2,8 @@
 
 Kopia to katalog `gi-<kwadrans UTC>` z bazą źródeł, dziennikiem kwadransów i spisem KOPIA.json. Powstaje pod nazwą roboczą,
 jest odczytywana z dysku i dopiero sprawdzona dostaje swoją nazwę, więc każdy widoczny katalog jest kompletny. Znika tylko
-wcześniejszy stan tej samej bazy, i to dopiero wtedy, gdy dwie jej najnowsze kopie zgadzają się ze swoimi sumami. Kopia, w której
-właściciel położył plik ZACHOWAJ, nie znika nigdy.
+wcześniejszy stan tej samej bazy, i to dopiero wtedy, gdy dwie jej najnowsze kopie zgadzają się ze swoimi sumami i ten program je
+otworzy. Kopia, w której właściciel położył plik ZACHOWAJ, nie znika nigdy.
 """
 from __future__ import annotations
 
@@ -338,13 +338,18 @@ def states(directory, folder):
 
 def _rotate(folder, keep, history):
     """Zostaje `keep` najnowszych kopii tej bazy, każda zachowana przez właściciela (poza tą liczbą) i nic z przerwanych. Dopóki dwie
-    najnowsze nie są dobre, żadna nie znika, a kopia, której historii ta baza nie zawiera, nie znika nigdy. Zwraca nazwy uszkodzonych
+    najnowsze nie są dobre i zgodne z tą wersją programu, żadna nie znika, a kopia, której historii ta baza nie zawiera, nie znika nigdy. Zwraca nazwy uszkodzonych
     i tego, czego nie dało się usunąć."""
     present, stuck = copies(folder), []
     ours = [copy for copy in present if _ours(copy, history)]
     stay = [copy for copy in ours if kept(copy)]                 # ta zostaje na lata, więc jej uszkodzenie też musi być widoczne
     state = {copy: verdict(copy) for copy in present if copy not in ours[2:] or copy in stay}
-    for old in [copy for copy in ours if copy not in stay][keep:] if all(state[copy] == "OK" for copy in ours[:2]) else []:
+    # Zgodne sumy nie wystarczą, jeżeli restore odmówi otwarcia obu baz.
+    try:
+        safe = all(state[copy] == "OK" and not _schema_problem(copy) for copy in ours[:2])
+    except (CopyError, *UNREADABLE):
+        safe = False
+    for old in [copy for copy in ours if copy not in stay][keep:] if safe else []:
         if kept(old):                                            # znak położony w czasie sprawdzania pozostałych też działa
             continue
         try:
@@ -378,6 +383,14 @@ def make(directory, folder, *, hours, keep):
     if unread := [copy.name for copy in takewhile(lambda copy: state[copy] != "OK", present)
                   if state[copy] == "UNREADABLE" and copy.name not in known]:
         raise CopyError("LOCAL_COPY_UNREADABLE", unread)
+    # _ours potwierdza tylko dziennik. Odstęp liczymy od pierwszej całej kopii.
+    for candidate in present:
+        if state[candidate] == "OK":
+            state[candidate] = verdict(candidate)
+            if state[candidate] == "NO_ACCESS":
+                raise CopyError("LOCAL_COPY_NO_ACCESS", [candidate.name])
+            if state[candidate] == "OK":
+                break
     damaged = [copy for copy in present if state[copy] != "OK"]
     moment, earlier = datetime.fromtimestamp(history[-1][0], timezone.utc), [copy for copy in present if copy not in damaged]
     final = folder / moment.strftime("gi-%Y%m%dT%H%MZ")
@@ -420,6 +433,11 @@ def _schema_problem(copy):
     with _reading(copy), _open(copy / DB_NAME) as db, _open(copy / LEDGER) as ledger:
         if (version := ledger.execute("PRAGMA user_version").fetchone()[0]) != LEDGER_VERSION:
             return f"dziennik kwadransów ma wersję {version}, obsługiwana {LEDGER_VERSION}"
+        # run_slot zapisuje siedem wartości pozycyjnie. Sam SELECT po nazwach
+        # nie wykrywa dodatkowej kolumny ani zmiany kolejności.
+        columns = [row[1] for row in ledger.execute("PRAGMA table_info(slots)")]
+        if columns != ["slot", "started_at", "finished_at", "status", "missed_slots", "counts", "error"]:
+            return "układ kolumn dziennika kwadransów nie pasuje do zapisu slots"
         return schema_problem(db)
 
 

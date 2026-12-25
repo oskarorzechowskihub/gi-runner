@@ -376,22 +376,25 @@ class SourceStore:
     def unit(self) -> Iterator[None]:
         """One atomic unit of work. Nested units join the outer transaction."""
         if self._depth:
+            if not self.db.in_transaction:  # po automatycznym rollbacku zapis byłby niezależny
+                raise sqlite3.OperationalError("TRANSACTION_ABORTED")
             self._depth += 1
             try:
                 yield
             finally:
                 self._depth -= 1
             return
-        self.db.execute("BEGIN IMMEDIATE")
         self._depth = 1
         try:
+            self.db.execute("BEGIN IMMEDIATE")   # w try: sygnał z czasu czekania na blokadę przychodzi tuż po BEGIN
             yield
+            self.db.execute("COMMIT")
         except BaseException:
-            self._depth = 0
-            self.db.execute("ROLLBACK")
+            if self.db.in_transaction:  # SQLITE_FULL może sam wycofać transakcję
+                self.db.execute("ROLLBACK")
             raise
-        self._depth = 0
-        self.db.execute("COMMIT")
+        finally:
+            self._depth = 0
 
     # ------------------------------------------------------------------ journal
 
