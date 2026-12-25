@@ -20,7 +20,7 @@ from test_claude_noaa_correction_cancel_20261219 import FEED, SOURCE, cancel, wa
 from test_claude_noaa_silne_prognozy_20261225 import strong, walk  # noqa: E402
 from test_claude_review_sources_20261218 import StoreCase, reply  # noqa: E402
 
-from gi_sources.adapters.noaa_space_weather import NoaaSpaceWeather, last_storm_day  # noqa: E402
+from gi_sources.adapters.noaa_space_weather import NOTE_LIMIT, NoaaSpaceWeather, last_storm_day  # noqa: E402
 from gi_sources.newsroom import build_feed, classify  # noqa: E402
 from gi_sources.portal_export import build_export  # noqa: E402
 from gi_sources.store import utc_text  # noqa: E402
@@ -128,6 +128,17 @@ class SupersededWatch(NoaaCase):
                     self.assertEqual(self.state("noaa:swpc:WATA50:90")[0], "WATCH")
                     self.assertEqual(self.state()[0], "WATCH" if corrected in rows else "WATCH_SUPERSEDED")
 
+    def test_a_correction_without_its_first_version_replaces_nothing(self) -> None:
+        # The store keeps only the correction when both versions come in one answer, so once the feed drops the first one
+        # its moment is unknown: read as a new watch it would hide the stronger one issued before the correction.
+        stronger, corrected = strong(watch(90, 2.0), "WATA50", "G3", "A50F"), watch(1143, 1.9, "G1", corrected=True)
+        for readings in ([[corrected, stronger, OLDER], [corrected, stronger], [corrected, stronger]], [[corrected, stronger]]):
+            self.setUp()
+            for number, rows in enumerate(readings):
+                with self.subTest(readings=len(readings), number=number):
+                    self.read(*rows)
+                    self.assertEqual((self.state("noaa:swpc:WATA50:90")[0], self.state()[0]), ("WATCH", "WATCH"))
+
     def test_a_corrected_newer_watch_replaces_the_older_one_from_its_first_version(self) -> None:
         for readings in ([[watch(1145, 1.9, "G1", corrected=True), LATER, OLDER]],
                          [[LATER, OLDER], [watch(1145, 1.9, "G1", corrected=True), LATER, OLDER]]):
@@ -135,7 +146,8 @@ class SupersededWatch(NoaaCase):
                 self.setUp()
                 for rows in readings:
                     self.read(*rows)
-                self.assertEqual((self.state()[0], self.store.record(ID)["payload"]["superseded_at"]), ("WATCH_SUPERSEDED", "2026-11-25T06:00:00Z"))
+                self.assertEqual((self.state()[0], self.store.record(ID)["payload"]["superseded_at"]),
+                                 ("WATCH_SUPERSEDED", "2026-11-25T06:00:00Z"))
 
     def test_the_first_of_several_newer_watches_is_named(self) -> None:
         self.read(watch(1147, 0.5), OLDER, watch(1146, 1.0), LATER)
@@ -150,6 +162,9 @@ class SupersededWatch(NoaaCase):
         silent = {**watch(1146, 0.5), "message": watch(1146, 0.5)["message"].replace(LINE, LINE + ".")}
         self.read(silent, LATER, days(OLDER, "to be determined"))
         self.assertEqual(noted(), ["WATA20:1146", "WATA20:1143"])
+        many = [days(watch(1200 + number, 1.0 + number / 10), "to be determined") for number in range(NOTE_LIMIT + 3)]
+        self.read(*many, *many[:2])
+        self.assertEqual(noted(), [f"WATA20:{1200 + number}" for number in range(NOTE_LIMIT)])      # each once, up to the limit
 
     def test_an_observed_storm_is_never_superseded(self) -> None:
         issued = (self.clock.now() - timedelta(hours=9)).strftime("%Y-%m-%d %H:%M:%S.000")

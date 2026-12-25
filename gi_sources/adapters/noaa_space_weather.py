@@ -138,7 +138,8 @@ class NoaaSpaceWeather(SourceAdapter):
                 in_effect[identifier, utc_text(moment)] = last, replaces
                 notes = ctx.notes.get("watch_wording_unknown", [])
                 if not (last and replaces) and identifier not in notes and len(notes) < NOTE_LIMIT:
-                    ctx.notes["watch_wording_unknown"] = [*notes, identifier]        # NOAA may have changed the template: visible in the run
+                    # NOAA may have changed the template: visible in the run
+                    ctx.notes["watch_wording_unknown"] = [*notes, identifier]
         seen: dict[str, Record] = {}
         conflicts = 0
         for identifier, group in versions.items():
@@ -173,9 +174,12 @@ class NoaaSpaceWeather(SourceAdapter):
         for identifier, record in seen.items():
             if in_effect.get((identifier, record.published_at), (None, False))[1]:
                 # A correction repeats the words of its first version, so it counts from that one: a late correction of an older
-                # watch must not hide a newer, possibly stronger watch issued in between.
-                known = [version["published_at"] for version in ctx.store.record_history("noaa:swpc:" + identifier)]
-                replacing.append((min([utc_text(version[0]) for version in versions[identifier]] + known), identifier))
+                # watch must not hide a newer, possibly stronger watch issued in between. Without a listed first version the
+                # moment is unknown (the store may hold the correction alone), so a correction by itself replaces nothing.
+                first = [utc_text(version[0]) for version in versions[identifier] if not version[1]]
+                if first:
+                    known = [version["published_at"] for version in ctx.store.record_history("noaa:swpc:" + identifier)]
+                    replacing.append((min(first + known), identifier))
         replacing.sort()
         with ctx.unit():
             for identifier in {**seen, **cancellations}:
@@ -201,8 +205,8 @@ class NoaaSpaceWeather(SourceAdapter):
             issued = Record(
                 canonical_id=stored["canonical_id"], record_type=stored["record_type"], source_id=self.source_id,
                 source_record_id=identifier, title=stored["title"].removesuffix(CANCELLED_NOTE).removesuffix(SUPERSEDED_NOTE),
-                document_url=stored["document_url"], api_url=stored["api_url"], occurred_at=stored["occurred_at"], published_at=stored["published_at"], status="WATCH",
-                payload=payload, response_sha256=response_sha256)
+                document_url=stored["document_url"], api_url=stored["api_url"], occurred_at=stored["occurred_at"],
+                published_at=stored["published_at"], status="WATCH", payload=payload, response_sha256=response_sha256)
         if issued is None:
             return None
         known = sorted(cancellations)
