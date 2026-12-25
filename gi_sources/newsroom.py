@@ -465,8 +465,10 @@ def _sentence(item: Mapping[str, Any]) -> str:
     if rt == "press_release":
         return "%s (%s): „%s”." % (p.get("institution") or "Instytucja", item.get("status") or "komunikat", item["title"])
     if rt == "noaa_geomagnetic_bulletin":
-        return "%s NOAA SWPC, biuletyn %s nr %s, %s UTC." % (
-            _closed(item["title"]), p["code"], p["serial"], item["occurred_at"][:16].replace("T", " "))
+        gone = p.get("cancelled_at")          # the bulletin's own time next to "odwołana" would read as the time of the cancellation
+        return "%s NOAA SWPC, biuletyn %s nr %s, %s UTC%s." % (
+            _closed(item["title"]), p["code"], p["serial"], item["occurred_at"][:16].replace("T", " "),
+            "; odwołany " + gone[:16].replace("T", " ") + " UTC" if gone else "")
     if rt == "worldbank_project_approval":
         return _closed("Bank Światowy podaje %s jako datę zatwierdzenia projektu %s: %s" % (
             item["occurred_at"], p["project_id"], item["title"]))
