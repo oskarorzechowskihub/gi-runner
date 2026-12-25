@@ -6,6 +6,7 @@ computed on request and never written back to the store.
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -272,14 +273,31 @@ class Api:
         rows = store.changes(since=since, source_id=source, limit=limit + 1, offset=offset,
                              exclude_types=TECHNICAL_TYPES if query.get("all") != "1" else None)
         more, rows = len(rows) > limit, rows[:limit]
+        # At most MAX_LIMIT keys per lookup. Keep JSON validation, including for
+        # corrupt stores, without building a full record per change.
+        record_ids = {r["entity_id"] for r in rows if r["entity_kind"] == "record"}
+        series_ids = {r["entity_id"] for r in rows if r["entity_kind"] != "record"}
+        urls, series_info = {}, {}
+        if record_ids:
+            marks = ",".join("?" * len(record_ids))
+            for key, url, payload in store.db.execute(
+                    f"SELECT canonical_id, document_url, payload_json FROM records WHERE canonical_id IN ({marks})",
+                    tuple(record_ids)):
+                json.loads(payload)
+                urls[key] = url
+        if series_ids:
+            marks = ",".join("?" * len(series_ids))
+            for key, name, url, metadata in store.db.execute(
+                    f"SELECT series_id, name, source_url, metadata_json FROM series WHERE series_id IN ({marks})",
+                    tuple(series_ids)):
+                json.loads(metadata)
+                series_info[key] = (name, url)
         for row in rows:
+            key = row["entity_id"]
             if row["entity_kind"] == "record":
-                record = store.record(row["entity_id"])
-                row["document_url"] = record["document_url"] if record else None
+                row["document_url"] = urls.get(key)
             else:
-                series = store.series(row["entity_id"])
-                row["title"] = series["name"] if series else row["entity_id"]
-                row["document_url"] = series["source_url"] if series else None
+                row["title"], row["document_url"] = series_info.get(key, (key, None))
         return ({"changes": rows, "limit": limit, "offset": offset, "next_offset": self.next_offset(offset, limit, more)},
                 tuple(self.adapters))
 
