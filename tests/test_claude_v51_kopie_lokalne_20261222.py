@@ -977,8 +977,19 @@ class LocalCopies(Store):
             def check(line):
                 self.assertLessEqual(len(list(target.parent.glob(".nowe-*"))), 1, line)   # resztkę po poprzednim przerwaniu usuwa następne
                 if target.exists():
-                    self.assertEqual([local_copies._digest(target / n) for n in (DB_NAME, LEDGER)],
-                                     [local_copies._digest(copies(folder)[0] / n) for n in (DB_NAME, LEDGER)], line)
+                    newest = copies(folder)[0]
+                    self.assertEqual(local_copies._digest(target / DB_NAME), local_copies._digest(newest / DB_NAME), line)
+                    said, note = ledger(target / LEDGER)          # ten sam dziennik i zawsze wpis, z której kopii powstał
+                    self.assertEqual((said, note["name"]), (ledger(newest / LEDGER)[0], newest.name), line)
+
+        def ledger(path):
+            with local_copies._open(path) as db:
+                tables = db.execute("SELECT name, sql FROM sqlite_master WHERE name NOT LIKE '%last_results%' ORDER BY name").fetchall()
+                rows = {name: db.execute(f'SELECT * FROM "{name}"').fetchall() for name, sql in tables if sql and sql.startswith("CREATE TABLE")}
+                has = db.execute("SELECT 1 FROM sqlite_master WHERE name='last_results'").fetchone()
+                last = dict(db.execute("SELECT what, result FROM last_results").fetchall()) if has else {}
+            note = json.loads(last.pop("restore", "null"))
+            return (tables, rows, last), note
         self.assertGreater(self.killed_at_every_line("restore_to_new", Verify), 30)
 
     def test_full_disk_at_any_write_keeps_earlier_copies_and_never_says_saved(self):

@@ -151,9 +151,12 @@ python tools/gi_local_delivery.py --data-dir /private/gi-local --folder /private
 
 - Wynik to jeden wiersz na wydanie: `DELIVERED`, `READY` (już gotowe, sumy sprawdzone), `WAITING` (trwa jeszcze przebieg
   zaczęty przed 20:45), `EMPTY` (przez całe okno komputer niczego nie pobrał, więc nie ma czego dostarczyć), `UNFINISHED`
-  (dostawę zaczęto z innej bazy i ta nie ma z czego jej dokończyć), `NO_RIGHTS_CATALOG` (zaległe wydanie 13–22 XII bez
-  katalogu praw) albo `FAILED`. Wydania, których foldery założyło inne konto (np. na poprzednim komputerze), wymienia razem
-  ostatni wiersz, `NO_ACCESS`: nie wiadomo, czy są gotowe, a nowe powstają dalej. Ostatnie wiersze pokazuje też `status`, w `last`.
+  (dostawę zaczęto z innej bazy i ta nie ma z czego jej dokończyć), `RESTORE_UNCONFIRMED` (bazę odtworzono z kopii sprzed
+  zamknięcia wydania, więc nie wiadomo, czy ma wszystkie odczyty; wydanie potwierdzi jego oryginalny folder z Twojej kopii,
+  przywrócony w całości), `NO_RIGHTS_CATALOG` (zaległe wydanie 13–22 XII bez katalogu praw) albo `FAILED`. Wcześniejszych wydań,
+  z których w tej bazie nie ma żadnego odczytu, nie wymienia. Wydania, których foldery założyło inne konto (np. na poprzednim
+  komputerze), wymienia razem ostatni wiersz, `NO_ACCESS`: nie wiadomo, czy są gotowe, a nowe powstają dalej. Ostatnie wiersze
+  pokazuje też `status`, w `last`.
 - Dostarczone wcześniej wydanie, którego folderu nie ma już w całości, jest zgłaszane w każdym przebiegu (kod 3), dopóki folder
   nie wróci z Twojej kopii: `ARCHIVE_MISSING` (brak folderu albo pokwitowania; `attested_by` to wydanie, które porównano z nim
   przy dostawie) albo `ARCHIVE_DAMAGED` (plik niezgodny z pokwitowaniem; nie jest poprawiany). Dotyczy też wydań przeniesionych
@@ -226,7 +229,9 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
 - `restore` bierze najnowszą dobrą kopię, wymienia nowsze uszkodzone (`RESTORED_FROM_OLDER_COPY`) i nigdy nie zastępuje
   istniejących danych. Podaj podkatalog dysku, a nie sam punkt montowania. Gdy brakuje miejsca (`LOCAL_RUNTIME_DISK_FULL`),
   nic nie zostawia: zwolnij tyle, ile zajmuje kopia, i powtórz. Kwadranse po kopii są potem widoczne jako
-  pominięte, a wydarzenia pobrane ponownie po odtworzeniu starszej kopii mogą jeszcze raz trafić do najbliższego wydania.
+  pominięte. Wydanie, w którego oknie było odtworzenie, zostaje niepotwierdzone (`RESTORE_UNCONFIRMED`): nie wiadomo, co pierwotny
+  komputer pobrał po kopii. To, co odtworzony pobrał przed zamknięciem tego wydania, jest w bazie, ale w żadnym pakiecie. Następne
+  wydania powstają zwyczajnie, a wydarzenia pobrane ponownie dopiero wtedy mogą trafić do nich jeszcze raz.
   Historia rekordu w odtworzonej bazie (`/records/history`) kończy się na stanie kopii: wersja dostarczona później (np. korekta)
   może w niej nie występować. O tym, co dostarczono, rozstrzyga folder dostaw — kopiuj go razem z kopiami bazy.
 - Jeden folder należy do jednej bazy. Dobra kopia z inną historią zatrzymuje kopiowanie (`LOCAL_COPY_FOLDER_OF_ANOTHER_STORE`)

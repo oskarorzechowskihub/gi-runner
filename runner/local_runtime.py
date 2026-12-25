@@ -27,7 +27,7 @@ from gi_sources.runner import DEFERRED_STATUS, SUCCESS_STATUSES, Scheduler
 from gi_sources.store import SourceStore, StoreError, utc_text
 from runner import local_windows
 from runner.dbstore import schema_problem
-from runner.local_copies import LEDGER, LEDGER_VERSION, CopyError, copies, kept, make, permitted, restore, states, taken_at
+from runner.local_copies import LAST_RESULTS, LEDGER, LEDGER_VERSION, CopyError, copies, kept, make, permitted, restore, states, taken_at
 
 SLOT_SECONDS = 900
 SLOT_OFFSET = 240
@@ -425,7 +425,7 @@ def remember(directory, what, result):
     kopia nie była potrzebna) nadal widać, co powiedziała ostatnia zapisana, a po FAILED: która to była i co pominęła."""
     with suppress(OSError, ValueError, sqlite3.Error):           # brak tego wpisu nie może zatrzymać pobierania
         with closing(sqlite3.connect((data_dir(str(directory)) / LEDGER).as_uri() + "?mode=rw", uri=True)) as db, db:
-            db.execute("CREATE TABLE IF NOT EXISTS last_results (what TEXT PRIMARY KEY, at TEXT NOT NULL, result TEXT NOT NULL)")
+            db.execute(LAST_RESULTS)
             before = db.execute("SELECT result FROM last_results WHERE what=?", (what,)).fetchone()
             if before and (kept := {"CURRENT": ("damaged", "not_removed"), "FAILED": ("name", "damaged")}.get(result.get("copy"))):
                 before = json.loads(before[0])
@@ -504,7 +504,7 @@ def newest_copy(report, hours):
 
 
 def error_name(error):
-    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC or getattr(error, "sqlite_errorcode", None) in (sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR_SHMSIZE):
         return "LOCAL_RUNTIME_DISK_FULL"
     return str(error) if isinstance(error, (LocalRuntimeError, CopyError)) else type(error).__name__
 

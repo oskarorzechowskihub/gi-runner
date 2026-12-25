@@ -110,7 +110,8 @@ class ArchiveGaps(unittest.TestCase):
         args = mock.Mock(folder=self.folder, data_dir=self.folder / "dane", rights_catalog=None, rights_ledger=None)
         with mock.patch.object(delivery, "run_tool", side_effect=tool), \
                 mock.patch.object(delivery.LocalRuntime, "answered", return_value=True), \
-                mock.patch.object(delivery.LocalRuntime, "collecting", return_value=False):
+                mock.patch.object(delivery.LocalRuntime, "collecting", return_value=False), \
+                mock.patch.object(delivery.LocalRuntime, "last_results", return_value={}):     # V51 R32: dziennik bez odtworzenia
             for lost, flag in (({"archive": "MISSING", "attested_by": "2026-12-04"}, ["--replaces-lost-delivery", "2026-12-04"]),
                                ({"archive": "DAMAGED"}, []), (None, [])):
                 with self.subTest(lost=lost), tempfile.TemporaryDirectory() as temp:

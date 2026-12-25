@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 
 from gi_sources.registry import DB_NAME, data_dir
+from gi_sources.store import utc_text
 from runner import local_windows
 from runner.dbstore import schema_problem
 
@@ -28,6 +29,7 @@ LEDGER = "local-runtime.sqlite3"
 MANIFEST = "KOPIA.json"
 SCHEMA = "gi-local-copy/1"
 LEDGER_VERSION = 1
+LAST_RESULTS = "CREATE TABLE IF NOT EXISTS last_results (what TEXT PRIMARY KEY, at TEXT NOT NULL, result TEXT NOT NULL)"
 KEEP = "ZACHOWAJ"
 NAME = re.compile(r"gi-\d{8}T\d{4}Z")
 FILES = (DB_NAME, LEDGER)
@@ -393,6 +395,18 @@ def _require_schema(copy):
                         f"Kopia jest cała, ale nie pasuje do tej wersji programu: {problem}. Niczego nie odtworzono. Użyj wersji, która ją zrobiła, albo nowszej.")
 
 
+def _note_restore(ledger, status, name):
+    """Wpis `restore` w dzienniku, zanim katalog danych dostanie swoją nazwę: bazy odtworzonej bez tego wpisu nie ma, także po zaniku
+    zasilania. Kopia mogła powstać już po wcześniejszym odtworzeniu. Tamtej przerwy w odczytach ta baza też nie ma, więc zostaje w `earlier`."""
+    with closing(sqlite3.connect(ledger.as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute(LAST_RESULTS)
+        note = {"restore": status, "name": name}
+        if before := db.execute("SELECT at, result FROM last_results WHERE what='restore'").fetchone():
+            said = json.loads(before[1])
+            note["earlier"] = [*said.get("earlier", []), {"at": before[0], "name": said["name"]}]
+        db.execute("INSERT OR REPLACE INTO last_results VALUES('restore',?,?)", (utc_text(datetime.now(timezone.utc)), json.dumps(note)))
+
+
 def restore(folder, directory):
     """Najnowsza dobra kopia do nowego katalogu danych. Uszkodzone są wymieniane i pomijane, istniejące dane nigdy nie są zastępowane."""
     folder, target = Path(folder).resolve(), data_dir(str(directory))
@@ -424,6 +438,9 @@ def restore(folder, directory):
                 _sync(work / name)
                 if _digest(work / name) != manifest["sha256"][name]:
                     raise CopyError("LOCAL_COPY_READBACK")
+            status = "RESTORED_FROM_OLDER_COPY" if damaged else "RESTORED"
+            _note_restore(work / LEDGER, status, copy.name)
+            _sync(work / LEDGER)
             _sync(work)
             if os.name == "nt" and target.exists():
                 target.rmdir()                                   # pusty; tu zmiana nazwy nie zastępuje nawet pustego
@@ -432,6 +449,6 @@ def restore(folder, directory):
         except BaseException:
             shutil.rmtree(work, ignore_errors=True)
             raise
-        return {"restore": "RESTORED_FROM_OLDER_COPY" if damaged else "RESTORED", "name": copy.name, "revisions": manifest["revisions"],
+        return {"restore": status, "name": copy.name, "revisions": manifest["revisions"],
                 "observations": manifest["observations"], "damaged": damaged, **({"not_removed": left} if left else {})}
     raise CopyError("LOCAL_COPY_NONE_USABLE")
