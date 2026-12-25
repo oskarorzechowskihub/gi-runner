@@ -2,7 +2,7 @@
 python -m unittest tests.test_claude_continuity_20261225 -v
 
 - liczy cykle z kodem 0, najdłuższą przerwę między udanymi (także na brzegach okna) i podaje przyczynę każdego nieudanego;
-- brak odczytu jest nazwany, nie liczony jako sukces; pułap liczników GitHuba nie zaniża cicho wyniku;
+- brak odczytu jest nazwany, nie liczony jako sukces; pułap listy przebiegów GitHuba nie zaniża cicho wyniku;
 - pomiar idzie po wszystkich alarmach, niczego nie zgłasza, nie zmienia kodu wyjścia i nie zatrzymuje się na jednym złym logu.
 """
 import io, json, os, re, sys, tempfile, unittest
@@ -37,16 +37,12 @@ def log(failed=None, generation=2520, exit_code=1, **extra):
 
 class FakeGitHub:
     """Tylko odczyt: każda próba zapisu kończy test błędem AttributeError."""
-    def __init__(self, runs, logs=None, counts=None):
-        self._runs, self._logs, self._counts, self.asked = runs, logs or {}, counts, []
+    def __init__(self, runs, logs=None):
+        self._runs, self._logs, self.asked = runs, logs or {}, []
 
     def cycle_runs(self, since, until):
         self.asked.append(('runs', since, until))
         return self._runs
-
-    def cycle_count(self, since, until, status):
-        self.asked.append(('count', since, until, status))
-        return self._counts[status] if self._counts else 10
 
     def jobs(self, run_id):
         self.asked.append(('jobs', run_id))
@@ -135,23 +131,16 @@ class Continuity(unittest.TestCase):
         self.assertEqual(found['failed_24h'][0]['run'], 1005)         # najnowsze najpierw
         self.assertIn('nieudane bez odczytanej przyczyny: 3', watch.continuity_text(found))
 
-    def test_thirty_days_are_added_from_parts_that_do_not_overlap(self):
-        github = FakeGitHub([run(5)], counts={'completed': 1000, 'success': 940})
+    def test_thirty_days_come_from_the_same_list(self):
+        runs = [run(5), run(8 * 24 * 60, 'failure'), run(29 * 24 * 60), run(31 * 24 * 60)]
+        github = FakeGitHub(runs)
         found = watch.evaluate_continuity(github, NOW)
-        self.assertEqual((found['days'], found['days_cycles'], found['days_ok']), (30, 3000, 2820))
-        self.assertIn('30 dni: 2820 z 3000 z kodem 0 (94,0 %)', watch.continuity_text(found))
-        spans = sorted(a[1:3] for a in github.asked if a[0] == 'count' and a[3] == 'success')
-        self.assertEqual((spans[0][0], spans[-1][1]), (NOW - timedelta(days=30), NOW))
-        for (_, end), (start, _) in zip(spans, spans[1:]):
-            self.assertEqual(start - end, timedelta(seconds=1))
-
-    def test_a_count_at_githubs_ceiling_is_refused(self):
-        github = FakeGitHub([run(5)], counts={'completed': watch.COUNT_CEILING, 'success': 2300})
-        with self.assertRaises(ValueError):
-            watch.evaluate_continuity(github, NOW)
+        self.assertEqual([(w['hours'], w['cycles'], w['ok']) for w in found['windows']], [(24, 1, 1), (168, 1, 1), (720, 3, 2)])
+        self.assertIn('30 dni: 2 z 3 z kodem 0 (66,7 %)', watch.continuity_text(found))
+        self.assertEqual(github.asked[0], ('runs', NOW - timedelta(days=30), NOW))
 
     def test_no_cycles_is_not_a_perfect_score(self):
-        text = watch.continuity_text(watch.evaluate_continuity(FakeGitHub([], counts={'completed': 0, 'success': 0}), NOW))
+        text = watch.continuity_text(watch.evaluate_continuity(FakeGitHub([]), NOW))
         self.assertIn('24 h: 0 z 0 z kodem 0, najdłuższa przerwa między udanymi 1440 min', text)
         self.assertNotIn('%', text)
 
@@ -206,11 +195,11 @@ class Reading(unittest.TestCase):
     def test_past_the_deadline_nothing_more_is_asked(self):
         gh = watch.GitHub('o/r')
         with mock.patch.object(watch, 'urlopen') as net:
-            net.return_value.__enter__.return_value.read.return_value = b'{"total_count": 5}'
-            self.assertEqual(gh.cycle_count(NOW - timedelta(days=1), NOW, 'success'), 5)
+            net.return_value.__enter__.return_value.read.return_value = b'{"jobs": [1]}'
+            self.assertEqual(gh.jobs(5), [1])
             gh.deadline = watch.clock.monotonic() - 1
             with self.assertRaises(TimeoutError):
-                gh.cycle_count(NOW - timedelta(days=1), NOW, 'success')
+                gh.jobs(5)
         self.assertEqual(net.call_count, 1)
 
     def test_pages_are_read_to_the_end_without_repeats(self):
@@ -227,11 +216,14 @@ class Reading(unittest.TestCase):
         with mock.patch.object(gh, 'call', side_effect=answers), self.assertRaises(ValueError):
             gh.cycle_runs(NOW - timedelta(days=7), NOW)
 
-    def test_the_count_asks_for_one_status(self):
+    def test_a_long_period_is_asked_in_parts_without_a_gap(self):
+        """GitHub oddaje najwyżej 1000 przebiegów na zapytanie, a 30 dni to ok. 2900."""
         gh = watch.GitHub('o/r')
-        with mock.patch.object(gh, 'call', return_value={'total_count': 909}) as call:
-            self.assertEqual(gh.cycle_count(NOW - timedelta(days=10), NOW, 'success'), 909)
-        self.assertIn('&status=success&per_page=1', call.call_args[0][1])
+        with mock.patch.object(gh, 'call', return_value={'workflow_runs': [{'id': 1}]}) as call:
+            self.assertEqual(gh.cycle_runs(NOW - timedelta(days=30), NOW), [{'id': 1}])
+        spans = sorted(re.search(r'created=([^&]+)', c.args[1])[1].replace('%3A', ':').split('..') for c in call.call_args_list)
+        self.assertEqual((spans[0][0], spans[-1][1], len(spans)), (z(NOW - timedelta(days=30)), z(NOW), 5))
+        self.assertTrue(all(before[1] == after[0] for before, after in zip(spans, spans[1:])))
 
 
 class Main(unittest.TestCase):

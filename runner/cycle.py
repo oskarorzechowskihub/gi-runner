@@ -60,13 +60,15 @@ kalendarza (został zwykły odstęp). Statusy, porażki i exit bez zmian.
 Ciche źródła w podsumowaniu (`silent`, zawsze, także puste): {źródło: {last_success_at, limit_h, failures, code}} — włączone
 źródło bez udanego odczytu dłużej, niż wynosi jego własna granica świeżości (ta sama co w pakiecie dnia). Pojedyncza porażka
 wraca sama w następnych cyklach, więc nie trafia tutaj; zgłoszenie dla właściciela prowadzi tools/gi_dispatcher_watch.py.
+Telemetria w podsumowaniu (`telemetry`, 30 dni): skuteczność i świeżość każdego źródła, powroty po awariach i mapa zapisanych
+terminów z dziennika w bazie (runner/telemetry.py). Kod wyjścia i statusy bez zmian: to pomiar, nie ocena cyklu.
 """
 import gzip, hashlib, json, math, os, sqlite3, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import dbstore, generations, retention
+from . import dbstore, generations, retention, telemetry
 from .kv import KV, KVError, Conflict
 
 # gi_sources odmawia katalogu danych wewnątrz swojego kodu — domyślnie katalog tymczasowy poza repozytorium
@@ -600,6 +602,10 @@ def main() -> int:
         summary['silent'] = silent_sources(DB)
     except Exception as error:  # noqa: BLE001
         summary['silent_error'] = type(error).__name__
+    try:  # pomiar nie może zmienić wyniku cyklu ani zapisu
+        summary['telemetry'] = telemetry.measure(DB)
+    except Exception as error:  # noqa: BLE001
+        summary['telemetry_error'] = type(error).__name__
     # pakiet dzienny (raz na datę warszawską, po zamknięciu dnia redakcyjnego)
     today, brief_due = brief_clock()
     pending_brief = None    # GI-012: pakiet zbudowany lokalnie; do KV dopiero po kontrolach bazy, przed zatwierdzeniem meta

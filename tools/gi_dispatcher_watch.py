@@ -56,10 +56,21 @@ Osobne zgłoszenie dotyczy źródeł:
   cykle z innymi źródłami były udane. Kolejne źródło dopisane w trakcie dostaje komentarz (GitHub powiadamia); zgłoszenie
   zamyka się, gdy wszystkie źródła znów mają udany odczyt.
 
-Na końcu, bez zgłoszenia i bez alarmu, powstaje pomiar ciągłości cykli („continuity” w logu i zdanie w podsumowaniu
-przebiegu): ile cykli z ostatnich 24 h, 7 i 30 dni skończyło się kodem 0, najdłuższa przerwa między udanymi cyklami
-i przyczyna każdego nieudanego cyklu z ostatnich 24 h (źródło i kod z wiersza podsumowania cyklu). Liczby pochodzą
-z przebiegów GitHuba, a czego nie dało się odczytać, jest nazwane.
+Na końcu, bez zgłoszenia i bez alarmu, powstaje telemetria cykli („continuity” w logu i tabela w podsumowaniu przebiegu).
+Dawny wskaźnik zostaje: ile przebiegów z ostatnich 24 h, 7 i 30 dni skończyło się kodem 0, najdłuższa przerwa między nimi
+i przyczyna każdego nieudanego z ostatnich 24 h. Obok, na tym samym zbiorze przebiegów, stoi podział z decyzji właściciela
+z 25 XII 2026 (R52-GI-158): niezawodność silnika osobno, kompletność informacji osobno. Mianownikiem są tu wszystkie oczekiwane
+cykle (co 15 min), także nieuruchomione, a zapis potwierdza dziennik w bazie (pole `telemetry` wiersza cyklu, runner/telemetry.py),
+nie sam kod wyjścia. Stan każdego terminu:
+
+- SUCCESS: dane są w bazie i odpowiedziało każde zapytane źródło; RECOVERED: to samo, pierwszy raz po przerwie i na tym samym kodzie;
+- DEGRADED: dane są w bazie, a zewnętrzne źródło nie odpowiedziało, ograniczyło ruch albo oddało część danych. Silnik zadziałał,
+  informacja jest niepełna, więc liczy się do niezawodności silnika, a do pełnego sukcesu informacyjnego nie;
+- FAILED: danych nie zapisano albo porażka była po stronie GI (nieczytelny format, własna blokada, błąd wewnętrzny);
+- EMPTY: cykl się odbył, ale nie zostawił w bazie żadnych danych (nic nie było należne, nikt nie odpowiedział albo zapis przepadł);
+- MISSED: w tym terminie nie ruszył żaden cykl. Cykl skończony najwyżej EARLY przed terminem go obsługuje: dyspozytor
+  celowo nie wysyła wtedy drugiego (w 30 dniach 83 takie terminy; liczba jest podana osobno);
+- UNKNOWN: przebieg przerwany, niezakończony albo sprzeczny z dziennikiem. EMPTY, MISSED i UNKNOWN nigdy nie liczą się jako sukces.
 
 Powiadomienie daje samo zgłoszenie (GitHub powiadamia obserwujących repozytorium). Otwarcie zgłoszenia
 i jego zamknięcie po powrocie do normy to dwa powiadomienia; w trakcie trwania alarmu treść jest tylko
@@ -76,6 +87,7 @@ Lokalnie: `GI_DRIVE_FIRST_CLOUD_EDITION=RRRR-MM-DD python tools/gi_dispatcher_wa
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import os
@@ -117,11 +129,15 @@ QUALITY_LOOKBACK = timedelta(hours=30)          # dostawa budująca pakiet jest 
 MAX_QUALITY_LOOKUPS = 40
 FAILED_LOOKBACK = timedelta(hours=24)
 FELL_BACK_ALARM = timedelta(hours=72)   # powrót cyklu do poprzedniej generacji (dbstore.fall_back): zgłoszenie przez 3 doby (przerwy harmonogramu)
-CONTINUITY_HOURS = (24, 168)
+CONTINUITY_HOURS = (24, 168, 720)
+HOURS_NAMES = {24: '24 h', 168: '7 dni', 720: '30 dni'}
+EARLY = timedelta(minutes=10)   # 29 XI – 25 XII 2026: dyspozytor pomijał termin, gdy poprzedni cykl skończył się mniej niż ok. 10 min wcześniej
+SLOT_STATES = ('SUCCESS', 'RECOVERED', 'DEGRADED', 'EMPTY', 'UNKNOWN', 'FAILED', 'MISSED')      # od najlepszego
+ENGINE_OK = ('SUCCESS', 'RECOVERED', 'DEGRADED')
+INFORMED = ('SUCCESS', 'RECOVERED')
+CYCLE_CHUNK = timedelta(days=7)
 MAX_CYCLE_PAGES = 10            # GitHub oddaje najwyżej 1000 przebiegów na zapytanie; 7 dni to ok. 700
 MAX_CAUSE_LOOKUPS = 12          # logi nieudanych cykli z 24 h: zwykle 0–9, w najgorszej dobie (19 XII 2026) 21
-COUNT_DAYS, COUNT_PARTS = 10, 3     # 30 dni w trzech częściach: total_count GitHuba zatrzymuje się na 2500, a 30 dni to ok. 2900
-COUNT_CEILING = 2500
 CONTINUITY_DEADLINE_S = 75        # od startu narzędzia: zadanie ma 2 min, a pomiar nie może doprowadzić do przerwania przebiegu
 FAILED_JOB = ('failure', 'timed_out')   # 'cancelled' to ręczne przerwanie, nie awaria
 
@@ -374,7 +390,8 @@ def evaluate_storage(github, runs, now):
                      size_used_pct=summary.get('size_used_pct'), size_limit=summary.get('size_limit'),
                      # odmowa zapisu: ten wiersz opisuje bazę, której nie zapisano, więc nie mówi nic o obowiązującej
                      silent=summary['silent'] if isinstance(summary.get('silent'), dict) and summary['size_state'] != 'refused' else None,
-                     silent_error=summary.get('silent_error'))
+                     silent_error=summary.get('silent_error'),
+                     telemetry=summary.get('telemetry'), telemetry_error=summary.get('telemetry_error'))
         if state['size_state'] == 'refused':
             note = summary.get('save_refused') or {}
             waiting = (f'nie pytają źródeł do {note["next_try"]}, chyba że zmieni się kod, limit albo przełącznik'
@@ -417,9 +434,11 @@ def evaluate_sources(storage, now):
     state = {'checked_at': iso(now), 'checked': silent is not None, 'run': storage.get('run'), 'sources': sorted(silent or {}), 'alarms': []}
     for name, item in sorted((silent or {}).items()):
         last = item.get('last_success_at')
-        hours = minutes(now - parse_time(last)) // 60 if last else None
-        since = ('ani jednego udanego odczytu' if last is None else
-                 f'ostatni udany odczyt {last} ({"data z przyszłości" if hours < 0 else f"{hours} h temu"})')
+        try:
+            hours = minutes(now - parse_time(last)) // 60
+            since = f'ostatni udany odczyt {last} ({"data z przyszłości" if hours < 0 else f"{hours} h temu"})'
+        except (TypeError, ValueError):                     # zły zapis czasu jednego źródła nie zabiera zgłoszenia pozostałym
+            since = 'ani jednego udanego odczytu' if last is None else 'czas ostatniego odczytu nieczytelny'
         state['alarms'].append({'code': 'SOURCE_SILENT',
                                 'detail': f'{name}: {since}, granica tego źródła {item.get("limit_h")} h, nieudanych prób z rzędu '
                                           f'{item.get("failures")}, ostatni kod {item.get("code") or "brak"}'})
@@ -430,7 +449,7 @@ def sources_issue_body(state):
     lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml), cykl {state["run"]}.', '']
     lines += [f'- **{alarm["code"]}**: {alarm["detail"]}' for alarm in state['alarms']]
     lines += ['', 'GI ponawia te źródła samo i działa bez nich; dane zebrane wcześniej zostają, a pakiet dnia nazywa lukę. Kody TIMEOUT, '
-                  'UPSTREAM_UNAVAILABLE, NETWORK_UNAVAILABLE, DNS_FAILURE i RATE_LIMITED: strona źródła nie odpowiada albo ogranicza zapytania; '
+                  'UPSTREAM_UNAVAILABLE, NETWORK_UNAVAILABLE, DNS_FAILURE, DNS_TIMEOUT i RATE_LIMITED: strona źródła nie odpowiada albo ogranicza zapytania; '
                   'można sprawdzić ją w przeglądarce i czekać. Kody HTTP_STATUS_BLOCKED, MALFORMED_RESPONSE i inne: zmienił się adres, format '
                   'albo dostęp, więc potrzebna jest poprawka czytnika (gi_sources/adapters). Kod „brak”: GI nie zdążyło jeszcze zapytać, '
                   'na przykład po dłuższej przerwie cykli. Szczegóły prób: `failed_detail` w wierszu wyniku cyklu. Zgłoszenie zamknie się samo po udanym odczycie wszystkich źródeł.', '',
@@ -474,31 +493,156 @@ def failure_cause(github, run):
     return found
 
 
-def evaluate_continuity(github, now):
-    """Pomiar ciągłości cykli z przebiegów GitHuba; niczego nie zgłasza."""
+def slot_marks(telemetry):
+    """(początek, długość terminu, znaki terminów) z pola `telemetry`. Zły zapis to ValueError, nie zero."""
+    if telemetry['since'] is None:
+        raise ValueError('dziennik przebiegów jest pusty')
+    since, until, step = parse_time(telemetry['since']), parse_time(telemetry['until']), timedelta(minutes=telemetry['slot_min'])
+    packed = telemetry['slots']
+    if not re.fullmatch(r'(\d+[SPEXI.])*', packed):
+        raise ValueError('Nieczytelna mapa terminów')
+    marks = ''.join(mark * int(count) for count, mark in re.findall(r'(\d+)(.)', packed))
+    if since + step * len(marks) != until or not marks:
+        raise ValueError('Mapa terminów nie zgadza się z jej okresem')
+    return since, step, marks
+
+
+def run_state(conclusion, mark):
+    """Stan jednego przebiegu: wynik z GitHuba (cykl się odbył) zestawiony ze znakiem z bazy (dane są zapisane)."""
+    if conclusion not in ('success',) + FAILED_JOB:
+        return 'UNKNOWN'
+    if mark == '.':                                         # brak śladu w bazie
+        return 'EMPTY' if conclusion == 'success' else 'FAILED'
+    if mark == 'S':                                         # kod błędu mimo zapisu bez wady: nie rozstrzygamy na korzyść
+        return 'SUCCESS' if conclusion == 'success' else 'UNKNOWN'
+    return {'P': 'DEGRADED', 'E': 'DEGRADED', 'X': 'EMPTY', 'I': 'FAILED'}[mark]
+
+
+def evaluate_engine(runs, telemetry):
+    """Stan każdego oczekiwanego terminu, także tego, w którym nic nie ruszyło, i wskaźniki dla okien CONTINUITY_HOURS."""
+    since, step, marks = slot_marks(telemetry)
+    items, by_slot = [], {}
+    for run in sorted(runs, key=lambda r: r['created_at']):
+        created, done = parse_time(run['created_at']), run.get('status') == 'completed'
+        ended = parse_time(run.get('updated_at') or run['created_at']) if done else None
+        first, last = (created - since) // step, ((ended or created) - since) // step
+        touched = [mark for mark in marks[max(first, 0):last + 1] if mark != '.'] if last >= 0 else []
+        item = {'created': created, 'ended': ended, 'sha': run.get('head_sha'), 'conclusion': run.get('conclusion') if done else None,
+                'mark': touched[0] if touched else '.'}
+        item['state'] = run_state(item['conclusion'], item['mark'])
+        items.append(item)
+        by_slot.setdefault(first, []).append(item)
+    slots, outages, broken, sha = [], [], None, None
+    for index in range(len(marks)):
+        start = since + step * index
+        own, early = by_slot.get(index, []), False
+        if not own:                                         # cykl jeszcze trwał albo skończył się tuż przed terminem
+            own = [item for back in (3, 2, 1) for item in by_slot.get(index - back, [])
+                   if item['ended'] is None or item['ended'] >= start - EARLY][-1:]
+            early = bool(own)
+        best = min(own, key=lambda item: SLOT_STATES.index(item['state']), default=None)
+        state = best['state'] if best else 'MISSED'
+        if state in ('FAILED', 'MISSED', 'UNKNOWN'):
+            if broken is None:
+                broken = {'at': start, 'sha': sha or (best or {}).get('sha')}
+        elif state in ENGINE_OK:
+            if broken:
+                same = broken['sha'] == best['sha'] if broken['sha'] else None
+                outages.append({'at': broken['at'], 'minutes': minutes(start - broken['at']), 'same_code': same})
+                state = 'RECOVERED' if same and state == 'SUCCESS' else state
+            broken, sha = None, best['sha']
+        slots.append({'at': start, 'state': state, 'early': early, 'own_fault': bool(best) and state == 'FAILED' and best['mark'] == 'I',
+                      'on_time': bool(best) and best['ended'] is not None and best['ended'] <= start + step})
+    if broken:
+        outages.append({'at': broken['at'], 'minutes': None, 'same_code': None})
+    until, windows = since + step * len(marks), []
+    for hours in CONTINUITY_HOURS:
+        begin = max(since, until - timedelta(hours=hours))
+        inside, ran = [s for s in slots if s['at'] >= begin], [i for i in items if begin <= i['created'] < until and i['ended']]
+        zero, down = [i for i in ran if i['conclusion'] == 'success'], [o for o in outages if o['at'] >= begin]
+        windows.append({'hours': hours, 'since': iso(begin), 'expected': len(inside),
+                        'states': {name: sum(s['state'] == name for s in inside) for name in SLOT_STATES},
+                        'engine_ok': sum(s['state'] in ENGINE_OK for s in inside), 'informed': sum(s['state'] in INFORMED for s in inside),
+                        'on_time': sum(s['on_time'] for s in inside), 'early': sum(s['early'] for s in inside),
+                        'own_fault': sum(s['own_fault'] for s in inside),
+                        'exit_zero': len(zero), 'runs': len(ran), 'exit_zero_in_db': sum(i['mark'] != '.' for i in zero),
+                        'outages': len(down), 'back_same_code': sum(o['same_code'] is True for o in down),
+                        'back_new_code': sum(o['same_code'] is False for o in down), 'outage_open': sum(o['minutes'] is None for o in down),
+                        'longest_outage_min': max((o['minutes'] for o in down if o['minutes'] is not None), default=None)})
+    return {'until': iso(until), 'windows': windows}
+
+
+def evaluate_continuity(github, now, telemetry=None, telemetry_error=None):
+    """Telemetria cykli z przebiegów GitHuba i dziennika w bazie; niczego nie zgłasza."""
     runs = github.cycle_runs(now - timedelta(hours=max(CONTINUITY_HOURS)), now)
     day = now - timedelta(hours=24)
     failed = sorted((r for r in runs if r.get('status') == 'completed' and r.get('conclusion') != 'success'
                      and day <= parse_time(r['created_at']) <= now), key=lambda r: r['created_at'], reverse=True)
-    parts = [(now - timedelta(days=COUNT_DAYS * (i + 1)), now - timedelta(days=COUNT_DAYS * i, seconds=1 if i else 0))
-             for i in range(COUNT_PARTS)]
-    totals = {status: [github.cycle_count(since, until, status) for since, until in parts] for status in ('completed', 'success')}
-    if any(n >= COUNT_CEILING for counts in totals.values() for n in counts):
-        raise ValueError('Liczba przebiegów doszła do pułapu GitHuba')
-    return {'checked_at': iso(now), 'windows': [cycle_window(runs, now, hours) for hours in CONTINUITY_HOURS],
-            'days': COUNT_DAYS * COUNT_PARTS, 'days_cycles': sum(totals['completed']), 'days_ok': sum(totals['success']),
-            'failed_24h': [failure_cause(github, run) for run in failed[:MAX_CAUSE_LOOKUPS]],
-            'failed_24h_not_read': max(0, len(failed) - MAX_CAUSE_LOOKUPS)}
+    state = {'checked_at': iso(now), 'windows': [cycle_window(runs, now, hours) for hours in CONTINUITY_HOURS], 'engine': None, 'sources': None,
+             'failed_24h': [failure_cause(github, run) for run in failed[:MAX_CAUSE_LOOKUPS]],
+             'failed_24h_not_read': max(0, len(failed) - MAX_CAUSE_LOOKUPS)}
+    try:                                                    # bez dziennika zostaje dawny wskaźnik, a brak nowego jest nazwany
+        if not isinstance(telemetry, dict):
+            raise ValueError(telemetry_error or 'brak pola telemetry w wierszu cyklu')
+        state['engine'] = evaluate_engine(runs, telemetry)
+        state['sources'] = {key: telemetry[key] for key in ('sources', 'fresh', 'recovery')}
+    except Exception as error:  # noqa: BLE001 — nowa część nie może zabrać dawnego pomiaru
+        state['engine'], state['engine_error'] = None, f'{type(error).__name__}: {error}'[:160]
+    return state
+
+
+def percent(part, whole):
+    """Ułamek z procentem zaokrąglonym w dół: 98,99 % nie może wyglądać na spełnione 99 %."""
+    return f'{part} z {whole}' + (f' ({1000 * part // whole / 10:.1f} %)'.replace('.', ',') if whole else '')
+
+
+def engine_text(engine, sources):
+    windows = engine['windows']
+    def row(name, value):
+        return f'| {name} | ' + ' | '.join(str(value(w)) for w in windows) + ' |'
+    def count(name):
+        return lambda w: w['states'][name]
+    lines = [f'\nTelemetria cykli (do {engine["until"]}, oczekiwany cykl co 15 min):\n',
+             row('Wskaźnik', lambda w: f'{HOURS_NAMES[w["hours"]]}, od {w["since"][:16].replace("T", " ")}'), '|---|' + '---|' * len(windows),
+             row('Niezawodność silnika: dane zapisane, awarie źródeł nazwane', lambda w: percent(w['engine_ok'], w['expected'])),
+             row('Pełny sukces informacyjny: odpowiedziało każde zapytane źródło', lambda w: percent(w['informed'], w['expected'])),
+             row('Terminowość: cykl skończony przed następnym terminem', lambda w: percent(w['on_time'], w['expected'])),
+             row('Integralność: cykle z kodem 0, po których są dane w bazie', lambda w: percent(w['exit_zero_in_db'], w['exit_zero'])),
+             row('Dawny wskaźnik, te same przebiegi: kod 0', lambda w: percent(w['exit_zero'], w['runs'])),
+             row('SUCCESS, pełne', count('SUCCESS')), row('RECOVERED, pierwsze pełne po przerwie', count('RECOVERED')),
+             row('DEGRADED, częściowe', count('DEGRADED')),
+             row('FAILED, nieudane (w tym po stronie czytnika GI)', lambda w: f'{w["states"]["FAILED"]} ({w["own_fault"]})'),
+             row('EMPTY, bez danych', count('EMPTY')), row('MISSED, nieuruchomione', count('MISSED')),
+             row('UNKNOWN, niezweryfikowane', count('UNKNOWN')),
+             row('Terminy obsłużone cyklem tuż przed nimi', lambda w: w['early']),
+             row('Przerwy silnika: razem / wróciło na tym samym kodzie / po zmianie kodu / trwa',
+                 lambda w: f'{w["outages"]} / {w["back_same_code"]} / {w["back_new_code"]} / {w["outage_open"]}'),
+             row('Najdłuższa zakończona przerwa silnika, min', lambda w: '—' if w['longest_outage_min'] is None else w['longest_outage_min']),
+             '', 'Nowe wiersze to inny sposób liczenia, nie poprawa działania: zmianę w czasie pokazuje tylko porównanie tego samego wiersza.', '']
+    if sources:
+        fresh, total = sources['fresh']
+        lines.append(f'Kompletność informacji: świeże dane ma teraz {percent(fresh, total)} włączonych źródeł.')
+        for key, name in (('external', 'Awarie źródeł'), ('own', 'Porażki po stronie czytnika GI')):
+            item = sources['recovery'][key]
+            lines.append(f'{name} w 30 dniach: {item["series"]}, zakończone udanym odczytem {item["back"]}, trwa {item["open"]}'
+                         + (f'; mediana {item["median_min"]} min, najdłuższa {item["longest_min"]} min.' if item['back'] else '.'))
+        weak = {name: s for name, s in sources['sources'].items() if s['external'] or s['own'] or not s['tries'] or (s['covered'] or 0) < 99}
+        lines += ['', '| Źródło, 30 dni | Pełny odczyt | Częściowy | Awaria źródła | Po stronie GI | Czas ze świeżymi danymi |', '|---|---|---|---|---|---|']
+        lines += [f'| {name} | {percent(s["ok"], s["tries"])} | {s["partial"]} | {s["external"]} | {s["own"]} | '
+                  + ('brak' if s['covered'] is None else f'{s["covered"]:.1f} %'.replace('.', ',')) + ' |'
+                  for name, s in sorted(weak.items(), key=lambda pair: (pair[1]['ok'] + pair[1]['partial']) / max(1, pair[1]['tries']))]
+        lines.append(f'\nBez żadnej porażki: {len(sources["sources"]) - len(weak)} źródeł.')
+    return '\n'.join(lines) + '\n'
 
 
 def continuity_text(state):
     def share(ok, cycles):
         return f'{ok} z {cycles} z kodem 0' + (f' ({100 * ok / cycles:.1f} %)'.replace('.', ',') if cycles else '')
-    names = {24: '24 h', 168: '7 dni'}
-    lines = [f'\nCiągłość cykli ({state["checked_at"]}):\n']
-    lines += [f'- {names.get(w["hours"], str(w["hours"]) + " h")}: {share(w["ok"], w["cycles"])}, najdłuższa przerwa między udanymi '
+    lines = [engine_text(state['engine'], state['sources']) if state['engine'] else
+             f'\nTelemetria silnika i źródeł niedostępna ({state["engine_error"]}); zostaje dawny wskaźnik.\n',
+             f'Ciągłość cykli ({state["checked_at"]}):\n']
+    lines += [f'- {HOURS_NAMES[w["hours"]]}: {share(w["ok"], w["cycles"])}, najdłuższa przerwa między udanymi '
               f'{w["longest_gap_min"]} min' for w in state['windows']]
-    lines.append(f'- {state["days"]} dni: {share(state["days_ok"], state["days_cycles"])}')
     day = next((w for w in state['windows'] if w['hours'] == 24), None)
     if day and day['cycles']:                       # kod 0 = dane zapisane; przy nieudanym mówi o tym jego wiersz wyniku
         unread = state['failed_24h_not_read'] + sum(item['saved'] is None for item in state['failed_24h'])
@@ -629,21 +773,24 @@ class GitHub:
         raise ValueError('Za dużo przebiegów dostawy w oknie wydania')
 
     def cycle_runs(self, since, until):
-        created = quote(f'{iso(since)}..{iso(until)}', safe='')
-        found = {}
+        """Wszystkie przebiegi z okresu: po CYCLE_CHUNK, bo GitHub oddaje najwyżej 1000 na zapytanie; części naraz, bo po kolei trwa to 40 s."""
+        spans = []
+        while since < until:
+            spans.append((since, min(until, since + CYCLE_CHUNK)))
+            since = spans[-1][1]
+        with ThreadPoolExecutor(max_workers=len(spans) or 1) as pool:
+            return list({item['id']: item for part in pool.map(self.cycle_runs_part, spans) for item in part}.values())
+
+    def cycle_runs_part(self, span):
+        created, found = quote(f'{iso(span[0])}..{iso(span[1])}', safe=''), []
         for page in range(1, MAX_CYCLE_PAGES + 1):
             result = self.call('GET', f'/repos/{self.repo}/actions/workflows/{WORKFLOW}/runs'
                                       f'?branch=main&created={created}&per_page=100&page={page}')
             items = result.get('workflow_runs') or []
-            found.update((item['id'], item) for item in items)      # nowy cykl w trakcie odczytu przesuwa strony: bez powtórzeń
+            found += items                                  # nowy cykl w trakcie odczytu przesuwa strony: powtórzenia usuwa cycle_runs
             if len(items) < 100:
-                return list(found.values())
+                return found
         raise ValueError('Za dużo przebiegów cyklu w oknie pomiaru')
-
-    def cycle_count(self, since, until, status):
-        created = quote(f'{iso(since)}..{iso(until)}', safe='')
-        return int(self.call('GET', f'/repos/{self.repo}/actions/workflows/{WORKFLOW}/runs'
-                                    f'?branch=main&created={created}&status={status}&per_page=1')['total_count'])
 
     def jobs(self, run_id):
         result = self.call('GET', f'/repos/{self.repo}/actions/runs/{int(run_id)}/jobs?per_page=100')
@@ -737,7 +884,7 @@ def main(argv=None, now=None, github=None, out=None):
     github = github or GitHub(os.environ['GITHUB_REPOSITORY'] if 'GITHUB_REPOSITORY' in os.environ
                               else 'oskarorzechowskihub/gi-runner', os.environ.get('GITHUB_TOKEN'))
     summary = []
-    runs = None
+    runs, storage = None, {}
     try:
         runs = github.runs()
         state = evaluate(runs, now)
@@ -786,7 +933,7 @@ def main(argv=None, now=None, github=None, out=None):
         print(f'::warning::Alarm magazynu nie wykonał sprawdzenia: {type(error).__name__}', file=out)
         print(json.dumps({'checked_at': iso(now), 'storage_error': type(error).__name__}), file=out)
     else:
-        print(json.dumps({'storage': storage}, ensure_ascii=False), file=out)
+        print(json.dumps({'storage': {key: value for key, value in storage.items() if key != 'telemetry'}}, ensure_ascii=False), file=out)
         for alarm in storage['alarms']:
             print(f'::warning::{alarm["code"]}: {alarm["detail"]}', file=out)
         if not storage['checked']:
@@ -829,7 +976,7 @@ def main(argv=None, now=None, github=None, out=None):
     # Pomiar na końcu i po zapisaniu podsumowania alarmów: ma najwięcej zapytań, więc nie może zabrać czasu żadnemu alarmowi.
     github.deadline = started + CONTINUITY_DEADLINE_S
     try:
-        continuity = evaluate_continuity(github, now)
+        continuity = evaluate_continuity(github, now, storage.get('telemetry'), storage.get('telemetry_error'))
         text = continuity_text(continuity)
     except Exception as error:  # noqa: BLE001 — pomiar nigdy nie przerywa przebiegu; typ błędu trafia do logu
         print(f'::warning::Pomiar ciągłości cykli się nie wykonał: {type(error).__name__}', file=out)
