@@ -818,7 +818,8 @@ class SejmLegislation(_SejmBase):
             # The detail states its own last change: earlier than the listing's, it is a stale copy at the source. It is kept
             # under its own mark and asked for again later; under the listing's mark the real change would never be fetched.
             own = detail.get("changeDate") if response.status == 200 and isinstance(detail, dict) else None
-            stale = isinstance(own, str) and own < mark
+            stale = (isinstance(own, str) and bool(_LOCAL_DATETIME.match(own)) and bool(_LOCAL_DATETIME.match(mark))
+                     and own[:19] < mark[:19])
             with ctx.unit():
                 if response.status != 200:
                     ctx.reject("process/" + number, "NOT_FOUND")
