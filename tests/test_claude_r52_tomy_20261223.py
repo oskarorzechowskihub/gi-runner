@@ -192,6 +192,15 @@ class SplitAndBuild(Case):
         routes = [pattern for pattern, _handler, _allowed in Api(self.db, {}).routes]
         self.assertEqual([p.pattern for p in routes if not any(p.match(path.removeprefix(PREFIX)) for path in asked)], [])
 
+    def test_a_base_that_cannot_be_read_is_not_equal_to_itself(self):
+        with closing(sqlite3.connect(self.db)) as con:              # uszkodzony indeks: tabele się czytają, pytanie API już nie
+            page, size = con.execute("SELECT rootpage, (SELECT page_size FROM pragma_page_size) FROM sqlite_schema WHERE name='event_log_time'").fetchone()
+        with self.db.open('r+b') as file:
+            file.seek((page - 1) * size)
+            file.write(bytes(size))
+        with self.assertRaisesRegex(RuntimeError, 'STORE_ERROR'):
+            volumes_proof.answers(self.db, [date(2026, 11, 28)], 2)
+
     def test_what_collection_asks_about_stays_hot(self):
         old = utc_text(FIRST - timedelta(days=9))
         with SourceStore(self.db) as store:

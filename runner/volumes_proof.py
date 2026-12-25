@@ -68,6 +68,8 @@ def answers(path, editions, history):
 
     def ask(path, **query):
         status, body = api.get(PREFIX + path, query)
+        if status == 503:                                # an unreadable file is no answer: two of them are not two equal ones
+            raise RuntimeError('API %s: %s' % (path, body['error']))
         return [status, body]
 
     def whole(path, **fixed):
