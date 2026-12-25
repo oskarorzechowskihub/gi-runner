@@ -375,6 +375,8 @@ def coverage(state: Mapping[str, Any] | None) -> str:
     if not state or not state.get("last_success_at"):
         return "NONE"
     full = state.get("last_full_success_at")
+    if full == state["last_success_at"] and state.get("last_success_status") == "PARTIAL":
+        return "PARTIAL"
     return "FULL" if full and full >= state["last_success_at"] else "PARTIAL"
 
 

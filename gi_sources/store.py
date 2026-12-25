@@ -416,7 +416,11 @@ class SourceStore:
     # V51 GI-068: last_success_at obejmuje PARTIAL (świeżość części danych); ostatni PEŁNY sukces (OK/OK_NO_CHANGE) jest
     # liczony z przebiegów, bez zmiany schematu magazynu, i podawany obok, żeby odbiorca nie brał PARTIAL za pełne pokrycie.
     _STATE = ("SELECT s.*, (SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id "
-              "AND r.status IN ('OK','OK_NO_CHANGE')) AS last_full_success_at FROM source_state s")
+              "AND r.status IN ('OK','OK_NO_CHANGE')) AS last_full_success_at, "
+              # Seconds can tie on a manual retry. Keep the successful run's status even after a later failure.
+              "(SELECT r.status FROM runs r WHERE r.source_id=s.source_id AND r.finished_at=s.last_success_at "
+              "AND r.status IN ('OK','OK_NO_CHANGE','PARTIAL') ORDER BY r.started_at DESC,r.rowid DESC LIMIT 1) "
+              "AS last_success_status FROM source_state s")
 
     def source_state(self, source_id: str) -> dict[str, Any] | None:
         row = self.db.execute(self._STATE + " WHERE s.source_id=?", (source_id,)).fetchone()
