@@ -33,6 +33,7 @@ LAST_RESULTS = "CREATE TABLE IF NOT EXISTS last_results (what TEXT PRIMARY KEY, 
 KEEP = "ZACHOWAJ"
 NAME = re.compile(r"gi-\d{8}T\d{4}Z")
 FILES = (DB_NAME, LEDGER)
+WORK_FILES = {MANIFEST, *(name + end for name in FILES for end in ("", "-journal", "-wal", "-shm"))}   # końcówki dodaje SQLite; zostają po zabitym procesie
 UNREADABLE = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)   # ValueError: także napis, którego po uszkodzeniu nie da się zdekodować
 
 
@@ -238,7 +239,7 @@ def _discard(folder, prefix, *, rotation=False):
                     work.rmdir()  # pusty katalog po starszej wersji w folderze kopii
                 continue
             files = list(work.iterdir())
-            if any(p.name not in (*FILES, MANIFEST) or p.is_symlink() or not p.is_file() for p in files):
+            if any(p.name not in WORK_FILES or p.is_symlink() or not p.is_file() for p in files):
                 left.append(work.name)
                 continue
             for path in files:

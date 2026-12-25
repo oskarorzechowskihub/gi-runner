@@ -1,6 +1,7 @@
 """IND-009. Obok katalogów roboczych są prywatne pliki użytkownika."""
 import errno
 from pathlib import Path
+import shutil
 import sys
 from unittest.mock import patch
 
@@ -47,6 +48,23 @@ class Cleanup(Store):
         (partial / FILES[0]).write_bytes(b"partial")
         restore(self.folder, self.base / "nowe")
         self.assertFalse(partial.exists())
+
+    def test_leftovers_of_a_killed_process_are_removed_with_sqlite_files(self):
+        """Proces zabity w trakcie zapisu zostawia obok bazy plik SQLite. Bez tego prywatna kopia bazy zostawałaby na dysku na stałe."""
+        for end in ("-journal", "-wal", "-shm"):
+            for name in FILES:
+                with self.subTest(file=name + end):
+                    unfinished = self.folder / ".gi-0123456789abcdef.czesc", self.base / ".nowe-0123456789abcdef.czesc"
+                    for work in unfinished:
+                        work.mkdir()
+                        for file in (FILES[0], name + end):
+                            (work / file).write_bytes(b"partial")
+                    self.slot()
+                    made = self.make(hours=0)
+                    self.assertEqual((made["copy"], made.get("not_removed")), ("SAVED", None))
+                    self.assertNotIn("not_removed", restore(self.folder, self.base / "nowe"))
+                    self.assertEqual([work for work in unfinished if work.exists()], [])
+                    shutil.rmtree(self.base / "nowe")
 
     def test_directory_io_failure_stops_before_cleanup(self):
         with patch("runner.local_copies.copies", side_effect=OSError(errno.EIO, "synthetic")), \
