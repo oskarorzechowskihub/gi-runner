@@ -378,6 +378,14 @@ def make(directory, folder, *, hours, keep):
     if unread := [copy.name for copy in takewhile(lambda copy: state[copy] != "OK", present)
                   if state[copy] == "UNREADABLE" and copy.name not in known]:
         raise CopyError("LOCAL_COPY_UNREADABLE", unread)
+    # _ours potwierdza tylko dziennik. Odstęp liczymy od pierwszej całej kopii.
+    for candidate in present:
+        if state[candidate] == "OK":
+            state[candidate] = verdict(candidate)
+            if state[candidate] == "NO_ACCESS":
+                raise CopyError("LOCAL_COPY_NO_ACCESS", [candidate.name])
+            if state[candidate] == "OK":
+                break
     damaged = [copy for copy in present if state[copy] != "OK"]
     moment, earlier = datetime.fromtimestamp(history[-1][0], timezone.utc), [copy for copy in present if copy not in damaged]
     final = folder / moment.strftime("gi-%Y%m%dT%H%MZ")
