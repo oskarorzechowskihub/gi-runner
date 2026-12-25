@@ -21,7 +21,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1])]
 from gi_sources import api as api_module, audit_export  # noqa: E402
 from gi_sources.api import PREFIX, Api  # noqa: E402
 from gi_sources.server import make_app  # noqa: E402
-from gi_sources.store import Record, SourceStore  # noqa: E402
+from gi_sources.store import Record, SourceStore, is_store_failure  # noqa: E402
 
 NOW = "2026-12-19T10:00:00Z"
 LIFECYCLE = PREFIX + "/poland/legislation/lifecycle"
@@ -71,6 +71,17 @@ class FailingStore(Reading):
                     self.db.write_bytes(original)
                     self.assertEqual(get("/events")[0], 200)
             self.assertEqual(self.db.read_bytes(), original)
+
+    def test_what_counts_as_a_failure_of_the_file(self):
+        def error(code):
+            fault = sqlite3.OperationalError("x")
+            if code is not None:
+                fault.sqlite_errorcode = code
+            return fault
+        for code in (5, 13, 14, 517, 522, 1544):                    # BUSY, FULL, CANTOPEN, BUSY_SNAPSHOT, IOERR_SHORT_READ, READONLY_DIRECTORY
+            self.assertTrue(is_store_failure(error(code)), code)
+        for code in (1, 19, 787, None):                             # ERROR, CONSTRAINT, CONSTRAINT_FOREIGNKEY, no code
+            self.assertFalse(is_store_failure(error(code)), code)
 
     def test_a_wrong_query_is_still_a_fault_of_the_program(self):
         wrong = {"no column": lambda store: store.db.execute("SELECT nie_ma FROM records"),
