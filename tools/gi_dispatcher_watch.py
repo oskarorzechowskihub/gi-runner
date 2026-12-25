@@ -372,7 +372,9 @@ def evaluate_storage(github, runs, now):
                      stored_bytes=summary.get('stored_bytes'), largest_value=summary.get('largest_value'),
                      db_bytes=summary.get('db_bytes'), size_state=summary.get('size_state'),
                      size_used_pct=summary.get('size_used_pct'), size_limit=summary.get('size_limit'),
-                     silent=summary['silent'] if isinstance(summary.get('silent'), dict) else None)
+                     # odmowa zapisu: ten wiersz opisuje bazę, której nie zapisano, więc nie mówi nic o obowiązującej
+                     silent=summary['silent'] if isinstance(summary.get('silent'), dict) and summary['size_state'] != 'refused' else None,
+                     silent_error=summary.get('silent_error'))
         if state['size_state'] == 'refused':
             note = summary.get('save_refused') or {}
             waiting = (f'nie pytają źródeł do {note["next_try"]}, chyba że zmieni się kod, limit albo przełącznik'
@@ -415,7 +417,9 @@ def evaluate_sources(storage, now):
     state = {'checked_at': iso(now), 'checked': silent is not None, 'run': storage.get('run'), 'sources': sorted(silent or {}), 'alarms': []}
     for name, item in sorted((silent or {}).items()):
         last = item.get('last_success_at')
-        since = f'ostatni udany odczyt {last} ({minutes(now - parse_time(last)) // 60} h temu)' if last else 'ani jednego udanego odczytu'
+        hours = minutes(now - parse_time(last)) // 60 if last else None
+        since = ('ani jednego udanego odczytu' if last is None else
+                 f'ostatni udany odczyt {last} ({"data z przyszłości" if hours < 0 else f"{hours} h temu"})')
         state['alarms'].append({'code': 'SOURCE_SILENT',
                                 'detail': f'{name}: {since}, granica tego źródła {item.get("limit_h")} h, nieudanych prób z rzędu '
                                           f'{item.get("failures")}, ostatni kod {item.get("code") or "brak"}'})
@@ -425,10 +429,11 @@ def evaluate_sources(storage, now):
 def sources_issue_body(state):
     lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml), cykl {state["run"]}.', '']
     lines += [f'- **{alarm["code"]}**: {alarm["detail"]}' for alarm in state['alarms']]
-    lines += ['', 'GI ponawia te źródła samo i działa bez nich; dane zebrane wcześniej zostają, a pakiet dnia nazywa lukę. Kod TIMEOUT albo '
-                  'HTTP_5xx: strona źródła nie odpowiada, można tylko czekać albo sprawdzić ją w przeglądarce. Kod formatu albo HTTP_403/404: '
-                  'zmienił się adres, format albo dostęp, więc potrzebna jest poprawka czytnika (gi_sources/adapters). Szczegóły prób: '
-                  '`failed_detail` w wierszu wyniku cyklu. Zgłoszenie zamknie się samo po udanym odczycie wszystkich źródeł.', '',
+    lines += ['', 'GI ponawia te źródła samo i działa bez nich; dane zebrane wcześniej zostają, a pakiet dnia nazywa lukę. Kody TIMEOUT, '
+                  'UPSTREAM_UNAVAILABLE, NETWORK_UNAVAILABLE, DNS_FAILURE i RATE_LIMITED: strona źródła nie odpowiada albo ogranicza zapytania; '
+                  'można sprawdzić ją w przeglądarce i czekać. Kody HTTP_STATUS_BLOCKED, MALFORMED_RESPONSE i inne: zmienił się adres, format '
+                  'albo dostęp, więc potrzebna jest poprawka czytnika (gi_sources/adapters). Kod „brak”: GI nie zdążyło jeszcze zapytać, '
+                  'na przykład po dłuższej przerwie cykli. Szczegóły prób: `failed_detail` w wierszu wyniku cyklu. Zgłoszenie zamknie się samo po udanym odczycie wszystkich źródeł.', '',
               f'<!-- źródła: {" ".join(state["sources"])} -->']      # czyta act(): nowe źródło w otwartym zgłoszeniu dostaje komentarz
     return '\n'.join(lines)
 
@@ -463,7 +468,7 @@ def failure_cause(github, run):
         found['saved'] = isinstance(summary.get('generation'), int) and found['reason'] is None
         if 'zapis się udał' in (found['reason'] or ''):                     # cycle.conflict_effect: zginęło tylko potwierdzenie
             found['saved'] = True
-        elif 'nie wiadomo' in (found['reason'] or '') or (found['reason'] or '').startswith('zapis gi/meta.json nieudany'):
+        elif any(said in (found['reason'] or '') for said in ('mety nie da się teraz odczytać', 'metę sprzed konfliktu', 'zapis gi/meta.json nieudany')):
             found['saved'] = None
         found['collect_exit'], found['collect_limit_s'] = summary.get('exit'), summary.get('timeout_seconds')
     return found
@@ -709,9 +714,9 @@ def act(state, github, dry_run=False, title=TITLE):
                             github.comment(current['number'], f'Baza GI: {alarm["detail"]}.')
                 if title == SOURCES_TITLE:
                     known = re.search(r'<!-- źródła: (.*?) -->', current.get('body') or '')
-                    for name, alarm in zip(state['sources'], state['alarms']):
-                        if known and name not in known[1].split():
-                            github.comment(current['number'], f'Kolejne źródło: {alarm["detail"]}.')
+                    fresh = [alarm['detail'] for name, alarm in zip(state['sources'], state['alarms']) if known and name not in known[1].split()]
+                    if fresh:                                               # jeden komentarz, także gdy zamilkło ich wiele naraz
+                        github.comment(current['number'], '\n'.join(['Kolejne źródła bez udanego odczytu:', ''] + [f'- {text}' for text in fresh]))
                 github.update(current['number'], body(state))
     elif current is not None:
         action = 'resolved'
@@ -801,6 +806,8 @@ def main(argv=None, now=None, github=None, out=None):
             print(json.dumps({'sources': sources}, ensure_ascii=False), file=out)
             for alarm in sources['alarms']:
                 print(f'::warning::{alarm["code"]}: {alarm["detail"]}', file=out)
+            if storage.get('silent_error'):
+                print(f'::warning::Cykl {storage["run"]} nie zmierzył ciszy źródeł: {storage["silent_error"]}', file=out)
             summary.append('\n' + sources_issue_body(sources) if sources['alarms'] else
                            f'\nŹródła: {"wszystkie w swojej granicy odczytu" if sources["checked"] else "brak pomiaru w wierszu cyklu"}; działanie: {sources["action"]}.\n')
     # Jakość pakietu: tylko przy włączonej dostawie; zamknięcie zgłoszenia tylko po faktycznym odczycie wyniku.

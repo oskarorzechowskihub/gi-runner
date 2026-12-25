@@ -88,8 +88,19 @@ class FromTheStore(unittest.TestCase):
     def test_never_read_counts_from_the_first_try(self):
         self.state(AGENDA, None)
         self.assertEqual(self.found(), {})                                   # pierwsza próba godzinę temu
-        self.write('UPDATE runs SET started_at=? WHERE source_id=?', z(NOW - timedelta(hours=49)), AGENDA)
-        self.assertIsNone(self.found()[AGENDA]['last_success_at'])
+        self.write("INSERT INTO runs(run_id,source_id,trigger,correlation_id,started_at,status,app_version,parser_version) "
+                   "VALUES('pierwsza',?,'test','c',?,'FAILED_SOURCE_UNAVAILABLE','t','t')", AGENDA, z(NOW - timedelta(hours=49)))
+        self.assertIsNone(self.found()[AGENDA]['last_success_at'])           # świeże próby nie odsuwają zgłoszenia
+
+    def test_a_success_dated_in_the_future_confirms_nothing(self):
+        self.state(AGENDA, -700)
+        self.assertEqual(list(self.found()), [AGENDA])
+
+    def test_the_measurement_never_creates_a_database(self):
+        missing = self.path.with_name('brak.sqlite3')
+        with self.assertRaises(sqlite3.OperationalError):
+            cycle.silent_sources(missing, NOW)
+        self.assertFalse(missing.exists())
 
     def test_a_source_slowed_down_by_the_owner_gets_more_time(self):
         self.state(AGENDA, 51)
@@ -160,10 +171,11 @@ class Alarm(unittest.TestCase):
 
     def test_the_next_source_notifies_once(self):
         issue = self.opened(silent(a_b=51))
-        self.run_main(silent(a_b=54, c_d=70), issue)
-        self.assertEqual([c[0] for c in self.did('comment', 'update')], ['comment', 'update'])
-        self.assertIn('c-d: ostatni udany odczyt', self.did('comment')[0][2])
-        self.run_main(silent(a_b=57, c_d=73), {'number': 30, 'body': self.did('update')[0][2]})
+        self.run_main(silent(a_b=54, c_d=70, e_f=71), issue)
+        self.assertEqual([c[0] for c in self.did('comment', 'update')], ['comment', 'update'])   # dwa źródła, jeden komentarz
+        text = self.did('comment')[0][2]
+        self.assertEqual(('- c-d: ostatni udany odczyt' in text, '- e-f: ' in text, 'a-b' in text), (True, True, False))
+        self.run_main(silent(a_b=57, c_d=73, e_f=74), {'number': 30, 'body': self.did('update')[0][2]})
         self.assertEqual(self.did('comment'), [])
 
     def test_the_issue_closes_after_every_source_answered(self):
@@ -176,6 +188,35 @@ class Alarm(unittest.TestCase):
         out = self.run_main(None, issue)                                       # wiersz starszego kodu albo błąd diagnozy
         self.assertEqual(self.did('resolve', 'update', 'create', 'comment'), [])
         self.assertIn('"sources": {', out)
+
+    def test_an_issue_without_the_marker_is_only_updated(self):
+        self.run_main(silent(a_b=54), {'number': 30, 'body': 'ktoś zmienił treść'})
+        self.assertEqual([c[0] for c in self.did('comment', 'update')], ['update'])
+
+    def test_a_refused_save_says_nothing_about_the_stored_database(self):
+        text = storage.log('refused', exit_code=7).replace('"size_state"', '"silent": {}, "size_state"')
+        gh = GitHub([storage.cycle_run(1, 5, 'failure')], {1: text})
+        state = watch.evaluate_sources(watch.evaluate_storage(gh, gh._runs, NOW), NOW)
+        self.assertEqual((state['run'], state['checked'], state['alarms']), (1, False, []))
+
+    def test_a_broken_measurement_is_reported(self):
+        text = storage.log('ok').replace('"size_state": "ok"', '"size_state": "ok", "silent_error": "ValueError"')
+        self.gh, out = GitHub([storage.cycle_run(1, 5)], {1: text}), io.StringIO()
+        with mock.patch.dict(os.environ, {'GI_DRIVE_FIRST_CLOUD_EDITION': ''}):
+            watch.main([], now=NOW, github=self.gh, out=out)
+        self.assertIn('::warning::Cykl 1 nie zmierzył ciszy źródeł: ValueError', out.getvalue())
+
+    def test_the_help_names_the_codes_gi_really_writes(self):
+        body = self.opened(silent(a_b=51))['body']
+        from gi_sources import transport
+        written = Path(transport.__file__).read_text(encoding='utf-8')
+        for code in ('TIMEOUT', 'UPSTREAM_UNAVAILABLE', 'NETWORK_UNAVAILABLE', 'DNS_FAILURE', 'RATE_LIMITED', 'HTTP_STATUS_BLOCKED'):
+            self.assertIn(code, body)
+            self.assertIn(f'"{code}"', written)
+
+    def test_a_future_date_is_named(self):
+        body = self.opened(silent(a_b=-700))['body']
+        self.assertIn('(data z przyszłości)', body)
 
     def test_an_odd_entry_stops_only_this_alarm(self):
         out = self.run_main({'a-b': 'x'})
@@ -202,6 +243,9 @@ class LostConfirmation(unittest.TestCase):
                 ('ktoś zapisał bazę; magazyn pokazuje już metę tego cyklu, więc zapis się udał, tylko potwierdzenie zginęło', True, '; baza zapisana'),
                 ('zapis gi/meta.json nieudany', None, 'nie wiadomo, czy baza zapisana'),
                 ('mety nie da się teraz odczytać, więc nie wiadomo, czy wskazywana baza jest cała', None, 'nie wiadomo, czy baza zapisana'),
+                ('magazyn pokazuje jeszcze metę sprzed konfliktu, więc nie wiadomo, czy wskazywana baza jest cała', None, 'nie wiadomo, czy baza zapisana'),
+                ('meta nie zmieniona przez ten cykl, a jej bazy nie da się teraz odczytać, więc nie wiadomo, czy jest cała', False, 'baza NIEZAPISANA'),
+                ('obowiązująca meta ma nieznany opis bazy, więc nie wiadomo, czy baza jest cała', False, 'baza NIEZAPISANA'),
                 ('ktoś zapisał bazę w trakcie cyklu', False, 'baza NIEZAPISANA')):
             with self.subTest(reason=reason):
                 found, text = self.text(reason)

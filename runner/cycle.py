@@ -210,9 +210,9 @@ def backoff_released(path, since: str) -> dict:
 
 def silent_sources(path, now=None) -> dict:
     """Włączone źródła bez udanego odczytu dłużej niż ich granica świeżości (gi_sources.runner.freshness_limit) — tylko do odczytu.
-    Źródło bez żadnego sukcesu liczy się od pierwszej próby. Źródła spoza kodu (wycofany adapter) nikt nie pyta, więc go tu nie ma."""
+    Źródło bez żadnego sukcesu liczy się od pierwszej próby; sukces z datą z przyszłości niczego nie potwierdza (freshness: FUTURE). Źródła spoza kodu (wycofany adapter) nikt nie pyta, więc go tu nie ma."""
     from gi_sources.registry import build_adapters
-    from gi_sources.runner import freshness_limit
+    from gi_sources.runner import FUTURE_TOLERANCE_SECONDS, freshness_limit
     now, found = now or datetime.now(timezone.utc), {}
     adapters = build_adapters()
     con = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True, timeout=5)
@@ -225,7 +225,8 @@ def silent_sources(path, now=None) -> dict:
             if adapter is None or since is None:
                 continue
             limit = freshness_limit(dict(state), adapter)
-            if (now - datetime.fromisoformat(since.replace('Z', '+00:00'))).total_seconds() > limit:
+            age = (now - datetime.fromisoformat(since.replace('Z', '+00:00'))).total_seconds()
+            if age > limit or age < -FUTURE_TOLERANCE_SECONDS:
                 found[state['source_id']] = {'last_success_at': state['last_success_at'], 'limit_h': round(limit / 3600),
                                              'failures': state['consecutive_failures'], 'code': state['last_code']}
         return found
