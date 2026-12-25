@@ -60,8 +60,9 @@ class StrongWatches(StoreCase):
         result = self.read(G4, G3, G2, watch(1143, 4.0))
         self.assertEqual((result.status, result.counters["rejected"]), ("OK", 0))
         self.assertEqual([self.state(name) for name in ("WATA20:1143", "WATA30:250", "WATA50:90", "WATA99:7")],
-                         [("WATCH", "Prognoza burzy geomagnetycznej G1", "G1", 1), ("WATCH", "Prognoza burzy geomagnetycznej G2", "G2", 1),
-                          ("WATCH", "Prognoza burzy geomagnetycznej G3", "G3", 1),
+                         [("WATCH_SUPERSEDED", "Prognoza burzy geomagnetycznej G1 — zastąpiona nowszą", "G1", 1),    # GI-154: podwyższana
+                          ("WATCH_SUPERSEDED", "Prognoza burzy geomagnetycznej G2 — zastąpiona nowszą", "G2", 1),    # trzy razy
+                          ("WATCH_SUPERSEDED", "Prognoza burzy geomagnetycznej G3 — zastąpiona nowszą", "G3", 1),
                           ("WATCH", "Prognoza burzy geomagnetycznej G4 lub silniejszej", "G4", 1)])
         self.assertEqual(self.read(G4, G3, G2, watch(1143, 4.0)).status, "OK_NO_CHANGE")
 
@@ -82,7 +83,7 @@ class StrongWatches(StoreCase):
         gone = [strong(cancel(91, 0.5, 90), "WATA50", "G3", "A50F"), strong(cancel(8, 0.4, 7), "WATA99", "G4 or Greater", "A99F")]
         self.assertEqual(self.read(*gone, G4, G3, same_number).counters["rejected"], 0)
         after = [("WATCH_CANCELLED", "Prognoza burzy geomagnetycznej G3 — odwołana", "G3", 2),
-                 ("WATCH_CANCELLED", "Prognoza burzy geomagnetycznej G4 lub silniejszej — odwołana", "G4", 2), "WATCH"]
+                 ("WATCH_CANCELLED", "Prognoza burzy geomagnetycznej G4 lub silniejszej — odwołana", "G4", 2), "WATCH_SUPERSEDED"]
         self.assertEqual([self.state("WATA50:90"), self.state("WATA99:7"), self.state("WATA20:90")[0]], after)
         for rows in (gone, [G4, G3], [same_number]):                              # the feed drops them in any order
             self.read(*rows)

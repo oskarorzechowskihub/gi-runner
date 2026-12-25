@@ -123,7 +123,7 @@ class CancelledWatch(StoreCase):
         self.read(ISSUED, watch(1145, 2.0))
         result = self.read(cancel(1146, 1.0, None), cancel(1147, 1.0, 999), ISSUED, watch(1145, 2.0))
         self.assertEqual((result.status, result.counters["records_revised"]), ("OK_NO_CHANGE", 0))
-        self.assertEqual((self.state()[0], self.state("noaa:swpc:WATA20:1145")[0]), ("WATCH", "WATCH"))
+        self.assertEqual((self.state()[0], self.state("noaa:swpc:WATA20:1145")[0]), ("WATCH_SUPERSEDED", "WATCH"))   # by 1145 (GI-154)
         self.assertIsNone(self.store.record("noaa:swpc:WATA20:999"))
         self.assertEqual(self.count("SELECT COUNT(*) FROM records WHERE source_id=?", SOURCE), 2)
         self.assertIn('"cancels": null'.replace(" ", ""), self.store.runs(SOURCE, 1)[0]["notes_json"].replace(" ", ""))

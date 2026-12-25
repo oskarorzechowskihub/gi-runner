@@ -253,6 +253,11 @@ def _num(text: Any) -> float | None:
         return None
 
 
+# A forecast that no longer stands, with the reason given in place of a news item (V51 R48-01, GI-154).
+NO_LONGER_VALID = {"WATCH_CANCELLED": "prognoza odwołana przez NOAA przed zamknięciem wydania",
+                   "WATCH_SUPERSEDED": "prognoza zastąpiona nowszą przez NOAA przed zamknięciem wydania"}
+
+
 def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since: str, until: str, now: datetime) -> dict[str, list[dict[str, Any]]]:
     out: dict[str, list[dict[str, Any]]] = {k: [] for k in ("EVENT", "EVENT_UPDATE", "AHEAD", "BACKFILL", "STAT_RELEASE",
                                                              "STAT_BACKFILL", "STAT_REVISION", "AFTER_CUTOFF")}
@@ -344,11 +349,11 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                     out["BACKFILL"].append({**item, "reason": "posiedzenie w oknie albo wcześniej — nie jest terminem na przyszłość"})
             elif record["record_type"] not in EVENT_TYPES:
                 out["BACKFILL"].append({**item, "reason": "typ rekordu poza katalogiem wydarzeń"})
-            elif record["status"] == "WATCH_CANCELLED" == (store.record_at(entity, since) or record)["status"]:
-                # V51 R48-01: a forecast NOAA has withdrawn by the cutoff is not news; the record and its history keep it.
-                # When it stood at the previous cutoff, that edition may have printed it: the cancellation then goes on as an
-                # ordinary update for the editors (readers get new events only). A closed edition is not changed.
-                out["BACKFILL"].append({**item, "reason": "prognoza odwołana przez NOAA przed zamknięciem wydania"})
+            elif record["status"] in NO_LONGER_VALID and (store.record_at(entity, since) or record)["status"] in NO_LONGER_VALID:
+                # V51 R48-01, GI-154: a forecast NOAA has withdrawn or replaced by the cutoff is not news; the record and its
+                # history keep it. When it stood at the previous cutoff, that edition may have printed it: the change then goes
+                # on as an ordinary update for the editors (readers get new events only). A closed edition is not changed.
+                out["BACKFILL"].append({**item, "reason": NO_LONGER_VALID[record["status"]]})
             elif not not_after_window(event_time(record), until) and event_time(record):
                 # GI-061: dated after the cutoff (an announcement, an embargoed or mis-dated entry): never an EVENT of this
                 # edition. A date ahead when the date readers see (occurred_at) is the future one; otherwise accounted
@@ -465,10 +470,12 @@ def _sentence(item: Mapping[str, Any]) -> str:
     if rt == "press_release":
         return "%s (%s): „%s”." % (p.get("institution") or "Instytucja", item.get("status") or "komunikat", item["title"])
     if rt == "noaa_geomagnetic_bulletin":
-        gone = p.get("cancelled_at")          # the bulletin's own time next to "odwołana" would read as the time of the cancellation
+        # the bulletin's own time next to "odwołana" or "zastąpiona" would read as the time of that change
+        gone = "; odwołany %s UTC" % p["cancelled_at"][:16].replace("T", " ") if p.get("cancelled_at") else \
+            "; zastąpiony %s UTC biuletynem %s nr %s" % (p["superseded_at"][:16].replace("T", " "), *p["superseded_by"].split(":")) \
+            if p.get("superseded_at") else ""
         return "%s NOAA SWPC, biuletyn %s nr %s, %s UTC%s." % (
-            _closed(item["title"]), p["code"], p["serial"], item["occurred_at"][:16].replace("T", " "),
-            "; odwołany " + gone[:16].replace("T", " ") + " UTC" if gone else "")
+            _closed(item["title"]), p["code"], p["serial"], item["occurred_at"][:16].replace("T", " "), gone)
     if rt == "worldbank_project_approval":
         return _closed("Bank Światowy podaje %s jako datę zatwierdzenia projektu %s: %s" % (
             item["occurred_at"], p["project_id"], item["title"]))
