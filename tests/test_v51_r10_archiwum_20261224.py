@@ -14,24 +14,22 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+sys.path[:0] = [str(ROOT), str(ROOT / "tools"), str(ROOT / "tests")]
 import gi_editorial_handoff as handoff  # noqa: E402
 import gi_local_delivery as delivery  # noqa: E402
+from test_claude_previous_package_20261219 import delivery as drive, package  # noqa: E402
 from CloudGiWindow import WARSAW  # noqa: E402
 
 
-def wydanie(folder, day, previous=None, ticket=True):
-    """Folder wydania jak po Deliver-GiDrive.py: pakiet, manifest, pokwitowanie z sumami."""
+def wydanie(folder, day, previous=None):
     path = folder / day
     path.mkdir(parents=True)
-    files = {"GI_PAKIET.json": json.dumps({"edition_date": day, "changes_vs_previous": {"previous_date": previous}}).encode(),
-             "GI_PAKIET.md": ("# " + day + "\n").encode()}
-    manifest = json.dumps({"files": [{"name": n, "bytes": len(d), "sha256": hashlib.sha256(d).hexdigest()} for n, d in files.items()]}).encode()
-    for name, data in {**files, "MANIFEST.json": manifest}.items():
-        (path / name).write_bytes(data)
-    if ticket:
-        (path / "REDAKCJA_READY.json").write_text(json.dumps({"manifest_sha256": hashlib.sha256(manifest).hexdigest(),
-                                                              "files": json.loads(manifest)["files"]}))
+    edition = date.fromisoformat(day)
+    data = dict(package(edition, []), changes_vs_previous={"previous_date": previous})
+    parts = drive.recover_package(json.dumps(data).encode(), edition, markdown=b"# GI")
+    parts[drive.EDITORIAL_READY] = drive.editorial_ticket(parts, edition)
+    for name, raw in parts.items():
+        (path / name).write_bytes(raw)
     return path
 
 
@@ -47,6 +45,35 @@ class ArchiveGaps(unittest.TestCase):
 
     def test_complete_folder_with_a_day_without_an_edition_has_no_gaps(self):
         self.assertEqual(delivery.archive_gaps(self.folder), {})
+
+    def test_ready_cannot_hide_missing_markdown(self):
+        path = self.folder / "2026-12-05"
+        ready = path / drive.EDITORIAL_READY
+        ticket = json.loads(ready.read_bytes())
+        ticket["files"] = [r for r in ticket["files"] if r["name"] != "GI_PAKIET.md"]
+        ready.write_text(json.dumps(ticket))
+        (path / "GI_PAKIET.md").rename(path / "partial")
+        self.assertEqual(delivery.archive_gaps(self.folder), {path.name: {"archive": "DAMAGED"}})
+
+    def test_manifest_and_ready_cannot_override_content_generation(self):
+        path = self.folder / "2026-12-05"
+        manifest, ready = path / "MANIFEST.json", path / drive.EDITORIAL_READY
+        report, ticket = json.loads(manifest.read_bytes()), json.loads(ready.read_bytes())
+        report["gi_generation"] = ticket["generation"] = 6
+        manifest.write_bytes(json.dumps(report).encode())
+        ticket["manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        ready.write_bytes((json.dumps(ticket, sort_keys=True, indent=2) + "\n").encode())
+        self.assertEqual(delivery.delivered_state(path), "DAMAGED")
+
+    def test_wrong_generation_in_ready_alone(self):
+        path = self.folder / "2026-12-05"
+        ready = path / drive.EDITORIAL_READY
+        ready.write_bytes(ready.read_bytes().replace(b'"generation": 5', b'"generation": 6'))
+        self.assertEqual(delivery.delivered_state(path), "DAMAGED")
+
+    def test_complete_delivery_under_wrong_date(self):
+        path = (self.folder / "2026-12-05").rename(self.folder / "2026-12-06")
+        self.assertEqual(delivery.delivered_state(path), "DAMAGED")
 
     def test_a_lost_delivered_edition_is_missing_with_its_witness(self):
         for name in ("GI_PAKIET.json", "GI_PAKIET.md", "MANIFEST.json", "REDAKCJA_READY.json"):

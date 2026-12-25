@@ -32,11 +32,15 @@ def sha(content):
     return hashlib.sha256(content).hexdigest()
 
 
-def verify_package(folder, edition):
+def read_package(folder):
     names = NAMES | {'MANIFEST.json'}
     if (folder / SIDECAR).exists():
         names.add(SIDECAR)
-    return verify_parts({name: (folder / name).read_bytes() for name in names}, edition)
+    return {name: (folder / name).read_bytes() for name in names}
+
+
+def verify_package(folder, edition):
+    return verify_parts(read_package(folder), edition)
 
 
 def verify_parts(parts, edition):
