@@ -7,6 +7,7 @@ przebiegu (zmiana formatu kanału)."""
 import contextlib
 import unittest
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from gi_sources.adapter import SchemaError
 from gi_sources.adapters import noaa_space_weather
@@ -27,6 +28,7 @@ class Receipt:
 class Ctx:
     def __init__(self, rows):
         self.rows, self.stored, self.rejections = rows, [], []
+        self.store = SimpleNamespace(record=lambda _id: None)      # an empty store: the watch's kept state is read (R48-01)
 
     def get_json(self, url):
         return self.rows, Receipt()
