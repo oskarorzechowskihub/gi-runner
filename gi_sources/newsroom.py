@@ -258,8 +258,12 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                                                              "STAT_BACKFILL", "STAT_REVISION", "AFTER_CUTOFF")}
     # Okno półotwarte (since, until]: zmiana wykryta dokładnie o `since` należy do poprzedniego zamknięcia (tam until jest włącznie),
     # więc sąsiednie pakiety nie dzielą ani jednej sekundy i nie zostawiają luki (znaczniki mają dokładność 1 s).
-    rows = store.db.execute("SELECT c.*, " + REREAD_SQL + " AS reader_changed FROM changes c WHERE detected_at>? ORDER BY change_id",
-                            (since,)).fetchall()
+    # Select IDs in the covering time index before restoring change_id order.
+    # Ordering the range directly can scan the entire archive for one edition.
+    rows = store.db.execute(
+        "SELECT c.*, " + REREAD_SQL + " AS reader_changed FROM changes c "
+        "WHERE c.change_id IN (SELECT change_id FROM changes WHERE detected_at>?) ORDER BY c.change_id",
+        (since,)).fetchall()
     # GI-060: the window is decided before deduplication, and each side has its own: a later change of the same kind and
     # entity after the cutoff is still listed in AFTER_CUTOFF (for the next edition), never swallowed by the earlier one.
     seen: set[tuple[Any, ...]] = set()
