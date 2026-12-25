@@ -103,6 +103,7 @@ class GusBdlRegional(SourceAdapter):
                 if len(rows) != len(expected) or set(units) != expected:
                     raise SchemaError("UNIT_SET", where)
                 checked.append((variable, level, where, units, response, clean_text(data.get("lastUpdate"), 30)))
+        accepted = 0
         for variable, level, where, units, response, published in checked:
             measure, unit, name, basis = self.VARIABLES[variable]
             with ctx.unit():
@@ -134,6 +135,9 @@ class GusBdlRegional(SourceAdapter):
                                                              "(mogą różnić się od wskaźników z komunikatów GUS o tej samej nazwie)." % (self.SUBJECTS[variable], variable),
                                                   metadata={"bdl_unit_id": row["id"], "unit_level": level, "human_url": self.homepage,
                                                             "dataset_updated_at": published or None}))
+                        accepted += 1
                         ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                         value_text=repr(value) if isinstance(value, float) else str(value),
                                                         response_sha256=response.sha256, status_flag=values[attr]))
+        if ctx.counters.rejected and not accepted:
+            ctx.mark_partial("ALL_ROWS_REJECTED")           # V51 R40-04: as WDI (R40-03) — values that all fail are not "no change"
