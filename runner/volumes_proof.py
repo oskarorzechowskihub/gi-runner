@@ -76,8 +76,15 @@ def answers(path, editions, history):
         offset, total = 0, hashlib.sha256()
         while offset is not None:
             status, body = answer = ask(path, limit=str(PAGE), offset=str(offset), **fixed)
+            data = body.get('data') or {}
+            following = data.get('next_offset')
+            counted = {'/ecosystem/audit': 'events', '/editorial/brief/list': 'items'}.get(path)
+            if (status != 200 or data.get('truncated') or
+                    (following is not None and following <= offset) or
+                    (counted and following is None and data['offset'] + len(data[counted]) < data['total'])):
+                raise RuntimeError('Incomplete API page %s at %d' % (path, offset))
             total.update(sha(answer).encode())
-            offset = (body.get('data') or {}).get('next_offset') if status == 200 else None
+            offset = following
         return total.hexdigest()
     for path_ in SINGLE:
         out['API ' + path_] = sha(ask(path_))
