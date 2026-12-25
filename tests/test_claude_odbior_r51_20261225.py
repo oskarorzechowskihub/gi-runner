@@ -117,6 +117,18 @@ class WeeklyCheck(review.DbwCase):
         self.go(days=8)
         self.assertIn("2026-03", self.state("unemployment-rate")["published"])
 
+    def test_an_incomplete_period_that_keeps_failing_does_not_stop_it_either(self) -> None:
+        self.half = (376, 2026, 3)                        # published with one empty measure, outside the re-read window
+        self.published.add(3)
+        first = self.first_reads()
+        self.assertIn("2026-03", self.state("wages-enterprise")["incomplete"])
+        self.broken = self.half
+        runs = [self.go(days=RETRY if step else 8) for step in range(5)]
+        self.assertEqual([status for status, _requests, _checked in runs].count("FAILED_SOURCE_UNAVAILABLE"), 1)
+        self.assertIn(runs[-1][0], ("OK", "OK_NO_CHANGE"))
+        self.assertGreater(min(runs[-1][2]), max(first))
+        self.assertIn("2026-03", self.state("wages-enterprise")["incomplete"])       # still incomplete, asked again next week
+
 
 class ShortAnswer(review.StoreCase):
     step, wait, go, fcdo_rows = (getattr(capacity.FixedCapacityPartial, name) for name in ("step", "wait", "go", "fcdo_rows"))
