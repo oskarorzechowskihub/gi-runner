@@ -26,6 +26,8 @@ def package_cases(feed, store):
     na który wskazuje nowy druk), brak prawa nie dotyczy: jego numer podało źródło powiązania i to jego prawo rozstrzyga.
     Tylko robocza kopia dla build — oryginalny feed zachowuje swoją sumę.
     """
+    # GI-I38: te same powiązania co w wydaniu: ważne na jego koniec, bez wycofanych wcześniej przez źródło
+    valid, valid_params = store.link_valid_clause('links', feed['window']['effective_until'])
     for case in feed['cases']:
         keys = set(case.get('linked_records', []))
         if case.get('anchor') and not case['case_id'].startswith('gi-case:stat:'):
@@ -34,7 +36,7 @@ def package_cases(feed, store):
         for key in keys:
             record = store.record_at(key, feed['window']['effective_until'])
             sources[key] = [record['source_id']] if record else sorted({row[0] for row in store.db.execute(
-                'SELECT source_id FROM links WHERE (from_id=? OR to_id=?) AND first_seen_at<=?', (key, key, feed['window']['effective_until']))})
+                'SELECT source_id FROM links WHERE (from_id=? OR to_id=?) AND %s' % valid, (key, key, *valid_params))})
         yield {**case, '_record_sources': sources}
 
 

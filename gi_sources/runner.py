@@ -236,7 +236,8 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         counters["requests"] = budget.requests
         counters["bytes_fetched"] = budget.bytes
         changed = bool(counters["records_new"] or counters["records_revised"] or
-                       counters["observations_new"] or counters["observations_revised"] or ctx.observations_metadata)
+                       counters["observations_new"] or counters["observations_revised"] or ctx.observations_metadata or
+                       ctx.links_retracted)
         if status == "OK":
             if ctx.partial_reason:
                 status = "PARTIAL"
@@ -248,6 +249,8 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         notes = dict(ctx.notes)
         if ctx.observations_metadata:
             notes["observations_metadata_updated"] = ctx.observations_metadata   # GI-I27: not a correction, but stored
+        if ctx.links_retracted:
+            notes["links_retracted"] = ctx.links_retracted     # GI-I38: links no longer stated by a complete record
         if budget.expired:
             notes["time_budget_seconds"] = limits.max_fetch_seconds
         if ctx.partial_reason:

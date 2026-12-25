@@ -380,7 +380,7 @@ class Restore(Base):
         self.assertEqual({k: v for k, v in r['summary'].items() if k != 'tables'},
                          {'restore': 'restore-file', 'restored_at': r['at'], 'data_at': '2026-12-05T10:00:00Z', 'db_bytes': len(good),
                           'stored_bytes': sum(p['bytes'] for p in r['store']['parts']), 'parts': len(r['store']['parts']),
-                          'extra_tables': []}, 'liczby odtworzonej kopii, nie zastąpionej generacji')
+                          'extra_tables': ['link_periods']}, 'liczby odtworzonej kopii, nie zastąpionej generacji')   # GI-I38
         self.assertEqual((r['summary']['tables']['runs'], r['summary']['tables']['series']), (1, 1))
         self.assertEqual(r['size_state'], dbstore.size_alarm(0, r['store']['stored_bytes'], 'xz-ab'))
 
