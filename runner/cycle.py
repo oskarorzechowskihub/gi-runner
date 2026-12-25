@@ -60,8 +60,8 @@ kalendarza (został zwykły odstęp). Statusy, porażki i exit bez zmian.
 Ciche źródła w podsumowaniu (`silent`, zawsze, także puste): {źródło: {last_success_at, limit_h, failures, code}} — włączone
 źródło bez udanego odczytu dłużej, niż wynosi jego własna granica świeżości (ta sama co w pakiecie dnia). Pojedyncza porażka
 wraca sama w następnych cyklach, więc nie trafia tutaj; zgłoszenie dla właściciela prowadzi tools/gi_dispatcher_watch.py.
-Telemetria w podsumowaniu (`telemetry`, 30 dni): skuteczność i świeżość każdego źródła, powroty po awariach i mapa zapisanych
-terminów z dziennika w bazie (runner/telemetry.py). Kod wyjścia i statusy bez zmian: to pomiar, nie ocena cyklu.
+Telemetria w podsumowaniu (`telemetry`, 30 dni): skuteczność i świeżość każdego źródła, powroty po awariach i lista zapisanych
+cykli z dziennika w bazie (runner/telemetry.py). Kod wyjścia i statusy bez zmian: to pomiar, nie ocena cyklu.
 """
 import gzip, hashlib, json, math, os, sqlite3, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
@@ -603,7 +603,7 @@ def main() -> int:
     except Exception as error:  # noqa: BLE001
         summary['silent_error'] = type(error).__name__
     try:  # pomiar nie może zmienić wyniku cyklu ani zapisu
-        summary['telemetry'] = telemetry.measure(DB)
+        summary['telemetry'] = telemetry.measure(DB, datetime.now(timezone.utc) - timedelta(seconds=time.monotonic() - started))
     except Exception as error:  # noqa: BLE001
         summary['telemetry_error'] = type(error).__name__
     # pakiet dzienny (raz na datę warszawską, po zamknięciu dnia redakcyjnego)

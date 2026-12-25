@@ -61,10 +61,11 @@ Dawny wskaźnik zostaje: ile przebiegów z ostatnich 24 h, 7 i 30 dni skończył
 i przyczyna każdego nieudanego z ostatnich 24 h. Obok, na tym samym zbiorze przebiegów, stoi podział z decyzji właściciela
 z 25 XII 2026 (R52-GI-158): niezawodność silnika osobno, kompletność informacji osobno. Mianownikiem są tu wszystkie oczekiwane
 cykle (co 15 min), także nieuruchomione, a zapis potwierdza dziennik w bazie (pole `telemetry` wiersza cyklu, runner/telemetry.py),
-nie sam kod wyjścia. Stan każdego terminu:
+nie sam kod wyjścia. Każdy przebieg odpowiada tylko za swój wpis. Stan każdego terminu:
 
-- SUCCESS: dane są w bazie i odpowiedziało każde zapytane źródło; RECOVERED: to samo, pierwszy raz po przerwie i na tym samym kodzie;
-- DEGRADED: dane są w bazie, a zewnętrzne źródło nie odpowiedziało, ograniczyło ruch albo oddało część danych. Silnik zadziałał,
+- SUCCESS: dane są w bazie, zapytane źródła odpowiedziały w całości i żadne inne nie czeka na ponowienie po awarii; RECOVERED: to samo,
+  pierwszy raz po przerwie i na tym samym kodzie;
+- DEGRADED: dane są w bazie, a zewnętrzne źródło nie odpowiedziało, ograniczyło ruch, oddało część danych albo po awarii czeka na ponowienie. Silnik zadziałał,
   informacja jest niepełna, więc liczy się do niezawodności silnika, a do pełnego sukcesu informacyjnego nie;
 - FAILED: danych nie zapisano albo porażka była po stronie GI (nieczytelny format, własna blokada, błąd wewnętrzny);
 - EMPTY: cykl się odbył, ale nie zostawił w bazie żadnych danych (nic nie było należne, nikt nie odpowiedział albo zapis przepadł);
@@ -131,6 +132,7 @@ FAILED_LOOKBACK = timedelta(hours=24)
 FELL_BACK_ALARM = timedelta(hours=72)   # powrót cyklu do poprzedniej generacji (dbstore.fall_back): zgłoszenie przez 3 doby (przerwy harmonogramu)
 CONTINUITY_HOURS = (24, 168, 720)
 HOURS_NAMES = {24: '24 h', 168: '7 dni', 720: '30 dni'}
+SLOT, SLOT_EPOCH = timedelta(minutes=15), datetime(2026, 1, 1, 0, 7, tzinfo=timezone.utc)      # dyspozytor: minuty 7, 22, 37 i 52
 EARLY = timedelta(minutes=10)   # 29 XI – 25 XII 2026: dyspozytor pomijał termin, gdy poprzedni cykl skończył się mniej niż ok. 10 min wcześniej
 SLOT_STATES = ('SUCCESS', 'RECOVERED', 'DEGRADED', 'EMPTY', 'UNKNOWN', 'FAILED', 'MISSED')      # od najlepszego
 ENGINE_OK = ('SUCCESS', 'RECOVERED', 'DEGRADED')
@@ -391,7 +393,8 @@ def evaluate_storage(github, runs, now):
                      # odmowa zapisu: ten wiersz opisuje bazę, której nie zapisano, więc nie mówi nic o obowiązującej
                      silent=summary['silent'] if isinstance(summary.get('silent'), dict) and summary['size_state'] != 'refused' else None,
                      silent_error=summary.get('silent_error'),
-                     telemetry=summary.get('telemetry'), telemetry_error=summary.get('telemetry_error'))
+                     telemetry=summary.get('telemetry') if summary['size_state'] != 'refused' else None,
+                     telemetry_error=summary.get('telemetry_error') if summary['size_state'] != 'refused' else 'odmowa zapisu: pomiar dotyczy bazy, której nie zapisano')
         if state['size_state'] == 'refused':
             note = summary.get('save_refused') or {}
             waiting = (f'nie pytają źródeł do {note["next_try"]}, chyba że zmieni się kod, limit albo przełącznik'
@@ -493,73 +496,99 @@ def failure_cause(github, run):
     return found
 
 
-def slot_marks(telemetry):
-    """(początek, długość terminu, znaki terminów) z pola `telemetry`. Zły zapis to ValueError, nie zero."""
+def journal_cycles(telemetry):
+    """(od kiedy, do kiedy, [(minuta, znak)]) zapisanych cykli z pola `telemetry`. Zły zapis to ValueError, nie zero."""
     if telemetry['since'] is None:
         raise ValueError('dziennik przebiegów jest pusty')
-    since, until, step = parse_time(telemetry['since']), parse_time(telemetry['until']), timedelta(minutes=telemetry['slot_min'])
-    packed = telemetry['slots']
-    if not re.fullmatch(r'(\d+[SPEXI.])*', packed):
-        raise ValueError('Nieczytelna mapa terminów')
-    marks = ''.join(mark * int(count) for count, mark in re.findall(r'(\d+)(.)', packed))
-    if since + step * len(marks) != until or not marks:
-        raise ValueError('Mapa terminów nie zgadza się z jej okresem')
-    return since, step, marks
+    since, until, packed, found, at = parse_time(telemetry['since']), parse_time(telemetry['until']), telemetry['cycles'], [], 0
+    if not re.fullmatch(r'(\d+[SWPEXI])*', packed):
+        raise ValueError('nieczytelna lista cykli')
+    for gap, mark in re.findall(r'(\d+)(.)', packed):
+        at += int(gap)
+        found.append((since + timedelta(minutes=at), mark))
+    if since >= until or found and found[-1][0] > until:
+        raise ValueError('lista cykli nie zgadza się z jej okresem')
+    return since, until, found
+
+
+def slot_start(when):
+    """Początek terminu, do którego należy chwila: :07, :22, :37 albo :52 (runner/telemetry.py nie zna terminów, tylko cykle)."""
+    return when - (when - SLOT_EPOCH) % SLOT
 
 
 def run_state(conclusion, mark):
-    """Stan jednego przebiegu: wynik z GitHuba (cykl się odbył) zestawiony ze znakiem z bazy (dane są zapisane)."""
-    if conclusion not in ('success',) + FAILED_JOB:
+    """Stan jednego przebiegu: wynik z GitHuba (cykl się odbył) zestawiony z jego własnym wpisem w bazie (dane są zapisane)."""
+    if mark is None or conclusion not in ('success',) + FAILED_JOB:
         return 'UNKNOWN'
     if mark == '.':                                         # brak śladu w bazie
         return 'EMPTY' if conclusion == 'success' else 'FAILED'
-    if mark == 'S':                                         # kod błędu mimo zapisu bez wady: nie rozstrzygamy na korzyść
-        return 'SUCCESS' if conclusion == 'success' else 'UNKNOWN'
-    return {'P': 'DEGRADED', 'E': 'DEGRADED', 'X': 'EMPTY', 'I': 'FAILED'}[mark]
+    if mark in 'SW' and conclusion != 'success':            # kod błędu, choć wszystkie zapytane odpowiedziały: nie rozstrzygamy na korzyść
+        return 'UNKNOWN'
+    return {'S': 'SUCCESS', 'W': 'DEGRADED', 'P': 'DEGRADED', 'E': 'DEGRADED', 'X': 'EMPTY', 'I': 'FAILED'}[mark]
 
 
-def evaluate_engine(runs, telemetry):
-    """Stan każdego oczekiwanego terminu, także tego, w którym nic nie ruszyło, i wskaźniki dla okien CONTINUITY_HOURS."""
-    since, step, marks = slot_marks(telemetry)
-    items, by_slot = [], {}
-    for run in sorted(runs, key=lambda r: r['created_at']):
-        created, done = parse_time(run['created_at']), run.get('status') == 'completed'
+def confirmed_runs(runs, telemetry):
+    """Przebiegi od najstarszego, każdy ze swoim wpisem z bazy: znak, '.' (nic nie zapisał) albo None (dziennik jeszcze go nie obejmuje).
+    Cykle nie idą równolegle (concurrency w gi.yml), więc przebieg pracuje od swojego startu albo od końca poprzedniego."""
+    since, until, found = journal_cycles(telemetry)
+    items, free = [], None
+    for run in sorted(runs, key=lambda r: r.get('run_started_at') or r['created_at']):
+        created, done = parse_time(run.get('run_started_at') or run['created_at']), run.get('status') == 'completed'
         ended = parse_time(run.get('updated_at') or run['created_at']) if done else None
-        first, last = (created - since) // step, ((ended or created) - since) // step
-        touched = [mark for mark in marks[max(first, 0):last + 1] if mark != '.'] if last >= 0 else []
-        item = {'created': created, 'ended': ended, 'sha': run.get('head_sha'), 'conclusion': run.get('conclusion') if done else None,
-                'mark': touched[0] if touched else '.'}
+        works = max(created, free) if free else created
+        items.append({'created': created, 'works': works.replace(second=0, microsecond=0), 'ended': ended, 'sha': run.get('head_sha'),
+                      'conclusion': run.get('conclusion') if done else None, 'mark': '.' if ended and since <= works and ended < until else None})
+        free = max(free or works, ended or works)
+    for minute, mark in found:
+        own = next((i for i in reversed(items) if i['works'] <= minute and (i['ended'] is None or minute <= i['ended'])), None)
+        if own:                                             # wpis bez przebiegu na liście niczego nie poprawia
+            own['mark'] = mark if own['mark'] in (None, '.') else min(own['mark'], mark, key='IXEPWS'.index)
+    for item in items:
         item['state'] = run_state(item['conclusion'], item['mark'])
-        items.append(item)
-        by_slot.setdefault(first, []).append(item)
+    return items
+
+
+def evaluate_engine(runs, telemetry, now):
+    """Stan każdego oczekiwanego terminu do teraz, także tego, w którym nic nie ruszyło, i wskaźniki dla okien CONTINUITY_HOURS."""
+    items, by_slot = confirmed_runs(runs, telemetry), {}
+    for item in items:
+        by_slot.setdefault(slot_start(item['created']), []).append(item)
+    first, until = parse_time(telemetry['since']), parse_time(telemetry['until'])
+    start = slot_start(first) + (SLOT if slot_start(first) < first else timedelta(0))
     slots, outages, broken, sha = [], [], None, None
-    for index in range(len(marks)):
-        start = since + step * index
-        own, early = by_slot.get(index, []), False
+    while start < slot_start(now):
+        own, early = by_slot.get(start, []), False
         if not own:                                         # cykl jeszcze trwał albo skończył się tuż przed terminem
-            own = [item for back in (3, 2, 1) for item in by_slot.get(index - back, [])
+            own = [item for back in (3, 2, 1) for item in by_slot.get(start - SLOT * back, [])
                    if item['ended'] is None or item['ended'] >= start - EARLY][-1:]
             early = bool(own)
         best = min(own, key=lambda item: SLOT_STATES.index(item['state']), default=None)
-        state = best['state'] if best else 'MISSED'
-        if state in ('FAILED', 'MISSED', 'UNKNOWN'):
-            if broken is None:
-                broken = {'at': start, 'sha': sha or (best or {}).get('sha')}
-        elif state in ENGINE_OK:
+        slots.append({'at': start, 'state': best['state'] if best else 'MISSED', 'best': best, 'early': early,
+                      'own_fault': bool(best) and best['state'] == 'FAILED' and best['mark'] == 'I',
+                      'on_time': bool(best) and best['ended'] is not None and best['ended'] <= start + SLOT})
+        start += SLOT
+    # cykl, z którego jest ten pomiar, i następne potwierdzi dopiero kolejny zapis: czekają na niego, zamiast liczyć się jako niewyjaśnione
+    while slots and slots[-1]['best'] and slots[-1]['best']['mark'] is None and slots[-1]['best']['conclusion'] in ('success', None):
+        slots.pop()
+    if not slots:
+        raise ValueError('dziennik nie obejmuje jeszcze żadnego całego terminu')
+    for slot in slots:
+        best = slot['best']
+        if slot['state'] in ('FAILED', 'MISSED', 'UNKNOWN'):
+            broken = broken or {'at': slot['at'], 'sha': sha or (best or {}).get('sha')}
+        elif slot['state'] in ENGINE_OK:                    # EMPTY niczego nie potwierdza: ani nie zaczyna przerwy, ani jej nie kończy
             if broken:
                 same = broken['sha'] == best['sha'] if broken['sha'] else None
-                outages.append({'at': broken['at'], 'minutes': minutes(start - broken['at']), 'same_code': same})
-                state = 'RECOVERED' if same and state == 'SUCCESS' else state
+                outages.append({'at': broken['at'], 'to': slot['at'], 'open': False, 'same_code': same})
+                slot['state'] = 'RECOVERED' if same and slot['state'] == 'SUCCESS' else slot['state']
             broken, sha = None, best['sha']
-        slots.append({'at': start, 'state': state, 'early': early, 'own_fault': bool(best) and state == 'FAILED' and best['mark'] == 'I',
-                      'on_time': bool(best) and best['ended'] is not None and best['ended'] <= start + step})
+    end, windows = slots[-1]['at'] + SLOT, []
     if broken:
-        outages.append({'at': broken['at'], 'minutes': None, 'same_code': None})
-    until, windows = since + step * len(marks), []
+        outages.append({'at': broken['at'], 'to': end, 'open': True, 'same_code': None})
     for hours in CONTINUITY_HOURS:
-        begin = max(since, until - timedelta(hours=hours))
-        inside, ran = [s for s in slots if s['at'] >= begin], [i for i in items if begin <= i['created'] < until and i['ended']]
-        zero, down = [i for i in ran if i['conclusion'] == 'success'], [o for o in outages if o['at'] >= begin]
+        begin = max(slots[0]['at'], end - timedelta(hours=hours))
+        inside, ran = [s for s in slots if s['at'] >= begin], [i for i in items if begin <= i['created'] < min(end, until) and i['mark'] and i['ended']]
+        zero, down = [i for i in ran if i['conclusion'] == 'success'], [o for o in outages if o['to'] > begin]      # także zaczęte przed oknem
         windows.append({'hours': hours, 'since': iso(begin), 'expected': len(inside),
                         'states': {name: sum(s['state'] == name for s in inside) for name in SLOT_STATES},
                         'engine_ok': sum(s['state'] in ENGINE_OK for s in inside), 'informed': sum(s['state'] in INFORMED for s in inside),
@@ -567,14 +596,15 @@ def evaluate_engine(runs, telemetry):
                         'own_fault': sum(s['own_fault'] for s in inside),
                         'exit_zero': len(zero), 'runs': len(ran), 'exit_zero_in_db': sum(i['mark'] != '.' for i in zero),
                         'outages': len(down), 'back_same_code': sum(o['same_code'] is True for o in down),
-                        'back_new_code': sum(o['same_code'] is False for o in down), 'outage_open': sum(o['minutes'] is None for o in down),
-                        'longest_outage_min': max((o['minutes'] for o in down if o['minutes'] is not None), default=None)})
-    return {'until': iso(until), 'windows': windows}
+                        'back_new_code': sum(o['same_code'] is False for o in down), 'outage_open': sum(o['open'] for o in down),
+                        'longest_outage_min': max((minutes(o['to'] - o['at']) for o in down), default=None)})
+    return {'until': iso(end), 'journal': iso(until), 'windows': windows}
 
 
 def evaluate_continuity(github, now, telemetry=None, telemetry_error=None):
     """Telemetria cykli z przebiegów GitHuba i dziennika w bazie; niczego nie zgłasza."""
-    runs = github.cycle_runs(now - timedelta(hours=max(CONTINUITY_HOURS)), now)
+    # doba zapasu: początek najdłuższego okna potrzebuje też przebiegu sprzed niego, a dziennik sięga 30 dni przed ostatnim cyklem
+    runs = github.cycle_runs(now - timedelta(hours=max(CONTINUITY_HOURS) + 24), now)
     day = now - timedelta(hours=24)
     failed = sorted((r for r in runs if r.get('status') == 'completed' and r.get('conclusion') != 'success'
                      and day <= parse_time(r['created_at']) <= now), key=lambda r: r['created_at'], reverse=True)
@@ -584,8 +614,9 @@ def evaluate_continuity(github, now, telemetry=None, telemetry_error=None):
     try:                                                    # bez dziennika zostaje dawny wskaźnik, a brak nowego jest nazwany
         if not isinstance(telemetry, dict):
             raise ValueError(telemetry_error or 'brak pola telemetry w wierszu cyklu')
-        state['engine'] = evaluate_engine(runs, telemetry)
+        state['engine'] = evaluate_engine(runs, telemetry, now)
         state['sources'] = {key: telemetry[key] for key in ('sources', 'fresh', 'recovery')}
+        engine_text(state['engine'], state['sources'])       # zły kształt pola wychodzi tutaj, a nie przy wydruku całości
     except Exception as error:  # noqa: BLE001 — nowa część nie może zabrać dawnego pomiaru
         state['engine'], state['engine_error'] = None, f'{type(error).__name__}: {error}'[:160]
     return state
@@ -602,12 +633,12 @@ def engine_text(engine, sources):
         return f'| {name} | ' + ' | '.join(str(value(w)) for w in windows) + ' |'
     def count(name):
         return lambda w: w['states'][name]
-    lines = [f'\nTelemetria cykli (do {engine["until"]}, oczekiwany cykl co 15 min):\n',
+    lines = [f'\nTelemetria cykli (do {engine["until"]}, dziennik do {engine["journal"]}, oczekiwany cykl co 15 min):\n',
              row('Wskaźnik', lambda w: f'{HOURS_NAMES[w["hours"]]}, od {w["since"][:16].replace("T", " ")}'), '|---|' + '---|' * len(windows),
              row('Niezawodność silnika: dane zapisane, awarie źródeł nazwane', lambda w: percent(w['engine_ok'], w['expected'])),
-             row('Pełny sukces informacyjny: odpowiedziało każde zapytane źródło', lambda w: percent(w['informed'], w['expected'])),
-             row('Terminowość: cykl skończony przed następnym terminem', lambda w: percent(w['on_time'], w['expected'])),
-             row('Integralność: cykle z kodem 0, po których są dane w bazie', lambda w: percent(w['exit_zero_in_db'], w['exit_zero'])),
+             row('Pełny sukces informacyjny: zapytane źródła odpowiedziały w całości, żadne nie czeka po awarii', lambda w: percent(w['informed'], w['expected'])),
+             row('Terminowość, bez względu na wynik: cykl skończony przed następnym terminem', lambda w: percent(w['on_time'], w['expected'])),
+             row('Integralność: cykle z kodem 0, które zostawiły własny wpis w bazie', lambda w: percent(w['exit_zero_in_db'], w['exit_zero'])),
              row('Dawny wskaźnik, te same przebiegi: kod 0', lambda w: percent(w['exit_zero'], w['runs'])),
              row('SUCCESS, pełne', count('SUCCESS')), row('RECOVERED, pierwsze pełne po przerwie', count('RECOVERED')),
              row('DEGRADED, częściowe', count('DEGRADED')),
@@ -617,7 +648,7 @@ def engine_text(engine, sources):
              row('Terminy obsłużone cyklem tuż przed nimi', lambda w: w['early']),
              row('Przerwy silnika: razem / wróciło na tym samym kodzie / po zmianie kodu / trwa',
                  lambda w: f'{w["outages"]} / {w["back_same_code"]} / {w["back_new_code"]} / {w["outage_open"]}'),
-             row('Najdłuższa zakończona przerwa silnika, min', lambda w: '—' if w['longest_outage_min'] is None else w['longest_outage_min']),
+             row('Najdłuższa przerwa silnika (także trwająca), min', lambda w: '—' if w['longest_outage_min'] is None else w['longest_outage_min']),
              '', 'Nowe wiersze to inny sposób liczenia, nie poprawa działania: zmianę w czasie pokazuje tylko porównanie tego samego wiersza.', '']
     if sources:
         fresh, total = sources['fresh']
@@ -626,12 +657,12 @@ def engine_text(engine, sources):
             item = sources['recovery'][key]
             lines.append(f'{name} w 30 dniach: {item["series"]}, zakończone udanym odczytem {item["back"]}, trwa {item["open"]}'
                          + (f'; mediana {item["median_min"]} min, najdłuższa {item["longest_min"]} min.' if item['back'] else '.'))
-        weak = {name: s for name, s in sources['sources'].items() if s['external'] or s['own'] or not s['tries'] or (s['covered'] or 0) < 99}
+        weak = {name: s for name, s in sources['sources'].items() if s['partial'] or s['external'] or s['own'] or not s['tries'] or (s['covered'] or 0) < 99}
         lines += ['', '| Źródło, 30 dni | Pełny odczyt | Częściowy | Awaria źródła | Po stronie GI | Czas ze świeżymi danymi |', '|---|---|---|---|---|---|']
         lines += [f'| {name} | {percent(s["ok"], s["tries"])} | {s["partial"]} | {s["external"]} | {s["own"]} | '
                   + ('brak' if s['covered'] is None else f'{s["covered"]:.1f} %'.replace('.', ',')) + ' |'
                   for name, s in sorted(weak.items(), key=lambda pair: (pair[1]['ok'] + pair[1]['partial']) / max(1, pair[1]['tries']))]
-        lines.append(f'\nBez żadnej porażki: {len(sources["sources"]) - len(weak)} źródeł.')
+        lines.append(f'\nBez porażek i braków: {len(sources["sources"]) - len(weak)} źródeł.')
     return '\n'.join(lines) + '\n'
 
 

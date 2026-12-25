@@ -1,70 +1,94 @@
 """Telemetria źródeł z dziennika przebiegów (tabela `runs`) — tylko odczyt, bez nowych tabel i bez sieci.
 
-Dziennik jest w tej samej bazie co dane, więc widać w nim wyłącznie to, co naprawdę zostało zapisane: cykl, który zebrał dane,
-ale ich nie zapisał, nie zostawia tu śladu. Dlatego pole `slots` służy jako niezależne potwierdzenie zapisu dla
-tools/gi_dispatcher_watch.py, który zestawia je z listą przebiegów GitHuba (tam widać cykle nieudane i nieuruchomione).
+Dziennik jest w tej samej bazie co dane, a cykl zaczyna od pobrania jej z magazynu. Wpis poprzedniego cyklu widać tu więc tylko wtedy,
+gdy jego dane naprawdę zostały zapisane i dały się odczytać. Dlatego pole `cycles` jest niezależnym potwierdzeniem zapisu dla
+tools/gi_dispatcher_watch.py, który zestawia je z listą przebiegów GitHuba (tam widać cykle nieudane i nieuruchomione). Bieżący cykl nie
+jest liczony nigdzie: jego zapis dopiero nastąpi.
 
-Wynik (pole `telemetry` w wierszu cyklu; same nazwy źródeł, liczby i czasy):
-- `slots`: jeden znak na każdy oczekiwany cykl (co 15 min), zakodowane jako „12S1E3S”:
-  S — wszystkie zapytane źródła odpowiedziały; P — któreś oddało część danych (PARTIAL); E — któreś zewnętrzne źródło nie
-  odpowiedziało albo ograniczyło ruch, a inne odpowiedziały; X — zapytano źródła, ale żadne nie oddało danych; I — odpowiedzi nie
-  umiało odczytać albo przerwało ją samo GI (format, własna blokada, błąd wewnętrzny, przebieg bez końca); „.” — brak zapisu.
-  Przy kilku przyczynach zostaje najgorsza: I, potem X, E, P, S. Termin trwającego cyklu nie wchodzi, bo jego zapis dopiero nastąpi;
+Wynik (pole `telemetry` w wierszu cyklu; same nazwy źródeł, liczby i czasy), za okres od `since` do `until`:
+- `cycles`: każdy zapisany cykl jako „minuty od poprzedniego” i znak, np. „1S15W14E” (pierwszy: od `since`):
+  S — odpowiedziały wszystkie zapytane źródła i żadne inne nie czeka na ponowienie po awarii; W — zapytane odpowiedziały, ale inne
+  włączone źródło po swojej ostatniej, nieudanej próbie czeka; P — któreś oddało część danych (PARTIAL albo odrzucone wiersze);
+  E — któreś zewnętrzne źródło nie odpowiedziało albo ograniczyło ruch, a inne odpowiedziały; X — zapytano źródła, ale żadne nie oddało
+  danych; I — odpowiedzi nie umiało odczytać albo przerwało ją samo GI (format, własna blokada, błąd wewnętrzny, przebieg bez końca).
+  Przy kilku przyczynach zostaje najgorsza: I, X, E, P, W, S;
 - `sources`: skuteczność każdego włączonego źródła osobno (próby, udane, częściowe, awarie zewnętrzne i po stronie GI) oraz `covered` —
   procent czasu, w którym jego ostatni udany odczyt mieścił się w granicy świeżości tego źródła;
-- `fresh`: ile włączonych źródeł jest teraz w swojej granicy świeżości;
+- `fresh`: ile włączonych źródeł było w chwili `until` w swojej granicy świeżości;
 - `recovery`: serie porażek źródeł, osobno same awarie zewnętrzne (`external`) i serie z porażką po stronie GI (`own`): ile ich było, ile
   skończyło się udanym odczytem (`back`), ile trwa (`open`) i jak długo trwały. Po serii `external` źródło wraca samo, bo GI ponawia
   próby; przy `own` mogła pomóc poprawka czytnika, a dziennik tego nie rozstrzyga.
 """
 from datetime import datetime, timedelta, timezone
-from itertools import groupby
 from pathlib import Path
 import sqlite3
 
 DAYS = 30
-SLOT = timedelta(minutes=15)
-SLOT_PHASE = timedelta(minutes=7)       # dyspozytor uruchamia cykle o :07, :22, :37 i :52
 OK = ('OK', 'OK_NO_CHANGE')
 EXTERNAL = ('FAILED_SOURCE_UNAVAILABLE', 'FAILED_RATE_LIMITED')     # źródło nie odpowiada albo ogranicza ruch; reszta porażek jest po stronie GI
-WORST = 'IXEPS'
+WORST = 'IXEPWS'
+SAME_CYCLE = timedelta(seconds=30)      # źródła jednego cyklu idą jedno po drugim; między cyklami maszyna startuje od nowa (ponad 40 s)
+MINUTE = timedelta(minutes=1)
 
 
 def parse(value):
     return datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(timezone.utc)
 
 
-def slot_start(stamp):
-    """Początek terminu, do którego należy chwila `stamp`."""
-    zero = datetime(2026, 1, 1, tzinfo=timezone.utc) + SLOT_PHASE
-    return zero + (stamp - zero) // SLOT * SLOT
+def iso(stamp):
+    return stamp.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def kind(status):
-    return 'S' if status in OK else 'P' if status == 'PARTIAL' else 'E' if status in EXTERNAL else 'I'
+def minutes(delta):
+    return delta // MINUTE
 
 
-def slot_map(runs, since, until):
-    """Znak każdego terminu od `since` do `until` (bez niego), zakodowany długościami serii."""
-    seen = {}
+def kind(status, rejected=0):
+    if status in OK:
+        return 'P' if rejected else 'S'
+    return 'P' if status == 'PARTIAL' else 'E' if status in EXTERNAL else 'I'
+
+
+def cycles(runs, names):
+    """[(początek, znak)] kolejnych cykli z przebiegów źródeł w kolejności rozpoczęcia. `names`: włączone źródła."""
+    found, last, group, end = [], {}, {}, None
+
+    def close():
+        kinds = set(group.values())
+        waiting = any(last.get(name) in ('E', 'I') for name in names if name not in group)
+        found.append((start, 'X' if kinds == {'E'} else min(kinds | ({'W'} if waiting else set()), key=WORST.index)))
+        last.update(group)
     for run in runs:
-        seen.setdefault(slot_start(run['start']), set()).add(run['kind'])
-    marks = []
-    at = since
-    while at < until:
-        kinds = seen.get(at, set())
-        marks.append('X' if kinds == {'E'} else min(kinds, key=WORST.index, default='.'))
-        at += SLOT
-    return ''.join(f'{len(list(group))}{mark}' for mark, group in groupby(marks))
+        if end is not None and run['start'] - end > SAME_CYCLE:
+            close()
+            group, end = {}, None
+        if end is None:
+            start = end = run['start']
+        worse = group.get(run['source'], 'S')
+        group[run['source']] = min(worse, run['kind'], key=WORST.index)
+        end = max(end, run['end'] or run['start'])
+    if group:
+        close()
+    return found
 
 
-def covered(runs, limit, since, now):
-    """Procent czasu od `since` do `now`, w którym ostatni udany (także częściowy) odczyt był młodszy niż `limit`. Zaokrąglone w dół."""
-    total = (now - since).total_seconds()
+def packed(found, since):
+    """„minuty od poprzedniego” i znak każdego cyklu; pierwszy liczony od `since`."""
+    text, at = [], 0
+    for start, mark in found:
+        minute = minutes(start - since)
+        text.append(f'{minute - at}{mark}')
+        at = minute
+    return ''.join(text)
+
+
+def covered(runs, limit, since, until):
+    """Procent czasu od `since` do `until`, w którym ostatni udany (także częściowy) odczyt był młodszy niż `limit`. Zaokrąglone w dół."""
+    total = (until - since).total_seconds()
     fresh, edge = 0.0, since
     for run in runs:
         if run['kind'] in 'SP' and run['end']:
-            start, stop = max(edge, run['end']), min(now, run['end'] + limit)
+            start, stop = max(edge, run['end']), min(until, run['end'] + limit)
             if stop > start:
                 fresh += (stop - start).total_seconds()
                 edge = stop
@@ -90,51 +114,46 @@ def recovery(series):
             'median_min': closed[len(closed) // 2] if closed else None, 'longest_min': closed[-1] if closed else None}
 
 
-def measure(path, now=None, days=DAYS):
+def measure(path, until, days=DAYS):
+    """`until`: chwila rozpoczęcia bieżącego cyklu; późniejsze wpisy nie są jeszcze zapisane, więc niczego nie potwierdzają."""
     from gi_sources.registry import build_adapters
     from gi_sources.runner import freshness_limit
-    now = now or datetime.now(timezone.utc)
     adapters = build_adapters()
+    until = until.replace(second=0, microsecond=0)
+    window = iso(until - timedelta(days=days))
     con = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True, timeout=5)
     con.row_factory = sqlite3.Row
     try:
-        states = [dict(row) for row in con.execute('SELECT * FROM source_state WHERE enabled=1 ORDER BY source_id')]
-        # dwa razy dłużej niż okno: ostatni udany odczyt sprzed okna też pokrywa jego początek
-        rows = con.execute('SELECT source_id, started_at, finished_at, status FROM runs '
-                           'WHERE started_at>=? ORDER BY started_at, rowid', ((now - timedelta(days=2 * days)).strftime('%Y-%m-%dT%H:%M:%SZ'),)).fetchall()
-        first = con.execute('SELECT MIN(started_at) FROM runs').fetchone()[0]
+        # czytnik wycofany z programu: nikt go nie pyta
+        states = [row for row in con.execute('SELECT * FROM source_state WHERE enabled=1 ORDER BY source_id') if row['source_id'] in adapters]
+        fields = 'SELECT source_id, started_at, finished_at, status, rejected FROM runs'
+        rows = con.execute(f'{fields} WHERE started_at>=? AND started_at<? ORDER BY started_at, rowid', (window, iso(until))).fetchall()
+        # ostatni wynik i ostatni udany odczyt sprzed okna: pokrywają jego początek, także przy granicy świeżości dłuższej niż okno
+        before = [row for state in states for only in ('', "AND status IN ('OK', 'OK_NO_CHANGE', 'PARTIAL') ") for row in con.execute(
+            f'{fields} WHERE source_id=? AND started_at<? {only}ORDER BY started_at DESC, rowid DESC LIMIT 1', (state['source_id'], window))]
+        first = con.execute('SELECT MIN(started_at) FROM runs WHERE started_at<?', (iso(until),)).fetchone()[0]
     finally:
         con.close()
-    runs = []
-    for row in rows:
-        start = parse(row['started_at'])
-        if start <= now:                                    # czas z przyszłości niczego nie potwierdza
-            runs.append({'source': row['source_id'], 'start': start, 'end': parse(row['finished_at']) if row['finished_at'] else None,
-                         'kind': kind(row['status'])})
+
+    def read(items):
+        return [{'source': row['source_id'], 'start': parse(row['started_at']), 'end': parse(row['finished_at']) if row['finished_at'] else None,
+                 'kind': kind(row['status'], row['rejected'])} for row in items]
+    names = [state['source_id'] for state in states]
     if not first:
-        return {'since': None, 'slots': '', 'sources': {}, 'fresh': [0, len(states)], 'recovery': {}}
-    until, begin = slot_start(now), max(now - timedelta(days=days), parse(first))
-    since = slot_start(begin)
-    since += SLOT if since < begin else timedelta(0)        # pierwszy pełny termin
+        return {'since': None, 'until': iso(until), 'cycles': '', 'sources': {}, 'fresh': [0, len(names)], 'recovery': {}}
+    since = max(parse(window), parse(first)).replace(second=0, microsecond=0)
+    runs, earlier = read(rows), sorted(read(before), key=lambda run: run['start'])
     sources, fresh, series = {}, 0, []
     for state in states:
-        adapter, name = adapters.get(state['source_id']), state['source_id']
-        own = [run for run in runs if run['source'] == name]
-        if adapter is None:                                 # wycofany czytnik: nikt go nie pyta
-            continue
-        limit = timedelta(seconds=freshness_limit(state, adapter))
-        inside = [run for run in own if run['start'] >= begin]
-        counts = [sum(run['kind'] == mark for run in inside) for mark in 'SPEI']
-        opened = max(begin, own[0]['start']) if own else begin      # źródło dodane w trakcie liczy się od pierwszej próby
-        sources[name] = {'tries': len(inside), 'ok': counts[0], 'partial': counts[1], 'external': counts[2], 'own': counts[3],
-                         'covered': covered(own, limit, opened, now)}
-        last = max((run['end'] for run in own if run['kind'] in 'SP' and run['end']), default=None)
-        fresh += last is not None and timedelta(0) <= now - last <= limit
-        series += episodes(inside)
-    return {'since': since.strftime('%Y-%m-%dT%H:%M:%SZ'), 'until': until.strftime('%Y-%m-%dT%H:%M:%SZ'), 'slot_min': SLOT // timedelta(minutes=1),
-            'slots': slot_map(runs, since, until), 'sources': sources, 'fresh': [fresh, len(sources)],
+        name, limit = state['source_id'], timedelta(seconds=freshness_limit(dict(state), adapters[state['source_id']]))
+        own, old = [run for run in runs if run['source'] == name], [run for run in earlier if run['source'] == name]
+        counts = [sum(run['kind'] == mark for run in own) for mark in 'SPEI']
+        opened = since if old or not own else own[0]['start']       # źródło dodane w trakcie liczy się od pierwszej próby
+        sources[name] = {'tries': len(own), 'ok': counts[0], 'partial': counts[1], 'external': counts[2], 'own': counts[3],
+                         'covered': covered(old + own, limit, opened, until)}
+        last = max((run['end'] for run in old + own if run['kind'] in 'SP' and run['end']), default=None)
+        fresh += last is not None and until - last <= limit
+        series += episodes(own)
+    found = [item for item in cycles(earlier + runs, names) if item[0] >= since]
+    return {'since': iso(since), 'until': iso(until), 'cycles': packed(found, since), 'sources': sources, 'fresh': [fresh, len(names)],
             'recovery': {'external': recovery([item for item in series if item[2]]), 'own': recovery([item for item in series if not item[2]])}}
-
-
-def minutes(delta):
-    return int(delta.total_seconds() // 60)

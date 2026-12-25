@@ -137,7 +137,7 @@ class Continuity(unittest.TestCase):
         found = watch.evaluate_continuity(github, NOW)
         self.assertEqual([(w['hours'], w['cycles'], w['ok']) for w in found['windows']], [(24, 1, 1), (168, 1, 1), (720, 3, 2)])
         self.assertIn('30 dni: 2 z 3 z kodem 0 (66,7 %)', watch.continuity_text(found))
-        self.assertEqual(github.asked[0], ('runs', NOW - timedelta(days=30), NOW))
+        self.assertEqual(github.asked[0], ('runs', NOW - timedelta(days=31), NOW))
 
     def test_no_cycles_is_not_a_perfect_score(self):
         text = watch.continuity_text(watch.evaluate_continuity(FakeGitHub([]), NOW))
