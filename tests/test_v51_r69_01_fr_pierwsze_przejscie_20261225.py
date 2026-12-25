@@ -69,6 +69,61 @@ class FirstPassBreak(r61.FederalRegisterBreak):
                 self.assertNotIn(link, self.source.calls)
                 self.clock.advance(7200)
 
+    def interrupt_and_retry(self, *, legacy=False, first=False):
+        # A failed GET consumes the URL. It must not be the only durable copy
+        # of the uncompleted lower bound. Check every ID, not just issue dates.
+        self.per_day = 250
+        start = self.clock.now().date() - timedelta(days=2)
+        if not first:
+            self.assertEqual(self.run_once()[0], "PARTIAL")
+            if legacy:
+                for key in ("pass_started", "pending_from"):
+                    self.store.set_checkpoint(SOURCE, key, None, self.now_text())
+            self.clock.advance(3 * 86400)
+        pattern = r"federalregister\.gov/api/v1/documents"
+        self.source.on(pattern, r61.reply({}, status=503))
+        self.assertNotIn(self.run_once()[0], ("OK", "OK_NO_CHANGE"))
+        self.assertIsNone(self.store.checkpoint(SOURCE, "read_through"))
+        self.source.on(pattern, self.page)
+        self.clock.advance(4 * 86400)
+        self.catch_up()
+        stored = {r[0] for r in self.store.db.execute("SELECT source_record_id FROM records WHERE source_id=?", (SOURCE,))}
+        expected = {d["document_number"] for d in self.issues() if d["publication_date"] >= start.isoformat()}
+        self.assertEqual(len(expected - stored), 0)
+        self.assertIsNone(self.store.checkpoint(SOURCE, "pending_from"))
+        self.clock.advance(7200)
+        self.run_once()
+        self.assertEqual(self.asked_from(), (self.clock.now().date() - timedelta(days=2)).isoformat())
+
+    def test_failed_resume_preserves_first_window(self):
+        self.interrupt_and_retry()
+
+    def test_failed_legacy_resume_preserves_first_window(self):
+        self.interrupt_and_retry(legacy=True)
+
+    def test_failed_first_fetch_does_not_forget_requested_range(self):
+        self.interrupt_and_retry(first=True)
+
+    def test_bad_pass_mark_does_not_certify_an_unread_day(self):
+        self.per_day = 250
+        start = self.clock.now().date()
+        self.assertEqual(self.run_once()[0], "PARTIAL")
+        self.store.set_checkpoint(SOURCE, "pass_started", "2099-12-01", self.now_text())
+        self.clock.advance(4 * 86400)
+        self.catch_up()
+        self.assertLessEqual(self.store.checkpoint(SOURCE, "read_through"), start.isoformat())
+        self.clock.advance(2 * 86400)
+        self.catch_up()
+        self.assertLessEqual(self.weekdays(start, self.clock.now().date()), self.stored_days())
+
+    def test_future_completed_mark_flags_unknown_history_for_one_run(self):
+        self.store.set_checkpoint(SOURCE, "read_through", "2099-12-01", self.now_text())
+        status, notes = self.run_once()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "INVALID_READ_THROUGH"))
+        self.assertEqual(self.asked_from(), (self.clock.now().date() - timedelta(days=2)).isoformat())
+        self.clock.advance(7200)
+        self.assertIn(self.run_once()[0], ("OK", "OK_NO_CHANGE"))
+
     def test_resumed_after_one_day_reads_everything(self) -> None:
         missing, lost, reasons = self.first_pass_cut_then_off(1)
         self.assertEqual((missing, lost), (set(), set()), reasons)

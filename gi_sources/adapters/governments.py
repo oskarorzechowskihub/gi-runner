@@ -130,12 +130,33 @@ class FederalRegisterDocuments(SourceAdapter):
         read, gap = ctx.checkpoint("read_through"), None
         # A first pass cut by the page budget has no completed day. Account for the whole
         # pending window. Never follow a future/impossible window or subtract from date.min.
-        if resume is not None and ctx.checkpoint("pass_started") and (not window or window > today):
+        if resume is not None and (not window or window > today):
             ctx.notes["invalid_resume_window"] = True
             ctx.mark_partial("INVALID_RESUME_WINDOW", retry_early=False)
             since, window = floor, ""
-        elif window and not self._valid_day(read) and ctx.checkpoint("pass_started"):
-            read = (date.fromisoformat(window) - timedelta(days=1)).isoformat()
+        if read is not None and (not self._valid_day(read) or read > today):
+            ctx.mark_partial("INVALID_READ_THROUGH", retry_early=False)
+            # With no usable history keep the configured first-run window.
+            # A pending range, if present, still takes precedence.
+            read = None
+            ctx.set_checkpoint("read_through", None)
+        # A first pass has no completed issue yet. Persist its lower bound
+        # BEFORE consuming the URL or fetching page one. A transport failure
+        # must neither lose this range nor advance the completion mark.
+        if not self._valid_day(read):
+            pending = ctx.checkpoint("pending_from")
+            if not self._valid_day(pending) or pending > today:
+                pending = window if window and window <= today else since
+                ctx.set_checkpoint("pending_from", pending)
+            if pending < floor:
+                # The oldest unconfirmed day is inclusive. Older clients
+                # have no pass_started and discard their expired cursor.
+                restart = since if resume and not ctx.checkpoint("pass_started") else floor
+                gap = {"read_through": (date.fromisoformat(pending) - timedelta(days=1)).isoformat(),
+                       "restarted_from": restart}
+                since = restart
+            else:
+                since = min(since, pending)
         # After a break, re-read the last complete issue. Report any days beyond the 14-day bound.
         if self._valid_day(read) and read < since:
             if read < floor:
@@ -153,8 +174,10 @@ class FederalRegisterDocuments(SourceAdapter):
             if floor <= window <= today:
                 url = resume
                 ctx.notes["resumed"] = True
-                if not ctx.checkpoint("pass_started"):               # V51 R63-02: begun before 0004 — close no later
-                    ctx.set_checkpoint("pass_started", window)   # than its window start
+                started = ctx.checkpoint("pass_started")
+                if not self._valid_day(started) or not window <= started <= today:
+                    # Legacy or damaged mark: certify at most the start of the query.
+                    ctx.set_checkpoint("pass_started", window)
             else:
                 ctx.notes["resume_dropped"] = True
         if url == self.API + "?" + urlencode(params):
@@ -216,7 +239,9 @@ class FederalRegisterDocuments(SourceAdapter):
         elif url:
             ctx.mark_partial("MORE_PAGES")                       # continues next run; never skips silently
         elif not cut:
-            ctx.set_checkpoint("read_through", ctx.checkpoint("pass_started") or today)
+            with ctx.unit():
+                ctx.set_checkpoint("read_through", ctx.checkpoint("pass_started") or today)
+                ctx.set_checkpoint("pending_from", None)
 
     @staticmethod
     def _valid_day(value: object) -> bool:
