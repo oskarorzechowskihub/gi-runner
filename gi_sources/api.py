@@ -22,6 +22,7 @@ from .store import SourceStore, StoreError, is_store_failure, parse_utc, utc_tex
 PREFIX = "/api/gi/v1"
 MAX_LIMIT = 200
 MAX_OFFSET = 100_000
+MAX_AUDIT_OFFSET = 1_000_000
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 # GI-037: one validator for every `since` — ASCII digits, a real calendar day and time, UTC written as Z (no offsets)
 _SINCE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$")
@@ -496,7 +497,8 @@ class Api:
             raise ApiError(400, "INVALID_DATE", "since i until są wymagane (okno pakietu)")
         limit, offset = self.page(query, 100)
         try:
-            return brief_list(store, self.adapters, name=name, since=since, until=until, offset=offset, limit=limit), tuple(self.adapters)
+            page = brief_list(store, self.adapters, name=name, since=since, until=until, offset=offset, limit=limit)
+            return self._bounded_page(page, MAX_OFFSET), tuple(self.adapters)
         except ValueError as error:
             raise ApiError(400, "INVALID_SINCE", str(error)) from error
 
@@ -536,9 +538,18 @@ class Api:
             offset = int(query.get("offset", 0))
         except ValueError as exc:
             raise ApiError(400, "INVALID_PAGING") from exc
-        if not 1 <= limit <= 5000 or not 0 <= offset <= 1_000_000:
+        if not 1 <= limit <= 5000 or not 0 <= offset <= MAX_AUDIT_OFFSET:
             raise ApiError(400, "INVALID_PAGING")
-        return audit_page(store, since=since, limit=limit, offset=offset, schema=schema), ()
+        page = audit_page(store, since=since, limit=limit, offset=offset, schema=schema)
+        return self._bounded_page(page, MAX_AUDIT_OFFSET), ()
+
+    @staticmethod
+    def _bounded_page(page: dict[str, Any], maximum: int) -> dict[str, Any]:
+        # Only the HTTP API caps these offsets. Keep the underlying exporters
+        # unbounded and preserve total so consumers can detect a partial result.
+        if page["next_offset"] is not None and page["next_offset"] > maximum:
+            return {**page, "next_offset": None}
+        return page
 
     def ecosystem_module_status(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         from .audit_export import module_status

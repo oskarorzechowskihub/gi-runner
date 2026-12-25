@@ -70,3 +70,17 @@ class Pages(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertIsNone(body["data"]["next_offset"])
                 self.assertTrue(body["data"]["truncated"])
+
+    def test_counted_routes_keep_totals_at_their_own_caps(self):
+        criteria = {"list": "acts_published", "since": "2026-12-21T00:00:00Z", "until": "2026-12-22T00:00:00Z"}
+        for route, target, cap, extra in (
+                ("/editorial/brief/list", "gi_sources.briefing.brief_list", 100000, criteria),
+                ("/ecosystem/audit", "gi_sources.audit_export.audit_page", 1000000, {})):
+            for offset in (cap-1, cap):
+                data = {"next_offset": offset+1, "offset": offset, "total": cap+3}
+                with self.subTest(route=route, offset=offset), patch(target, return_value=data):
+                    status, body = self.api.get(PREFIX + route, dict(extra, offset=str(offset), limit="1"))
+                    self.assertEqual(status, 200)
+                    self.assertEqual(body["data"]["total"], cap+3)
+                    self.assertEqual(body["data"]["next_offset"], cap if offset < cap else None)
+                    self.assertEqual(self.api.get(PREFIX + route, dict(extra, offset=str(cap+1)))[0], 400)
