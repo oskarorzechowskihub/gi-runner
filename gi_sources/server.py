@@ -12,6 +12,7 @@ import json
 import queue
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 import threading
@@ -285,6 +286,10 @@ class Handler(BaseHTTPRequestHandler):
                             status="ACCEPTED", correlation_id=correlation, subject=subject, app_version=APP_VERSION,
                             detail=detail)
 
+    def _client_reset(self) -> bool:
+        # EOF alone can be a valid HTTP half-close. Only abandon a confirmed reset.
+        return self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == errno.ECONNRESET
+
     def get(self) -> None:
         self.guard()
         route, query = self.params()
@@ -297,7 +302,10 @@ class Handler(BaseHTTPRequestHandler):
                                       "note": "Aplikacja lokalna jednego użytkownika, dostępna tylko z tego komputera."},
                                 extra={"Set-Cookie": "gi_sources_session=%s; Path=/; HttpOnly; SameSite=Strict" % sid})
         if route.startswith(PREFIX + "/"):
-            status, payload = self.server.api.get(route, query)
+            if route == PREFIX + "/search":
+                status, payload = self.server.api.get(route, query, reset=self._client_reset)
+            else:
+                status, payload = self.server.api.get(route, query)
             if status == 200 and route == PREFIX + "/status":
                 payload["data"]["worker"] = self.server.worker.snapshot()
             return self.respond(status, payload)

@@ -132,7 +132,8 @@ class Api:
 
     # ------------------------------------------------------------------ plumbing
 
-    def get(self, path: str, query: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
+    def get(self, path: str, query: Mapping[str, str], *,
+            reset: Callable[[], bool] | None = None) -> tuple[int, dict[str, Any]]:
         if not path.startswith(PREFIX):
             return 404, {"error": "NOT_FOUND"}
         tail = path[len(PREFIX):]
@@ -143,8 +144,19 @@ class Api:
             unknown = set(query) - set(allowed)
             if unknown:
                 return 400, {"error": "UNKNOWN_PARAMETER", "message": ", ".join(sorted(unknown))}
+            interrupted = False
+
+            def cancelled() -> bool:
+                nonlocal interrupted
+                interrupted = reset is not None and reset()
+                return interrupted
+
             try:
+                if reset is not None and cancelled():
+                    raise ConnectionResetError
                 with SourceStore(self.store_path, readonly=True) as store:
+                    if reset is not None:
+                        store.db.set_progress_handler(cancelled, 10000)
                     # Keep counts, rows and source metadata on the same WAL snapshot until close.
                     store.db.execute("BEGIN")
                     data, sources = handler(store, query, *match.groups())
@@ -154,6 +166,8 @@ class Api:
             except StoreError as error:
                 return 503, {"error": error.code, "message": "Magazyn danych nie jest jeszcze gotowy."}
             except sqlite3.DatabaseError as error:
+                if interrupted and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                    raise ConnectionResetError from error
                 if not is_store_failure(error):
                     raise       # to the server, which logs its type and answers 500
                 return 503, {"error": "STORE_ERROR", "message": "Magazyn danych jest chwilowo niedostępny."}
