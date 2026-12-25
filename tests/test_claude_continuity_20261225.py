@@ -96,6 +96,24 @@ class Continuity(unittest.TestCase):
         self.assertIn('przyczyna i zapis bazy nieznane, bez wiersza wyniku', text)
         self.assertNotIn('przebieg 79', text)
 
+    def test_a_failed_cycle_that_saved_its_data_counts_as_saved_not_as_successful(self):
+        runs = [run(5), run(20, 'failure', run_id=77), run(35, 'failure', run_id=78), run(50, 'failure', run_id=79)]
+        github = FakeGitHub(runs, {77: log({'x': 'TIMEOUT'}), 78: log(save_refused={'reason': 'limit'}), 79: OSError('log')})
+        text = watch.continuity_text(watch.evaluate_continuity(github, NOW))
+        self.assertIn('24 h: 1 z 4 z kodem 0 (25,0 %)', text)
+        self.assertIn('- dane z ostatnich 24 h zapisało 2 z 4 cykli; o 1 nie wiadomo\n', text)
+
+    def test_saved_cycles_without_doubt_have_no_remark(self):
+        text = watch.continuity_text(watch.evaluate_continuity(FakeGitHub([run(5), run(20)]), NOW))
+        self.assertIn('- dane z ostatnich 24 h zapisało 2 z 2 cykli\n', text)
+
+    def test_an_interrupted_collection_names_its_code_and_limit(self):
+        github = FakeGitHub([run(20, 'failure', run_id=77), run(35, 'failure', run_id=78)],
+                            {77: log(exit_code=124, timeout_seconds=1260), 78: log(exit_code=1)})
+        text = watch.continuity_text(watch.evaluate_continuity(github, NOW))
+        self.assertIn('zbieranie zakończone kodem 124 po limicie 1260 s, bez nazwy źródła; baza zapisana', text)
+        self.assertIn('zbieranie zakończone kodem 1, bez nazwy źródła; baza zapisana', text)
+
     def test_a_cancelled_cycle_without_a_log_is_named(self):
         github = FakeGitHub([run(20, 'cancelled', run_id=77)], {77: HTTPError('x', 404, 'Not Found', None, None)})
         text = watch.continuity_text(watch.evaluate_continuity(github, NOW))
