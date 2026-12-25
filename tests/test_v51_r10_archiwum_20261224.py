@@ -71,6 +71,27 @@ class ArchiveGaps(unittest.TestCase):
         ready.write_bytes(ready.read_bytes().replace(b'"generation": 5', b'"generation": 6'))
         self.assertEqual(delivery.delivered_state(path), "DAMAGED")
 
+    def test_the_same_ticket_written_with_other_bytes_is_not_the_delivered_one(self):
+        ready = self.folder / "2026-12-05" / drive.EDITORIAL_READY
+        ready.write_text(json.dumps(json.loads(ready.read_bytes())))
+        self.assertEqual(delivery.delivered_state(ready.parent), "DAMAGED")
+
+    def test_a_clock_set_back_does_not_turn_a_good_archive_into_a_damaged_one(self):
+        behind = mock.Mock(wraps=datetime, now=lambda _zone=None: datetime(2026, 1, 1, 12, 0, tzinfo=WARSAW))
+        with mock.patch.object(drive, "datetime", behind), mock.patch.object(delivery, "datetime", behind):
+            self.assertEqual(delivery.archive_gaps(self.folder), {})
+            with self.assertRaises(ValueError):      # dostarczenie nadal czeka na zamknięcie wydania
+                drive.verify_package(self.folder / "2026-12-05", date(2026, 12, 5))
+
+    def test_unexpected_content_of_a_package_file_is_damage_not_a_crash(self):
+        path = self.folder / "2026-12-05"
+        kept = (path / "MANIFEST.json").read_bytes()
+        for raw in (b"[]", b"1", b'{"files": 1}', b"[" * 100000, b"\xff", json.dumps(dict(json.loads(kept), files=[1])).encode(),
+                    kept.replace(b'"cutoff": "2026', b'"cutoff": "99999')):
+            with self.subTest(raw=raw[:30]):
+                (path / "MANIFEST.json").write_bytes(raw)
+                self.assertEqual(delivery.delivered_state(path), "DAMAGED")
+
     def test_complete_delivery_under_wrong_date(self):
         path = (self.folder / "2026-12-05").rename(self.folder / "2026-12-06")
         self.assertEqual(delivery.delivered_state(path), "DAMAGED")
