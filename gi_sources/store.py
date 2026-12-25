@@ -376,6 +376,8 @@ class SourceStore:
     def unit(self) -> Iterator[None]:
         """One atomic unit of work. Nested units join the outer transaction."""
         if self._depth:
+            if not self.db.in_transaction:  # po automatycznym rollbacku zapis byłby niezależny
+                raise sqlite3.OperationalError("TRANSACTION_ABORTED")
             self._depth += 1
             try:
                 yield
