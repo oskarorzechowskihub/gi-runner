@@ -224,9 +224,10 @@ def _readable(folder):
     return present
 
 
-def _foreign(directory):
-    """Czy leży tu coś, czego program nie zapisał."""
-    return any(p.name not in WORK_FILES or p.is_symlink() or not p.is_file() for p in directory.iterdir())
+def _own_files(directory):
+    """Pliki katalogu, jeżeli wszystkie zapisał program; None, gdy leży tu coś jeszcze."""
+    files = list(directory.iterdir())
+    return None if any(p.name not in WORK_FILES or p.is_symlink() or not p.is_file() for p in files) else files
 
 
 def _discard(folder, prefix, *, rotation=False):
@@ -243,10 +244,11 @@ def _discard(folder, prefix, *, rotation=False):
                 if rotation and not any(work.iterdir()):
                     work.rmdir()  # pusty katalog po starszej wersji w folderze kopii
                 continue
-            if _foreign(work):
+            files = _own_files(work)
+            if files is None:
                 left.append(work.name)
                 continue
-            for path in list(work.iterdir()):
+            for path in files:                                   # tylko sprawdzone; dopisany w tej chwili zatrzyma rmdir
                 path.unlink()
             work.rmdir()
         except OSError:
@@ -333,7 +335,7 @@ def _rotate(folder, keep, history):
         if kept(old):                                            # znak położony w czasie sprawdzania pozostałych też działa
             continue
         try:
-            if _foreign(old):                                    # zostaje cała, widoczna i zdatna do odtworzenia
+            if _own_files(old) is None:                          # zostaje cała, widoczna i zdatna do odtworzenia
                 stuck.append(old.name)
                 continue
             _rename(old, old.with_name(f".{old.name}.czesc"))    # najpierw nazwa, potem pliki: po przerwaniu nic nie wygląda jak kopia

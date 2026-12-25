@@ -80,6 +80,14 @@ class AnchorOutsideTheStore(Fixture):
     def test_record_stored_after_the_closing_changes_nothing(self):
         self.assertEqual(len(self.outside("src-a", later="src-b")[0]), 1)
 
+    def test_any_source_with_rights_that_knew_the_number_by_the_closing_is_enough(self):
+        self.store.put_link(Link("p:proces:9", "INITIATED_BY_PRINT", "p:src-a:2", {"rule": "fixture"}), source_id="fixture", now=LINKED)
+        self.assertEqual(len(self.outside("src-a")[0]), 1)
+
+    def test_link_stored_after_the_closing_does_not_open_the_number(self):
+        self.store.put_link(Link("p:src-a:1", "MENTIONS", "p:proces:9", {"rule": "fixture"}), source_id="src-a", now=f"{EDITION}T21:30:00Z")
+        self.assertEqual(self.outside("src-b")[0], [])
+
     def test_number_known_only_from_a_source_without_rights_is_withheld(self):
         cases, pkg = self.outside("src-b")
         self.assertEqual(cases, [])

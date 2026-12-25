@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_claude_v51_kopie_lokalne_20261222 import Store
+from runner import local_copies
 from runner.local_copies import CopyError, FILES, MANIFEST, restore
 
 
@@ -82,6 +83,19 @@ class Cleanup(Store):
         self.assertNotIn("not_removed", restore(self.folder, target))
         self.assertFalse(old.exists())
         self.assertEqual([(work / FILES[0]).read_bytes() for work in (*stay, link)], [b"partial"] * 3)
+
+    def test_file_added_during_the_cleanup_stays(self):
+        work = self.folder / ".gi-0123456789abcdef.czesc"
+        work.mkdir()
+        (work / FILES[0]).write_bytes(b"partial")
+
+        def late(directory, listed=local_copies._own_files):
+            files = listed(directory)
+            (directory / "notatka.txt").write_bytes(b"synthetic")
+            return files
+        with patch.object(local_copies, "_own_files", late):
+            self.assertEqual(self.make()["not_removed"], [work.name])
+        self.assertEqual([path.name for path in work.iterdir()], ["notatka.txt"])
 
     def test_copy_with_an_added_file_stays_whole_and_visible(self):
         self.three_copies()
