@@ -344,7 +344,12 @@ def _rotate(folder, keep, history):
     ours = [copy for copy in present if _ours(copy, history)]
     stay = [copy for copy in ours if kept(copy)]                 # ta zostaje na lata, więc jej uszkodzenie też musi być widoczne
     state = {copy: verdict(copy) for copy in present if copy not in ours[2:] or copy in stay}
-    for old in [copy for copy in ours if copy not in stay][keep:] if all(state[copy] == "OK" for copy in ours[:2]) else []:
+    # Zgodne sumy nie wystarczą, jeżeli restore odmówi otwarcia obu baz.
+    try:
+        safe = all(state[copy] == "OK" and not _schema_problem(copy) for copy in ours[:2])
+    except (CopyError, *UNREADABLE):
+        safe = False
+    for old in [copy for copy in ours if copy not in stay][keep:] if safe else []:
         if kept(old):                                            # znak położony w czasie sprawdzania pozostałych też działa
             continue
         try:
