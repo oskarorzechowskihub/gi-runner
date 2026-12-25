@@ -1009,6 +1009,22 @@ class SourceStore:
         params.append(limit)
         return self._first_seen([dict(row) for row in self.db.execute(sql, params)][::-1])
 
+    def dashboard_points(self, series_id: str, limit: int) -> tuple[list[sqlite3.Row], dict[str, Any] | None]:
+        """Within the API snapshot, expand only the latest numeric point for publication metadata.
+        Keep the same window as observations(): gaps count towards the limit."""
+        rows = self.db.execute(
+            "SELECT period, revision, value, value_text, status_flag FROM observations "
+            "WHERE series_id=? AND is_current=1 ORDER BY period_start DESC,revision DESC LIMIT ?",
+            (series_id, limit))
+        numeric = [row for row in rows if row["value"] is not None]
+        if not numeric:
+            return [], None
+        numeric.reverse()
+        last = numeric[-1]
+        row = self.db.execute("SELECT * FROM observations WHERE series_id=? AND period=? AND revision=?",
+                              (series_id, last["period"], last["revision"])).fetchone()
+        return numeric, self._first_seen([dict(row)])[0]
+
     def _first_seen(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """GI-I27: `first_seen_at` = when GI first read the number this version holds. A later version that only filled in
         or corrected its date/document keeps the number, so it keeps that moment too (recorded_at is the version's own)."""

@@ -14,6 +14,7 @@ Nothing here installs a service or an autostart entry.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import errno
 import json
 import math
@@ -93,7 +94,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--out would replace a SQLite database, its side file or a file that cannot be read to check it")
         with SourceStore(path, readonly=True) as store:
             store.db.execute("BEGIN")
-            count = write_jsonl(export_rows(store, since=args.since, schema=args.schema), Path(args.out))
+            with closing(export_rows(store, since=args.since, schema=args.schema)) as events:
+                count = write_jsonl(events, Path(args.out))
         _print({"contract": args.schema, "events": count, "file": str(Path(args.out).resolve())})
         return 0
 

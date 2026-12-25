@@ -1026,9 +1026,7 @@ class Api:
             if series is None:
                 continue
             sources.add(series["source_id"])
-            points = store.observations(series_id, limit=260 if series["frequency"] == "D" else 60)
-            numeric = [row for row in points if row["value"] is not None]
-            latest = numeric[-1] if numeric else None
+            numeric, latest = store.dashboard_points(series_id, limit=260 if series["frequency"] == "D" else 60)
             previous = numeric[-2] if len(numeric) > 1 else None
             change = unavailable = None
             if latest and previous:

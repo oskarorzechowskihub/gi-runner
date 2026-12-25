@@ -128,6 +128,8 @@ class PortInUse(OSError):
 
 
 class App(ThreadingHTTPServer):
+    # Bursts from local views should not wait for TCP retransmission before accept().
+    request_queue_size = max(16, ThreadingHTTPServer.request_queue_size)
     daemon_threads = True
     allow_reuse_address = False
 
