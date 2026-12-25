@@ -3,6 +3,9 @@
 Every answer carries the state of the sources it is built from, so a reader can
 tell "nothing new" apart from "the source could not be reached". Projections are
 computed on request and never written back to the store.
+
+Paged lists (`next_offset`): null means "this was the last page" only without `truncated`. `truncated: true` means that more
+rows exist past the largest accepted offset; the reader has a partial list and asks for a narrower range (`since`).
 """
 from __future__ import annotations
 
@@ -21,6 +24,8 @@ from .store import SourceStore, StoreError, is_store_failure, parse_utc, utc_tex
 
 PREFIX = "/api/gi/v1"
 MAX_LIMIT = 200
+MAX_OFFSET = 100_000
+MAX_AUDIT_OFFSET = 1_000_000
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 # GI-037: one validator for every `since` — ASCII digits, a real calendar day and time, UTC written as Z (no offsets)
 _SINCE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$")
@@ -199,7 +204,7 @@ class Api:
             offset = int(query.get("offset", 0))
         except ValueError as exc:
             raise ApiError(400, "INVALID_PAGING") from exc
-        if not 1 <= limit <= MAX_LIMIT or not 0 <= offset <= 100_000:
+        if not 1 <= limit <= MAX_LIMIT or not 0 <= offset <= MAX_OFFSET:
             raise ApiError(400, "INVALID_PAGING")
         return limit, offset
 
@@ -235,8 +240,11 @@ class Api:
         return value
 
     @staticmethod
-    def next_offset(offset: int, limit: int, more: bool) -> int | None:
-        return offset + limit if more else None
+    def _continuation(offset: int, limit: int, more: bool) -> dict[str, Any]:
+        # Clamping would repeat rows. Distinguish a capped page from exhaustion.
+        if more and offset + limit > MAX_OFFSET:
+            return {"next_offset": None, "truncated": True}
+        return {"next_offset": offset + limit if more else None}
 
     def today(self) -> date:
         return self.now().astimezone(WARSAW).date()
@@ -312,7 +320,7 @@ class Api:
                 row["document_url"] = urls.get(key)
             else:
                 row["title"], row["document_url"] = series_info.get(key, (key, None))
-        return ({"changes": rows, "limit": limit, "offset": offset, "next_offset": self.next_offset(offset, limit, more)},
+        return ({"changes": rows, "limit": limit, "offset": offset, **self._continuation(offset, limit, more)},
                 tuple(self.adapters))
 
     def events(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
@@ -323,7 +331,7 @@ class Api:
         since = self.since(query.get("since"))
         rows = store.events(since=since, log_class=log_class, limit=limit + 1, offset=offset)
         return ({"events": rows[:limit], "limit": limit, "offset": offset,
-                 "next_offset": self.next_offset(offset, limit, len(rows) > limit)}, ())
+                 **self._continuation(offset, limit, len(rows) > limit)}, ())
 
     def history(self, store: SourceStore, query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         canonical_id = query.get("id", "")
@@ -380,7 +388,7 @@ class Api:
                 f"FROM records WHERE canonical_id IN ({marks})", page)}
             hits = [by_id[key] for key in page]
         return ({"query": query.get("q"), "results": hits, "limit": limit, "offset": offset,
-                 "next_offset": self.next_offset(offset, limit, len(keys) > limit)}, tuple(self.adapters))
+                 **self._continuation(offset, limit, len(keys) > limit)}, tuple(self.adapters))
 
     # (kind, record type, order, cap, range condition, single-day condition) — a long range can hold hundreds of committee
     # sittings (207 for 15 XI-30 XII 2026)
@@ -492,7 +500,8 @@ class Api:
             raise ApiError(400, "INVALID_DATE", "since i until są wymagane (okno pakietu)")
         limit, offset = self.page(query, 100)
         try:
-            return brief_list(store, self.adapters, name=name, since=since, until=until, offset=offset, limit=limit), tuple(self.adapters)
+            page = brief_list(store, self.adapters, name=name, since=since, until=until, offset=offset, limit=limit)
+            return self._bounded_page(page, MAX_OFFSET), tuple(self.adapters)
         except ValueError as error:
             raise ApiError(400, "INVALID_SINCE", str(error)) from error
 
@@ -532,9 +541,18 @@ class Api:
             offset = int(query.get("offset", 0))
         except ValueError as exc:
             raise ApiError(400, "INVALID_PAGING") from exc
-        if not 1 <= limit <= 5000 or not 0 <= offset <= 1_000_000:
+        if not 1 <= limit <= 5000 or not 0 <= offset <= MAX_AUDIT_OFFSET:
             raise ApiError(400, "INVALID_PAGING")
-        return audit_page(store, since=since, limit=limit, offset=offset, schema=schema), ()
+        page = audit_page(store, since=since, limit=limit, offset=offset, schema=schema)
+        return self._bounded_page(page, MAX_AUDIT_OFFSET), ()
+
+    @staticmethod
+    def _bounded_page(page: dict[str, Any], maximum: int) -> dict[str, Any]:
+        # Only the HTTP API caps these offsets: the exporters below stay unbounded, `total` is kept and the page
+        # says `truncated` by the same rule as _continuation.
+        if page["next_offset"] is not None and page["next_offset"] > maximum:
+            return {**page, "next_offset": None, "truncated": True}
+        return page
 
     def ecosystem_module_status(self, store: SourceStore, _query: Mapping[str, str]) -> tuple[Any, tuple[str, ...]]:
         from .audit_export import module_status
