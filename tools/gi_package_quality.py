@@ -286,6 +286,10 @@ def check(pkg: dict, md: str, module_https=None, pl=None, previous=None) -> dict
             if f"- Stan: **{status}** — {rights.get('note')}" not in md:
                 findings["rights_status_missing_in_md"].append(status)
 
+    # --- Wydanie niepełne: źródła, którym katalog praw odebrał profil, nie są w pakiecie. Przyczyna jest w katalogu, nie w generatorze.
+    if outside := pkg.get("excluded", {}).get("sources_without_production_profile"):
+        findings["sources_without_production_profile"] = outside
+
     # --- R39: rejestr praw źródeł — każdy alarm (poza informacyjnymi) podany redakcji w Markdownie
     ledger = pkg.get("source_rights_ledger")
     if ledger is not None:

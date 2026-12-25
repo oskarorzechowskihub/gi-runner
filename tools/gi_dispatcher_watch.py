@@ -269,7 +269,8 @@ def quality_issue_body(state):
     lines += ['', 'Kody i reguły: tools/gi_package_quality.py (te same kontrole co odbiór ręczny odbior_3bc v7.1, liczone '
                   'niezależnie od generatora). Szczegóły (identyfikatory spraw) tylko z oryginału pakietu w prywatnym folderze '
                   'redakcji — log jest publiczny i niesie same liczby.', '',
-              'Co zrobić: każdy kod to wada generatora (gi-runner), powtarzalna przy danych tego rodzaju — przyczyna i poprawka '
+              'Co zrobić: `sources_without_production_profile` to niepełne wydanie, bo katalog praw nie dopuszcza części źródeł — '
+              'sprawdź katalog. Każdy inny kod to wada generatora (gi-runner), powtarzalna przy danych tego rodzaju — przyczyna i poprawka '
               'w kodzie z testem, nie ręczna poprawka wydania. Zgłoszenie zamknie się samo po pakiecie bez znalezisk.']
     return '\n'.join(lines)
 

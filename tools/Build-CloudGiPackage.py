@@ -258,6 +258,8 @@ def main():
     if args.planned_window and feed['window']['since_source'] != 'PLANNED_WINDOW':
         raise ValueError('Generator nie potwierdził okna planowanego.')
     package = build({**feed, 'cases': cases}, policy, production)
+    if package['excluded'].get('sources_without_production_profile') and not package['sources']:
+        raise ValueError('Katalog praw GI nie dopuszcza żadnego rekordu tego wydania, choć rekordy są; pakiet byłby pusty.')
     gaps = []
     # GI-I14: cała skonfigurowana populacja źródeł — źródło bez wiersza stanu nigdy nie było czytane, więc jest luką;
     # źródło wyłączone nie jest w harmonogramie. Stan każdego na chwilę cutoffu, jak w ocenie wydania.

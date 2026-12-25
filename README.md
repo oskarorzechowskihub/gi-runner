@@ -212,9 +212,11 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   nazwie). Nie znika wtedy nigdy i nie liczy się do ośmiu, `status` wymienia ją w `kept_copies`, a jej uszkodzenie jest zgłaszane przy każdej
   następnej kopii. Usunięcie pliku cofa ochronę.
 - Uszkodzona kopia, która nie jest wcześniejszym stanem tej bazy (np. nowsza od tej, z której odtworzono) albo której dziennika
-  nie da się sprawdzić, nie znika sama: każda nowa kopia wymienia ją w `damaged` z kodem 1. Usuń ją dopiero, gdy `status` mówi przy
-  niej `DAMAGED`, a przy nowszej `OK`. `NO_ACCESS` to nie uszkodzenie, tylko brak prawa odczytu (niżej: „Nowy komputer albo Windows
-  od nowa”), i takiej kopii nie usuwaj: może być dobra i jedyna.
+  nie da się sprawdzić, nie znika sama: każda nowa kopia wymienia ją w `damaged` z kodem 1. `DAMAGED` ma też dobra kopia, której
+  katalogowi ktoś zmienił datę w nazwie: prawidłową podaje `slot` w jej `KOPIA.json` (sekundy UTC), a po przywróceniu nazwy znów jest
+  `OK`. Dopóki jest nowsza od pozostałych, `restore` odmawia (`LOCAL_COPY_NAME_DATE`) i podaje właściwą nazwę. Każdą inną usuń dopiero,
+  gdy `status` mówi przy niej `DAMAGED`, a przy nowszej `OK`. `NO_ACCESS` to nie uszkodzenie, tylko brak prawa odczytu (niżej: „Nowy
+  komputer albo Windows od nowa”), i takiej kopii nie usuwaj: może być dobra i jedyna.
 - Kopia, której bajtów system nie oddaje (zły sektor, zerwany udział sieciowy), mogłaby być dobrą kopią innej bazy, więc nowa nie powstaje
   obok niej: `LOCAL_COPY_UNREADABLE` z nazwą w `copies`, a następny kwadrans próbuje od nowa. Jeśli to się powtarza, podłącz dysk
   ponownie, a gdy to nie pomaga, zabierz tę kopię z folderu. Własne kopie nie zatrzymują pracy, choćby kilka naraz przestało się czytać:
