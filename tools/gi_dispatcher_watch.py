@@ -137,6 +137,7 @@ EARLY = timedelta(minutes=10)   # 29 XI – 25 XII 2026: dyspozytor pomijał ter
 SLOT_STATES = ('SUCCESS', 'RECOVERED', 'DEGRADED', 'EMPTY', 'UNKNOWN', 'FAILED', 'MISSED')      # od najlepszego
 ENGINE_OK = ('SUCCESS', 'RECOVERED', 'DEGRADED')
 INFORMED = ('SUCCESS', 'RECOVERED')
+WAITING_SLOTS = 3               # tyle ostatnich terminów może czekać na potwierdzenie z następnego cyklu; dłużej to już brak potwierdzenia
 CYCLE_CHUNK = timedelta(days=7)
 MAX_CYCLE_PAGES = 10            # GitHub oddaje najwyżej 1000 przebiegów na zapytanie; 7 dni to ok. 700
 MAX_CAUSE_LOOKUPS = 12          # logi nieudanych cykli z 24 h: zwykle 0–9, w najgorszej dobie (19 XII 2026) 21
@@ -536,7 +537,7 @@ def confirmed_runs(runs, telemetry):
         created, done = parse_time(run.get('run_started_at') or run['created_at']), run.get('status') == 'completed'
         ended = parse_time(run.get('updated_at') or run['created_at']) if done else None
         works = max(created, free) if free else created
-        items.append({'created': created, 'works': works.replace(second=0, microsecond=0), 'ended': ended, 'sha': run.get('head_sha'),
+        items.append({'id': run.get('id'), 'created': created, 'works': works.replace(second=0, microsecond=0), 'ended': ended, 'sha': run.get('head_sha'),
                       'conclusion': run.get('conclusion') if done else None, 'mark': '.' if ended and since <= works and ended < until else None})
         free = max(free or works, ended or works)
     for minute, mark in found:
@@ -548,8 +549,9 @@ def confirmed_runs(runs, telemetry):
     return items
 
 
-def evaluate_engine(runs, telemetry, now):
-    """Stan każdego oczekiwanego terminu do teraz, także tego, w którym nic nie ruszyło, i wskaźniki dla okien CONTINUITY_HOURS."""
+def evaluate_engine(runs, telemetry, now, reporter=None):
+    """Stan każdego oczekiwanego terminu do teraz, także tego, w którym nic nie ruszyło, i wskaźniki dla okien CONTINUITY_HOURS.
+    `reporter`: przebieg, z którego jest `telemetry`; jego wiersz wyniku mówi, że zapisał bazę, także gdy zgłosił awarię źródła."""
     items, by_slot = confirmed_runs(runs, telemetry), {}
     for item in items:
         by_slot.setdefault(slot_start(item['created']), []).append(item)
@@ -568,7 +570,10 @@ def evaluate_engine(runs, telemetry, now):
                       'on_time': bool(best) and best['ended'] is not None and best['ended'] <= start + SLOT})
         start += SLOT
     # cykl, z którego jest ten pomiar, i następne potwierdzi dopiero kolejny zapis: czekają na niego, zamiast liczyć się jako niewyjaśnione
-    while slots and slots[-1]['best'] and slots[-1]['best']['mark'] is None and slots[-1]['best']['conclusion'] in ('success', None):
+    for _ in range(WAITING_SLOTS):
+        best = slots[-1]['best'] if slots else None
+        if not best or best['mark'] is not None or best['conclusion'] not in ('success', None) and best['id'] != reporter:
+            break
         slots.pop()
     if not slots:
         raise ValueError('dziennik nie obejmuje jeszcze żadnego całego terminu')
@@ -601,7 +606,7 @@ def evaluate_engine(runs, telemetry, now):
     return {'until': iso(end), 'journal': iso(until), 'windows': windows}
 
 
-def evaluate_continuity(github, now, telemetry=None, telemetry_error=None):
+def evaluate_continuity(github, now, telemetry=None, telemetry_error=None, reporter=None):
     """Telemetria cykli z przebiegów GitHuba i dziennika w bazie; niczego nie zgłasza."""
     # doba zapasu: początek najdłuższego okna potrzebuje też przebiegu sprzed niego, a dziennik sięga 30 dni przed ostatnim cyklem
     runs = github.cycle_runs(now - timedelta(hours=max(CONTINUITY_HOURS) + 24), now)
@@ -614,7 +619,7 @@ def evaluate_continuity(github, now, telemetry=None, telemetry_error=None):
     try:                                                    # bez dziennika zostaje dawny wskaźnik, a brak nowego jest nazwany
         if not isinstance(telemetry, dict):
             raise ValueError(telemetry_error or 'brak pola telemetry w wierszu cyklu')
-        state['engine'] = evaluate_engine(runs, telemetry, now)
+        state['engine'] = evaluate_engine(runs, telemetry, now, reporter)
         state['sources'] = {key: telemetry[key] for key in ('sources', 'fresh', 'recovery')}
         engine_text(state['engine'], state['sources'])       # zły kształt pola wychodzi tutaj, a nie przy wydruku całości
     except Exception as error:  # noqa: BLE001 — nowa część nie może zabrać dawnego pomiaru
@@ -1007,7 +1012,7 @@ def main(argv=None, now=None, github=None, out=None):
     # Pomiar na końcu i po zapisaniu podsumowania alarmów: ma najwięcej zapytań, więc nie może zabrać czasu żadnemu alarmowi.
     github.deadline = started + CONTINUITY_DEADLINE_S
     try:
-        continuity = evaluate_continuity(github, now, storage.get('telemetry'), storage.get('telemetry_error'))
+        continuity = evaluate_continuity(github, now, storage.get('telemetry'), storage.get('telemetry_error'), storage.get('run'))
         text = continuity_text(continuity)
     except Exception as error:  # noqa: BLE001 — pomiar nigdy nie przerywa przebiegu; typ błędu trafia do logu
         print(f'::warning::Pomiar ciągłości cykli się nie wykonał: {type(error).__name__}', file=out)

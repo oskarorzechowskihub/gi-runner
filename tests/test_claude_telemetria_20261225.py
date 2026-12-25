@@ -6,7 +6,7 @@ python -m unittest tests.test_claude_telemetria_20261225 -v
 - awaria źródła zostaje w wyniku (DEGRADED), nie znika w sukcesie silnika;
 - dawny wskaźnik (kod 0) jest liczony dalej, z tych samych przebiegów.
 """
-import sqlite3, sys, tempfile, unittest
+import sqlite3, sys, tempfile, time, unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -157,6 +157,18 @@ class Engine(unittest.TestCase):
             self.assertEqual((found['expected'], found['states']['SUCCESS'], found['exit_zero'], found['runs']), (2, 2, 2, 2))
         found = self.day([cycle_run(0), cycle_run(1), cycle_run(2, 'failure')], 'SS', START + SLOT * 3)
         self.assertEqual((found['expected'], found['states']['UNKNOWN']), (3, 1))
+        last = cycle_run(2, 'failure')                                         # jego wiersz mówi, że bazę zapisał: awaria źródła to nie przerwa silnika
+        found = watch.evaluate_engine([cycle_run(0), cycle_run(1), last], journal('SS'), START + SLOT * 3, last['id'])['windows'][0]
+        self.assertEqual((found['expected'], found['engine_ok'], found['outage_open']), (2, 2, 0))
+
+    def test_waiting_for_confirmation_has_an_end(self):
+        runs = [cycle_run(i, 'success' if i < 2 else None, status='completed' if i < 2 else 'queued') for i in range(20)]
+        found = self.day(runs, 'SS', START + SLOT * 20)
+        self.assertEqual((found['expected'], found['states']['UNKNOWN'], found['outage_open']), (17, 15, 1))
+
+    def test_a_run_from_before_the_journal_is_not_called_empty(self):
+        found = {**journal('SS'), 'since': z(START + SLOT), 'until': z(START + SLOT * 2), 'cycles': '1S'}
+        self.assertEqual([i['mark'] for i in watch.confirmed_runs([cycle_run(0), cycle_run(1)], found)], [None, 'S'])
 
     def test_a_break_that_began_before_the_day_is_still_in_it(self):
         runs = [cycle_run(0)] + [cycle_run(i) for i in range(101, 105)]
@@ -257,13 +269,25 @@ class Journal(unittest.TestCase):
         return telemetry.measure(self.path, kw.pop('now', self.NOW), **kw)
 
     def test_each_cycle_has_the_worst_answer_of_its_sources(self):
-        for minutes, status, source in ((0, 'OK', NOAA), (16, 'OK_NO_CHANGE', NOAA), (16.5, 'PARTIAL', AGENDA), (31, 'FAILED_SOURCE_UNAVAILABLE', NOAA),
-                                        (31.5, 'OK', AGENDA), (46, 'FAILED_RATE_LIMITED', NOAA), (61, 'FAILED_SOURCE_FORMAT', NOAA), (61.5, 'OK', AGENDA),
+        for minutes, status, source in ((0, 'OK', NOAA), (16, 'OK_NO_CHANGE', NOAA), (16.3, 'PARTIAL', AGENDA), (31, 'FAILED_SOURCE_UNAVAILABLE', NOAA),
+                                        (31.3, 'OK', AGENDA), (46, 'FAILED_RATE_LIMITED', NOAA), (61, 'FAILED_SOURCE_FORMAT', NOAA), (61.3, 'OK', AGENDA),
                                         (91, 'FAILED_INTERNAL', AGENDA), (106, 'OK', NOAA), (121, 'OK', AGENDA)):
             self.run_at(minutes, status, source, lasts=0.2)
         found = self.measure()
         self.assertEqual((found['since'], found['until']), (z(START), z(self.NOW)))
         self.assertEqual(found['cycles'], '0S16P15E15X15I30I15W15S')
+
+    def test_two_cycles_one_right_after_the_other_stay_apart(self):
+        self.run_at(0, lasts=1)
+        self.run_at(1 + 21 / 60, 'PARTIAL')                                    # najkrótsza prawdziwa przerwa między cyklami: 8 XII 2026
+        self.assertEqual(self.measure()['cycles'], '0S1P')
+
+    def test_an_interrupted_run_does_not_swallow_the_following_cycles(self):
+        self.run_at(0, 'INTERRUPTED', AGENDA, lasts=60)                        # koniec wpisał cykl z minuty 60
+        for minutes in (15, 30, 45):
+            self.run_at(minutes)
+        self.run_at(60, 'OK', AGENDA)
+        self.assertEqual(self.measure()['cycles'], '0I15W15W15W15S')
 
     def test_a_source_waiting_after_an_outage_is_not_hidden_by_the_others(self):
         """Źródło po awarii jest pytane rzadziej. Cykle między próbami odpowiadają, ale informacja nadal jest niepełna."""
@@ -361,6 +385,14 @@ class CycleLine(silent.CycleLine):
         code, line = self.line()
         self.assertEqual((code, sorted(line['telemetry'])[:2]), (0, ['cycles', 'fresh']))
         self.assertLessEqual(line['telemetry']['until'], z(datetime.now(timezone.utc)))         # bieżący cykl nie potwierdza sam siebie
+
+    def test_the_measurement_ends_where_the_cycle_began(self):
+        """Wpisy bieżącego cyklu nie są jeszcze zapisane, więc nie mogą potwierdzić, że zapis się udał."""
+        begun = datetime.now(timezone.utc)
+        with mock.patch.object(cycle, 'silent_sources', side_effect=lambda path: time.sleep(1.5) or {}), \
+                mock.patch.object(cycle.telemetry, 'measure', return_value={}) as measure:
+            self.line()
+        self.assertLess(measure.call_args.args[1] - begun, timedelta(seconds=1.4))
 
     def test_a_broken_telemetry_does_not_change_the_result(self):
         with mock.patch.object(cycle.telemetry, 'measure', side_effect=sqlite3.OperationalError('x')):

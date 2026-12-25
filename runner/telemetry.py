@@ -27,7 +27,7 @@ DAYS = 30
 OK = ('OK', 'OK_NO_CHANGE')
 EXTERNAL = ('FAILED_SOURCE_UNAVAILABLE', 'FAILED_RATE_LIMITED')     # źródło nie odpowiada albo ogranicza ruch; reszta porażek jest po stronie GI
 WORST = 'IXEPWS'
-SAME_CYCLE = timedelta(seconds=30)      # źródła jednego cyklu idą jedno po drugim; między cyklami maszyna startuje od nowa (ponad 40 s)
+SAME_CYCLE = timedelta(seconds=10)      # źródła jednego cyklu idą jedno po drugim: 29 XI – 10 XII 2026 najwyżej 2 s; między cyklami najmniej 21 s
 MINUTE = timedelta(minutes=1)
 
 
@@ -135,8 +135,9 @@ def measure(path, until, days=DAYS):
     finally:
         con.close()
 
-    def read(items):
-        return [{'source': row['source_id'], 'start': parse(row['started_at']), 'end': parse(row['finished_at']) if row['finished_at'] else None,
+    def read(items):    # koniec przerwanego przebiegu wpisuje dopiero następna próba tego źródła, nieraz wiele cykli później: nie jest jego końcem
+        return [{'source': row['source_id'], 'start': parse(row['started_at']),
+                 'end': parse(row['finished_at']) if row['finished_at'] and row['status'] != 'INTERRUPTED' else None,
                  'kind': kind(row['status'], row['rejected'])} for row in items]
     names = [state['source_id'] for state in states]
     if not first:
