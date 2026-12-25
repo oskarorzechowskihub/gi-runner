@@ -426,7 +426,7 @@ def failure_cause(github, run):
         found['reason'] = str(why)[:200] if why else None
         # przy odmowie „generation” to generacja sprzed cyklu, a „exit” to kod samego zbierania (0), nie cyklu
         found['saved'] = isinstance(summary.get('generation'), int) and found['reason'] is None
-        found['collect_exit'] = summary.get('exit')
+        found['collect_exit'], found['collect_limit_s'] = summary.get('exit'), summary.get('timeout_seconds')
     return found
 
 
@@ -455,12 +455,18 @@ def continuity_text(state):
     lines += [f'- {names.get(w["hours"], str(w["hours"]) + " h")}: {share(w["ok"], w["cycles"])}, najdłuższa przerwa między udanymi '
               f'{w["longest_gap_min"]} min' for w in state['windows']]
     lines.append(f'- {state["days"]} dni: {share(state["days_ok"], state["days_cycles"])}')
+    day = next((w for w in state['windows'] if w['hours'] == 24), None)
+    if day and day['cycles']:                       # kod 0 = dane zapisane; przy nieudanym mówi o tym jego wiersz wyniku
+        unread = state['failed_24h_not_read'] + sum(item['saved'] is None for item in state['failed_24h'])
+        lines.append(f'- dane z ostatnich 24 h zapisało {day["ok"] + sum(item["saved"] is True for item in state["failed_24h"])} z {day["cycles"]} cykli'
+                     + (f'; o {unread} nie wiadomo' if unread else ''))
     for item in state['failed_24h']:
         if item['sources'] is None:
             cause = 'przyczyna i zapis bazy nieznane, bez wiersza wyniku' + (f' ({item["error"]})' if item.get('error') else '')
         else:
             named = [f'{name} {code}' for name, code in sorted(item['sources'].items())] + [item['reason']] * bool(item['reason'])
-            cause = ', '.join(named) or 'cykl nie podał źródła ani powodu'
+            limit = f' po limicie {item["collect_limit_s"]} s' if item['collect_limit_s'] is not None else ''
+            cause = ', '.join(named) or f'zbieranie zakończone kodem {item["collect_exit"]}{limit}, bez nazwy źródła'
             cause += '; baza zapisana' if item['saved'] else '; baza NIEZAPISANA'
         lines.append(f'- nieudany {item["created_at"]} (przebieg {item["run"]}, {item["conclusion"]}): {cause}')
     if state['failed_24h_not_read']:
