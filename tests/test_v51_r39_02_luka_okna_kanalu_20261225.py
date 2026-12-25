@@ -64,6 +64,8 @@ class FeedWindowGap(StoreCase):
                 due = self.store.source_state(adapter.source_id)["next_due_at"]
                 self.assertGreaterEqual(due, utc_text(self.clock.now() + timedelta(seconds=adapter().schedule.interval_seconds - 60)))
                 self.clock.advance(3600)
+                self.assertEqual(self.run_adapter(adapter()).status, "OK_NO_CHANGE")   # the same feed again: the gap is reported once
+                self.clock.advance(3600)
 
     def test_runs_that_read_nothing_do_not_hide_the_gap(self) -> None:
         for adapter in ROUTES:
