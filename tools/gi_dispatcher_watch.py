@@ -73,6 +73,7 @@ import json
 import os
 import re
 import sys
+import time as clock
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
@@ -112,6 +113,7 @@ MAX_CYCLE_PAGES = 10            # GitHub oddaje najwyżej 1000 przebiegów na za
 MAX_CAUSE_LOOKUPS = 12          # logi nieudanych cykli z 24 h: zwykle 0–9, w najgorszej dobie (19 XII 2026) 21
 COUNT_DAYS, COUNT_PARTS = 10, 3     # 30 dni w trzech częściach: total_count GitHuba zatrzymuje się na 2500, a 30 dni to ok. 2900
 COUNT_CEILING = 2500
+CONTINUITY_DEADLINE_S = 75        # od startu narzędzia: zadanie ma 2 min, a pomiar nie może doprowadzić do przerwania przebiegu
 FAILED_JOB = ('failure', 'timed_out')   # 'cancelled' to ręczne przerwanie, nie awaria
 
 
@@ -330,6 +332,19 @@ def cycle_summary(log_text):
     return found
 
 
+def last_cycle_line(log_text):
+    """Ostatni wiersz wyniku cyklu (runner/cycle.py) w każdej postaci, także odmowa bez size_state, albo None."""
+    found = None
+    for line in log_text.splitlines():
+        start = min((at for at in (line.find('{"exit"'), line.find('{"error"')) if at >= 0), default=-1)
+        try:
+            item = json.loads(line[start:]) if start >= 0 else None
+        except ValueError:
+            continue
+        found = item if isinstance(item, dict) else found
+    return found
+
+
 def evaluate_storage(github, runs, now):
     """Stan magazynu z najnowszego zakończonego cyklu na main, który zapisał generację (ma wiersz podsumowania)."""
     state = {'checked_at': iso(now), 'checked': False, 'run': None, 'generation': None, 'layout': None,
@@ -394,19 +409,24 @@ def cycle_window(runs, now, hours):
 
 
 def failure_cause(github, run):
-    """Przyczyna nieudanego cyklu z jego wiersza podsumowania. sources None: podsumowania nie ma, więc przyczyna jest nieznana."""
-    found = {'run': run.get('id'), 'created_at': run.get('created_at'), 'sources': None, 'saved': None}
+    """Przyczyna nieudanego cyklu z jego wiersza wyniku. sources None: wiersza nie ma, więc przyczyna i zapis są nieznane."""
+    found = {'run': run.get('id'), 'created_at': run.get('created_at'), 'conclusion': run.get('conclusion'),
+             'sources': None, 'reason': None, 'saved': None}
     try:
         job = next((j for j in github.jobs(run['id']) if j.get('name') == 'cycle'), None)
-        summary = cycle_summary(github.job_log(job['id'])) if job else None
+        summary = last_cycle_line(github.job_log(job['id'])) if job else None
     except Exception as error:  # noqa: BLE001 — nieczytelny log jednego cyklu nie zabiera pomiaru; brak odczytu jest nazwany
         found['error'] = type(error).__name__
         return found
     if summary is not None:
         failed = summary.get('failed')
         found['sources'] = failed if isinstance(failed, dict) else {}
-        found['saved'] = isinstance(summary.get('generation'), int) and not summary.get('save_refused')
-        found['exit'] = summary.get('exit')
+        refused = summary.get('save_refused')
+        why = (refused.get('reason') if isinstance(refused, dict) else refused) or summary.get('error') or summary.get('note')
+        found['reason'] = str(why)[:200] if why else None
+        # przy odmowie „generation” to generacja sprzed cyklu, a „exit” to kod samego zbierania (0), nie cyklu
+        found['saved'] = isinstance(summary.get('generation'), int) and found['reason'] is None
+        found['collect_exit'] = summary.get('exit')
     return found
 
 
@@ -437,11 +457,12 @@ def continuity_text(state):
     lines.append(f'- {state["days"]} dni: {share(state["days_ok"], state["days_cycles"])}')
     for item in state['failed_24h']:
         if item['sources'] is None:
-            cause = 'przyczyna nieznana, bez wiersza podsumowania' + (f' ({item["error"]})' if item.get('error') else '')
+            cause = 'przyczyna i zapis bazy nieznane, bez wiersza wyniku' + (f' ({item["error"]})' if item.get('error') else '')
         else:
-            cause = ', '.join(f'{name} {code}' for name, code in sorted(item['sources'].items())) or f'kod {item.get("exit")}, żadne źródło nie jest wymienione'
+            named = [f'{name} {code}' for name, code in sorted(item['sources'].items())] + [item['reason']] * bool(item['reason'])
+            cause = ', '.join(named) or 'cykl nie podał źródła ani powodu'
             cause += '; baza zapisana' if item['saved'] else '; baza NIEZAPISANA'
-        lines.append(f'- nieudany {item["created_at"]} (przebieg {item["run"]}): {cause}')
+        lines.append(f'- nieudany {item["created_at"]} (przebieg {item["run"]}, {item["conclusion"]}): {cause}')
     if state['failed_24h_not_read']:
         lines.append(f'- nieudane bez odczytanej przyczyny: {state["failed_24h_not_read"]}')
     return '\n'.join(lines) + '\n'
@@ -514,12 +535,15 @@ class GitHub:
     def __init__(self, repo, token=None, api=None):
         self.repo, self.token = repo, token
         self.api = (api or os.environ.get('GITHUB_API_URL') or 'https://api.github.com').rstrip('/')
+        self.deadline = None
 
     def call(self, method, path, payload=None):
         body = self.fetch(method, path, payload)
         return json.loads(body) if body else None
 
     def fetch(self, method, path, payload=None):
+        if self.deadline is not None and clock.monotonic() >= self.deadline:
+            raise TimeoutError('czas pomiaru się skończył')
         headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'gi-dispatcher-watch/1',
                    'X-GitHub-Api-Version': '2022-11-28'}
         data = None
@@ -649,6 +673,7 @@ def act(state, github, dry_run=False, title=TITLE):
 def main(argv=None, now=None, github=None, out=None):
     out = out or sys.stdout
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    started = clock.monotonic()
     parser.add_argument('--dry-run', action='store_true', help='tylko ocena, bez zapisu zgłoszenia')
     args = parser.parse_args(argv)
     now = now or datetime.now(timezone.utc)
@@ -730,6 +755,7 @@ def main(argv=None, now=None, github=None, out=None):
                            f'; działanie: {quality["action"]}.\n')
     write_summary(summary)
     # Pomiar na końcu i po zapisaniu podsumowania alarmów: ma najwięcej zapytań, więc nie może zabrać czasu żadnemu alarmowi.
+    github.deadline = started + CONTINUITY_DEADLINE_S
     try:
         continuity = evaluate_continuity(github, now)
         text = continuity_text(continuity)

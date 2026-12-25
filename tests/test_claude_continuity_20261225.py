@@ -9,10 +9,13 @@ import io, json, os, re, sys, tempfile, unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
+for folder in (ROOT, ROOT / 'tests', ROOT / 'tools'):
+    sys.path.insert(0, str(folder))
 import gi_dispatcher_watch as watch  # noqa: E402
+import test_claude_r50_odmowa_zapisu_20261223 as store  # noqa: E402
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
 
@@ -72,6 +75,10 @@ class Window(unittest.TestCase):
         self.assertEqual(watch.cycle_window([run(24 * 60 - 1)], NOW, 24)['longest_gap_min'], 24 * 60 - 2)
         self.assertEqual(watch.cycle_window([], NOW, 24), {'hours': 24, 'cycles': 0, 'ok': 0, 'longest_gap_min': 24 * 60})
 
+    def test_a_cycle_finished_after_the_reading_does_not_move_the_edge(self):
+        late = {**run(10), 'updated_at': z(NOW + timedelta(minutes=30))}
+        self.assertEqual(watch.cycle_window([late], NOW, 24)['longest_gap_min'], 24 * 60)
+
     def test_a_cancelled_cycle_is_not_a_success(self):
         found = watch.cycle_window([run(20), run(5, 'cancelled')], NOW, 24)
         self.assertEqual((found['cycles'], found['ok']), (2, 1))
@@ -86,14 +93,13 @@ class Continuity(unittest.TestCase):
                          [(77, {'sejm-eli-legal-acts': 'TIMEOUT'}, True), (78, None, None)])
         text = watch.continuity_text(found)
         self.assertIn('sejm-eli-legal-acts TIMEOUT; baza zapisana', text)
-        self.assertIn('przyczyna nieznana, bez wiersza podsumowania', text)
+        self.assertIn('przyczyna i zapis bazy nieznane, bez wiersza wyniku', text)
         self.assertNotIn('przebieg 79', text)
 
-    def test_a_refused_save_is_never_called_saved(self):
-        github = FakeGitHub([run(20, 'failure', run_id=77)], {77: log(exit_code=7, save_refused={'reason': 'size'})})
-        found = watch.evaluate_continuity(github, NOW)
-        self.assertIs(found['failed_24h'][0]['saved'], False)
-        self.assertIn('kod 7, żadne źródło nie jest wymienione; baza NIEZAPISANA', watch.continuity_text(found))
+    def test_a_cancelled_cycle_without_a_log_is_named(self):
+        github = FakeGitHub([run(20, 'cancelled', run_id=77)], {77: HTTPError('x', 404, 'Not Found', None, None)})
+        text = watch.continuity_text(watch.evaluate_continuity(github, NOW))
+        self.assertIn('(przebieg 77, cancelled): przyczyna i zapis bazy nieznane, bez wiersza wyniku (HTTPError)', text)
 
     def test_one_unreadable_log_is_named_and_the_rest_is_measured(self):
         github = FakeGitHub([run(20, 'failure', run_id=77), run(35, 'failure', run_id=78)],
@@ -101,7 +107,7 @@ class Continuity(unittest.TestCase):
         found = watch.evaluate_continuity(github, NOW)
         self.assertEqual(found['failed_24h'][0]['error'], 'OSError')
         self.assertEqual(found['failed_24h'][1]['sources'], {'gus-bdl-statistics': 'RATE_LIMITED'})
-        self.assertIn('bez wiersza podsumowania (OSError)', watch.continuity_text(found))
+        self.assertIn('bez wiersza wyniku (OSError)', watch.continuity_text(found))
 
     def test_causes_beyond_the_limit_are_counted_not_hidden(self):
         runs = [run(m, 'failure', run_id=1000 + m) for m in range(5, 5 + 15 * (watch.MAX_CAUSE_LOOKUPS + 3), 15)]
@@ -132,7 +138,63 @@ class Continuity(unittest.TestCase):
         self.assertNotIn('%', text)
 
 
+class RealOutput(store.Magazyn):
+    """Przyczyna czytana z prawdziwego wydruku runner.cycle na atrapie magazynu, nie z wiersza ułożonego w teście."""
+    def measured(self, code, printed):
+        self.assertNotEqual(code, 0)
+        stamped = '\n'.join('2026-12-25T11:00:01.0000000Z ' + line for line in '\n'.join(printed).splitlines())
+        state = watch.evaluate_continuity(FakeGitHub([run(20, 'failure', run_id=1)], {1: stamped}), NOW)
+        return state['failed_24h'][0], watch.continuity_text(state).strip().splitlines()[-1]
+
+    def assertUnsaved(self, code, printed, reason):
+        found, text = self.measured(code, printed)
+        self.assertIs(found['saved'], False)
+        self.assertIn(reason, text)
+        self.assertTrue(text.endswith('; baza NIEZAPISANA'), text)
+        self.assertNotIn('kod 0', text)
+
+    def test_a_refused_save(self):
+        code, printed, _ = self.cykl(RAW_READ_LIMIT=self.za_maly())
+        self.assertEqual(code, 7)
+        self.assertUnsaved(code, printed, self.notatka()['reason'])
+
+    def test_another_cycle_saved_first(self):
+        current = store.cycle.current_generation
+        with mock.patch.object(store.cycle, 'current_generation', lambda kv: current(kv) + 1):
+            code, printed, _ = self.cykl()
+        self.assertEqual(code, 4)
+        self.assertUnsaved(code, printed, 'ktoś zapisał bazę w trakcie cyklu')
+
+    def test_a_database_rejected_before_the_save(self):
+        with mock.patch.object(store.dbstore, 'check_gi_db', side_effect=store.dbstore.Inconsistent('integrity_check')):
+            code, printed, _ = self.cykl()
+        self.assertEqual(code, 5)
+        self.assertUnsaved(code, printed, 'obraz bazy odrzucony przed zapisem (integrity_check)')
+
+    def test_a_stored_database_that_cannot_be_read(self):
+        with mock.patch.object(store.dbstore, 'load_consistent', side_effect=store.dbstore.Inconsistent('brak części')):
+            code, printed, _ = self.cykl('gzip-legacy')
+        self.assertEqual(code, 3)
+        self.assertUnsaved(code, printed, 'baza w KV niespójna z meta (brak części)')
+
+    def test_the_storage_alarm_still_reads_only_lines_with_a_size(self):
+        with mock.patch.object(store.dbstore, 'check_gi_db', side_effect=store.dbstore.Inconsistent('integrity_check')):
+            _, printed, _ = self.cykl()
+        self.assertIsNotNone(watch.last_cycle_line('\n'.join(printed)))
+        self.assertIsNone(watch.cycle_summary('\n'.join(printed)))
+
+
 class Reading(unittest.TestCase):
+    def test_past_the_deadline_nothing_more_is_asked(self):
+        gh = watch.GitHub('o/r')
+        with mock.patch.object(watch, 'urlopen') as net:
+            net.return_value.__enter__.return_value.read.return_value = b'{"total_count": 5}'
+            self.assertEqual(gh.cycle_count(NOW - timedelta(days=1), NOW, 'success'), 5)
+            gh.deadline = watch.clock.monotonic() - 1
+            with self.assertRaises(TimeoutError):
+                gh.cycle_count(NOW - timedelta(days=1), NOW, 'success')
+        self.assertEqual(net.call_count, 1)
+
     def test_pages_are_read_to_the_end_without_repeats(self):
         gh = watch.GitHub('o/r')
         pages = [[{'id': i} for i in range(100)], [{'id': i} for i in range(98, 150)]]
@@ -168,6 +230,7 @@ class Main(unittest.TestCase):
             return []
 
         def open_alarm(self, title=watch.TITLE):
+            self.asked.append(('alarm', getattr(self, 'deadline', None)))
             return None
 
         def cycle_runs(self, since, until):
@@ -186,8 +249,12 @@ class Main(unittest.TestCase):
 
     def test_the_measurement_comes_last_and_reports_nothing(self):
         runs = [run(m) for m in range(5, 24 * 60, 15)]
-        code, out, summary = self.call(self.Quiet(runs, logs={runs[0]['id']: log(exit_code=0)}))
+        github = self.Quiet(runs, logs={runs[0]['id']: log(exit_code=0)})
+        before = watch.clock.monotonic()
+        code, out, summary = self.call(github)
         self.assertEqual(code, 0)
+        self.assertEqual({a for a in github.asked if a[0] == 'alarm'}, {('alarm', None)}, 'limit czasu dotyczy tylko pomiaru')
+        self.assertTrue(before + 60 < github.deadline < watch.clock.monotonic() + 90, 'zadanie ma 120 s')
         self.assertEqual(json.loads(out.splitlines()[-1])['continuity']['windows'][0], {'hours': 24, 'cycles': 96, 'ok': 96, 'longest_gap_min': 15})
         self.assertLess(summary.index('Dyspozytor i cykle w normie'), summary.index('Ciągłość cykli'))
         self.assertNotIn('::warning::', out)
