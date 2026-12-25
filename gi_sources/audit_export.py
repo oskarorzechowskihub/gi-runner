@@ -295,6 +295,8 @@ def write_jsonl(events: Iterable[Mapping[str, Any]], path: Path) -> int:
             stream.close()
             os.replace(pending, path)
         finally:
-            stream.close()
-            pending.unlink(missing_ok=True)
+            try:
+                stream.close()
+            finally:
+                pending.unlink(missing_ok=True)
     return count
