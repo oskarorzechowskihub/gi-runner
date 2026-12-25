@@ -137,7 +137,7 @@ def build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, n
         for row in store.records("sejm_process", order="COALESCE(source_updated_at, last_changed_at) DESC", limit=LEGISLATION_LIMIT):
             if row["source_id"] not in public:
                 continue
-            cycle = process_lifecycle(store, row, permitted=public.keys())
+            cycle = process_lifecycle(store, row, today=now.astimezone(WARSAW).date(), permitted=public.keys())
             for phase in cycle["phases"]:
                 if phase["source_id"] not in public:
                     phase["source_id"] = None

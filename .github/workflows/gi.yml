@@ -66,8 +66,8 @@ jobs:
       GI_DRIVE_OAUTH: ${{ secrets.GI_DRIVE_OAUTH }}
   dispatcher-watch:
     # Alarm dyspozytora, dostawy, magazynu bazy i jakości pakietu (tools/gi_dispatcher_watch.py): tylko z harmonogramu GitHuba, czyli niezależnie
-    # od zewnętrznego dyspozytora. Bez sekretów; cztery publiczne zgłoszenia (cykle, dostawa, magazyn, jakość pakietu; czasy, identyfikatory
-    # przebiegów, rozmiary i liczby znalezisk według kodu), zamykane same po powrocie do normy.
+    # od zewnętrznego dyspozytora. Bez sekretów; sześć publicznych zgłoszeń (cykle, dostawa, magazyn, powrót do poprzedniej bazy,
+    # jakość pakietu, źródła bez udanego odczytu; nazwy źródeł, czasy, identyfikatory przebiegów, rozmiary i liczby znalezisk według kodu), zamykane same po powrocie do normy.
     # continue-on-error i krótki limit: wynik tego przebiegu decyduje o dostawie (workflow_run), alarm nie może jej zablokować ani opóźnić.
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
     continue-on-error: true

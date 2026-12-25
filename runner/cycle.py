@@ -57,6 +57,9 @@ po awarii hostu źródło dostaje jedną próbę w następnym cyklu zamiast czek
 Rytm źródła w podsumowaniu (`quiet`): {źródło: sekundy do następnego zapytania} dla przebiegów, po których kalendarz źródła
 wydłużył odstęp (np. głosowania Sejmu poza dniami posiedzeń; gi_sources.runner.quiet_delay); `quiet_error`: błąd odczytu
 kalendarza (został zwykły odstęp). Statusy, porażki i exit bez zmian.
+Ciche źródła w podsumowaniu (`silent`, zawsze, także puste): {źródło: {last_success_at, limit_h, failures, code}} — włączone
+źródło bez udanego odczytu dłużej, niż wynosi jego własna granica świeżości (ta sama co w pakiecie dnia). Pojedyncza porażka
+wraca sama w następnych cyklach, więc nie trafia tutaj; zgłoszenie dla właściciela prowadzi tools/gi_dispatcher_watch.py.
 """
 import gzip, hashlib, json, math, os, sqlite3, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
@@ -201,6 +204,32 @@ def backoff_released(path, since: str) -> dict:
                 by = None
             released[str(subject)] = str(by or '?')
         return dict(sorted(released.items()))
+    finally:
+        con.close()
+
+
+def silent_sources(path, now=None) -> dict:
+    """Włączone źródła bez udanego odczytu dłużej niż ich granica świeżości (gi_sources.runner.freshness_limit) — tylko do odczytu.
+    Źródło bez żadnego sukcesu liczy się od pierwszej próby; sukces z datą z przyszłości niczego nie potwierdza (freshness: FUTURE). Źródła spoza kodu (wycofany adapter) nikt nie pyta, więc go tu nie ma."""
+    from gi_sources.registry import build_adapters
+    from gi_sources.runner import FUTURE_TOLERANCE_SECONDS, freshness_limit
+    now, found = now or datetime.now(timezone.utc), {}
+    adapters = build_adapters()
+    con = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    try:
+        for state in con.execute('SELECT s.*, (SELECT MIN(r.started_at) FROM runs r WHERE r.source_id=s.source_id) AS first_try, '
+                                 '(SELECT r.error_code FROM runs r WHERE r.run_id=s.last_run_id) AS last_code '
+                                 'FROM source_state s WHERE s.enabled=1 ORDER BY s.source_id').fetchall():
+            adapter, since = adapters.get(state['source_id']), state['last_success_at'] or state['first_try']
+            if adapter is None or since is None:
+                continue
+            limit = freshness_limit(dict(state), adapter)
+            age = (now - datetime.fromisoformat(since.replace('Z', '+00:00'))).total_seconds()
+            if age > limit or age < -FUTURE_TOLERANCE_SECONDS:
+                found[state['source_id']] = {'last_success_at': state['last_success_at'], 'limit_h': round(limit / 3600),
+                                             'failures': state['consecutive_failures'], 'code': state['last_code']}
+        return found
     finally:
         con.close()
 
@@ -566,6 +595,11 @@ def main() -> int:
                 summary['failed_detail_error'] = type(error).__name__
     except Exception:  # noqa: BLE001
         summary['stdout_bytes'] = len(r.stdout)
+    # źródło, które milczy dłużej niż jego granica: porażki pojedynczych cykli tego nie mówią, a cykl z innymi źródłami jest zielony
+    try:  # diagnoza nie może zmienić wyniku cyklu ani zapisu
+        summary['silent'] = silent_sources(DB)
+    except Exception as error:  # noqa: BLE001
+        summary['silent_error'] = type(error).__name__
     # pakiet dzienny (raz na datę warszawską, po zamknięciu dnia redakcyjnego)
     today, brief_due = brief_clock()
     pending_brief = None    # GI-012: pakiet zbudowany lokalnie; do KV dopiero po kontrolach bazy, przed zatwierdzeniem meta
