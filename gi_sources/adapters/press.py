@@ -72,6 +72,18 @@ def rfc822_utc(value: str | None) -> str | None:
         return None
 
 
+def note_feed_gap(ctx: RunContext, oldest: str | None) -> None:
+    """V51 R39-02: a feed that holds only the newest items (EC 10, Fed 20, Japan 25, GOV.UK 50) shows nothing older than its
+    oldest item. When even that item is newer than the previous successful run (the app was off, the source failed), the
+    items in between may never be read: the run says so (as FCDO_RECENT_FEED_LIMIT), nothing is invented. A silent source
+    is not a gap: the number of items is fixed, so its old items stay in the feed (about 2450 real runs, 25 XI – 10 XII 2026:
+    no false gap; the 13-day break after them: EC and GOV.UK)."""
+    last = (ctx.store.source_state(ctx.adapter.source_id) or {}).get("last_success_at")
+    if oldest and last and oldest > last:
+        ctx.notes["feed_window_gap"] = {"oldest_in_feed": oldest, "previous_success_at": last}
+        ctx.mark_partial("FEED_WINDOW_GAP", retry_early=False)       # reading again would not bring the older items back
+
+
 class FedPressReleases(SourceAdapter):
     source_id = "fed-press-releases"
     title = "Rezerwa Federalna (USA) — komunikaty prasowe"
@@ -94,6 +106,7 @@ class FedPressReleases(SourceAdapter):
         if not items:
             raise SchemaError("EMPTY_FEED", "fed")                   # the Board always lists recent releases
         now = ctx.now_text()
+        accepted, oldest = 0, None
         with ctx.unit():
             for index, item in enumerate(items):
                 where = "fed[%d]" % index
@@ -111,11 +124,16 @@ class FedPressReleases(SourceAdapter):
                 if not slug or not title:
                     ctx.reject(where, "IDENTITY")
                     continue
+                accepted += 1
+                oldest = min(oldest or published, published)
                 ctx.put_record(Record(canonical_id="fed:press:" + slug, record_type="press_release", source_id=self.source_id,
                                       source_record_id=slug, payload={"category": clean_text(item["category"], 80), "geo": "US",
                                                                       "institution": "Federal Reserve Board"},
                                       response_sha256=response.sha256, title=title, document_url=link, api_url=self.FEED,
                                       published_at=published, occurred_at=published, status=clean_text(item["category"], 80)))
+        note_feed_gap(ctx, oldest)
+        if not accepted:
+            ctx.mark_partial("ALL_ROWS_REJECTED")               # V51 R39-01: as GOV.UK — a feed of nothing usable is not "no news"
 
 
 EC_KINDS = {"ip": "komunikat prasowy", "speech": "wystąpienie", "statement": "oświadczenie", "qanda": "pytania i odpowiedzi",
@@ -152,6 +170,7 @@ class EcPressCorner(SourceAdapter):
         if not items:
             raise SchemaError("EMPTY_FEED", "ec")
         now = ctx.now_text()
+        accepted, oldest = 0, None
         with ctx.unit():
             for index, item in enumerate(items):
                 where = "ec[%d]" % index
@@ -169,6 +188,8 @@ class EcPressCorner(SourceAdapter):
                 if not slug or not title:
                     ctx.reject(where, "IDENTITY")
                     continue
+                accepted += 1
+                oldest = min(oldest or published, published)
                 kind = slug.split("_", 1)[0].lower()
                 # The feed gives the same areas in a different order from one fetch to the next (ip_26_2617: DIGAG,AI,TECH
                 # then AI,DIGAG,TECH on 1 XII 2026): stored in feed order, that was a false REVISED and an "update" of the
@@ -182,3 +203,6 @@ class EcPressCorner(SourceAdapter):
                                                                       **({"lists_cut": cut} if cut else {})},
                                       response_sha256=response.sha256, title=title, document_url=link, api_url=self.FEED,
                                       published_at=published, occurred_at=published, status=EC_KINDS.get(kind, kind)))
+        note_feed_gap(ctx, oldest)
+        if not accepted:
+            ctx.mark_partial("ALL_ROWS_REJECTED")               # V51 R39-01: as GOV.UK — a feed of nothing usable is not "no news"

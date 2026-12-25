@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text, link_parts
 from ..store import Record, utc_text
-from .press import rss_items
+from .press import note_feed_gap, rss_items
 
 SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
 _ISO_ZONED = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$")
@@ -53,7 +53,7 @@ class GovUkPressReleases(SourceAdapter):
         if not isinstance(rows, list) or not rows:
             raise SchemaError("ROOT_TYPE", "govuk")
         now = ctx.now_text()
-        accepted = 0
+        accepted, oldest = 0, None
         with ctx.unit():
             for index, row in enumerate(rows):
                 where = "govuk[%d]" % index
@@ -72,12 +72,14 @@ class GovUkPressReleases(SourceAdapter):
                 slug = link.rsplit("/", 1)[-1]
                 orgs = [clean_text(o.get("acronym") or o.get("title"), 60) for o in row.get("organisations") or [] if isinstance(o, dict)]
                 accepted += 1
+                oldest = min(oldest or published, published)
                 ctx.put_record(Record(canonical_id="govuk:news:" + slug, record_type="gov_press_release", source_id=self.source_id,
                                       source_record_id=slug, payload={"institution": "Rząd Wielkiej Brytanii", "geo": "GB",
                                                                       "organisations": [o for o in orgs if o][:6],
                                                                       "excerpt": clean_text(row.get("description"), 400)},
                                       response_sha256=response.sha256, title=title, document_url="https://www.gov.uk" + link,
                                       api_url=self.API, published_at=published, occurred_at=published, status="komunikat prasowy"))
+        note_feed_gap(ctx, oldest)
         if not accepted:
             ctx.mark_partial("ALL_ROWS_REJECTED")               # a page of nothing usable is not "no news"
 
@@ -306,6 +308,7 @@ class JapanPmNews(SourceAdapter):
         if not items:
             raise SchemaError("EMPTY_FEED", "jppm")
         now = ctx.now_text()
+        accepted, oldest = 0, None
         with ctx.unit():
             for index, item in enumerate(items):
                 where = "jppm[%d]" % index
@@ -330,9 +333,14 @@ class JapanPmNews(SourceAdapter):
                 if not title:
                     ctx.reject(where, "IDENTITY")
                     continue
+                accepted += 1
+                oldest = min(oldest or published, published)
                 key = "%s/%s/%s/%s" % path.groups()
                 kind = JP_KINDS.get(path.group(2), path.group(2))
                 ctx.put_record(Record(canonical_id="jppm:" + key, record_type="gov_press_release", source_id=self.source_id,
                                       source_record_id=key, payload={"institution": "Premier Japonii", "geo": "JP", "kind": kind, "cabinet": path.group(1)},
                                       response_sha256=response.sha256, title=title, document_url=item["link"], api_url=self.FEED,
                                       published_at=published, occurred_at=published, status=kind))
+        note_feed_gap(ctx, oldest)
+        if not accepted:
+            ctx.mark_partial("ALL_ROWS_REJECTED")               # V51 R39-01: as GOV.UK — a feed of nothing usable is not "no news"
