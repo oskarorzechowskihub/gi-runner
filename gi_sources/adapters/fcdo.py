@@ -57,7 +57,7 @@ class FcdoAdviceUpdates(SourceAdapter):
         now = datetime.fromisoformat(ctx.now_text())
         since = now - timedelta(days=14)
         oldest = now
-        valid = 0
+        valid = advice = 0
         with ctx.unit():
             for index, row in enumerate(rows):
                 where = f"fcdo[{index}]"
@@ -77,10 +77,15 @@ class FcdoAdviceUpdates(SourceAdapter):
                 valid += 1
                 oldest = min(oldest, updated)
                 link, title = row.get("link"), row.get("title")
+                if isinstance(link, str) and link.startswith(PREFIX):
+                    advice += 1
                 if updated < since or not isinstance(link, str) or not link.startswith(PREFIX):
                     continue
                 country = COUNTRIES.get(link[len(PREFIX):])
-                if not country or not isinstance(title, str) or not title.endswith(" travel advice") or len(title) > 120:
+                if not country:
+                    continue                                   # not one of the selected countries
+                if not isinstance(title, str) or not title.endswith(" travel advice") or len(title) > 120:
+                    ctx.reject(where, "TITLE")                 # V51 R39-07: a selected country's update is reported, not skipped
                     continue
                 key = country + ":" + when
                 ctx.put_record(Record(
@@ -92,6 +97,9 @@ class FcdoAdviceUpdates(SourceAdapter):
                 ))
             if not valid:
                 raise SchemaError("FCDO_NO_VALID_TIMESTAMPS", API)
+            if not advice:
+                # V51 R39-07: every country page of the format moved elsewhere: nothing could be matched, not "no update"
+                raise SchemaError("FCDO_NO_ADVICE_LINKS", API)
         truncated = total > len(rows) if total is not None else len(rows) == CAPACITY
         if truncated and oldest >= since:
             ctx.mark_partial("FCDO_RECENT_FEED_LIMIT")
