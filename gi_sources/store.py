@@ -384,9 +384,9 @@ class SourceStore:
             finally:
                 self._depth -= 1
             return
-        self.db.execute("BEGIN IMMEDIATE")
         self._depth = 1
         try:
+            self.db.execute("BEGIN IMMEDIATE")   # w try: sygnał z czasu czekania na blokadę przychodzi tuż po BEGIN
             yield
             self.db.execute("COMMIT")
         except BaseException:
