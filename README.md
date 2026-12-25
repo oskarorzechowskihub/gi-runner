@@ -213,7 +213,8 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   następnej kopii. Usunięcie pliku cofa ochronę.
 - Uszkodzona kopia, która nie jest wcześniejszym stanem tej bazy (np. nowsza od tej, z której odtworzono) albo której dziennika
   nie da się sprawdzić, nie znika sama: każda nowa kopia wymienia ją w `damaged` z kodem 1. Usuń ją dopiero, gdy `status` mówi przy
-  niej `DAMAGED`, a przy nowszej `OK`. `NO_ACCESS` to nie uszkodzenie, tylko brak prawa odczytu (niżej: „Nowy komputer albo Windows
+  niej `DAMAGED`, a przy nowszej `OK`. `DAMAGED` ma też kopia, której katalogowi ktoś zmienił datę w nazwie:
+  prawidłową podaje `slot` w jej `KOPIA.json` (sekundy UTC), a po przywróceniu nazwy kopia znów jest dobra. `NO_ACCESS` to nie uszkodzenie, tylko brak prawa odczytu (niżej: „Nowy komputer albo Windows
   od nowa”), i takiej kopii nie usuwaj: może być dobra i jedyna.
 - Kopia, której bajtów system nie oddaje (zły sektor, zerwany udział sieciowy), mogłaby być dobrą kopią innej bazy, więc nowa nie powstaje
   obok niej: `LOCAL_COPY_UNREADABLE` z nazwą w `copies`, a następny kwadrans próbuje od nowa. Jeśli to się powtarza, podłącz dysk

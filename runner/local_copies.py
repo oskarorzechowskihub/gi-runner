@@ -19,6 +19,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 
 from gi_sources.registry import DB_NAME, data_dir
 from gi_sources.store import utc_text
@@ -34,7 +35,7 @@ KEEP = "ZACHOWAJ"
 NAME = re.compile(r"gi-\d{8}T\d{4}Z")
 FILES = (DB_NAME, LEDGER)
 WORK_FILES = {MANIFEST, *(name + end for name in FILES for end in ("", "-journal", "-wal", "-shm"))}   # końcówki dodaje SQLite; zostają po zabitym procesie
-UNREADABLE = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)   # ValueError: także napis, którego po uszkodzeniu nie da się zdekodować
+UNREADABLE = (OSError, ValueError, KeyError, TypeError, RecursionError, sqlite3.Error)   # ValueError: także napis, którego nie da się zdekodować; RecursionError: spis z tysiącami nawiasów
 
 
 class CopyError(RuntimeError):
@@ -142,10 +143,20 @@ def _remember(source, folder, names):
             db.executemany("INSERT OR IGNORE INTO known_copies VALUES(?,?)", [(_name(folder), name) for name in names])
 
 
+def _regular(copy, name):
+    # Nie otwieraj dowiązania poza kopię ani np. potoku, który może zablokować odtwarzanie.
+    return stat.S_ISREG((copy / name).lstat().st_mode)
+
+
 def _manifest(copy):
     """Spis kopii. O kopii decydują sumy obu plików; liczby są tylko do pokazania po odtworzeniu, więc nie mają własnej sumy."""
+    if not all(_regular(copy, name) for name in (MANIFEST, *FILES)):
+        raise ValueError(MANIFEST)
     manifest = json.loads((copy / MANIFEST).read_text(encoding="utf-8"))
     if manifest["schema"] != SCHEMA or any(type(manifest[name]) is not int for name in ("slot", "revisions", "observations")):
+        raise ValueError(MANIFEST)
+    # Katalog roboczy nie ma jeszcze daty. Gotowe kopie są sortowane według nazwy.
+    if NAME.fullmatch(copy.name) and taken_at(copy.name).timestamp() != manifest["slot"]:
         raise ValueError(MANIFEST)
     return manifest
 
@@ -155,7 +166,7 @@ def _ours(copy, history):
     kopii, która dalej zbierała osobno. Dziennik nieczytelny albo niezgodny ze swoją sumą: też nie, bo po uszkodzeniu mógłby
     udawać wcześniejszy stan."""
     try:
-        if _digest(copy / LEDGER) != _manifest(copy)["sha256"][LEDGER]:
+        if _manifest(copy)["sha256"][LEDGER] != _digest(copy / LEDGER):
             return False
         with _open(copy / LEDGER) as db:
             own = _history(db)
@@ -190,6 +201,8 @@ def _closed(copy):
     komputera ani to samo po instalacji od nowa. O stanie kopii nic to nie mówi; brak pliku i błąd nośnika oceni check()."""
     try:
         for name in (MANIFEST, *FILES):
+            if not _regular(copy, name):
+                continue
             (local_windows.reader(copy / name) if os.name == "nt" else open(copy / name, "rb")).close()
     except OSError as error:
         return no_access(error)
