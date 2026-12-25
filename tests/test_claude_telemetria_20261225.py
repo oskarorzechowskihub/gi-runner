@@ -196,7 +196,8 @@ class Empty(unittest.TestCase):
 
     class GitHub(continuity.FakeGitHub):
         def __init__(self, runs, answers, began=None):
-            super().__init__(runs, {n: continuity.log(exit_code=0, sources=count) if isinstance(count, int) else count for n, (count, *_) in answers.items()})
+            super().__init__(runs, {n: continuity.log(exit_code=0, **(count if isinstance(count, dict) else {'sources': count})) if isinstance(count, (int, dict)) else count
+                                    for n, (count, *_) in answers.items()})
             self.answers, self.began = answers, began
 
         def scheduled_since(self):
@@ -204,7 +205,8 @@ class Empty(unittest.TestCase):
 
         def jobs(self, run_id):
             _count, start, end = self.answers[run_id]
-            return [{'name': 'cycle', 'id': run_id, 'started_at': z(START + timedelta(minutes=start)), 'completed_at': z(START + timedelta(minutes=end))}]
+            return [{'name': 'dispatcher-watch', 'id': -1, 'started_at': z(START), 'completed_at': z(START + timedelta(days=1))},
+                    {'name': 'cycle', 'id': run_id, 'started_at': z(START + timedelta(minutes=start)), 'completed_at': z(START + timedelta(minutes=end))}]
 
     def measure(self, runs, marks, answers, began=None):
         found = journal(marks)
@@ -215,44 +217,100 @@ class Empty(unittest.TestCase):
         runs = [cycle_run(0), cycle_run(1), cycle_run(2)]
         day, text = self.measure(runs, 'S.S', {runs[1]['id']: (3, 15.3, 16.1)})
         self.assertEqual((day['lost'], day['states']['FAILED'], day['states']['EMPTY'], day['engine_ok'], day['outages']), (1, 1, 0, 2, 1))
-        self.assertIn('mają wpis w bazie | 2 z 3 (66,6 %) |', text)
+        self.assertIn('mają swój wpis w bazie (bez tych, które na pewno nie miały nic do odczytu) | 2 z 3 (66,6 %) |', text)
         self.assertIn('| Zapisy, które przepadły | 1 |', text)
 
     def test_nothing_to_read_is_no_success_and_no_lost_write(self):
         runs = [cycle_run(0), cycle_run(1), cycle_run(2)]
         day, text = self.measure(runs, 'S.S', {runs[1]['id']: (0, 15.3, 16.1)})
         self.assertEqual((day['lost'], day['idle'], day['states']['EMPTY'], day['states']['FAILED'], day['engine_ok'], day['expected']), (0, 1, 1, 0, 2, 3))
-        self.assertIn('mają wpis w bazie | 2 z 2 (100,0 %) |', text)
+        self.assertIn('nic do odczytu) | 2 z 2 (100,0 %) |', text)
+        self.assertIn('| Zapisy, które przepadły | 0 |', text)
         self.assertIn('nic nie było do odczytu) | 1 (1) |', text)
 
     def test_the_entry_belongs_to_the_run_whose_job_was_working(self):
-        """20 XII 2026: przebieg z 16:22 czekał na maszynę do 16:38 i na liście obejmował cykl z 16:37, który w tym czasie zapisał dane."""
+        """20 XII 2026: przebieg z 16:22 czekał na maszynę do 16:38 i na liście obejmował cykl z 16:37, który w tym czasie zapisał dane.
+        Sam nie miał nic do odczytu, a dostawał jego wpis."""
         runs = [cycle_run(0, lasts=17), cycle_run(1, lasts=1), cycle_run(2)]
         marks = [(15, 'S'), (31, 'S')]
-        for job, state, lost in (((7, 15.4, 16.0), 'SUCCESS', 0), ((7, 16.1, 16.9), 'FAILED', 1)):       # drugi: wpis z minuty 15 jest cudzy
-            day, _text = self.measure(runs, marks, {runs[1]['id']: job})
-            self.assertEqual((day['states'][state], day['lost']), (3 if state == 'SUCCESS' else 1, lost))
+        for waited, states, lost in ((0, {'EMPTY': 1, 'SUCCESS': 2}, 0), (5, {'FAILED': 1, 'RECOVERED': 1, 'SUCCESS': 1}, 1)):       # drugi: odczytał i zapis przepadł
+            day, text = self.measure(runs, marks, {runs[0]['id']: (waited, 16.2, 17.1), runs[1]['id']: (7, 15.4, 16.0)})
+            self.assertEqual(({k: v for k, v in day['states'].items() if v}, day['lost'], day['exit_zero_in_db'], day['unread']), (states, lost, 2, 0))
+            self.assertNotIn('nie dało się sprawdzić', text)
 
-    def test_a_log_that_cannot_be_read_settles_nothing(self):
+    def test_two_jobs_in_one_minute_do_not_share_an_entry(self):
+        """17 XII (13:37:17 i 13:37:46) i 23 XII 2026 (16:37:07 i 16:37:51). Dziennik ma dokładność do minuty."""
+        runs = [cycle_run(0), cycle_run(1, late=0.2, lasts=0.5), cycle_run(1, late=0.4, lasts=1.1), cycle_run(2)]
+        jobs = {runs[1]['id']: (3, 15.2, 15.7), runs[2]['id']: (3, 15.8, 16.5)}
+        for marks, lost in (([(1, 'S'), (15, 'S'), (31, 'S')], 1), ([(1, 'S'), (15, 'S'), (15, 'S'), (31, 'S')], 0)):
+            day, _text = self.measure(runs, marks, jobs)
+            self.assertEqual((day['lost'], day['exit_zero_in_db'], day['exit_zero']), (lost, 4 - lost, 4))
+        read = {run: (count, START + timedelta(minutes=a), START + timedelta(minutes=b)) for run, (count, a, b) in jobs.items()}
+        found = watch.confirmed_runs(runs, journal([(1, 'S'), (15, 'E'), (15, 'W'), (31, 'S')]), read)
+        self.assertEqual([i['mark'] for i in found], ['S', 'E', 'W', 'S'])                  # w kolejności, w jakiej pracowały
+
+    def test_a_run_with_nothing_to_read_does_not_take_the_entry_of_the_same_minute(self):
+        """8 XII 2026: przebieg z 20:52:12 odczytał 5 źródeł, następny, z 20:52:53, nie miał nic do odczytu, a dostawał jego wpis."""
+        runs = [cycle_run(0), cycle_run(1, 'failure', late=0.2, lasts=0.6), cycle_run(1, late=0.9, lasts=0.3), cycle_run(2)]
+        day, _text = self.measure(runs, [(1, 'S'), (15, 'I'), (31, 'S')], {runs[1]['id']: (5, 15.3, 15.7), runs[2]['id']: (0, 15.95, 16.2)})
+        self.assertEqual((day['states']['FAILED'], day['own_fault'], day['idle_runs'], day['lost']), (1, 1, 1, 0))
+        self.assertEqual((day['exit_zero_in_db'], day['exit_zero']), (2, 3))
+
+    def test_a_shared_entry_whose_runs_could_not_be_read_is_said(self):
+        runs = [cycle_run(0, lasts=17), cycle_run(1, lasts=1), cycle_run(2)]
+        day, text = self.measure(runs, [(16, 'S'), (31, 'S')], {})
+        self.assertEqual(day['unread'], 2)
+        self.assertIn('a 2 przebiegów nie dało się sprawdzić', text)
+
+    def test_a_run_still_waiting_in_the_queue_owns_nothing(self):
+        """7 XII 2026, 19:22 UTC: przebieg, który nigdy nie dostał maszyny, a kolejne pracowały."""
+        stuck = cycle_run(1, None, status='queued')
+        runs = [cycle_run(0), stuck, cycle_run(2), cycle_run(3)]
+        items = watch.confirmed_runs(runs, journal('S.SS'))
+        self.assertEqual([(i['mark'], i['unclear']) for i in items], [('S', False), (None, False), ('S', False), ('S', False)])
+        self.assertEqual(self.measure(runs, 'S.SS', {})[0]['states']['UNKNOWN'], 1)
+
+    def test_the_worst_answer_of_a_run_with_two_entries_stays(self):
+        runs = [cycle_run(0, lasts=20), cycle_run(1, lasts=8), cycle_run(2)]
+        day, _text = self.measure(runs, [(2, 'E'), (17, 'S'), (31, 'S')], {runs[0]['id']: (2, 0.4, 18.0), runs[1]['id']: (0, 18.5, 19)})
+        self.assertEqual((day['states']['DEGRADED'], day['states']['EMPTY'], day['states']['SUCCESS']), (1, 1, 1))
+
+    def test_what_could_not_be_read_is_said_and_settles_nothing(self):
         runs = [cycle_run(0), cycle_run(1), cycle_run(2)]
-        for answer in ('przerwany log', OSError('x')):
+        for answer in ('przerwany log', OSError('x'), {'sources': None}, {'sources': True}, {'sources': 2.7}, {'sources': -1}, {'note': 'x'},
+                       {'sources': 1, 'deferred': ['a', 'b']}):
             day, text = self.measure(runs, 'S.S', {runs[1]['id']: (answer, 15.3, 16.1)})
-            self.assertEqual((day['lost'], day['idle'], day['states']['EMPTY']), (0, 0, 1))
-            self.assertIn('mają wpis w bazie | 2 z 3 (66,6 %) |', text)
+            self.assertEqual((day['lost'], day['idle'], day['unread'], day['states']['EMPTY']), (0, 0, 1, 1), answer)
+            self.assertIn('nic do odczytu) | 2 z 3 (66,6 %) |', text)
+            self.assertIn('| Zapisy, które przepadły | 0, a 1 przebiegów nie dało się sprawdzić |', text)
+        self.assertEqual(self.measure(runs, 'S.S', {})[0]['unread'], 1)                     # nie odpowiedziała nawet lista zadań
 
-    def test_only_unexplained_successes_are_read_and_the_newest_first(self):
+    def test_a_source_put_off_to_the_next_cycle_was_not_read(self):
+        runs = [cycle_run(0), cycle_run(1), cycle_run(2)]
+        for put_off, lost, idle in ((['a', 'b'], 0, 1), (['a'], 1, 0)):
+            day, _text = self.measure(runs, 'S.S', {runs[1]['id']: ({'sources': 2, 'deferred': put_off}, 15.3, 16.1)})
+            self.assertEqual((day['lost'], day['idle']), (lost, idle))
+
+    def test_only_unclear_runs_are_read_and_the_newest_first(self):
         runs = [cycle_run(0), cycle_run(1), cycle_run(2, 'failure'), cycle_run(3), cycle_run(4)]
         github = self.GitHub(runs, {r['id']: (0, 1, 2) for r in runs})
         items = watch.confirmed_runs(runs, journal('S...S'))
-        self.assertEqual(sorted(watch.read_empty(github, items)), [runs[1]['id'], runs[3]['id']])
-        with mock.patch.object(watch, 'MAX_EMPTY_LOOKUPS', 1):
-            self.assertEqual(sorted(watch.read_empty(github, items)), [runs[3]['id']])
+        self.assertEqual(sorted(watch.read_runs(github, items)), [runs[1]['id'], runs[3]['id']])
+        with mock.patch.object(watch, 'MAX_UNCLEAR_LOOKUPS', 1):
+            self.assertEqual(sorted(watch.read_runs(github, items)), [runs[3]['id']])
 
     def test_no_cycle_was_expected_before_the_schedule_existed(self):
         runs = [cycle_run(2), cycle_run(4)]
         for began, expected, missed in ((None, 5, 3), (START + timedelta(minutes=20), 3, 1)):
             day, _text = self.measure(runs, '..S.S', {}, began)
             self.assertEqual((day['expected'], day['states']['MISSED']), (expected, missed))
+            self.assertEqual('terminów sprzed założenia harmonogramu' in _text, began is not None)
+        self.assertIn('W dzienniku jest też 2 terminów', _text)
+
+    def test_a_schedule_set_up_again_does_not_hide_a_break(self):
+        runs = [cycle_run(i) for i in (0, 1, 6, 7)]
+        day, _text = self.measure(runs, 'SS....SS', {}, START + SLOT * 6)
+        self.assertEqual((day['expected'], day['states']['MISSED']), (8, 4))
 
     def test_the_start_of_the_schedule_comes_from_the_workflow_itself(self):
         github, asked = watch.GitHub('o/r'), []
