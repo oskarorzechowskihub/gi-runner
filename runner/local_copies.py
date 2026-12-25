@@ -2,8 +2,8 @@
 
 Kopia to katalog `gi-<kwadrans UTC>` z bazą źródeł, dziennikiem kwadransów i spisem KOPIA.json. Powstaje pod nazwą roboczą,
 jest odczytywana z dysku i dopiero sprawdzona dostaje swoją nazwę, więc każdy widoczny katalog jest kompletny. Znika tylko
-wcześniejszy stan tej samej bazy, i to dopiero wtedy, gdy dwie jej najnowsze kopie zgadzają się ze swoimi sumami. Kopia, w której
-właściciel położył plik ZACHOWAJ, nie znika nigdy.
+wcześniejszy stan tej samej bazy, i to dopiero wtedy, gdy dwie jej najnowsze kopie zgadzają się ze swoimi sumami i ten program je
+otworzy. Kopia, w której właściciel położył plik ZACHOWAJ, nie znika nigdy.
 """
 from __future__ import annotations
 
@@ -338,7 +338,7 @@ def states(directory, folder):
 
 def _rotate(folder, keep, history):
     """Zostaje `keep` najnowszych kopii tej bazy, każda zachowana przez właściciela (poza tą liczbą) i nic z przerwanych. Dopóki dwie
-    najnowsze nie są dobre, żadna nie znika, a kopia, której historii ta baza nie zawiera, nie znika nigdy. Zwraca nazwy uszkodzonych
+    najnowsze nie są dobre i zgodne z tą wersją programu, żadna nie znika, a kopia, której historii ta baza nie zawiera, nie znika nigdy. Zwraca nazwy uszkodzonych
     i tego, czego nie dało się usunąć."""
     present, stuck = copies(folder), []
     ours = [copy for copy in present if _ours(copy, history)]
