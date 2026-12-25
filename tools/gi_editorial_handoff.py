@@ -288,21 +288,21 @@ def pick(item: dict, keys) -> dict:
 
 
 def build(feed: dict, rights: dict[str, dict], production: set[str] | None = None) -> dict:
-    """production: źródła z profilem PRODUCTION w przypiętym katalogu praw (None = bez katalogu). Korekty danych spoza
-    katalogu są wyłączane i liczone — pieczęć (gi_source_rights.seal) sprawdza je tak samo jak odczyty i zdarzenia."""
-    ok = lambda sid: bool(rights.get(sid, {}).get("public"))  # noqa: E731 — unknown source = not allowed
+    """production: źródła z profilem PRODUCTION w przypiętym katalogu praw (None = bez katalogu). Rekordy źródeł spoza niego
+    są wyłączane i liczone, a pieczęć (gi_source_rights.seal) sprawdza wynik jeszcze raz."""
+    def allowed(sid):                   # unknown source = not allowed
+        return bool(rights.get(sid, {}).get("public")) and (production is None or sid in production)
+
     events = {e["canonical_id"]: e for e in feed["events"]}
     releases = feed["statistics"]["releases"]
     stats_by_id = {s["series_id"]: s for s in releases}
     excluded = {"events_without_rights": 0, "cases_with_restricted_items": 0, "statistics_without_rights": 0, "dates_ahead_without_rights": 0}
     kept_events = []
     for e in feed["events"]:
-        if ok(e["source_id"]) and e["verification"]["status"] != "BLOCKED_RIGHTS":
+        if allowed(e["source_id"]) and e["verification"]["status"] != "BLOCKED_RIGHTS":
             kept_events.append({**pick(e, EVENT_KEYS), "verification": e["verification"]["status"]})
         else:
             excluded["events_without_rights"] += 1
-    def allowed(sid):
-        return ok(sid) and (production is None or sid in production)
 
     def giver(case, key):               # źródło z prawem, od którego pakiet zna ten rekord
         return next((sid for sid in case["_record_sources"].get(key) or () if allowed(sid)), None)
@@ -312,7 +312,7 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
     for c in feed["cases"]:
         members = [events.get(i) or stats_by_id.get(i) for i in c["items"]]
         # GI-I07: the anchor of a case (its identifier and title) follows the same rule as its items
-        if c["verification"] == "BLOCKED_RIGHTS" or any(m is None or not ok(m["source_id"]) for m in members) \
+        if c["verification"] == "BLOCKED_RIGHTS" or any(m is None or not allowed(m["source_id"]) for m in members) \
                 or c.get("anchor_public") is False:
             excluded["cases_with_restricted_items"] += 1
             continue
@@ -345,14 +345,14 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
     def stats(rows):
         out = []
         for s in rows:
-            if ok(s["source_id"]):
+            if allowed(s["source_id"]):
                 out.append({**pick(s, STAT_KEYS), **({"verification": s["verification"]["status"]} if "verification" in s else {})})
             else:
                 excluded["statistics_without_rights"] += 1
         return out
     ahead = []
     for a in feed["dates_ahead"]:
-        if ok(a["source_id"]):
+        if allowed(a["source_id"]):
             ahead.append(pick(a, AHEAD_KEYS))
         else:
             excluded["dates_ahead_without_rights"] += 1
@@ -360,8 +360,12 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
     if production is not None:
         excluded["revisions_without_production_profile"] = sum(1 for s in revisions if s["source_id"] not in production)
         revisions = [s for s in revisions if s["source_id"] in production]
+        # Pominięte źródło ma nazwę: sama liczba nie mówi redakcji, czego dziś brakuje ani że katalog praw może być nieaktualny.
+        rows = (*feed["events"], *releases, *feed["dates_ahead"], *feed["statistics"]["revisions_not_news"])
+        if outside := sorted({r["source_id"] for r in rows if rights.get(r["source_id"], {}).get("public")} - production):
+            excluded["sources_without_production_profile"] = outside
     kept_revisions = stats(revisions)
-    used_sources = sorted(context_sources | {e["source_id"] for e in kept_events} | {s["source_id"] for s in releases if ok(s["source_id"])}
+    used_sources = sorted(context_sources | {e["source_id"] for e in kept_events} | {s["source_id"] for s in releases if allowed(s["source_id"])}
                           | {s["source_id"] for s in kept_revisions} | {a["source_id"] for a in ahead})
     return {
         "contract": CONTRACT, "role": "Wejście GI dla redakcji Świata Dzisiaj (właściciel + Claude, czat „gazety”; cutoff 20:45 Europe/Warsaw). Nie jest wydaniem ani pełnym researchem.",
@@ -411,7 +415,10 @@ def render(pkg: dict) -> str:
     lines += ["- " + r for r in pkg["rules"]] + [""]
     rights = pkg.get("rights_catalog_status")
     if rights:          # INT-002: stan praw wydania widoczny na początku pakietu, także gdy katalogu praw nie przypięto
-        lines += ["## Prawa źródeł", "", "- Stan: **%s** — %s" % (rights["status"], rights["note"]), ""]
+        lines += ["## Prawa źródeł", "", "- Stan: **%s** — %s" % (rights["status"], rights["note"])]
+        if outside := pkg["excluded"].get("sources_without_production_profile"):
+            lines += ["- Bez rekordów z tych źródeł, bo katalog praw nie ma dla nich profilu produkcyjnego: %s." % ", ".join(outside)]
+        lines += [""]
     lines += ledger_lines(pkg.get("source_rights_ledger"))
     repeated = pkg.get("repeated_from_earlier") or []
     if repeated:        # P2-1 (V51): po odtworzeniu starszej kopii bazy zdarzenie albo korekta już dostarczone wracają w pakiecie

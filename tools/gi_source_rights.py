@@ -98,6 +98,8 @@ def seal(view, payload):
                       for row in rows}
     record_sources.update(row["source_id"] for case in package.get("cases", [])
                           for row in case.get("related_earlier", []))
+    # Źródło kotwicy lub powiązania poza pokazaną historią może wystąpić tylko w atrybucji.
+    record_sources.update(row["source_id"] for row in package.get("sources", []))
     if not record_sources <= allowed_sources:
         raise ValueError("Paczka GI zawiera rekord bez zgodnego produkcyjnego profilu praw.")
     # GI-I11: identyfikatory szczegółów niepobranych podlegają tej samej regule co rekordy (same liczby nie są rekordem)

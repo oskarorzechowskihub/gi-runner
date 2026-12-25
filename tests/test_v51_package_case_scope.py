@@ -17,12 +17,12 @@ from test_claude_v51_rights_ledger_20261220 import ROOT, build_cloud, catalog, c
 class Fixture(CaseBase):
     PROJECTION_B = "ALLOW"
 
-    def deliver(self, stage=None):
+    def deliver(self, stage=None, *, first="PRODUCTION", generation=7):
         folder = self.path.parent
         argv = ["Build-CloudGiPackage.py", "--date", EDITION.isoformat(), "--planned-window",
                 "--out", str(folder / "out"), "--repo", str(ROOT), "--tools", str(ROOT / "tools")]
         if stage:
-            raw, digest = catalog_view(**{"src-a": "PRODUCTION", "src-b": stage})
+            raw, digest = catalog_view(**{"src-a": first, "src-b": stage})
             flag = "--rights-catalog"
         else:
             raw = rights.bootstrap_ledger(*catalog(profile("src-a")), "2026-12-15T12:00:00Z", "test")
@@ -31,7 +31,7 @@ class Fixture(CaseBase):
         pin.write_bytes(raw)
         argv += [flag, str(pin), flag + "-sha256", digest]
         self.store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        snapshot = ({"generation": 7, "at": NOW.isoformat()}, self.path.read_bytes())
+        snapshot = ({"generation": generation, "at": NOW.isoformat()}, self.path.read_bytes())
         with patch.object(sys, "argv", argv), patch.object(sys, "path", list(sys.path)), \
                 patch.object(build_cloud, "datetime", clock(NOW)), patch("runner.kv.KV.from_env", return_value=None), \
                 patch.object(build_cloud, "load_consistent", return_value=snapshot), \
