@@ -364,6 +364,11 @@ class SejmVotings(_SejmBase):
                 # max_detail_attempts, so one bad voting never blocks the votes of all the others.
                 self._park(ctx, key, error.code)
                 break
+            if response.status == 200 and self._sheet_short(data):
+                # V51 R37: a list of votes shorter than the result of the same answer is not the sheet: nothing is stored
+                # or erased (replace_votes would drop a complete sheet read before); retried like a failed fetch.
+                self._park(ctx, key, "VOTES_INCOMPLETE")
+                break
             with ctx.unit():
                 if response.status == 200:
                     try:
@@ -410,6 +415,15 @@ class SejmVotings(_SejmBase):
             failures[name] = attempts
             ctx.set_checkpoint("detail_failures", failures)
             ctx.notes.setdefault("details_parked", []).append({"voting": name, "error": code[:60], "attempt": attempts})
+
+    @staticmethod
+    def _sheet_short(data: Any) -> bool:
+        """V51 R37: an electronic voting whose list holds fewer YES, NO or ABSTAIN votes than its own yes/no/abstain."""
+        if not isinstance(data, dict) or data.get("kind") != "ELECTRONIC" or not isinstance(data.get("votes"), list):
+            return False
+        cast = [vote.get("vote") for vote in data["votes"] if isinstance(vote, dict)]      # any type: checked row by row later
+        stated = {"YES": data.get("yes"), "NO": data.get("no"), "ABSTAIN": data.get("abstain")}
+        return any(type(count) is int and cast.count(value) < count for value, count in stated.items())
 
     @staticmethod
     def _store_details(ctx: RunContext, term: int, data: Any, response_sha256: str) -> None:
