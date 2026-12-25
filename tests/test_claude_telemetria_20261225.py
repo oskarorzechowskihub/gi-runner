@@ -6,7 +6,7 @@ python -m unittest tests.test_claude_telemetria_20261225 -v
 - awaria źródła zostaje w wyniku (DEGRADED), nie znika w sukcesie silnika;
 - dawny wskaźnik (kod 0) jest liczony dalej, z tych samych przebiegów.
 """
-import sqlite3, sys, tempfile, time, unittest
+import json, sqlite3, sys, tempfile, time, unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -240,6 +240,21 @@ class Report(unittest.TestCase):
         self.assertIn('Bez porażek i braków: 1 źródeł', text)
         self.assertIn('świeże dane ma teraz 2 z 3 (66,6 %)', text)
         self.assertIn('Awarie źródeł w 30 dniach: 2, zakończone udanym odczytem 1, trwa 1', text)
+
+
+class Main(unittest.TestCase):
+    """Cały przebieg `dispatcher-watch`, tak jak go uruchamia gi.yml."""
+    Quiet, call = continuity.Main.Quiet, continuity.Main.call
+
+    def test_a_source_outage_in_the_newest_cycle_is_not_a_break_of_the_engine(self):
+        last, before, first = continuity.run(20, 'failure'), continuity.run(35), continuity.run(50)
+        since = watch.parse_time(first['created_at'])
+        given = {**journal('S'), 'since': first['created_at'], 'until': last['created_at'], 'cycles': '0S15S'}
+        for size, open_breaks in (('ok', 0), ('refused', None)):
+            line = continuity.log({'x': 'TIMEOUT'}, size_state=size, telemetry=given, save_refused={'since': 'x', 'reason': 'y'})
+            out = self.call(self.Quiet([last, before, first], logs={last['id']: line}))[1]
+            engine = json.loads(out.splitlines()[-1])['continuity']['engine']
+            self.assertEqual(engine and engine['windows'][0]['outage_open'], open_breaks)
 
 
 class Journal(unittest.TestCase):

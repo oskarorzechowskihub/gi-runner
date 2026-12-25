@@ -86,6 +86,27 @@ jobs:
           # Pusta zmienna = dostawa wyłączona, więc i jej alarmy: dostawy i jakości pakietu (tylko data, nie sekret).
           GI_DRIVE_FIRST_CLOUD_EDITION: ${{ vars.GI_DRIVE_FIRST_CLOUD_EDITION }}
         run: python3 tools/gi_dispatcher_watch.py
+  server-watch:
+    # Czujnik poza własnym serwerem właściciela (tools/gi_server_watch.py): przy każdym przebiegu, bo dyspozytor działa co 15 min, a harmonogram
+    # GitHuba tylko kilkanaście razy na dobę. Domyślnie wyłączony: bez zmiennej GI_SERVER_WATCH=on zadanie jest pomijane i nie zajmuje maszyny.
+    # Gdy własny serwer przejmie zbieranie, wyłączyć tu samo zadanie `cycle`, a nie cały plik ani dyspozytora: bez nich czujnika nie ma.
+    # Adres serwera jest sekretem; zgłoszenie i log go nie podają. continue-on-error: wynik czujnika nie może wstrzymać dostawy (workflow_run).
+    if: github.ref == 'refs/heads/main' && vars.GI_SERVER_WATCH == 'on'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 — SHA rozwiązany przez GitHub w przebiegach produkcyjnych 17 XII 2026
+        with:
+          persist-credentials: false
+      - name: Sprawdź, czy własny serwer odpowiada i czy jego alarm działa
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GI_SERVER_PULSE_URL: ${{ secrets.GI_SERVER_PULSE_URL }}
+        run: python3 tools/gi_server_watch.py
   keepalive:
     # GitHub wyłącza harmonogram po 60 dniach bez zmian w repozytorium. V51 GI-070: commit tylko, gdy main naprawdę stoi
     # (ostatni commit starszy niż 30 dni); zapis zawsze na świeżym origin/main, bez force, z ponowieniem po odrzuceniu
