@@ -14,6 +14,7 @@ Nothing here installs a service or an autostart entry.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import sqlite3
@@ -160,9 +161,12 @@ def _command() -> int:
             raise
         problem = {"error": "STORE_ERROR", "sqlite": error.sqlite_errorname}
     except OSError as error:
-        if error.filename is None:                          # a port or a pipe, not a path
+        if error.errno == errno.ENOSPC:                     # a failed write names no file
+            problem = {"error": "DISK_FULL"}
+        elif error.filename is None:                        # a port or a pipe, not a path
             raise
-        problem = {"error": "PATH_ERROR", "type": type(error).__name__}
+        else:
+            problem = {"error": "PATH_ERROR", "type": type(error).__name__}
     except ValueError as error:
         if str(error) not in REFUSALS:
             raise

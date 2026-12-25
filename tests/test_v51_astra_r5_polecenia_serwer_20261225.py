@@ -88,11 +88,12 @@ class Failures(Temporary):
         self.assertEqual(list(self.folder.glob("*.tmp")), [])
 
     def test_every_failure_of_a_path_is_one_line_and_a_port_is_not_a_path(self):
-        for number in (errno.EACCES, errno.ENAMETOOLONG, errno.ENOSPC):
-            with self.subTest(number=number), contextlib.redirect_stderr(io.StringIO()) as said, \
-                    mock.patch.object(cli, "main", side_effect=OSError(number, "x", "/prywatny/folder")):
+        for number, name, code in ((errno.EACCES, "/prywatny/folder", "PATH_ERROR"), (errno.ENAMETOOLONG, "/prywatny/folder", "PATH_ERROR"),
+                                   (errno.ENOSPC, "/prywatny/folder", "DISK_FULL"), (errno.ENOSPC, None, "DISK_FULL")):
+            with self.subTest(number=number, name=name), contextlib.redirect_stderr(io.StringIO()) as said, \
+                    mock.patch.object(cli, "main", side_effect=OSError(number, "x", name)):
                 self.assertEqual(cli._command(), 1)
-                self.assertEqual(json.loads(said.getvalue())["error"], "PATH_ERROR")
+                self.assertEqual(json.loads(said.getvalue())["error"], code)
                 self.assertNotIn("prywatny", said.getvalue())
         with mock.patch.object(cli, "main", side_effect=PermissionError(errno.EACCES, "bind")), self.assertRaises(PermissionError):
             cli._command()
