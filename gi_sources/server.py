@@ -12,6 +12,7 @@ import json
 import queue
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -25,7 +26,7 @@ from . import APP_VERSION
 from .adapter import SourceAdapter
 from .api import PREFIX, Api
 from .runner import COMPONENT, Scheduler, utc_now
-from .store import SourceStore, StoreError, utc_text
+from .store import SourceStore, StoreError, is_store_failure, utc_text
 
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -77,6 +78,16 @@ class Worker(threading.Thread):
             self.queued.add(source_id)
             return True
 
+    def stop(self, timeout: float = 5.0) -> None:
+        """Ends the wait for the next request at once and lets the thread give the schedule lease back; left behind, the lease
+        keeps the next start from collecting for up to half an hour. A run in progress is not waited for beyond `timeout`."""
+        self.stop_event.set()
+        try:
+            self.requests.put_nowait(("", ""))
+        except queue.Full:
+            pass                                            # then get() returns at once anyway
+        self.join(timeout)
+
     def run(self) -> None:
         with SourceStore(self.store_path) as store:
             self.scheduler.register(store)
@@ -85,6 +96,8 @@ class Worker(threading.Thread):
                     source_id, correlation = self.requests.get(timeout=self.tick_seconds if self.auto else 2.0)
                 except queue.Empty:
                     source_id = None
+                if self.stop_event.is_set():
+                    break
                 try:
                     if source_id:
                         with self.lock:
@@ -342,15 +355,25 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self, handler: Any) -> None:
         self.close_connection = True
         try:
+            self._dispatch(handler)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The client can also disconnect while we send an error response.
+            pass
+
+    def _dispatch(self, handler: Any) -> None:
+        try:
             handler()
         except HttpError as error:
             self.respond(error.status, {"error": error.code, "message": error.message})
         except StoreError as error:
             self.respond(503, {"error": error.code, "message": "Magazyn danych jest chwilowo niedostępny."})
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            raise
         except Exception as error:  # noqa: BLE001
             print(json.dumps({"failureType": type(error).__name__}), file=sys.stderr, flush=True)
+            if isinstance(error, sqlite3.DatabaseError) and is_store_failure(error):       # as Api.get
+                self.respond(503, {"error": "STORE_ERROR", "message": "Magazyn danych jest chwilowo niedostępny."})
+                return
             self.respond(500, {"error": "INTERNAL_ERROR", "message": "Nie udało się obsłużyć żądania."})
 
     def do_GET(self) -> None:
@@ -397,6 +420,6 @@ def serve(store_path: Path, adapters: Mapping[str, SourceAdapter], *, port: int 
     except KeyboardInterrupt:
         pass
     finally:
-        app.worker.stop_event.set()
         app.server_close()
+        app.worker.stop()
     return 0

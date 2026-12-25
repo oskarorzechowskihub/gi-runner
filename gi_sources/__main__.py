@@ -14,14 +14,19 @@ Nothing here installs a service or an autostart entry.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
+import math
+import sqlite3
 import sys
 import time
 
 from . import AUDIT_CONTRACT, AUDIT_CONTRACT_V2
 from .registry import build_adapters, store_path
 from .runner import DEFERRED_STATUS, Scheduler, freshness, utc_now
-from .store import SourceStore, parse_utc, replaces_database
+from .store import SourceStore, StoreError, is_store_failure, parse_utc, replaces_database
+
+REFUSALS = ("DATA_DIR_INSIDE_CHECKOUT", "EXPORT_INSIDE_CHECKOUT", "BRIEF_DIR_INSIDE_CHECKOUT", "since must be earlier than now")
 
 
 def _print(value) -> None:
@@ -92,6 +97,18 @@ def main(argv: list[str] | None = None) -> int:
         _print({"contract": args.schema, "events": count, "file": str(Path(args.out).resolve())})
         return 0
 
+    if args.command == "run":
+        if bool(args.source) == bool(args.due):
+            parser.error("use exactly one of --source or --due")
+        if args.source and args.source not in adapters:
+            parser.error("unknown source; known: " + ", ".join(sorted(adapters)))
+        if args.max < 0:
+            parser.error("--max must be non-negative")
+        if not math.isfinite(args.deadline_seconds) or args.deadline_seconds < 0:
+            parser.error("--deadline-seconds must be finite and non-negative")
+    if args.command == "schedule" and not math.isfinite(args.tick):
+        parser.error("--tick must be finite")
+
     scheduler = Scheduler(path, adapters)
     with SourceStore(path) as store:
         scheduler.register(store)
@@ -102,11 +119,7 @@ def main(argv: list[str] | None = None) -> int:
                 for state in store.source_states() if state["source_id"] in adapters]})
             return 0
         if args.command == "run":
-            if bool(args.source) == bool(args.due):
-                parser.error("use exactly one of --source or --due")
             if args.source:
-                if args.source not in adapters:
-                    parser.error("unknown source; known: " + ", ".join(sorted(adapters)))
                 result = scheduler.run_one(store, args.source, "manual")
                 _print(result.__dict__)
                 return 0 if result.ok else 1
@@ -136,5 +149,31 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _command() -> int:
+    """main() at the command line: a failure of the store or of a path is one line of JSON on stderr, without any path.
+    A fault of this program (a refused query included) keeps its traceback."""
+    try:
+        return main()
+    except StoreError as error:
+        problem = {"error": error.code}
+    except sqlite3.DatabaseError as error:
+        if not is_store_failure(error):
+            raise
+        problem = {"error": "STORE_ERROR", "sqlite": error.sqlite_errorname}
+    except OSError as error:
+        if error.errno == errno.ENOSPC:                     # a failed write names no file
+            problem = {"error": "DISK_FULL"}
+        elif error.filename is None:                        # a port or a pipe, not a path
+            raise
+        else:
+            problem = {"error": "PATH_ERROR", "type": type(error).__name__}
+    except ValueError as error:
+        if str(error) not in REFUSALS:
+            raise
+        problem = {"error": str(error)}
+    print(json.dumps(problem), file=sys.stderr)
+    return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_command())
