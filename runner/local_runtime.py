@@ -504,7 +504,7 @@ def newest_copy(report, hours):
 
 
 def error_name(error):
-    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC or getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
         return "LOCAL_RUNTIME_DISK_FULL"
     return str(error) if isinstance(error, (LocalRuntimeError, CopyError)) else type(error).__name__
 

@@ -12,7 +12,7 @@ Oczekiwanie (dane TEST/SYNTHETIC, prawdziwe procesy narzędzi, bez sieci):
 """
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -144,6 +144,36 @@ class DeliveryAfterRestore(unittest.TestCase):
             self.assertEqual(self.restore(B), 0)
         code, reports = self.deliver(B, self.base / "B" / "dostawy")
         self.assertEqual((code, reports[-1]["delivery"]), (3, "RESTORE_UNCONFIRMED"), reports)
+
+    def test_only_an_edition_with_a_gap_in_its_window_is_unconfirmed(self):
+        since, cutoff = planned_window(self.edition)
+        quarter = timedelta(minutes=15)
+        for text, copy, restored, gap in (
+                ("kopia w oknie, odtworzenie następnego dnia", cutoff - 12 * 4 * quarter, cutoff + timedelta(hours=12), True),
+                ("ostatni kwadrans przed zamknięciem w kopii", cutoff - timedelta(minutes=11), cutoff + timedelta(hours=12), False),
+                ("kopia sprzed okna, odtworzenie w oknie", since - timedelta(days=3), since + timedelta(hours=9), True),
+                ("odtworzenie przed oknem: następne wydania są zwykłe", since - timedelta(days=3), since - timedelta(hours=1), False),
+                ("odtworzenie w tym samym kwadransie, bez żadnej przerwy", cutoff - 12 * 4 * quarter, cutoff - 12 * 4 * quarter + timedelta(minutes=6), False)):
+            note = {"name": copy.astimezone(timezone.utc).strftime("gi-%Y%m%dT%H%MZ"), "at": restored.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+            for last in (note, {"name": "gi-20200101T0004Z", "at": "2020-01-01T00:05:00Z", "earlier": [note]}):
+                with self.subTest(text, earlier="earlier" in last), mock.patch.object(LocalRuntime, "last_results", return_value={"restore": last}):
+                    self.assertEqual(local.restored_before(None, since, cutoff), note if gap else None)
+
+    def test_an_edition_with_no_readings_after_a_restore_is_not_called_empty(self):
+        A, B = self.base / "A" / "dane", self.base / "B" / "dane"
+        self.assertEqual(self.slot(A, 72, "r32-1"), "SUCCESS")                    # trzy dni przed zamknięciem; potem A pracowało bez kopii
+        self.assertEqual(make(A, self.base / "kopie", hours=0, keep=2)["copy"], "SAVED")
+        self.assertEqual(self.restore(B), 0)
+        code, reports = self.deliver(B, self.base / "B" / "dostawy")             # przed poprawką: EMPTY, „komputer niczego nie pobrał”
+        self.assertEqual((code, reports[-1]["edition"], reports[-1]["delivery"]), (3, self.edition.isoformat(), "RESTORE_UNCONFIRMED"), reports)
+
+    def test_no_space_for_the_note_has_the_same_name_as_no_space_for_the_files(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE t(b)")
+            db.execute("PRAGMA max_page_count=2")
+            with self.assertRaises(sqlite3.OperationalError) as full:
+                db.execute("INSERT INTO t VALUES(zeroblob(100000))")
+        self.assertEqual(local_runtime.error_name(full.exception), "LOCAL_RUNTIME_DISK_FULL")
 
 
 if __name__ == "__main__":
