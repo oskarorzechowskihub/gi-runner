@@ -344,6 +344,10 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                     out["BACKFILL"].append({**item, "reason": "posiedzenie w oknie albo wcześniej — nie jest terminem na przyszłość"})
             elif record["record_type"] not in EVENT_TYPES:
                 out["BACKFILL"].append({**item, "reason": "typ rekordu poza katalogiem wydarzeń"})
+            elif record["status"] == "WATCH_CANCELLED":
+                # V51 R48-01: a forecast NOAA has withdrawn by the cutoff is not news, neither as a new item nor as an update
+                # of one; the record and its history keep it. An edition closed before the cancellation is not changed.
+                out["BACKFILL"].append({**item, "reason": "prognoza odwołana przez NOAA przed zamknięciem wydania"})
             elif not not_after_window(event_time(record), until) and event_time(record):
                 # GI-061: dated after the cutoff (an announcement, an embargoed or mis-dated entry): never an EVENT of this
                 # edition. A date ahead when the date readers see (occurred_at) is the future one; otherwise accounted
