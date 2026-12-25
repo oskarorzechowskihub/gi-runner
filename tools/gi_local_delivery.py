@@ -119,7 +119,7 @@ def delivered_state(path):
             ticket = (path / drive.EDITORIAL_READY).read_bytes()
         except FileNotFoundError:
             return 'MISSING'
-        expected = drive.editorial_ticket(drive.read_package(path), date.fromisoformat(path.name))
+        expected = drive.editorial_ticket(drive.read_package(path), date.fromisoformat(path.name), delivered=True)
         return 'OK' if ticket == expected else 'DAMAGED'
     except PermissionError:
         return None
