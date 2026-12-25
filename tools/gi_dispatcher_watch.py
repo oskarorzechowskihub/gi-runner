@@ -48,6 +48,14 @@ Czwarte zgłoszenie dotyczy jakości pakietu redakcyjnego:
   wada generatora powtarzająca się przy danych tego rodzaju, nie pojedynczego wydania, poza sources_without_production_profile
   (katalog praw nie dopuszcza części źródeł); PACKAGE_QUALITY_UNCHECKED — samokontrola się nie wykonała. Zgłoszenie zamyka następny pakiet bez znalezisk.
 
+Osobne zgłoszenie dotyczy źródeł:
+
+- SOURCE_SILENT: ten sam wiersz podsumowania wymienia w `silent` włączone źródło bez udanego odczytu dłużej niż jego własna
+  granica świeżości (runner/cycle.silent_sources; od 6 h do 120 dni). Pojedyncza porażka wraca sama w następnych cyklach i nie daje
+  zgłoszenia. 23–25 XII 2026 wykaz prac Rady Ministrów nie odpowiadał ponad dwie doby i nic o tym nie powiadomiło, bo
+  cykle z innymi źródłami były udane. Kolejne źródło dopisane w trakcie dostaje komentarz (GitHub powiadamia); zgłoszenie
+  zamyka się, gdy wszystkie źródła znów mają udany odczyt.
+
 Na końcu, bez zgłoszenia i bez alarmu, powstaje pomiar ciągłości cykli („continuity” w logu i zdanie w podsumowaniu
 przebiegu): ile cykli z ostatnich 24 h, 7 i 30 dni skończyło się kodem 0, najdłuższa przerwa między udanymi cyklami
 i przyczyna każdego nieudanego cyklu z ostatnich 24 h (źródło i kod z wiersza podsumowania cyklu). Liczby pochodzą
@@ -99,6 +107,7 @@ STORAGE_STATES = ('warn', 'alarm', 'refused')     # coraz gorzej: runner/dbstore
 STORAGE_FORGET = {'raw': 85, 'parts': 85, 'value': 75}     # % zajętości, 5 pod progiem alarmu: niżej alarm jest zapomniany
 STORAGE_LIMITS = {'raw': 'limitu odczytu rozpakowanej bazy', 'parts': 'pułapu części', 'value': 'limitu wartości KV'}
 FELL_BACK_TITLE = 'Alarm: baza GI wróciła do poprzedniej kopii'     # osobno: miejsce w magazynie ma własny stan i powiadomienia
+SOURCES_TITLE = 'Alarm: źródło GI od dawna bez udanego odczytu'
 MAX_LOG_LOOKUPS = 3                     # cykl przerwany przed zapisem nie ma wiersza podsumowania — wtedy poprzedni
 QUALITY_TITLE = 'Alarm: jakość pakietu redakcyjnego GI'
 QUALITY_STEP = 'Samokontrola jakości pakietu'    # prefiks nazwy kroku w gi-drive-daily.yml
@@ -348,7 +357,7 @@ def last_cycle_line(log_text):
 def evaluate_storage(github, runs, now):
     """Stan magazynu z najnowszego zakończonego cyklu na main, który zapisał generację (ma wiersz podsumowania)."""
     state = {'checked_at': iso(now), 'checked': False, 'run': None, 'generation': None, 'layout': None,
-             'stored_bytes': None, 'largest_value': None, 'db_bytes': None, 'size_state': None, 'alarms': []}
+             'stored_bytes': None, 'largest_value': None, 'db_bytes': None, 'size_state': None, 'silent': None, 'alarms': []}
     completed = sorted((r for r in runs if r.get('status') == 'completed' and r.get('conclusion') in ('success', 'failure')),
                        key=lambda r: parse_time(r['created_at']), reverse=True)
     for run in completed[:MAX_LOG_LOOKUPS]:
@@ -362,7 +371,10 @@ def evaluate_storage(github, runs, now):
         state.update(checked=True, run=run.get('id'), generation=summary.get('generation'), layout=summary.get('layout'),
                      stored_bytes=summary.get('stored_bytes'), largest_value=summary.get('largest_value'),
                      db_bytes=summary.get('db_bytes'), size_state=summary.get('size_state'),
-                     size_used_pct=summary.get('size_used_pct'), size_limit=summary.get('size_limit'))
+                     size_used_pct=summary.get('size_used_pct'), size_limit=summary.get('size_limit'),
+                     # odmowa zapisu: ten wiersz opisuje bazę, której nie zapisano, więc nie mówi nic o obowiązującej
+                     silent=summary['silent'] if isinstance(summary.get('silent'), dict) and summary['size_state'] != 'refused' else None,
+                     silent_error=summary.get('silent_error'))
         if state['size_state'] == 'refused':
             note = summary.get('save_refused') or {}
             waiting = (f'nie pytają źródeł do {note["next_try"]}, chyba że zmieni się kod, limit albo przełącznik'
@@ -398,6 +410,34 @@ def evaluate_storage(github, runs, now):
     return state
 
 
+def evaluate_sources(storage, now):
+    """Źródła bez udanego odczytu ponad granicę, z wiersza cyklu odczytanego już dla magazynu (bez nowych zapytań).
+    Wiersz bez pola `silent` (starszy kod, odmowa zapisu, błąd diagnozy) to brak odczytu: zgłoszenie zostaje, jakie jest."""
+    silent = storage.get('silent')
+    state = {'checked_at': iso(now), 'checked': silent is not None, 'run': storage.get('run'), 'sources': sorted(silent or {}), 'alarms': []}
+    for name, item in sorted((silent or {}).items()):
+        last = item.get('last_success_at')
+        hours = minutes(now - parse_time(last)) // 60 if last else None
+        since = ('ani jednego udanego odczytu' if last is None else
+                 f'ostatni udany odczyt {last} ({"data z przyszłości" if hours < 0 else f"{hours} h temu"})')
+        state['alarms'].append({'code': 'SOURCE_SILENT',
+                                'detail': f'{name}: {since}, granica tego źródła {item.get("limit_h")} h, nieudanych prób z rzędu '
+                                          f'{item.get("failures")}, ostatni kod {item.get("code") or "brak"}'})
+    return state
+
+
+def sources_issue_body(state):
+    lines = [f'Stan z {state["checked_at"]} (sprawdzenie z harmonogramu GitHuba, zadanie `dispatcher-watch` w gi.yml), cykl {state["run"]}.', '']
+    lines += [f'- **{alarm["code"]}**: {alarm["detail"]}' for alarm in state['alarms']]
+    lines += ['', 'GI ponawia te źródła samo i działa bez nich; dane zebrane wcześniej zostają, a pakiet dnia nazywa lukę. Kody TIMEOUT, '
+                  'UPSTREAM_UNAVAILABLE, NETWORK_UNAVAILABLE, DNS_FAILURE i RATE_LIMITED: strona źródła nie odpowiada albo ogranicza zapytania; '
+                  'można sprawdzić ją w przeglądarce i czekać. Kody HTTP_STATUS_BLOCKED, MALFORMED_RESPONSE i inne: zmienił się adres, format '
+                  'albo dostęp, więc potrzebna jest poprawka czytnika (gi_sources/adapters). Kod „brak”: GI nie zdążyło jeszcze zapytać, '
+                  'na przykład po dłuższej przerwie cykli. Szczegóły prób: `failed_detail` w wierszu wyniku cyklu. Zgłoszenie zamknie się samo po udanym odczycie wszystkich źródeł.', '',
+              f'<!-- źródła: {" ".join(state["sources"])} -->']      # czyta act(): nowe źródło w otwartym zgłoszeniu dostaje komentarz
+    return '\n'.join(lines)
+
+
 def cycle_window(runs, now, hours):
     """Cykle utworzone w ostatnich `hours` godzinach: zakończone, udane i najdłuższa przerwa między udanymi (także na brzegach okna)."""
     since = now - timedelta(hours=hours)
@@ -426,6 +466,10 @@ def failure_cause(github, run):
         found['reason'] = str(why)[:200] if why else None
         # przy odmowie „generation” to generacja sprzed cyklu, a „exit” to kod samego zbierania (0), nie cyklu
         found['saved'] = isinstance(summary.get('generation'), int) and found['reason'] is None
+        if 'zapis się udał' in (found['reason'] or ''):                     # cycle.conflict_effect: zginęło tylko potwierdzenie
+            found['saved'] = True
+        elif any(said in (found['reason'] or '') for said in ('mety nie da się teraz odczytać', 'metę sprzed konfliktu', 'zapis gi/meta.json nieudany')):
+            found['saved'] = None
         found['collect_exit'], found['collect_limit_s'] = summary.get('exit'), summary.get('timeout_seconds')
     return found
 
@@ -467,7 +511,7 @@ def continuity_text(state):
             named = [f'{name} {code}' for name, code in sorted(item['sources'].items())] + [item['reason']] * bool(item['reason'])
             limit = f' po limicie {item["collect_limit_s"]} s' if item['collect_limit_s'] is not None else ''
             cause = ', '.join(named) or f'zbieranie zakończone kodem {item["collect_exit"]}{limit}, bez nazwy źródła'
-            cause += '; baza zapisana' if item['saved'] else '; baza NIEZAPISANA'
+            cause += {True: '; baza zapisana', False: '; baza NIEZAPISANA'}.get(item['saved'], '; nie wiadomo, czy baza zapisana')
         lines.append(f'- nieudany {item["created_at"]} (przebieg {item["run"]}, {item["conclusion"]}): {cause}')
     if state['failed_24h_not_read']:
         lines.append(f'- nieudane bez odczytanej przyczyny: {state["failed_24h_not_read"]}')
@@ -637,6 +681,8 @@ def resolved_text(title, state):
     if title == STORAGE_TITLE:
         return (f'Magazyn w normie ({state["checked_at"]}): size_state {state["size_state"]}, '
                 f'razem {state["stored_bytes"]} B (generacja {state["generation"]}).')
+    if title == SOURCES_TITLE:
+        return f'Wszystkie włączone źródła mają znów udany odczyt w swojej granicy ({state["checked_at"]}), cykl {state["run"]}.'
     if title == FELL_BACK_TITLE:
         return (f'Od ostatniego powrotu do poprzedniej kopii minęły {FELL_BACK_ALARM // timedelta(hours=1)} godziny '
                 f'({state["checked_at"]}), ostatnia zapisana generacja: {state["generation"]}.')
@@ -647,7 +693,7 @@ def resolved_text(title, state):
 def act(state, github, dry_run=False, title=TITLE):
     """Jedno zgłoszenie na tytuł: otwórz przy nowym alarmie, aktualizuj w trakcie, zamknij po powrocie do normy."""
     body = {DELIVERY_TITLE: delivery_issue_body, STORAGE_TITLE: storage_issue_body,
-            FELL_BACK_TITLE: fell_back_issue_body, QUALITY_TITLE: quality_issue_body}.get(title, issue_body)
+            FELL_BACK_TITLE: fell_back_issue_body, QUALITY_TITLE: quality_issue_body, SOURCES_TITLE: sources_issue_body}.get(title, issue_body)
     current = github.open_alarm(title)
     if state['alarms']:
         if current is None:
@@ -666,6 +712,11 @@ def act(state, github, dry_run=False, title=TITLE):
                     for alarm in state['alarms']:
                         if alarm['detail'] not in (current.get('body') or ''):
                             github.comment(current['number'], f'Baza GI: {alarm["detail"]}.')
+                if title == SOURCES_TITLE:
+                    known = re.search(r'<!-- źródła: (.*?) -->', current.get('body') or '')
+                    fresh = [alarm['detail'] for name, alarm in zip(state['sources'], state['alarms']) if known and name not in known[1].split()]
+                    if fresh:                                               # jeden komentarz, także gdy zamilkło ich wiele naraz
+                        github.comment(current['number'], '\n'.join(['Kolejne źródła bez udanego odczytu:', ''] + [f'- {text}' for text in fresh]))
                 github.update(current['number'], body(state))
     elif current is not None:
         action = 'resolved'
@@ -744,6 +795,21 @@ def main(argv=None, now=None, github=None, out=None):
                        f'\nMagazyn: size_state {storage["size_state"]}, {storage["stored_bytes"]} B; działanie: {storage["action"]}.\n')
         if issues[FELL_BACK_TITLE]['alarms']:
             summary.append(fell_back_issue_body(issues[FELL_BACK_TITLE]))
+        # Źródła: z tego samego wiersza cyklu; osobne zgłoszenie i osobny błąd
+        try:
+            sources = evaluate_sources(storage, now)
+            sources['action'] = act(sources, github, dry_run=args.dry_run, title=SOURCES_TITLE) if sources['checked'] else 'none'
+        except Exception as error:  # noqa: BLE001 — alarm nigdy nie przerywa przebiegu; typ błędu trafia do logu
+            print(f'::warning::Alarm źródeł nie wykonał sprawdzenia: {type(error).__name__}', file=out)
+            print(json.dumps({'checked_at': iso(now), 'sources_error': type(error).__name__}), file=out)
+        else:
+            print(json.dumps({'sources': sources}, ensure_ascii=False), file=out)
+            for alarm in sources['alarms']:
+                print(f'::warning::{alarm["code"]}: {alarm["detail"]}', file=out)
+            if storage.get('silent_error'):
+                print(f'::warning::Cykl {storage["run"]} nie zmierzył ciszy źródeł: {storage["silent_error"]}', file=out)
+            summary.append('\n' + sources_issue_body(sources) if sources['alarms'] else
+                           f'\nŹródła: {"wszystkie w swojej granicy odczytu" if sources["checked"] else "brak pomiaru w wierszu cyklu"}; działanie: {sources["action"]}.\n')
     # Jakość pakietu: tylko przy włączonej dostawie; zamknięcie zgłoszenia tylko po faktycznym odczycie wyniku.
     if os.environ.get('GI_DRIVE_FIRST_CLOUD_EDITION', '').strip():
         try:
