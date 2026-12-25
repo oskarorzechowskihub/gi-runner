@@ -855,13 +855,18 @@ class Api:
             where.append("status=?")
             params.append(query["status"])
         clause = " AND ".join(where)
-        order = "COALESCE(source_updated_at,last_changed_at) DESC"
+        order = "COALESCE(source_updated_at,last_changed_at) DESC, canonical_id"
         needle = self.needle(query)
         if needle:
             total, rows = self._find(store, "sejm_interpellation", clause, params, order, needle, ("title",), limit, offset)
         else:
             total = store.count_records("sejm_interpellation", where=clause, params=params)
-            rows = store.records("sejm_interpellation", where=clause, params=params, order=order, limit=limit, offset=offset)
+            # Sort keys only, even for deep pages. IN does not retain the inner order.
+            page = ("SELECT rowid FROM records WHERE record_type=?" + (" AND " + clause if clause else "")
+                    + " ORDER BY " + order + " LIMIT ? OFFSET ?")
+            rows = [store._record(row) for row in store.db.execute(
+                "SELECT * FROM records WHERE rowid IN (" + page + ") ORDER BY " + order,
+                ("sejm_interpellation", *params, limit, offset))]
         return ({"total": total, "limit": limit, "offset": offset, "interpellations": [
             {**brief(row), **{key: row["payload"].get(key) for key in ("number", "receipt_date", "to", "replies",
                                                                         "answer_delayed_days", "from_mp_ids", "lists_cut")}}
