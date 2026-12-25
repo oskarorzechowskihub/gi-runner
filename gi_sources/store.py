@@ -274,6 +274,16 @@ class StoreError(RuntimeError):
         self.code, self.detail = code, detail      # detail: identifiers and field names only, for the run record
 
 
+# BUSY, LOCKED, NOMEM, READONLY, INTERRUPT, IOERR, CORRUPT, FULL, CANTOPEN, PROTOCOL, NOTADB
+STORE_FAILURES = frozenset({5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 26})
+
+
+def is_store_failure(error: sqlite3.Error) -> bool:
+    """V51 Astra R5: the disk or the database file failed. False for a refused query (missing column, wrong parameters):
+    that is a fault of this code and must stay visible as one."""
+    return (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF in STORE_FAILURES
+
+
 # The traits that decide whether two values of a series can be compared (the app's APP-R3-01 list, gi_sources/store.py there).
 COMPARABLE = ("unit", "frequency", "geo", "seasonal_adjustment", "measure", "price_basis")
 
