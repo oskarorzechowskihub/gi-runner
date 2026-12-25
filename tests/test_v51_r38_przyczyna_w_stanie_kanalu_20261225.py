@@ -90,6 +90,19 @@ class ChannelNamesTheCause(StoreCase):
         self.assertEqual((status["blocker"], status["next_action"]), ("BYTE_BUDGET_EXHAUSTED", "CONTINUE_NEXT_RUN"))
         self.assertEqual((event["error_code"], event["next_action"]), ("BYTE_BUDGET_EXHAUSTED", "CONTINUE_NEXT_RUN"))
 
+    def test_the_cause_comes_from_the_last_run_of_this_source(self) -> None:
+        def run(run_id, source, status, code, started):
+            self.store.db.execute("INSERT INTO runs(run_id,source_id,trigger,correlation_id,started_at,finished_at,status,error_code,"
+                                  "app_version,parser_version) VALUES(?,?,'schedule','c',?,?,?,?,'1','1')",
+                                  (run_id, source, started, started, status, code))
+        self.source.on(PATTERN, WireResponse(503, {}, b"unavailable"))
+        self.failed(FederalRegisterDocuments(), "FAILED_SOURCE_UNAVAILABLE")
+        run("own", SOURCE, "FAILED_SOURCE_UNAVAILABLE", "BYTE_BUDGET_EXHAUSTED", "2020-01-01T00:00:00Z")      # zegar cofnięty
+        run("other-status", SOURCE, "INTERRUPTED", "LEASE_EXPIRED", "2099-01-01T00:00:00Z")
+        run("other-source", "sejm-votings", "FAILED_SOURCE_UNAVAILABLE", "TIMEOUT", "2099-01-01T00:00:00Z")
+        status, _event = self.channel()
+        self.assertEqual((status["blocker"], status["next_action"]), ("BYTE_BUDGET_EXHAUSTED", "CONTINUE_NEXT_RUN"))
+
     def test_a_working_channel_is_unchanged(self) -> None:
         status, _event = self.channel()
         self.assertEqual(status["status"], "CONNECTED")

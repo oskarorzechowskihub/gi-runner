@@ -230,7 +230,8 @@ def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: s
         # V51 R38: the cause of the last failure, as the audit event of the same run names it; only a failure at the
         # provider is PROVIDER_UNAVAILABLE (a GI defect, a changed answer format or the source policy is not)
         last = state.get("last_status")
-        run = store.db.execute("SELECT error_code FROM runs WHERE source_id=? AND status=? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+        # The last written run, not the latest by date: a clock set back must not bring back an older cause.
+        run = store.db.execute("SELECT error_code FROM runs WHERE source_id=? AND status=? ORDER BY rowid DESC LIMIT 1",
                                (adapter.source_id, last)).fetchone()
         code = run["error_code"] if run else None
         if last == "FAILED_SOURCE_UNAVAILABLE" and code in RUN_BUDGET_ERRORS:
