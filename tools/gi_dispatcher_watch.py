@@ -67,9 +67,11 @@ nie sam kod wyjścia. Każdy przebieg odpowiada tylko za swój wpis. Stan każde
   pierwszy raz po przerwie i na tym samym kodzie;
 - DEGRADED: dane są w bazie, a zewnętrzne źródło nie odpowiedziało, ograniczyło ruch, oddało część danych albo po awarii czeka na ponowienie. Silnik zadziałał,
   informacja jest niepełna, więc liczy się do niezawodności silnika, a do pełnego sukcesu informacyjnego nie;
-- FAILED: danych nie zapisano albo porażka była po stronie GI (nieczytelny format, własna blokada, błąd wewnętrzny);
-- EMPTY: cykl się odbył, ale nie zostawił w bazie żadnych danych (nic nie było należne, nikt nie odpowiedział albo zapis przepadł);
-- MISSED: w tym terminie nie ruszył żaden cykl. Cykl skończony najwyżej EARLY przed terminem go obsługuje: dyspozytor
+- FAILED: danych nie zapisano, zapis przepadł (kod 0 i odczytane źródła, a wpisu w bazie nie ma) albo porażka była po stronie GI
+  (nieczytelny format, własna blokada, błąd wewnętrzny);
+- EMPTY: cykl się odbył, ale nie zostawił w bazie żadnych danych (nic nie było do odczytu, nikt nie odpowiedział albo nie da się tego
+  ustalić; ile przebiegów nie udało się sprawdzić, mówi wiersz o utraconych zapisach);
+- MISSED: w tym terminie nie ruszył żaden cykl; terminy liczą się od założenia tego harmonogramu na GitHubie. Cykl skończony najwyżej EARLY przed terminem go obsługuje: dyspozytor
   celowo nie wysyła wtedy drugiego (w 30 dniach 83 takie terminy; liczba jest podana osobno);
 - UNKNOWN: przebieg przerwany, niezakończony albo sprzeczny z dziennikiem. EMPTY, MISSED i UNKNOWN nigdy nie liczą się jako sukces.
 
@@ -134,10 +136,11 @@ CONTINUITY_HOURS = (24, 168, 720)
 HOURS_NAMES = {24: '24 h', 168: '7 dni', 720: '30 dni'}
 SLOT, SLOT_EPOCH = timedelta(minutes=15), datetime(2026, 1, 1, 0, 7, tzinfo=timezone.utc)      # dyspozytor: minuty 7, 22, 37 i 52
 EARLY = timedelta(minutes=10)   # 29 XI – 25 XII 2026: dyspozytor pomijał termin, gdy poprzedni cykl skończył się mniej niż ok. 10 min wcześniej
-SLOT_STATES = ('SUCCESS', 'RECOVERED', 'DEGRADED', 'EMPTY', 'UNKNOWN', 'FAILED', 'MISSED')      # od najlepszego
+SLOT_STATES = ('SUCCESS', 'RECOVERED', 'DEGRADED', 'FAILED', 'UNKNOWN', 'EMPTY', 'MISSED')      # z kilku przebiegów jednego terminu liczy się pierwszy stan z tej listy: pusty nie zasłania nieudanego
 ENGINE_OK = ('SUCCESS', 'RECOVERED', 'DEGRADED')
 INFORMED = ('SUCCESS', 'RECOVERED')
 WAITING_SLOTS = 3               # tyle ostatnich terminów może czekać na potwierdzenie z następnego cyklu; dłużej to już brak potwierdzenia
+MAX_UNCLEAR_LOOKUPS = 150       # przebiegi, których lista GitHuba nie rozstrzyga: 25 XI – 25 XII 2026 było ich ok. 100, odczyt trwał kilkanaście sekund
 CYCLE_CHUNK = timedelta(days=7)
 MAX_CYCLE_PAGES = 10            # GitHub oddaje najwyżej 1000 przebiegów na zapytanie; 7 dni to ok. 700
 MAX_CAUSE_LOOKUPS = 12          # logi nieudanych cykli z 24 h: zwykle 0–9, w najgorszej dobie (19 XII 2026) 21
@@ -521,6 +524,8 @@ def run_state(conclusion, mark):
     """Stan jednego przebiegu: wynik z GitHuba (cykl się odbył) zestawiony z jego własnym wpisem w bazie (dane są zapisane)."""
     if mark is None or conclusion not in ('success',) + FAILED_JOB:
         return 'UNKNOWN'
+    if mark == '!':                                         # odczytał źródła, a jego wpisu nie ma: zapis przepadł
+        return 'FAILED'
     if mark == '.':                                         # brak śladu w bazie
         return 'EMPTY' if conclusion == 'success' else 'FAILED'
     if mark in 'SW' and conclusion != 'success':            # kod błędu, choć wszystkie zapytane odpowiedziały: nie rozstrzygamy na korzyść
@@ -528,34 +533,74 @@ def run_state(conclusion, mark):
     return {'S': 'SUCCESS', 'W': 'DEGRADED', 'P': 'DEGRADED', 'E': 'DEGRADED', 'X': 'EMPTY', 'I': 'FAILED'}[mark]
 
 
-def confirmed_runs(runs, telemetry):
-    """Przebiegi od najstarszego, każdy ze swoim wpisem z bazy: znak, '.' (nic nie zapisał) albo None (dziennik jeszcze go nie obejmuje).
-    Cykle nie idą równolegle (concurrency w gi.yml), więc przebieg pracuje od swojego startu albo od końca poprzedniego."""
+def confirmed_runs(runs, telemetry, read=None):
+    """Przebiegi od najstarszego, każdy ze swoim wpisem z bazy: znak, '.' (nic nie zapisał), '!' (odczytał źródła, a zapis przepadł)
+    albo None (dziennik jeszcze go nie obejmuje). Jeden wpis należy do jednego przebiegu.
+    Cykle nie idą równolegle (concurrency w gi.yml), więc przebieg pracuje od swojego startu albo od końca poprzedniego. Przebieg, który
+    czekał w kolejce, trwa jednak na liście dłużej niż jego praca, a dwa krótkie mieszczą się w jednej minucie: takie są `unclear`
+    i rozstrzyga je `read` (read_runs), czyli czas samego zadania i liczba odczytanych źródeł."""
     since, until, found = journal_cycles(telemetry)
-    items, free = [], None
+    items, free, read = [], None, read or {}
     for run in sorted(runs, key=lambda r: r.get('run_started_at') or r['created_at']):
         created, done = parse_time(run.get('run_started_at') or run['created_at']), run.get('status') == 'completed'
         ended = parse_time(run.get('updated_at') or run['created_at']) if done else None
         works = max(created, free) if free else created
-        items.append({'id': run.get('id'), 'created': created, 'works': works.replace(second=0, microsecond=0), 'ended': ended, 'sha': run.get('head_sha'),
-                      'conclusion': run.get('conclusion') if done else None, 'mark': '.' if ended and since <= works and ended < until else None})
         free = max(free or works, ended or works)
-    for minute, mark in found:
-        own = next((i for i in reversed(items) if i['works'] <= minute and (i['ended'] is None or minute <= i['ended'])), None)
+        asked, started, left = read.get(run.get('id'), (None, works, ended))
+        started = started.replace(second=0, microsecond=0)
+        items.append({'id': run.get('id'), 'created': created, 'works': started, 'left': left, 'ended': ended, 'sha': run.get('head_sha'), 'asked': asked,
+                      'conclusion': run.get('conclusion') if done else None, 'mark': '.' if ended and since <= started and ended < until else None,
+                      'unclear': False})
+    for item, following in zip(items, items[1:]):           # niezakończony, choć następny już ruszył: stoi w kolejce i nic nie zapisuje (jeden tak wisi od 7 XII 2026)
+        item['left'] = item['left'] or following['created']
+    for minute, mark in reversed(found):
+        listed = [i for i in items if i['created'].replace(second=0, microsecond=0) <= minute <= (i['left'] or minute)]
+        fits = [i for i in reversed(listed) if i['works'] <= minute <= (i['left'] or minute) and i['asked'] != 0]
+        for item in listed:
+            item['unclear'] = item['unclear'] or len(listed) > 1
+        own = next((i for i in fits if i['mark'] in (None, '.')), fits[0] if fits else None)
         if own:                                             # wpis bez przebiegu na liście niczego nie poprawia
             own['mark'] = mark if own['mark'] in (None, '.') else min(own['mark'], mark, key='IXEPWS'.index)
     for item in items:
+        if item['mark'] == '.' and item['conclusion'] == 'success':
+            item['unclear'] = True
+            item['mark'] = '!' if item['asked'] else '.'
+        item['idle'] = item['mark'] == '.' and item['asked'] == 0
+        item['unread'] = item['unclear'] and (item['id'] not in read or item['mark'] == '.' and item['conclusion'] == 'success' and item['asked'] is None)
         item['state'] = run_state(item['conclusion'], item['mark'])
     return items
 
 
-def evaluate_engine(runs, telemetry, now, reporter=None):
+def read_runs(github, items):
+    """{przebieg: (ile źródeł odczytał albo None, początek i koniec zadania)} dla przebiegów `unclear`, od najnowszych. Czego nie udało się odczytać, tego tu nie ma."""
+    def asked(item):
+        try:
+            job = next(j for j in github.jobs(item['id']) if j.get('name') == 'cycle')
+            started, left = parse_time(job['started_at']), parse_time(job['completed_at'])
+        except Exception:  # noqa: BLE001 — przebieg zostaje niewyjaśniony i policzony jako taki, a pomiar idzie dalej
+            return item['id'], None
+        try:
+            summary = last_cycle_line(github.job_log(job['id']))
+            count, put_off = summary['sources'], summary.get('deferred') or []       # odłożonych na następny cykl nie zapytano
+            count = count - len(put_off) if type(count) is int and count >= len(put_off) else None
+        except Exception:  # noqa: BLE001 — jak wyżej: czas zadania jest znany, liczba źródeł nie
+            count = None
+        return item['id'], (count, started, left)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return {run: found for run, found in pool.map(asked, [i for i in reversed(items) if i['unclear']][:MAX_UNCLEAR_LOOKUPS]) if found}
+
+
+def evaluate_engine(runs, telemetry, now, reporter=None, began=None, read=None):
     """Stan każdego oczekiwanego terminu do teraz, także tego, w którym nic nie ruszyło, i wskaźniki dla okien CONTINUITY_HOURS.
-    `reporter`: przebieg, z którego jest `telemetry`; jego wiersz wyniku mówi, że zapisał bazę, także gdy zgłosił awarię źródła."""
+    `reporter`: przebieg, z którego jest `telemetry`; jego wiersz wyniku mówi, że zapisał bazę, także gdy zgłosił awarię źródła.
+    `began`: od kiedy harmonogram istnieje; wcześniej żaden cykl nie był oczekiwany. `read`: odczyt niejasnych przebiegów (read_runs)."""
     items, by_slot = confirmed_runs(runs, telemetry), {}
+    if read:
+        items = confirmed_runs(runs, telemetry, read(items))
     for item in items:
         by_slot.setdefault(slot_start(item['created']), []).append(item)
-    first, until = parse_time(telemetry['since']), parse_time(telemetry['until'])
+    since, until = parse_time(telemetry['since']), parse_time(telemetry['until'])
+    first = max(since, min([began or since] + [slot_start(item['created']) for item in items]))      # przebieg sprzed `began`: harmonogram założono ponownie
     start = slot_start(first) + (SLOT if slot_start(first) < first else timedelta(0))
     slots, outages, broken, sha = [], [], None, None
     while start < slot_start(now):
@@ -566,6 +611,7 @@ def evaluate_engine(runs, telemetry, now, reporter=None):
             early = bool(own)
         best = min(own, key=lambda item: SLOT_STATES.index(item['state']), default=None)
         slots.append({'at': start, 'state': best['state'] if best else 'MISSED', 'best': best, 'early': early,
+                      'idle': bool(best) and best['idle'],
                       'own_fault': bool(best) and best['state'] == 'FAILED' and best['mark'] == 'I',
                       'on_time': bool(best) and best['ended'] is not None and best['ended'] <= start + SLOT})
         start += SLOT
@@ -599,11 +645,12 @@ def evaluate_engine(runs, telemetry, now, reporter=None):
                         'engine_ok': sum(s['state'] in ENGINE_OK for s in inside), 'informed': sum(s['state'] in INFORMED for s in inside),
                         'on_time': sum(s['on_time'] for s in inside), 'early': sum(s['early'] for s in inside),
                         'own_fault': sum(s['own_fault'] for s in inside),
-                        'exit_zero': len(zero), 'runs': len(ran), 'exit_zero_in_db': sum(i['mark'] != '.' for i in zero),
+                        'exit_zero': len(zero), 'runs': len(ran), 'exit_zero_in_db': sum(i['mark'] not in '.!' for i in zero),
+                        'idle_runs': sum(i['idle'] for i in zero), 'lost': sum(i['mark'] == '!' for i in zero), 'unread': sum(i['unread'] for i in ran), 'idle': sum(s['idle'] for s in inside),
                         'outages': len(down), 'back_same_code': sum(o['same_code'] is True for o in down),
                         'back_new_code': sum(o['same_code'] is False for o in down), 'outage_open': sum(o['open'] for o in down),
                         'longest_outage_min': max((minutes(o['to'] - o['at']) for o in down), default=None)})
-    return {'until': iso(end), 'journal': iso(until), 'windows': windows}
+    return {'until': iso(end), 'journal': iso(until), 'before': (slots[0]['at'] - since) // SLOT, 'windows': windows}
 
 
 def evaluate_continuity(github, now, telemetry=None, telemetry_error=None, reporter=None):
@@ -619,7 +666,7 @@ def evaluate_continuity(github, now, telemetry=None, telemetry_error=None, repor
     try:                                                    # bez dziennika zostaje dawny wskaźnik, a brak nowego jest nazwany
         if not isinstance(telemetry, dict):
             raise ValueError(telemetry_error or 'brak pola telemetry w wierszu cyklu')
-        state['engine'] = evaluate_engine(runs, telemetry, now, reporter)
+        state['engine'] = evaluate_engine(runs, telemetry, now, reporter, github.scheduled_since(), lambda items: read_runs(github, items))
         state['sources'] = {key: telemetry[key] for key in ('sources', 'fresh', 'recovery')}
         engine_text(state['engine'], state['sources'])       # zły kształt pola wychodzi tutaj, a nie przy wydruku całości
     except Exception as error:  # noqa: BLE001 — nowa część nie może zabrać dawnego pomiaru
@@ -643,18 +690,22 @@ def engine_text(engine, sources):
              row('Niezawodność silnika: dane zapisane, awarie źródeł nazwane', lambda w: percent(w['engine_ok'], w['expected'])),
              row('Pełny sukces informacyjny: zapytane źródła odpowiedziały w całości, żadne nie czeka po awarii', lambda w: percent(w['informed'], w['expected'])),
              row('Terminowość, bez względu na wynik: cykl skończony przed następnym terminem', lambda w: percent(w['on_time'], w['expected'])),
-             row('Integralność: cykle z kodem 0, które zostawiły własny wpis w bazie', lambda w: percent(w['exit_zero_in_db'], w['exit_zero'])),
+             row('Integralność: cykle z kodem 0 mają swój wpis w bazie (bez tych, które na pewno nie miały nic do odczytu)', lambda w: percent(w['exit_zero_in_db'], w['exit_zero'] - w['idle_runs'])),
+             row('Zapisy, które przepadły', lambda w: f'{w["lost"]}' + (f', a {w["unread"]} przebiegów nie dało się sprawdzić' if w['unread'] else '')),
              row('Dawny wskaźnik, te same przebiegi: kod 0', lambda w: percent(w['exit_zero'], w['runs'])),
              row('SUCCESS, pełne', count('SUCCESS')), row('RECOVERED, pierwsze pełne po przerwie', count('RECOVERED')),
              row('DEGRADED, częściowe', count('DEGRADED')),
              row('FAILED, nieudane (w tym po stronie czytnika GI)', lambda w: f'{w["states"]["FAILED"]} ({w["own_fault"]})'),
-             row('EMPTY, bez danych', count('EMPTY')), row('MISSED, nieuruchomione', count('MISSED')),
+             row('EMPTY, bez danych (w tym: nic nie było do odczytu)', lambda w: f'{w["states"]["EMPTY"]} ({w["idle"]})'), row('MISSED, nieuruchomione', count('MISSED')),
              row('UNKNOWN, niezweryfikowane', count('UNKNOWN')),
              row('Terminy obsłużone cyklem tuż przed nimi', lambda w: w['early']),
              row('Przerwy silnika: razem / wróciło na tym samym kodzie / po zmianie kodu / trwa',
                  lambda w: f'{w["outages"]} / {w["back_same_code"]} / {w["back_new_code"]} / {w["outage_open"]}'),
              row('Najdłuższa przerwa silnika (także trwająca), min', lambda w: '—' if w['longest_outage_min'] is None else w['longest_outage_min']),
              '', 'Nowe wiersze to inny sposób liczenia, nie poprawa działania: zmianę w czasie pokazuje tylko porównanie tego samego wiersza.', '']
+    if engine['before'] > 0:
+        lines.insert(-1, f'W dzienniku jest też {engine["before"]} terminów sprzed założenia harmonogramu w chmurze. Nikt nie oczekiwał wtedy cyklu, więc nie ma ich w liczniku ani '
+                         'w mianowniku. Pomiar z 25 XII 2026 (#180) liczył je jako MISSED, dlatego jego wyniku z 30 dni nie można porównywać z tym.')
     if sources:
         fresh, total = sources['fresh']
         lines.append(f'Kompletność informacji: świeże dane ma teraz {percent(fresh, total)} włączonych źródeł.')
@@ -827,6 +878,10 @@ class GitHub:
             if len(items) < 100:
                 return found
         raise ValueError('Za dużo przebiegów cyklu w oknie pomiaru')
+
+    def scheduled_since(self):
+        """Od kiedy istnieje harmonogram cykli."""
+        return parse_time(self.call('GET', f'/repos/{self.repo}/actions/workflows/{WORKFLOW}')['created_at'])
 
     def jobs(self, run_id):
         result = self.call('GET', f'/repos/{self.repo}/actions/runs/{int(run_id)}/jobs?per_page=100')

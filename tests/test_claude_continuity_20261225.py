@@ -44,6 +44,9 @@ class FakeGitHub:
         self.asked.append(('runs', since, until))
         return self._runs
 
+    def scheduled_since(self):
+        return watch.parse_time('2026-11-01T00:00:00Z')
+
     def jobs(self, run_id):
         self.asked.append(('jobs', run_id))
         return [{'name': 'dispatcher-watch', 'id': -1}, {'name': 'cycle', 'id': run_id}]
