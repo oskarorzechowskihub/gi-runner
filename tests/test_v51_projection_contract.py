@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gi_sources import newsroom, portal_export
+from gi_sources.api import Api
 from gi_sources.lifecycle import SEJM_SOURCE, ELI_SOURCE
 from gi_sources.store import Link, Record, SourceStore
 from test_claude_v51_newsroom_20261220 import Base, NOW, EDITION, GOOD
@@ -114,12 +115,38 @@ class LegislativeRights(Base):
             result = portal_export.build_export(self.store, self.adapters, now=NOW, edition=EDITION, permitted=permitted)
             return result["legislation"]["items"][0]
 
+        # R52-GI-162: ogłoszona ustawa nie obowiązuje przed swoim dniem. Eksport podaje ten dzień, ale etap dopiero czeka.
         both = export(self.SOURCES)
-        self.assertEqual((both["current_phase"], both["current_date"]), ("IN_FORCE", "2027-01-02"))
+        self.assertEqual((both["current_phase"], both["current_state"], both["current_date"]), ("PUBLICATION", "CONFIRMED", "2026-12-16"))
+        self.assertEqual(both["phases"][-1], {"phase": "IN_FORCE", "state": "PENDING", "date": "2027-01-02", "source_id": ELI_SOURCE})
         sejm = export({SEJM_SOURCE})
         self.assertEqual((sejm["current_phase"], sejm["current_date"]), ("PRINT", "2026-12-15"))
         self.assertNotIn(ELI_SOURCE, [p["source_id"] for p in sejm["phases"]])
         self.assertNotIn("2027-01-02", [p["date"] for p in sejm["phases"]])
+
+    def test_an_announced_act_is_in_force_from_its_day_in_poland(self) -> None:
+        """R52-GI-162: 38 z 197 procesów w prawdziwej bazie z 25 XII miało „wejście w życie” potwierdzone z przyszłą datą."""
+        self.put(Record("sejm:10:process:1", "sejm_process", SEJM_SOURCE, "1", {"term": 10, "number": "1", "stages": [], "document_date": "2026-12-15"}, GOOD,
+                        title="Proces", document_url="https://sejm.gov.pl/1"))
+        self.put(Record("eli:DU/2026/1", "legal_act", ELI_SOURCE, "1", {}, GOOD, title="Akt", document_url="https://eli.gov.pl/1",
+                        published_at="2026-12-16", effective_from="2027-01-02"))
+        self.store.put_link(Link("sejm:10:process:1", "PUBLISHED_AS", "eli:DU/2026/1", {}), source_id=SEJM_SOURCE, now="2026-12-17T10:01:00Z")
+        waiting = ("PUBLICATION", "CONFIRMED", "2026-12-16", "PENDING")
+        in_force = ("IN_FORCE", "CONFIRMED", "2027-01-02", "CONFIRMED")
+        # Granicą jest północ w Polsce (23:00 UTC), a nie w Londynie.
+        for now, expected in ((datetime(2027, 1, 1, 22, 59, tzinfo=timezone.utc), waiting), (datetime(2027, 1, 1, 23, 0, tzinfo=timezone.utc), in_force),
+                              (datetime(2027, 1, 9, 12, 0, tzinfo=timezone.utc), in_force)):
+            with self.subTest(now=now):
+                exported = portal_export.build_export(self.store, self.adapters, now=now, edition=EDITION, permitted=self.SOURCES)["legislation"]["items"][0]
+                api = Api(self.store.path, self.adapters, now=lambda: now)
+                listed = api.legislation_lifecycle(self.store, {})[0]["items"][0]
+                single = api.sejm_process(self.store, {}, "1")[0]["lifecycle"]
+                for item in (exported, listed, single):
+                    last = item["phases"][-1]
+                    self.assertEqual((item["current_phase"], item["current_state"], item["current_date"], last["state"]), expected)
+                    self.assertEqual((last["phase"], last["date"]), ("IN_FORCE", "2027-01-02"))      # dzień widać od razu
+                found = api.legislation_lifecycle(self.store, {"phase": "IN_FORCE"})[0]["total"]
+                self.assertEqual(found, int(expected is in_force))
 
     def test_a_cut_list_says_how_many_processes_there_are(self) -> None:
         for n in range(42):
