@@ -7,6 +7,7 @@ authenticated public service.
 """
 from __future__ import annotations
 
+import errno
 import json
 import queue
 import re
@@ -108,6 +109,11 @@ class Worker(threading.Thread):
                 self.scheduler.release(store)
 
 
+class PortInUse(OSError):
+    """The bind itself found the port taken: by another program, or for about a minute by connections of the previous run.
+    The store is not opened then."""
+
+
 class App(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
@@ -115,11 +121,6 @@ class App(ThreadingHTTPServer):
     def __init__(self, port: int, store_path: Path, adapters: Mapping[str, SourceAdapter], *, auto: bool) -> None:
         self.store_path = Path(store_path)
         self.adapters = dict(adapters)
-        with SourceStore(self.store_path) as store:      # creates the store on first start
-            for adapter in self.adapters.values():
-                store.ensure_source(adapter.source_id, adapter.schedule.interval_seconds)
-            if not store.integrity():
-                raise StoreError("STORE_INTEGRITY_FAILED")
         self.api = Api(self.store_path, self.adapters)
         self.sessions: dict[str, tuple[str, float]] = {}
         self.session_lock = threading.Lock()
@@ -128,6 +129,23 @@ class App(ThreadingHTTPServer):
         self.origin = "http://127.0.0.1:%d" % self.server_port
         # Exact loopback names only; anything else (including rebinding hostnames) is refused.
         self.hosts = frozenset({"127.0.0.1:%d" % self.server_port, "localhost:%d" % self.server_port})
+
+    def server_bind(self) -> None:
+        try:
+            super().server_bind()
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE or getattr(error, "winerror", None) == 10048:
+                raise PortInUse(*error.args) from error
+            raise
+
+    def server_activate(self) -> None:
+        # TCPServer has bound the port and will close it if initialization fails.
+        with SourceStore(self.store_path) as store:      # creates the store on first start
+            for adapter in self.adapters.values():
+                store.ensure_source(adapter.source_id, adapter.schedule.interval_seconds)
+            if not store.integrity():
+                raise StoreError("STORE_INTEGRITY_FAILED")
+        super().server_activate()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -366,7 +384,11 @@ def make_app(port: int, store_path: Path, adapters: Mapping[str, SourceAdapter],
 
 
 def serve(store_path: Path, adapters: Mapping[str, SourceAdapter], *, port: int = 8911, auto: bool = True) -> int:
-    app = make_app(port, store_path, adapters, auto=auto)
+    try:
+        app = make_app(port, store_path, adapters, auto=auto)
+    except PortInUse:
+        print(json.dumps({"error": "PORT_IN_USE", "port": port}), file=sys.stderr, flush=True)
+        return 1
     app.worker.start()
     print(json.dumps({"url": app.origin, "store": str(app.store_path), "auto": auto,
                       "dataNature": "REAL_PUBLIC_SOURCES", "pid": __import__("os").getpid()}), flush=True)
