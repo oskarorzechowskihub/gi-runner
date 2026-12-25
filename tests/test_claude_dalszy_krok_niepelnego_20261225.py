@@ -63,26 +63,36 @@ class NextStepOfAPartialRun(StoreCase):
         self.assertNotIn("next_action", status)
         self.assertEqual((event["status"], event.get("next_action")), ("PASS", None))
 
-    def test_a_later_failure_keeps_the_step_of_the_partial_data_while_it_is_fresh(self) -> None:
-        self.go("FEED_WINDOW_GAP")
+    def test_a_later_failure_shows_its_own_step(self) -> None:
+        self.go("ALL_ROWS_REJECTED")
         self.source.on(r"documents\.json", WireResponse(503, {}, b"unavailable"))
         self.run_adapter(FederalRegisterDocuments())
-        state = self.store.source_state(SOURCE)
-        status = audit_export.module_status(self.store, FederalRegisterDocuments(), "FRESH")
-        self.assertEqual((state["last_status"], status["next_action"]), ("FAILED_SOURCE_UNAVAILABLE", "CHECK_PROVIDER"))
+        status, event = self.seen()
+        self.assertEqual((status["status"], status["next_action"], event["next_action"]), ("OFFLINE", "CHECK_PROVIDER", "CHECK_PROVIDER"))
 
-    def test_the_reason_comes_from_the_last_partial_run_of_this_source(self) -> None:
-        self.go("ALL_ROWS_REJECTED")
-        self.store.db.execute("INSERT INTO runs(run_id,source_id,trigger,correlation_id,started_at,finished_at,status,notes_json,app_version,"
-                              "parser_version) VALUES('inne','sejm-votings','schedule','c','2099-01-01T00:00:00Z','2099-01-01T00:00:00Z',"
-                              "'PARTIAL','{\"partial_reason\":\"REQUEST_BUDGET\"}','1','1')")
-        status = audit_export.module_status(self.store, FederalRegisterDocuments(), "FRESH")
+    def test_a_clock_set_back_does_not_bring_back_an_older_reason(self) -> None:
+        self.go("FEED_WINDOW_GAP")
+        self.clock.advance(-36000)
+        status, event = self.go("ALL_ROWS_REJECTED")
         self.assertEqual(status["next_action"], "REVIEW_PARSER")
+
+    def test_the_reason_comes_from_the_run_behind_the_last_success(self) -> None:
+        """Not from another source, a failure of the same second or an older run written again (a restored archive)."""
+        self.go("ALL_ROWS_REJECTED")
+        at = self.store.source_state(SOURCE)["last_success_at"]
+        for run_id, source, status, finished in (("inne", "sejm-votings", "PARTIAL", at), ("porazka", SOURCE, "FAILED_INTERNAL", at),
+                                                 ("dawny", SOURCE, "PARTIAL", "2026-01-01T00:00:00Z")):
+            with self.subTest(run_id):
+                self.store.db.execute("INSERT INTO runs(run_id,source_id,trigger,correlation_id,started_at,finished_at,status,notes_json,"
+                                      "app_version,parser_version) VALUES(?,?,'schedule','c',?,?,?,?,'1','1')",
+                                      (run_id, source, finished, finished, status, '{"partial_reason": "REQUEST_BUDGET"}'))
+                status = audit_export.module_status(self.store, FederalRegisterDocuments(), "FRESH")
+                self.assertEqual(status["next_action"], "REVIEW_PARSER")
 
     def test_a_run_without_a_readable_reason_keeps_the_general_step(self) -> None:
         self.go("ALL_ROWS_REJECTED")
-        for notes in ("", "nie json", "[]", "{}", '{"partial_reason": ["ALL_ROWS_REJECTED"]}'):
-            with self.subTest(notes):
+        for notes in ("", "nie json", "[]", "{}", "[" * 200_000, '{"partial_reason": ["ALL_ROWS_REJECTED"]}'):
+            with self.subTest(notes[:40]):
                 self.store.db.execute("UPDATE runs SET notes_json=?", (notes,))
                 status, event = self.seen()
                 self.assertEqual((status["next_action"], event["next_action"]), ("CONTINUE_NEXT_RUN", "CONTINUE_NEXT_RUN"))

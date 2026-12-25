@@ -39,7 +39,7 @@ RUN_STATUS = {"OK": "PASS", "OK_NO_CHANGE": "PASS", "PARTIAL": "PASS", "RUNNING"
 NEXT_ACTION = {"PARTIAL": "CONTINUE_NEXT_RUN", "FAILED_RATE_LIMITED": "WAIT_PROVIDER_BACKOFF", "INTERRUPTED": "RESUME_FROM_CHECKPOINT",
                "FAILED_SOURCE_UNAVAILABLE": "CHECK_PROVIDER", "FAILED_SOURCE_FORMAT": "REVIEW_PARSER",
                "FAILED_BLOCKED_BY_POLICY": "REVIEW_SOURCE_POLICY", "FAILED_INTERNAL": "REVIEW_APPLICATION_ERROR"}
-# K-1: gaps of a partial run that another run does not fill by itself; every other reason is work the next run continues.
+# K-1 (agreed with the portal and Sergio): reasons of a partial run with a step of their own; any other keeps the general one.
 PARTIAL_ACTION = {"ALL_ROWS_REJECTED": "REVIEW_PARSER", "FEED_WINDOW_GAP": "CHECK_PROVIDER", "INCONSISTENT_TOTAL": "CHECK_PROVIDER"}
 FRESHNESS_STATUS = {"FRESH": "CONNECTED", "STALE": "STALE", "UNAVAILABLE": "OFFLINE", "NEVER_FETCHED": "NOT_CONFIGURED",
                     "FUTURE": "UNKNOWN"}     # GI-I43: a success from the future proves nothing about the channel
@@ -50,7 +50,7 @@ def next_action_of(status: Any, code: Any, notes_json: Any = None) -> str | None
     if status == "PARTIAL":
         try:
             reason = json.loads(notes_json or "{}")["partial_reason"]
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, RecursionError):
             reason = None
         return PARTIAL_ACTION.get(reason if isinstance(reason, str) else "", NEXT_ACTION[status])
     return "CONTINUE_NEXT_RUN" if status == "FAILED_SOURCE_UNAVAILABLE" and code in RUN_BUDGET_ERRORS else NEXT_ACTION.get(status)
@@ -255,9 +255,9 @@ def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: s
         result["next_action"] = "CHECK_CLOCK"
     elif state.get("last_success_at") and (state.get("last_full_success_at") or "") < state["last_success_at"]:
         # V51 GI-068: świeże dane z częściowego przebiegu — kanał działa, ale pokrycie nie jest pełne; krok jak w zdarzeniu
-        # audytu tego przebiegu (K-1), a nie zawsze „następny przebieg dokończy”
-        run = store.db.execute("SELECT notes_json FROM runs WHERE source_id=? AND status='PARTIAL' ORDER BY rowid DESC LIMIT 1",
-                               (adapter.source_id,)).fetchone()
+        # audytu przebiegu, który dał last_success_at (K-1), a nie zawsze „następny przebieg dokończy”
+        run = store.db.execute("SELECT notes_json FROM runs WHERE source_id=? AND finished_at=? AND status='PARTIAL' "
+                               "ORDER BY rowid DESC LIMIT 1", (adapter.source_id, state["last_success_at"])).fetchone()
         result["next_action"] = next_action_of("PARTIAL", None, run["notes_json"] if run else None)
     return result
 
