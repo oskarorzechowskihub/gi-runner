@@ -212,18 +212,41 @@ def _readable(folder):
     with permitted("LOCAL_COPY_NO_ACCESS"):
         if not folder.is_dir():
             raise CopyError("LOCAL_COPY_FOLDER_MISSING")         # np. dysk nie jest podłączony; nie tworzymy go po cichu
-        present = copies(folder)
+        try:
+            present = copies(folder)
+        except OSError as error:
+            if no_access(error):
+                raise
+            raise CopyError("LOCAL_COPY_FOLDER_UNREADABLE") from error
     if closed := [copy.name for copy in present if _closed(copy)]:
         raise CopyError("LOCAL_COPY_NO_ACCESS", closed)
     return present
 
 
-def _discard(folder, pattern):
-    """Usuwa resztki pod nazwami roboczymi. Zwraca nazwy tych, których nie dało się usunąć (cudze, zablokowane albo otwarte w innym
-    programie): zostają do następnego razu i nie zatrzymują pracy."""
-    for unfinished in folder.glob(pattern):
-        shutil.rmtree(unfinished, ignore_errors=True)
-    return [path.name for path in folder.glob(pattern)]
+def _discard(folder, prefix, *, rotation=False):
+    """Sprzątaj tylko pliki GI. Sam prefiks i końcówka .czesc nie dowodzą, że katalog należy do nas."""
+    left = []
+    for work in folder.glob(f"{glob.escape(prefix)}*.czesc"):
+        suffix = work.name[len(prefix):-len(".czesc")]
+        generated = re.fullmatch(r"[0-9a-f]{16}", suffix)
+        rotated = rotation and NAME.fullmatch(work.name[1:-len(".czesc")])
+        try:
+            if work.is_symlink() or work.is_junction() or not work.is_dir():
+                continue
+            if not (generated or rotated):
+                if rotation and not any(work.iterdir()):
+                    work.rmdir()  # pusty katalog po starszej wersji w folderze kopii
+                continue
+            files = list(work.iterdir())
+            if any(p.name not in (*FILES, MANIFEST) or p.is_symlink() or not p.is_file() for p in files):
+                left.append(work.name)
+                continue
+            for path in files:
+                path.unlink()
+            work.rmdir()
+        except OSError:
+            left.append(work.name)
+    return left
 
 
 def copies(folder):
@@ -308,7 +331,7 @@ def _rotate(folder, keep, history):
             _rename(old, old.with_name(f".{old.name}.czesc"))    # najpierw nazwa, potem pliki: po przerwaniu nic nie wygląda jak kopia
         except OSError:
             stuck.append(old.name)
-    return [copy.name for copy in present if state.get(copy) == "DAMAGED"], stuck + _discard(folder, ".gi-*.czesc")
+    return [copy.name for copy in present if state.get(copy) == "DAMAGED"], stuck + _discard(folder, ".gi-", rotation=True)
 
 
 def make(directory, folder, *, hours, keep):
@@ -416,7 +439,7 @@ def restore(folder, directory):
             raise CopyError("LOCAL_RUNTIME_DIRECTORY_IS_MOUNT_POINT")   # katalog powstaje przez zmianę nazwy; podaj podkatalog dysku
         if target.exists() and (not target.is_dir() or any(target.iterdir())):
             raise CopyError("LOCAL_RUNTIME_DIRECTORY_NOT_EMPTY")
-    left = _discard(target.parent, f".{glob.escape(target.name)}-*.czesc")         # po przerwanym odtwarzaniu
+    left = _discard(target.parent, f".{target.name}-")         # po przerwanym odtwarzaniu
     for copy in present:
         try:
             manifest = check(copy)
