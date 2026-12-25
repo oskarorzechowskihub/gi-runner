@@ -141,6 +141,7 @@ class WorldBankCoreIndicators(SourceAdapter):
         today = ctx.today_warsaw()
         last = min(today.year, self.LAST_YEAR) if self.LAST_YEAR is not None else today.year
         first = self.FIRST_YEAR if self.FIRST_YEAR is not None else last - self.YEARS
+        accepted = 0
         for code, (measure, unit, name, basis) in self.INDICATORS.items():
             rows, response = ctx.get_json(API + "country/all/indicator/%s?format=json&per_page=20000&date=%d:%d" % (code, first, last))
             if not isinstance(rows, list) or len(rows) != 2 or not isinstance(rows[0], dict):
@@ -193,9 +194,12 @@ class WorldBankCoreIndicators(SourceAdapter):
                                               metadata={"iso3": iso3, "region": economy["region"], "income": economy["income"],
                                                         "human_url": "https://data.worldbank.org/indicator/%s?locations=%s" % (code, economy["iso2"]),
                                                         "dataset_updated_at": updated or None}))
+                    accepted += 1
                     ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                     value_text=value_text,
                                                     response_sha256=response.sha256, status_flag=(row.get("obs_status") or None)))
+        if ctx.counters.rejected and not accepted:
+            ctx.mark_partial("ALL_ROWS_REJECTED")           # V51 R40-03: as ECB (R39-03) — values that all fail are not "no change"
         if not_read:
             ctx.notes["pages_not_read"] = not_read
             ctx.mark_partial("MORE_PAGES")
