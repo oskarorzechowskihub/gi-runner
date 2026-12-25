@@ -21,6 +21,23 @@ WARSAW = ZoneInfo('Europe/Warsaw')
 READ_DELAYS = (0, 5, 15, 20, 30)
 
 
+def package_cases(feed, store):
+    """Źródła kotwic i powiązań na cutoff, również poza widoczną dwunastką historii. Rekordu, którego baza wtedy nie miała (np. procesu,
+    na który wskazuje nowy druk), brak prawa nie dotyczy: jego numer podało źródło powiązania i to jego prawo rozstrzyga.
+    Tylko robocza kopia dla build — oryginalny feed zachowuje swoją sumę.
+    """
+    for case in feed['cases']:
+        keys = set(case.get('linked_records', []))
+        if case.get('anchor') and not case['case_id'].startswith('gi-case:stat:'):
+            keys.add(case['anchor'])
+        sources = {}
+        for key in keys:
+            record = store.record_at(key, feed['window']['effective_until'])
+            sources[key] = [record['source_id']] if record else sorted({row[0] for row in store.db.execute(
+                'SELECT source_id FROM links WHERE (from_id=? OR to_id=?) AND first_seen_at<=?', (key, key, feed['window']['effective_until']))})
+        yield {**case, '_record_sources': sources}
+
+
 def load_consistent(kv, cutoff):
     # DEC-17 + PR #5: układ bazy (gzip-legacy albo części xz A/B) rozpoznaje runner.dbstore po meta; sumy części i całości sprawdzane tam.
     # KV buforuje meta i dane osobno: przy rolloverze gzip-legacy poprzednia wartość może jeszcze odpowiadać zatwierdzonej meta.
@@ -220,6 +237,7 @@ def main():
             # GI-I14: luki źródeł i ocena wydania z jednego stanu — na chwilę cutoffu (SourceStore.source_states_at).
             at_cutoff = {state['source_id']: state for state in store.source_states_at(cutoff_utc)}
             feed = build_feed(store, adapters, edition=args.date, now=now, cutoff=cutoff.time(), since_at=since)
+            cases = list(package_cases(feed, store))
             # Szczegóły porzucone po ponowieniach w oknie i nadal odłożone: raport dla redakcji, nigdy bramka dostawy.
             try:
                 from gi_sources.incomplete import for_package, unrecovered_details
@@ -239,7 +257,7 @@ def main():
         raise ValueError('Generator nie potwierdził zamknięcia okna.')
     if args.planned_window and feed['window']['since_source'] != 'PLANNED_WINDOW':
         raise ValueError('Generator nie potwierdził okna planowanego.')
-    package = build(feed, policy, production)
+    package = build({**feed, 'cases': cases}, policy, production)
     gaps = []
     # GI-I14: cała skonfigurowana populacja źródeł — źródło bez wiersza stanu nigdy nie było czytane, więc jest luką;
     # źródło wyłączone nie jest w harmonogramie. Stan każdego na chwilę cutoffu, jak w ocenie wydania.

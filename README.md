@@ -206,7 +206,8 @@ python -m runner.local_runtime --data-dir /private/gi-local-2 --copies-to /mnt/d
   stan tej samej bazy, i to wtedy, gdy dwie najnowsze kopie są dobre. Stara kopia, której system nie pozwala usunąć (np. jest
   otwarta w innym programie), zostaje do następnego razu: nowe powstają dalej, a wynik wymienia ją w `not_removed` z kodem 1.
   Gdy ta sama nazwa wraca po każdej kopii, prawdopodobnie założyło ją inne konto: nadaj sobie prawa do folderu kopii (niżej:
-  „Nowy komputer albo Windows od nowa”, krok 2).
+  „Nowy komputer albo Windows od nowa”, krok 2). Program usuwa tylko własne pliki: kopia albo jej niedokończony katalog (`.czesc`),
+  w którym leży coś jeszcze, też zostaje i jest w `not_removed`; zabierz stamtąd swój plik albo oznacz kopię jako zachowaną (niżej). Folder, którego system nie oddaje, daje `LOCAL_COPY_FOLDER_UNREADABLE` i niczego nie rusza.
 - Ważną kopię zachowasz na stałe, zakładając w jej katalogu pusty plik `ZACHOWAJ` (w Eksploratorze Windows: nowy dokument tekstowy o tej
   nazwie). Nie znika wtedy nigdy i nie liczy się do ośmiu, `status` wymienia ją w `kept_copies`, a jej uszkodzenie jest zgłaszane przy każdej
   następnej kopii. Usunięcie pliku cofa ochronę.
