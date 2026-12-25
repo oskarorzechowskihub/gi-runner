@@ -11,6 +11,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Iterator, Mapping
 from urllib.parse import SplitResult, urlsplit
@@ -168,6 +169,7 @@ class RunContext:
         self._pending: dict[tuple[str, str, str], list[Observation]] | None = None
         # V51 R40-02: (content digest, stated last change) of every record this run kept, by (canonical_id, response)
         self._records_put: dict[tuple[str, str], tuple[str, str | None]] = {}
+        self._series_read: set[str] = set()      # R52-GI-131: series that this run read a value for, new or not
         # (name, holder, ttl_seconds) of the source lease the runner took for this run; renewed while the run works
         self._lease = lease
         self._lease_renewed = now() if lease else None
@@ -243,10 +245,10 @@ class RunContext:
 
     def _tallies(self) -> Any:
         return ({name: getattr(self.counters, name) for name in self._UNIT_COUNTERS}, dict(self._series_updates),
-                self.observations_metadata, dict(self._records_put))
+                self.observations_metadata, dict(self._records_put), set(self._series_read))
 
     def _restore_tallies(self, saved: Any) -> None:
-        counters, series_updates, self.observations_metadata, self._records_put = saved
+        counters, series_updates, self.observations_metadata, self._records_put, self._series_read = saved
         for name, value in counters.items():
             setattr(self.counters, name, value)
         self._series_updates = series_updates
@@ -320,6 +322,7 @@ class RunContext:
 
     def _write_observation(self, observation: Observation) -> str:
         outcome = self.store.put_observation(observation, run_id=self.run_id, now=self.now_text())
+        self._series_read.add(observation.series_id)
         if outcome == "NEW":
             self.counters.observations_new += 1
             previous = self._series_updates.get(observation.series_id)
@@ -343,6 +346,19 @@ class RunContext:
             reason = "TIME_BUDGET"     # can_fetch() said no because the run's time is up, not its request count
         self.partial_reason = reason
         self.partial_retry_early = retry_early
+
+    def check_values(self, parts: Mapping[str, str], since: str) -> None:
+        """R52-GI-131: a part of the source (label -> GLOB of its series ids) that had values for a period from `since` on
+        and gave none in this run is not "no change": every row of it was rejected, or a renamed field made the rows look
+        unpublished. The kept values stay. A part that never had a value in these periods, or lost only some, is no alarm.
+        Call it after the last unit and before a reason that says more (a missing page, everything rejected)."""
+        lost = [label for label, pattern in parts.items()
+                if not any(fnmatchcase(series_id, pattern) for series_id in self._series_read)
+                and self.store.db.execute("SELECT 1 FROM observations WHERE series_id GLOB ? AND is_current=1 AND period_start>=?"
+                                          " LIMIT 1", (pattern, since)).fetchone()]
+        if lost:
+            self.notes["series_without_values"] = lost
+            self.mark_partial("SERIES_WITHOUT_VALUES", retry_early=False)
 
     def checkpoint(self, name: str, default: Any = None) -> Any:
         return self.store.checkpoint(self.adapter.source_id, name, default)

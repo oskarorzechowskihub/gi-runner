@@ -137,5 +137,7 @@ class GusBdlRegional(SourceAdapter):
                         ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                         value_text=repr(value) if isinstance(value, float) else str(value),
                                                         response_sha256=response.sha256, status_flag=values[attr]))
+        ctx.check_values({"%d.L%d" % (variable, level): "gus-bdl:%d:PL%s" % (variable, "-*" if level else "")
+                          for variable, level, *_ in checked}, "%d-01-01" % first_year)
         if ctx.counters.rejected and not ctx.processed:
             ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R40-04: as WDI (R40-03) — values that all fail are not "no change"

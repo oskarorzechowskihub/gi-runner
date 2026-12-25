@@ -196,6 +196,7 @@ class WorldBankCoreIndicators(SourceAdapter):
                     ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                     value_text=value_text,
                                                     response_sha256=response.sha256, status_flag=(row.get("obs_status") or None)))
+        ctx.check_values({code: "worldbank:%s:*" % code for code in self.INDICATORS}, "%d-01-01" % first)
         if not_read:
             ctx.notes["pages_not_read"] = not_read
             ctx.mark_partial("MORE_PAGES")
