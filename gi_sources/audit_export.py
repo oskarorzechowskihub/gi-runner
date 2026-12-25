@@ -22,7 +22,7 @@ from typing import Any, Generator, Iterable, Mapping
 
 from . import AUDIT_CONTRACT, AUDIT_CONTRACT_V2, MODULE_STATUS_CONTRACT
 from .adapter import SourceAdapter
-from .runner import RUN_BUDGET_ERRORS
+from .runner import RUN_BUDGET_ERRORS, coverage
 from .store import SourceStore, canonical_json
 
 CONTRACTS = Path(__file__).resolve().parent / "contracts"
@@ -256,7 +256,7 @@ def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: s
     elif freshness_state == "FUTURE":
         result["blocker"] = "CLOCK_INCONSISTENT"
         result["next_action"] = "CHECK_CLOCK"
-    elif state.get("last_success_at") and (state.get("last_full_success_at") or "") < state["last_success_at"]:
+    elif coverage(state) == "PARTIAL":
         # V51 GI-068: świeże dane z częściowego przebiegu — kanał działa, ale pokrycie nie jest pełne; krok jak w zdarzeniu
         # audytu przebiegu, który dał last_success_at (K-1), a nie zawsze „następny przebieg dokończy”
         run = store.db.execute("SELECT notes_json FROM runs WHERE source_id=? AND finished_at=? AND status='PARTIAL' "
