@@ -166,6 +166,8 @@ class RunContext:
         self.observations_metadata = 0     # GI-I27: versions that only filled in or corrected metadata
         # GI-I35: observations of the open outermost unit, by (series, period, response), written when the unit ends
         self._pending: dict[tuple[str, str, str], list[Observation]] | None = None
+        # V51 R40-02: content digest of every record this run stored, by canonical_id
+        self._records_put: dict[str, str] = {}
         # (name, holder, ttl_seconds) of the source lease the runner took for this run; renewed while the run works
         self._lease = lease
         self._lease_renewed = now() if lease else None
@@ -241,15 +243,23 @@ class RunContext:
 
     def _tallies(self) -> Any:
         return ({name: getattr(self.counters, name) for name in self._UNIT_COUNTERS}, dict(self._series_updates),
-                self.observations_metadata)
+                self.observations_metadata, dict(self._records_put))
 
     def _restore_tallies(self, saved: Any) -> None:
-        counters, series_updates, self.observations_metadata = saved
+        counters, series_updates, self.observations_metadata, self._records_put = saved
         for name, value in counters.items():
             setattr(self.counters, name, value)
         self._series_updates = series_updates
 
     def put_record(self, record: Record) -> str:
+        # V51 R40-02: one answer, one version of a record. The same identifier twice in one run with different content
+        # (e.g. one link twice in a feed) was stored as two revisions in every run, without end; the first is kept and
+        # the conflicting one is reported. The same content twice stays one record, as before.
+        content = self.store._content(record)[1]
+        if self._records_put.get(record.canonical_id, content) != content:
+            self.reject(record.canonical_id, "CONFLICTING_DUPLICATE")
+            return "REJECTED"
+        self._records_put[record.canonical_id] = content
         outcome = self.store.put_record(record, run_id=self.run_id, now=self.now_text(),
                                         parser_version=self.adapter.parser_version, rights_ref=self.adapter.rights.ref)
         self.counters.records_seen += 1
