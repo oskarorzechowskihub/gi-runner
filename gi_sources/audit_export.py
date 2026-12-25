@@ -221,8 +221,12 @@ def module_status(store: SourceStore, adapter: SourceAdapter, freshness_state: s
     if not state.get("enabled", 1):
         result["blocker"] = "DISABLED_BY_OWNER"
     elif freshness_state == "UNAVAILABLE":
-        result["blocker"] = "PROVIDER_UNAVAILABLE"
-        result["next_action"] = "CHECK_PROVIDER"
+        # V51 R38: the cause of the last failure, as the audit event of the same run names it; only a failure at the
+        # provider is PROVIDER_UNAVAILABLE (a GI defect, a changed answer format or the source policy is not)
+        last = state.get("last_status")
+        provider = last in ("FAILED_SOURCE_UNAVAILABLE", "FAILED_RATE_LIMITED") or last not in NEXT_ACTION
+        result["blocker"] = "PROVIDER_UNAVAILABLE" if provider else last
+        result["next_action"] = NEXT_ACTION.get(last, "CHECK_PROVIDER")
     elif freshness_state == "NEVER_FETCHED":
         result["next_action"] = "RUN_FIRST_IMPORT"
     elif freshness_state == "FUTURE":
