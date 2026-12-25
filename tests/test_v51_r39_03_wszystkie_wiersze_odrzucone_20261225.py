@@ -9,8 +9,11 @@ INCONSISTENT_TOTAL (bez wczesnego ponowienia, test_claude_r42_niezmienniki). Dan
 """
 from __future__ import annotations
 
+from datetime import timedelta
+
 from gi_sources.adapters.europe import EcbKeyInterestRates
 from gi_sources.adapters.usa import UsTreasuryDebtToPenny
+from gi_sources.store import utc_text
 from gi_sources.transport import WireResponse
 from tests.test_claude_review_sources_20261218 import StoreCase, reply
 
@@ -32,15 +35,22 @@ class EveryRowRejected(StoreCase):
         self.source.on(r"api\.fiscaldata\.treasury\.gov", reply({"data": list(rows), "meta": {"total-pages": 1, "total-count": len(rows)}}))
         return self.run_adapter(UsTreasuryDebtToPenny())
 
+    def assert_ordinary_interval(self, adapter) -> None:
+        """A changed format is not asked about every 5 minutes."""
+        due = self.store.source_state(adapter.source_id)["next_due_at"]
+        self.assertGreaterEqual(due, utc_text(self.clock.now() + timedelta(seconds=adapter.schedule.interval_seconds - 60)))
+
     def test_ecb_rows_that_all_fail_are_not_no_change(self) -> None:
         result = self.ecb(HEAD + MOVED)
         self.assertEqual((result.status, result.counters["rejected"]), ("PARTIAL", 2))
         self.assertIn("ALL_ROWS_REJECTED", self.notes("ecb-key-interest-rates"))
+        self.assert_ordinary_interval(EcbKeyInterestRates())
 
     def test_treasury_days_that_all_fail_are_not_no_change(self) -> None:
         result = self.treasury(debt("2026/11/24"), debt("24.11.2026"))
         self.assertEqual((result.status, result.counters["rejected"]), ("PARTIAL", 2))
         self.assertIn("ALL_ROWS_REJECTED", self.notes("us-treasury-debt-to-penny"))
+        self.assert_ordinary_interval(UsTreasuryDebtToPenny())
 
     def test_one_accepted_row_is_an_ordinary_run(self) -> None:
         self.assertEqual(self.ecb(HEAD + MOVED + GOOD).status, "OK")

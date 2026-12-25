@@ -81,7 +81,7 @@ class GovUkPressReleases(SourceAdapter):
                                       api_url=self.API, published_at=published, occurred_at=published, status="komunikat prasowy"))
         note_feed_gap(ctx, oldest)
         if not accepted:
-            ctx.mark_partial("ALL_ROWS_REJECTED")               # a page of nothing usable is not "no news"
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # a page of nothing usable is not "no news"
 
 
 def _utc_timestamp(value: object) -> str | None:
@@ -343,4 +343,4 @@ class JapanPmNews(SourceAdapter):
                                       published_at=published, occurred_at=published, status=kind))
         note_feed_gap(ctx, oldest)
         if not accepted:
-            ctx.mark_partial("ALL_ROWS_REJECTED")               # V51 R39-01: as GOV.UK — a feed of nothing usable is not "no news"
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R39-01: as GOV.UK — a feed of nothing usable is not "no news"

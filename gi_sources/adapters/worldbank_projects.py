@@ -18,9 +18,10 @@ ECONOMY = re.compile(r"[A-Z]{2}")
 # 1W World, P3 Pacific Islands — 19 XII 2026: 6 of 53 approvals in the 30-day window).
 AREA = re.compile(r"[A-Z0-9]{2}")
 NOTE_LIMIT = 25
-# V51 H-R39-a: this catalog still gives some economies the World Bank's old two-letter codes. GZ and ZR came in December 2026
-# (three approvals); RY and TP belong to the same old list. The Bank's country list (api.worldbank.org/v2/country) gives the
-# ISO 3166-1 codes, which every other GI source uses.
+# V51 H-R39-a: this catalog still gives some economies the World Bank's old two-letter codes. GZ and ZR came with
+# three approvals of November 2026; RY and TP belong to the same old list. The Bank's country list
+# (api.worldbank.org/v2/country) gives the ISO 3166-1 codes, which every other GI source uses. An approval stored before and
+# already outside the 30-day window keeps the old code: it is not read again.
 OLD_CODES = {"GZ": "PS", "ZR": "CD", "RY": "YE", "TP": "TL"}
 
 

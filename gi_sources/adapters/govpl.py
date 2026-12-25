@@ -205,7 +205,7 @@ class RmLegislativeAgenda(SourceAdapter):
             if not seen and (items or problems):
                 # V51 R39-04: an export of which no row was accepted is not the register read: not "no change", and its digest
                 # is not kept, so the same file is read again (e.g. by a corrected parser) instead of being skipped as known.
-                ctx.mark_partial("ALL_ROWS_REJECTED")
+                ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)
                 return
             ctx.set_checkpoint("register_sha256", response.sha256)
             ctx.set_checkpoint("register_rows", len(seen))

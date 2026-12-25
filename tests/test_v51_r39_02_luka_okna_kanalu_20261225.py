@@ -16,6 +16,7 @@ from email.utils import format_datetime
 
 from gi_sources.adapters.governments import GovUkPressReleases, JapanPmNews
 from gi_sources.adapters.press import EcPressCorner, FedPressReleases
+from gi_sources.store import utc_text
 from gi_sources.transport import WireResponse
 from tests.test_claude_review_sources_20261218 import StoreCase
 
@@ -60,6 +61,26 @@ class FeedWindowGap(StoreCase):
                 self.assertIn("FEED_WINDOW_GAP", notes)
                 self.assertIn("feed_window_gap", notes)
                 self.assertEqual(second.counters["records_new"], 3)       # what the feed holds is still stored
+                due = self.store.source_state(adapter.source_id)["next_due_at"]
+                self.assertGreaterEqual(due, utc_text(self.clock.now() + timedelta(seconds=adapter().schedule.interval_seconds - 60)))
+                self.clock.advance(3600)
+
+    def test_runs_that_read_nothing_do_not_hide_the_gap(self) -> None:
+        for adapter in ROUTES:
+            with self.subTest(source=adapter.source_id):
+                self.source.on(ROUTES[adapter], feed(adapter, [self.clock.now() - timedelta(hours=h) for h in (1, 2, 3)]))
+                self.assertEqual(self.run_adapter(adapter()).status, "OK")
+                for _day in range(3):                                    # a changed format: every item is refused
+                    self.clock.advance(24 * 3600)
+                    good = feed(adapter, [self.clock.now() - timedelta(hours=h) for h in (1, 5, 9)])
+                    moved = good.body.replace(b"https://", b"http://").replace(b"/government/news/", b"/news/")
+                    self.source.on(ROUTES[adapter], WireResponse(200, good.headers, moved))
+                    self.assertEqual(self.run_adapter(adapter()).status, "PARTIAL")
+                    self.assertNotIn("FEED_WINDOW_GAP", self.notes(adapter.source_id))
+                self.clock.advance(3600)
+                self.source.on(ROUTES[adapter], feed(adapter, [self.clock.now() - timedelta(hours=h) for h in (1, 5, 9)]))
+                self.assertEqual(self.run_adapter(adapter()).status, "PARTIAL")
+                self.assertIn("FEED_WINDOW_GAP", self.notes(adapter.source_id))
                 self.clock.advance(3600)
 
     def test_a_feed_reaching_back_before_the_previous_success_is_complete(self) -> None:

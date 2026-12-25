@@ -1,6 +1,6 @@
 """V51 H-R39-a (potwierdzona na kopii prawdziwej bazy): katalog projektów Banku Światowego podaje część krajów dawnym kodem.
 
-W grudniu 2026 trzy zatwierdzone projekty miały kod GZ (Zachodni Brzeg i Gaza) albo ZR (Demokratyczna Republika Konga). Zapisane
+Trzy projekty zatwierdzone w listopadzie 2026 miały kod GZ (Zachodni Brzeg i Gaza) albo ZR (Demokratyczna Republika Konga). Zapisane
 bez zamiany nie należały do żadnego kraju: brakowało ich na mapie i w danych kraju pod PS i CD. Bez sieci."""
 from __future__ import annotations
 

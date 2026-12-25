@@ -9,6 +9,8 @@ Dane TEST_FIXTURE, bez sieci.
 """
 from __future__ import annotations
 
+from datetime import datetime
+
 from gi_sources.adapters.govpl import COLUMNS, RmLegislativeAgenda
 from gi_sources.transport import WireResponse
 from tests.test_claude_review_sources_20261218 import StoreCase
@@ -32,6 +34,7 @@ class RegisterWithoutAcceptedRows(StoreCase):
         self.source.on(r"/web/premier/wplip-rm$", PAGE)
         self.source.on(r"/register-file/", csv)
         result = self.run_adapter(RmLegislativeAgenda())
+        self.wait = self.store.source_state(SOURCE)["next_due_at"], self.now_text()
         self.clock.advance(6 * 3600)
         return result
 
@@ -44,6 +47,19 @@ class RegisterWithoutAcceptedRows(StoreCase):
         self.assertIsNone(self.store.checkpoint(SOURCE, "register_rows"))
         self.run_register(bad)
         self.assertNotIn("unchanged_export", self.notes(SOURCE))   # the same file is read again, not skipped as known
+
+    def test_a_file_whose_rows_all_have_another_width_is_not_a_read_register(self) -> None:
+        good = register("UD101", "UD102")
+        cut = WireResponse(200, good.headers, "\n".join(line if n == 0 else line + ';"extra"' for n, line in
+                                                        enumerate(good.body.decode("utf-8").splitlines())).encode("utf-8"))
+        result = self.run_register(cut)
+        self.assertEqual((result.status, result.counters["rejected"]), ("PARTIAL", 2))
+        self.assertIsNone(self.store.checkpoint(SOURCE, "register_sha256"))
+
+    def test_the_same_large_file_is_not_downloaded_every_cycle(self) -> None:
+        self.run_register(register("projekt 1"))
+        due, end = (datetime.fromisoformat(moment.replace("Z", "+00:00")) for moment in self.wait)
+        self.assertGreaterEqual((due - end).total_seconds(), RmLegislativeAgenda.schedule.interval_seconds - 60)
 
     def test_a_register_with_accepted_rows_is_kept_as_before(self) -> None:
         good = register("UD101", "projekt 2")

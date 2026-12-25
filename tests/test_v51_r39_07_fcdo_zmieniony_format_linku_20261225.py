@@ -32,6 +32,10 @@ class FcdoFormatChange(StoreCase):
         result, run = self.run_fcdo(rows)
         self.assertEqual((result.status, run["error_code"]), ("FAILED_SOURCE_FORMAT", "FCDO_NO_ADVICE_LINKS"))
 
+    def test_news_only_from_countries_that_are_not_selected_is_an_ordinary_run(self) -> None:
+        result, _run = self.run_fcdo([{"title": "France travel advice", "link": "/foreign-travel-advice/france", "public_timestamp": self.stamp(3)}])
+        self.assertEqual((result.status, result.counters["rejected"]), ("OK_NO_CHANGE", 0))
+
     def test_a_selected_country_with_another_title_is_rejected_not_skipped(self) -> None:
         rows = [{"title": "Kenya travel guidance", "link": "/foreign-travel-advice/kenya", "public_timestamp": self.stamp(2)},
                 {"title": "France travel advice", "link": "/foreign-travel-advice/france", "public_timestamp": self.stamp(3)},

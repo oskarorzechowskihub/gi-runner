@@ -95,7 +95,7 @@ class UsTreasuryDebtToPenny(SourceAdapter):
                                                     value_text=text, response_sha256=response.sha256))
                     accepted += 1
         if rows and not accepted and not ctx.partial_reason:
-            ctx.mark_partial("ALL_ROWS_REJECTED")               # V51 R39-03: days that all fail the format are not "no change"
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R39-03: days that all fail the format are not "no change"
 
     @classmethod
     def invariant_conflict(cls, amounts: Mapping[str, str]) -> str | None:

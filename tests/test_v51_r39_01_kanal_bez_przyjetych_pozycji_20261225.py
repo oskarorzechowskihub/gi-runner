@@ -10,8 +10,11 @@ nadal FAILED_SOURCE_FORMAT (EMPTY_FEED). Dane TEST_FIXTURE, bez sieci.
 """
 from __future__ import annotations
 
+from datetime import timedelta
+
 from gi_sources.adapters.governments import JapanPmNews
 from gi_sources.adapters.press import EcPressCorner, FedPressReleases
+from gi_sources.store import utc_text
 from gi_sources.transport import WireResponse
 from tests.test_claude_review_sources_20261218 import StoreCase
 
@@ -43,7 +46,12 @@ class EveryItemRejected(StoreCase):
                 self.assertEqual(result.status, "PARTIAL")
                 self.assertEqual(result.counters["rejected"], 2)
                 self.assertIn("ALL_ROWS_REJECTED", self.notes(adapter.source_id))
+                self.assert_ordinary_interval(adapter())                 # a changed format is not asked about every 5 minutes
                 self.clock.advance(3600)
+
+    def assert_ordinary_interval(self, adapter) -> None:
+        due = self.store.source_state(adapter.source_id)["next_due_at"]
+        self.assertGreaterEqual(due, utc_text(self.clock.now() + timedelta(seconds=adapter.schedule.interval_seconds - 60)))
 
     def test_one_accepted_item_is_an_ordinary_run(self) -> None:
         for adapter, pattern, (link, day) in self.CASES:

@@ -125,7 +125,7 @@ class EcbKeyInterestRates(SourceAdapter):
             if newest:
                 ctx.set_checkpoint("last_period", newest)
         if not accepted:
-            ctx.mark_partial("ALL_ROWS_REJECTED")               # V51 R39-03: rows that all fail the series key or value are not "no change"
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R39-03: rows that all fail the series key or value are not "no change"
 
 
 def jsonstat_values(data: dict[str, Any]) -> list[tuple[dict[str, str], Any, str | None]]:

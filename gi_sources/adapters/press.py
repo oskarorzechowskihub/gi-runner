@@ -74,13 +74,16 @@ def rfc822_utc(value: str | None) -> str | None:
 
 def note_feed_gap(ctx: RunContext, oldest: str | None) -> None:
     """V51 R39-02: a feed that holds only the newest items (EC 10, Fed 20, Japan 25, GOV.UK 50) shows nothing older than its
-    oldest item. When even that item is newer than the previous successful run (the app was off, the source failed), the
-    items in between may never be read: the run says so (as FCDO_RECENT_FEED_LIMIT), nothing is invented. A silent source
-    is not a gap: the number of items is fixed, so its old items stay in the feed (about 2450 real runs, 25 XI – 10 XII 2026:
-    no false gap; the 13-day break after them: EC and GOV.UK)."""
-    last = (ctx.store.source_state(ctx.adapter.source_id) or {}).get("last_success_at")
+    oldest item. When even that item is newer than the last run that read anything (the app was off, the source failed or
+    sent only rejected items), the items in between may never be read: the run says so (as FCDO_RECENT_FEED_LIMIT), nothing
+    is invented. A silent source is not a gap: the number of items is fixed, so its old items stay in the feed (about 2450
+    real runs, 25 XI – 10 XII 2026: no false gap; the 13-day break after them: EC and GOV.UK). Not every loss is seen: the EC
+    dates some items at midnight and lists them half a day later, so a break shorter than a day often looks complete."""
+    row = ctx.store.db.execute("SELECT finished_at FROM runs WHERE source_id=? AND records_seen>0 AND status IN "
+                               "('OK','OK_NO_CHANGE','PARTIAL') ORDER BY started_at DESC LIMIT 1", (ctx.adapter.source_id,)).fetchone()
+    last = row[0] if row else None
     if oldest and last and oldest > last:
-        ctx.notes["feed_window_gap"] = {"oldest_in_feed": oldest, "previous_success_at": last}
+        ctx.notes["feed_window_gap"] = {"oldest_in_feed": oldest, "previous_read_at": last}
         ctx.mark_partial("FEED_WINDOW_GAP", retry_early=False)       # reading again would not bring the older items back
 
 
@@ -133,7 +136,7 @@ class FedPressReleases(SourceAdapter):
                                       published_at=published, occurred_at=published, status=clean_text(item["category"], 80)))
         note_feed_gap(ctx, oldest)
         if not accepted:
-            ctx.mark_partial("ALL_ROWS_REJECTED")               # V51 R39-01: as GOV.UK — a feed of nothing usable is not "no news"
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R39-01: as GOV.UK — a feed of nothing usable is not "no news"
 
 
 EC_KINDS = {"ip": "komunikat prasowy", "speech": "wystąpienie", "statement": "oświadczenie", "qanda": "pytania i odpowiedzi",
@@ -205,4 +208,4 @@ class EcPressCorner(SourceAdapter):
                                       published_at=published, occurred_at=published, status=EC_KINDS.get(kind, kind)))
         note_feed_gap(ctx, oldest)
         if not accepted:
-            ctx.mark_partial("ALL_ROWS_REJECTED")               # V51 R39-01: as GOV.UK — a feed of nothing usable is not "no news"
+            ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R39-01: as GOV.UK — a feed of nothing usable is not "no news"
