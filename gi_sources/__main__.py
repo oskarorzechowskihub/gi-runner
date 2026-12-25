@@ -159,7 +159,9 @@ def _command() -> int:
         if not is_store_failure(error):
             raise
         problem = {"error": "STORE_ERROR", "sqlite": error.sqlite_errorname}
-    except (FileNotFoundError, FileExistsError, PermissionError, IsADirectoryError, NotADirectoryError) as error:
+    except OSError as error:
+        if error.filename is None:                          # a port or a pipe, not a path
+            raise
         problem = {"error": "PATH_ERROR", "type": type(error).__name__}
     except ValueError as error:
         if str(error) not in REFUSALS:
