@@ -72,7 +72,7 @@ def matches(text: str | None, needle: str) -> bool:
 
 
 def process_lifecycle(store: SourceStore, record: Mapping[str, Any], *,
-                      permitted: Collection[str] | None = None) -> dict[str, Any]:
+                      today: date, permitted: Collection[str] | None = None) -> dict[str, Any]:
     """Phases of one Sejm process from the identifiers its sources give (gi-legislative-lifecycle/1)."""
     links = store.links_from(record["canonical_id"])
     # GI-I10: the public lifecycle must be computed from eligible inputs, including linked sources.
@@ -93,7 +93,7 @@ def process_lifecycle(store: SourceStore, record: Mapping[str, Any], *,
             if act and (permitted is None or act["source_id"] in permitted)]
     votings = [{"canonical_id": link["to_id"], "stage": link["evidence"].get("stage"), "date": link["evidence"].get("date")}
                for link in links if link["relation"] == "DECIDED_IN_VOTING"]
-    return build_lifecycle(record, government=government, government_ids=government_ids, acts=acts, votings=votings)
+    return build_lifecycle(record, government=government, government_ids=government_ids, acts=acts, votings=votings, today=today)
 
 
 class Api:
@@ -818,7 +818,7 @@ class Api:
                 votings.append({"canonical_id": link["to_id"], "stage": link["evidence"].get("stage"),
                                 "date": link["evidence"].get("date"),
                                 "voting": self._voting_brief(voting) if voting else None})
-        return ({"process": full(record), "axis": axis, "votings": votings, "lifecycle": process_lifecycle(store, record),
+        return ({"process": full(record), "axis": axis, "votings": votings, "lifecycle": process_lifecycle(store, record, today=self.today()),
                  "revisions": len(store.record_history(canonical))},
                 ("sejm-legislative-processes", "sejm-eli-legal-acts", "sejm-votings", GOVERNMENT_SOURCE))
 
@@ -834,7 +834,7 @@ class Api:
             rows = rows[offset:offset + limit]
         items = []
         for row in rows:
-            cycle = process_lifecycle(store, row)
+            cycle = process_lifecycle(store, row, today=self.today())
             if phase and cycle["current_phase"] != phase:
                 continue
             items.append({"process": brief(row), "number": row["payload"].get("number"),

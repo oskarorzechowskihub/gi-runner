@@ -4,12 +4,16 @@ The phases keep apart what the sources keep apart: a government announcement (wy
 Council of Ministers, the Sejm print, the work in the Sejm, the vote, the Senate, the President's signature or veto,
 the publication in Dziennik Ustaw or Monitor Polski and the entry into force. Every phase says where its status comes from
 (source id, stage name or identifier) and never infers a later phase from an earlier one: a law "passed" by the Sejm is not
-"signed", a signed law is not "published" until ELI says so. The phases of a law alone (Senate, President) are NOT_APPLICABLE
+"signed", a signed law is not "published" until ELI says so. Dziennik Ustaw names the day of the entry into force in advance:
+until that day comes the phase is PENDING, with its date. The phases of a law alone (Senate, President) are NOT_APPLICABLE
 to a process that is certainly not a law. Nothing here fetches data; it reads the normalized store.
 """
 from __future__ import annotations
 
+from datetime import date, datetime
 from typing import Any, Mapping, Sequence
+
+from .adapter import WARSAW
 
 CONTRACT = "gi-legislative-lifecycle/1"
 
@@ -67,10 +71,10 @@ def _phase(code: str, state: str, *, label: str | None = None, date: str | None 
 
 def build_lifecycle(process: Mapping[str, Any], *, government: Sequence[Mapping[str, Any]] = (),
                     government_ids: Sequence[str] = (), acts: Sequence[Mapping[str, Any]] = (),
-                    votings: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+                    votings: Sequence[Mapping[str, Any]] = (), today: date | None = None) -> dict[str, Any]:
     """process: store record of a sejm_process (payload parsed); government: linked RM agenda records;
     government_ids: identifiers named by the Sejm without a fetched RM record; acts: ELI records linked by PUBLISHED_AS;
-    votings: [{"canonical_id", "stage", "date"}] linked by DECIDED_IN_VOTING."""
+    votings: [{"canonical_id", "stage", "date"}] linked by DECIDED_IN_VOTING; today: the Polish day the phases describe."""
     payload = process["payload"]
     top = [s for s in payload.get("stages") or [] if s.get("depth") == 0]
     by_type: dict[str, list[Mapping[str, Any]]] = {}
@@ -172,8 +176,9 @@ def build_lifecycle(process: Mapping[str, Any], *, government: Sequence[Mapping[
     if act:
         phases.append(_phase("PUBLICATION", "CONFIRMED", label=journal, date=act.get("published_at"), source_id=ELI_SOURCE,
                              identifier=eli, url=act.get("document_url")))
-        phases.append(_phase("IN_FORCE", "CONFIRMED" if act.get("effective_from") else "NOT_STATED_IN_SOURCE",
-                             date=act.get("effective_from"), source_id=ELI_SOURCE, identifier=eli))
+        starts, day = act.get("effective_from"), (today or datetime.now(WARSAW).date()).isoformat()
+        phases.append(_phase("IN_FORCE", "NOT_STATED_IN_SOURCE" if not starts else "PENDING" if starts > day else "CONFIRMED",
+                             date=starts, source_id=ELI_SOURCE, identifier=eli))
     else:
         reached = bool(signed) and not veto
         # Zamknięta sprawa, która nie jest ustawą, nie czeka już na ogłoszenie: bez ELI źródło go po prostu nie podaje.
