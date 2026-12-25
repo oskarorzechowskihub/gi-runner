@@ -307,7 +307,7 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
     def giver(case, key):               # źródło z prawem, od którego pakiet zna ten rekord
         return next((sid for sid in case["_record_sources"].get(key) or () if allowed(sid)), None)
 
-    context_sources = set()
+    context_sources, anchors_outside = set(), set()
     kept_cases = []
     for c in feed["cases"]:
         members = [events.get(i) or stats_by_id.get(i) for i in c["items"]]
@@ -320,6 +320,7 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
         if sources is not None and c.get("anchor") in sources:
             anchor_source = giver(c, c["anchor"])
             if anchor_source is None:
+                anchors_outside.update(sources[c["anchor"]] or ())
                 excluded["cases_with_restricted_items"] += 1
                 continue
             context_sources.add(anchor_source)
@@ -362,7 +363,7 @@ def build(feed: dict, rights: dict[str, dict], production: set[str] | None = Non
         revisions = [s for s in revisions if s["source_id"] in production]
         # Pominięte źródło ma nazwę: sama liczba nie mówi redakcji, czego dziś brakuje ani że katalog praw może być nieaktualny.
         rows = (*feed["events"], *releases, *feed["dates_ahead"], *feed["statistics"]["revisions_not_news"])
-        if outside := sorted({r["source_id"] for r in rows if rights.get(r["source_id"], {}).get("public")} - production):
+        if outside := sorted({sid for sid in ({r["source_id"] for r in rows} | anchors_outside) - production if rights.get(sid, {}).get("public")}):
             excluded["sources_without_production_profile"] = outside
     kept_revisions = stats(revisions)
     used_sources = sorted(context_sources | {e["source_id"] for e in kept_events} | {s["source_id"] for s in releases if allowed(s["source_id"])}
@@ -518,7 +519,8 @@ def render(pkg: dict) -> str:
     lines += omitted_line(len(pkg["dates_ahead"]), min(len(pkg["dates_ahead"]), MD_DATES_AHEAD), "dates_ahead")
     ex = pkg["excluded"]
     lines += ["", "## Wyłączone z pakietu", "",
-              f"- bez prawa publicznej projekcji: zdarzenia {ex['events_without_rights']}, sprawy {ex['cases_with_restricted_items']}, "
+              f"- bez prawa publicznej projekcji{' albo profilu w katalogu praw' if 'sources_without_production_profile' in ex else ''}: "
+              f"zdarzenia {ex['events_without_rights']}, sprawy {ex['cases_with_restricted_items']}, "
               f"statystyki {ex['statistics_without_rights']}, terminy {ex['dates_ahead_without_rights']}"
               + (f", korekty danych bez profilu produkcyjnego w katalogu praw {ex['revisions_without_production_profile']}"
                  if 'revisions_without_production_profile' in ex else ""),

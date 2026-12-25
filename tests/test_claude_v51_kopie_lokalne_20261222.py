@@ -22,7 +22,7 @@ from gi_sources.registry import DB_NAME
 from gi_sources.runner import Scheduler
 from gi_sources.store import SourceStore, utc_text
 from runner import local_copies, local_runtime, local_windows
-from runner.local_copies import CopyError, LEDGER, MANIFEST, check, copies, make, restore, states, taken_at
+from runner.local_copies import CopyError, LEDGER, MANIFEST, check, copies, make, restore, states, taken_at, verdict
 from runner.local_runtime import LocalRuntime
 from test_claude_backoff_host_20261219 import feed
 from test_claude_review_sources_20261218 import Clock, FakeSource, reply
@@ -1164,6 +1164,75 @@ class LocalCopies(Store):
         self.assertEqual((code, said[0]["status"], said[1]), (1, "SUCCESS", {"copy": "FAILED", "error": "LOCAL_COPY_FOLDER_MISSING"}))
         code, said = self.cli("--data-dir", self.base / "nowe", "--copies-to", self.base / "odlaczony", "restore")
         self.assertEqual((code, said[0]["restore"]), (0, "RESTORED"))
+
+
+class CopyDate(Store):
+    """O kolejności kopii decyduje kwadrans w nazwie katalogu, więc musi być ten sam co w kopii."""
+
+    def test_old_copy_with_future_name_does_not_replace_newer_data(self):
+        old = self.folder / self.make()["name"]
+        self.slot()
+        newer = self.make()["name"]
+        future = old.rename(self.folder / "gi-20991220T1004Z")
+        result = restore(self.folder, self.base / "target")
+        self.assertEqual((result["name"], result["damaged"]), (newer, [future.name]))
+        self.slot()
+        self.assertEqual(self.make()["copy"], "SAVED")
+        future.rename(old)                                       # przywrócona nazwa: kopia nic nie straciła
+        self.assertEqual(verdict(old), "OK")
+
+    def test_newest_copy_with_an_earlier_name_is_not_quietly_replaced_by_an_older_one(self):
+        self.three_copies()
+        newest = copies(self.folder)[0]
+        for name in ("gi-20261101T0000Z", "gi-20261320T1004Z"):  # wcześniejsza data i data, której nie ma w kalendarzu
+            with self.subTest(name=name):
+                moved = newest.rename(self.folder / name)
+                code, (said,) = self.cli("--data-dir", self.base / "nowa", "--copies-to", self.folder, "restore")
+                self.assertEqual((code, said["error"], said["copies"]), (1, "LOCAL_COPY_NAME_DATE", [name]))
+                self.assertIn(f"{name} → {newest.name}", said["help"])
+                self.assertFalse((self.base / "nowa").exists())
+                moved.rename(newest)
+        self.assertEqual(restore(self.folder, self.base / "nowa")["name"], newest.name)
+
+    def test_only_copy_with_a_changed_date_is_named(self):
+        copy = self.folder / self.make()["name"]
+        copy.rename(self.folder / "gi-20261101T0000Z")
+        with self.assertRaisesRegex(CopyError, "LOCAL_COPY_NAME_DATE") as raised:
+            restore(self.folder, self.base / "nowa")
+        self.assertEqual(raised.exception.names, ["gi-20261101T0000Z"])
+
+    def test_damaged_copy_with_a_changed_date_does_not_stop_recovery(self):
+        self.three_copies()
+        newest, second = copies(self.folder)[:2]
+        (newest / DB_NAME).write_bytes(b"uszkodzona")
+        newest.rename(self.folder / "gi-20261101T0000Z")
+        self.assertEqual(restore(self.folder, self.base / "nowa")["name"], second.name)
+
+    def test_invalid_calendar_does_not_block_next_backup(self):
+        old = self.folder / self.make()["name"]
+        old.rename(self.folder / "gi-20261320T1004Z")
+        self.slot()
+        self.assertEqual(self.make()["copy"], "SAVED")
+
+    def test_manifest_slot_different_from_name(self):
+        self.three_copies()
+        copy, second = copies(self.folder)[:2]
+        path = copy / MANIFEST
+        manifest = json.loads(path.read_bytes())
+        for slot in (manifest["slot"] + SLOT, 10 ** 30):         # uszkodzony spis: tego kwadransa nie ma w dzienniku kopii
+            with self.subTest(slot=slot):
+                path.write_text(json.dumps({**manifest, "slot": slot}), encoding="utf-8")
+                self.assertEqual(verdict(copy), "DAMAGED")
+                result = restore(self.folder, self.base / f"nowa-{slot}")
+                self.assertEqual((result["name"], result["damaged"]), (second.name, [copy.name]))
+
+    def test_nested_json_does_not_block_recovery(self):
+        first = self.make()["name"]
+        self.slot()
+        last = self.make()["name"]
+        (self.folder / last / MANIFEST).write_bytes(b"[" * 100000 + b"]" * 100000)
+        result = restore(self.folder, self.base / "nowa")
+        self.assertEqual((result["name"], result["damaged"]), (first, [last]))
 
 
 if __name__ == "__main__":

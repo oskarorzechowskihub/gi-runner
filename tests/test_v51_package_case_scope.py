@@ -17,12 +17,12 @@ from test_claude_v51_rights_ledger_20261220 import ROOT, build_cloud, catalog, c
 class Fixture(CaseBase):
     PROJECTION_B = "ALLOW"
 
-    def deliver(self, stage=None, *, first="PRODUCTION", generation=7):
+    def deliver(self, stage=None, *, first="PRODUCTION", generation=7, others=None):
         folder = self.path.parent
         argv = ["Build-CloudGiPackage.py", "--date", EDITION.isoformat(), "--planned-window",
                 "--out", str(folder / "out"), "--repo", str(ROOT), "--tools", str(ROOT / "tools")]
         if stage:
-            raw, digest = catalog_view(**{"src-a": first, "src-b": stage})
+            raw, digest = catalog_view(**{"src-a": first, "src-b": stage, **(others or {})})
             flag = "--rights-catalog"
         else:
             raw = rights.bootstrap_ledger(*catalog(profile("src-a")), "2026-12-15T12:00:00Z", "test")

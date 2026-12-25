@@ -148,7 +148,7 @@ def _regular(copy, name):
     return stat.S_ISREG((copy / name).lstat().st_mode)
 
 
-def _manifest(copy):
+def _manifest(copy, dated=True):
     """Spis kopii. O kopii decydują sumy obu plików; liczby są tylko do pokazania po odtworzeniu, więc nie mają własnej sumy."""
     if not all(_regular(copy, name) for name in (MANIFEST, *FILES)):
         raise ValueError(MANIFEST)
@@ -156,7 +156,7 @@ def _manifest(copy):
     if manifest["schema"] != SCHEMA or any(type(manifest[name]) is not int for name in ("slot", "revisions", "observations")):
         raise ValueError(MANIFEST)
     # Katalog roboczy nie ma jeszcze daty. Gotowe kopie są sortowane według nazwy.
-    if NAME.fullmatch(copy.name) and taken_at(copy.name).timestamp() != manifest["slot"]:
+    if dated and NAME.fullmatch(copy.name) and taken_at(copy.name).timestamp() != manifest["slot"]:
         raise ValueError(MANIFEST)
     return manifest
 
@@ -288,11 +288,11 @@ def taken_at(name):
     return datetime.strptime(name, "gi-%Y%m%dT%H%MZ").replace(tzinfo=timezone.utc)
 
 
-def check(copy):
-    """Spis kopii, której pliki zgadzają się z sumami, a obie bazy otwierają się i są spójne; inaczej CopyError."""
+def check(copy, dated=True):
+    """Spis kopii, której pliki zgadzają się z sumami, a obie bazy otwierają się i są spójne; inaczej CopyError. `dated`: także data w nazwie."""
     try:
         with _reading(copy):
-            manifest = _manifest(copy)
+            manifest = _manifest(copy, dated)
             if any(_digest(copy / name) != manifest["sha256"][name] for name in FILES):
                 raise CopyError("LOCAL_COPY_DAMAGED")
             for name in FILES:
@@ -441,6 +441,28 @@ def _require_schema(copy):
                         f"Kopia jest cała, ale nie pasuje do tej wersji programu: {problem}. Niczego nie odtworzono. Użyj wersji, która ją zrobiła, albo nowszej.")
 
 
+def _misdated(copy):
+    """Kwadrans dobrej kopii, której ktoś zmienił datę w nazwie; None przy każdej innej. Spis nie ma sumy, więc kwadrans musi być też w dzienniku."""
+    with suppress(*UNREADABLE):
+        _manifest(copy)
+        return None
+    with suppress(CopyError, *UNREADABLE):
+        slot = check(copy, dated=False)["slot"]
+        with _open(copy / LEDGER) as db:
+            if slot in {row[0] for row in _history(db)}:
+                return slot
+    return None
+
+
+def _refuse_misdated(present, after=float("-inf")):
+    """Dobra kopia nowsza niż `after`, ale z inną datą w nazwie: starsza nie może jej po cichu zastąpić, a właściciel usunąć jako uszkodzonej."""
+    names = {copy.name: datetime.fromtimestamp(slot, timezone.utc).strftime("gi-%Y%m%dT%H%MZ")
+             for copy in present if (slot := _misdated(copy)) is not None and slot > after}
+    if names:
+        raise CopyError("LOCAL_COPY_NAME_DATE", names, "Ta kopia jest dobra, ale jej katalog ma w nazwie inną datę niż zapisana w środku. Niczego nie "
+                        "odtworzono. Nie usuwaj jej: przywróć nazwę i powtórz. " + "; ".join(f"{now} → {was}" for now, was in names.items()) + ".")
+
+
 def _note_restore(ledger, status, name):
     """Wpis `restore` w dzienniku, zanim katalog danych dostanie swoją nazwę: bazy odtworzonej bez tego wpisu nie ma, także po zaniku
     zasilania. Kopia mogła powstać już po wcześniejszym odtworzeniu. Tamtej przerwy w odczytach ta baza też nie ma, więc zostaje w `earlier`."""
@@ -473,6 +495,7 @@ def restore(folder, directory):
             continue
         with _reading(copy), _open(copy / LEDGER) as db:         # najnowsza mogłaby być z innej bazy niż utracona; wybiera właściciel
             _refuse_foreign([other for other in present if other.name not in damaged], _history(db), "LOCAL_COPY_FOLDER_OF_SEVERAL_STORES")
+        _refuse_misdated(present, after=manifest["slot"])
         _require_schema(copy)
         with permitted("LOCAL_RUNTIME_NO_ACCESS"):
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -497,4 +520,5 @@ def restore(folder, directory):
             raise
         return {"restore": status, "name": copy.name, "revisions": manifest["revisions"],
                 "observations": manifest["observations"], "damaged": damaged, **({"not_removed": left} if left else {})}
+    _refuse_misdated(present)
     raise CopyError("LOCAL_COPY_NONE_USABLE")
