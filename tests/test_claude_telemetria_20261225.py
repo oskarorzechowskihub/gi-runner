@@ -190,6 +190,77 @@ class Engine(unittest.TestCase):
             watch.evaluate_engine([cycle_run(0)], {**journal('S'), 'until': z(START + timedelta(minutes=1)), 'cycles': ''}, START + SLOT)
 
 
+class Empty(unittest.TestCase):
+    """Kod 0 bez wpisu w bazie. 29 XI – 25 XII 2026: 78 takich cykli, z tego 69 bez niczego do odczytu, 8 z wpisem przypisanym
+    przebiegowi obok i jeden utracony zapis (24 XII, 02:52 UTC, usterka P1 usunięta w #143)."""
+
+    class GitHub(continuity.FakeGitHub):
+        def __init__(self, runs, answers, began=None):
+            super().__init__(runs, {n: continuity.log(exit_code=0, sources=count) if isinstance(count, int) else count for n, (count, *_) in answers.items()})
+            self.answers, self.began = answers, began
+
+        def scheduled_since(self):
+            return self.began or super().scheduled_since()
+
+        def jobs(self, run_id):
+            _count, start, end = self.answers[run_id]
+            return [{'name': 'cycle', 'id': run_id, 'started_at': z(START + timedelta(minutes=start)), 'completed_at': z(START + timedelta(minutes=end))}]
+
+    def measure(self, runs, marks, answers, began=None):
+        found = journal(marks)
+        state = watch.evaluate_continuity(self.GitHub(runs, answers, began), watch.parse_time(found['until']) + timedelta(minutes=1), found)
+        return state['engine']['windows'][0], watch.continuity_text(state)
+
+    def test_a_lost_write_is_a_failure_and_lowers_the_integrity(self):
+        runs = [cycle_run(0), cycle_run(1), cycle_run(2)]
+        day, text = self.measure(runs, 'S.S', {runs[1]['id']: (3, 15.3, 16.1)})
+        self.assertEqual((day['lost'], day['states']['FAILED'], day['states']['EMPTY'], day['engine_ok'], day['outages']), (1, 1, 0, 2, 1))
+        self.assertIn('mają wpis w bazie | 2 z 3 (66,6 %) |', text)
+        self.assertIn('| Zapisy, które przepadły | 1 |', text)
+
+    def test_nothing_to_read_is_no_success_and_no_lost_write(self):
+        runs = [cycle_run(0), cycle_run(1), cycle_run(2)]
+        day, text = self.measure(runs, 'S.S', {runs[1]['id']: (0, 15.3, 16.1)})
+        self.assertEqual((day['lost'], day['idle'], day['states']['EMPTY'], day['states']['FAILED'], day['engine_ok'], day['expected']), (0, 1, 1, 0, 2, 3))
+        self.assertIn('mają wpis w bazie | 2 z 2 (100,0 %) |', text)
+        self.assertIn('nic nie było do odczytu) | 1 (1) |', text)
+
+    def test_the_entry_belongs_to_the_run_whose_job_was_working(self):
+        """20 XII 2026: przebieg z 16:22 czekał na maszynę do 16:38 i na liście obejmował cykl z 16:37, który w tym czasie zapisał dane."""
+        runs = [cycle_run(0, lasts=17), cycle_run(1, lasts=1), cycle_run(2)]
+        marks = [(15, 'S'), (31, 'S')]
+        for job, state, lost in (((7, 15.4, 16.0), 'SUCCESS', 0), ((7, 16.1, 16.9), 'FAILED', 1)):       # drugi: wpis z minuty 15 jest cudzy
+            day, _text = self.measure(runs, marks, {runs[1]['id']: job})
+            self.assertEqual((day['states'][state], day['lost']), (3 if state == 'SUCCESS' else 1, lost))
+
+    def test_a_log_that_cannot_be_read_settles_nothing(self):
+        runs = [cycle_run(0), cycle_run(1), cycle_run(2)]
+        for answer in ('przerwany log', OSError('x')):
+            day, text = self.measure(runs, 'S.S', {runs[1]['id']: (answer, 15.3, 16.1)})
+            self.assertEqual((day['lost'], day['idle'], day['states']['EMPTY']), (0, 0, 1))
+            self.assertIn('mają wpis w bazie | 2 z 3 (66,6 %) |', text)
+
+    def test_only_unexplained_successes_are_read_and_the_newest_first(self):
+        runs = [cycle_run(0), cycle_run(1), cycle_run(2, 'failure'), cycle_run(3), cycle_run(4)]
+        github = self.GitHub(runs, {r['id']: (0, 1, 2) for r in runs})
+        items = watch.confirmed_runs(runs, journal('S...S'))
+        self.assertEqual(sorted(watch.read_empty(github, items)), [runs[1]['id'], runs[3]['id']])
+        with mock.patch.object(watch, 'MAX_EMPTY_LOOKUPS', 1):
+            self.assertEqual(sorted(watch.read_empty(github, items)), [runs[3]['id']])
+
+    def test_no_cycle_was_expected_before_the_schedule_existed(self):
+        runs = [cycle_run(2), cycle_run(4)]
+        for began, expected, missed in ((None, 5, 3), (START + timedelta(minutes=20), 3, 1)):
+            day, _text = self.measure(runs, '..S.S', {}, began)
+            self.assertEqual((day['expected'], day['states']['MISSED']), (expected, missed))
+
+    def test_the_start_of_the_schedule_comes_from_the_workflow_itself(self):
+        github, asked = watch.GitHub('o/r'), []
+        with mock.patch.object(github, 'call', lambda *given: asked.append(given) or {'created_at': '2026-11-29T14:22:37.000Z'}):
+            self.assertEqual(z(github.scheduled_since()), '2026-11-29T14:22:37Z')
+        self.assertEqual(asked, [('GET', '/repos/o/r/actions/workflows/gi.yml')])
+
+
 class Report(unittest.TestCase):
     def test_both_definitions_stand_side_by_side(self):
         now = START + SLOT * 4 + timedelta(minutes=1)
