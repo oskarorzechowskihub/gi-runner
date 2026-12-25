@@ -177,6 +177,43 @@ def parse_utc(text: str) -> datetime:
     return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 
 
+SQLITE_FILES = ("", "-wal", "-shm", "-journal")      # a database and the files SQLite keeps next to it
+
+
+def replaces_database(target: str | Path, database: Path | None = None) -> bool:
+    """V51 Astra R5: whether writing TARGET would destroy a SQLite database or one of its side files. That is DATABASE,
+    also under another spelling, a symlink or a hard link, or any other existing one, for example a saved copy.
+    DATABASE itself is never opened here: closing it would drop the POSIX locks this process may hold on it."""
+    target = Path(target).resolve()
+    store = None if database is None else Path(database).resolve()
+    for suffix in SQLITE_FILES if store is not None else ():
+        try:
+            if target.samefile(str(store) + suffix):        # its own file under any other name, a hard link to -wal too
+                return True
+        except OSError:
+            continue        # one of the two does not exist
+    name = str(target)
+    for suffix in SQLITE_FILES:
+        if not name.lower().endswith(suffix):
+            continue
+        base = Path(name[:len(name) - len(suffix)])
+        if base == store:
+            return True
+        try:
+            if not base.is_file():
+                continue
+            if store is not None and store.is_file() and base.samefile(store):
+                return True
+            with base.open("rb") as stream:
+                if stream.read(16) == b"SQLite format 3\0":
+                    return True
+        except PermissionError:
+            return True     # os.replace needs no right to read what it replaces
+        except OSError:
+            continue        # not a readable file at all: the write itself will say why
+    return False
+
+
 def canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 

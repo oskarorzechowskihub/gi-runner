@@ -17,9 +17,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from .registry import build_adapters
+from .registry import build_adapters, store_path
 from .runner import run_source, utc_now
-from .store import SourceStore, utc_text
+from .store import SourceStore, replaces_database, utc_text
 from .transport import HttpClient, TransportError
 
 
@@ -173,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     unknown = [source_id for source_id in selected if source_id not in adapters]
     if unknown:
         parser.error("unknown source: " + ", ".join(unknown))
+    if replaces_database(args.out, store_path()):
+        parser.error("--out would replace a SQLite database, its side file or a file that cannot be read to check it")
     directory = Path(tempfile.mkdtemp(prefix="gi-sources-live-"))
     report: dict[str, Any] = {"started_at": utc_text(utc_now()), "sources": {}}
     try:

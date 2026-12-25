@@ -5,7 +5,7 @@ katalog trzymany przez inny program, pythonw bez okna i polecenia z README. `clo
 systemie po jego myśli. Bez sieci i bez zmian w systemie."""
 from __future__ import annotations
 
-from contextlib import ExitStack, chdir, contextmanager, nullcontext
+from contextlib import ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import ctypes
 from ctypes import wintypes
 import errno
@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -30,8 +31,10 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(ROOT / "tools"), str(R
 
 import gi_local_delivery as delivery  # noqa: E402
 import test_claude_r42_wznowienie_renderer_20261221 as package  # noqa: E402
+from gi_sources import coverage, live_check  # noqa: E402
+from gi_sources.__main__ import main as gi_sources_main  # noqa: E402
 from gi_sources.registry import DB_NAME  # noqa: E402
-from gi_sources.store import SourceStore, utc_text  # noqa: E402
+from gi_sources.store import SourceStore, replaces_database, utc_text  # noqa: E402
 from runner import local_copies, local_runtime, local_windows  # noqa: E402
 from runner.local_copies import LEDGER, CopyError, copies, restore, states  # noqa: E402
 from runner.local_runtime import LocalRuntime, LocalRuntimeError, slot_for  # noqa: E402
@@ -213,6 +216,146 @@ class Copies(Store):
             self.assertEqual(local_copies.make(self.data, share, hours=0, keep=2)["copy"], "SAVED")
         self.assertEqual(set(states(self.data, share).values()), {"OK"})
         self.assertEqual(restore(share, self.base / "z udziału")["restore"], "RESTORED")
+
+
+class OutputFile(unittest.TestCase):
+    """Astra R5, łatka 13: raport podany jako `--out` nigdy nie zastępuje bazy, jej pliku pomocniczego ani innej bazy SQLite."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="gi-raport-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.data, self.elsewhere = self.root / "dane", self.root / "inne"
+        self.elsewhere.mkdir()
+        self.db = self.data / DB_NAME
+        with SourceStore(self.db, data_nature="TEST_FIXTURE") as store:
+            store.ensure_source("fixture", 900)
+        self.copy = self.elsewhere / "kopia sprzed roku.db"
+        shutil.copyfile(self.db, self.copy)
+
+    def files(self):
+        return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in self.root.rglob("*") if path.is_file()}
+
+    def write(self, command, target, data=None):
+        """(kod wyjścia, komunikat). live_check bez sieci: nie wybrano żadnego źródła."""
+        data = str(data or self.data)
+        run = {"audit-export": lambda: gi_sources_main(["--data-dir", data, "audit-export", "--out", str(target)]),
+               "coverage": lambda: coverage.main(["--data-dir", data, "--out", str(target)]),
+               "live_check": lambda: live_check.main(["--out", str(target)])}[command]
+        said = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(said), mock.patch.object(live_check, "build_adapters", dict):
+            try:
+                code = run()
+            except SystemExit as refused:
+                code = refused.code
+        return code, said.getvalue()
+
+    def refused(self, target, data=None, commands=("audit-export", "coverage", "live_check")):
+        for command in commands:
+            with self.subTest(command=command, target=str(target)):
+                before = self.files()
+                code, said = self.write(command, target, data)
+                self.assertEqual(code, 2)
+                self.assertIn("--out", said)
+                self.assertEqual(self.files(), before)
+
+    def link(self, make):
+        try:
+            make()
+        except OSError as error:                                     # Windows: dowiązania symboliczne wymagają uprawnienia
+            if not WINDOWS:
+                raise
+            self.skipTest("dowiązania niedostępne: %s" % error)
+
+    def test_the_database_under_any_spelling_of_its_path(self):
+        self.refused(self.db)
+        self.refused(self.elsewhere / ".." / "dane" / DB_NAME)
+        with chdir(self.data):
+            self.refused(DB_NAME)
+            self.refused(Path("..") / "dane" / DB_NAME)
+
+    def test_side_files_whether_they_exist_or_not(self):
+        for suffix in ("-wal", "-shm", "-journal"):
+            self.refused(str(self.db) + suffix)
+            self.refused(str(self.copy) + suffix)
+
+    def test_side_files_of_a_database_in_use(self):
+        with SourceStore(self.db) as store:                          # ostatnia zmiana jest na razie tylko w pliku -wal
+            store.db.execute("PRAGMA wal_autocheckpoint=0")
+            store.ensure_source("tylko w dzienniku", 900)
+            wal = Path(str(self.db) + "-wal")
+            kept = wal.read_bytes()
+            self.assertTrue(kept)
+            for target in (self.db, wal, str(self.db) + "-shm"):
+                for command in ("audit-export", "coverage", "live_check"):
+                    with self.subTest(command=command, target=str(target)):
+                        self.assertEqual(self.write(command, target)[0], 2)
+            self.assertEqual(wal.read_bytes(), kept)
+            other = sqlite3.connect(self.db)                         # drugi program nadal widzi tę zmianę
+            self.addCleanup(other.close)
+            self.assertEqual(other.execute("SELECT count(*) FROM source_state").fetchone(), (2,))
+
+    def test_a_symbolic_link_to_the_database_or_to_its_directory(self):
+        self.link(lambda: (self.elsewhere / "raport.jsonl").symlink_to(self.db))
+        self.link(lambda: (self.elsewhere / "skrót").symlink_to(self.data, target_is_directory=True))
+        self.refused(self.elsewhere / "raport.jsonl")
+        self.refused(self.elsewhere / "skrót" / DB_NAME)
+        self.refused(self.elsewhere / "skrót" / (DB_NAME + "-wal"))
+        self.refused(self.db, data=self.elsewhere / "skrót")
+
+    def test_a_hard_link_to_the_database(self):
+        os.link(self.db, self.elsewhere / "raport.jsonl")
+        self.refused(self.elsewhere / "raport.jsonl")
+        self.refused(self.elsewhere / "raport.jsonl-wal")
+
+    def test_a_damaged_empty_or_missing_database_is_still_the_database(self):
+        wal = Path(str(self.db) + "-wal")
+        wal.write_bytes(b"ostatnie zmiany")
+        os.link(wal, self.elsewhere / "dziennik.jsonl")
+        os.link(self.db, self.elsewhere / "raport.jsonl")
+        with mock.patch.dict(os.environ, {"GI_SOURCES_DATA_DIR": str(self.data)}):
+            for content in (b"\0" * 100, b"", None):
+                self.db.unlink() if content is None else self.db.write_bytes(content)
+                for target in (self.db, wal, self.elsewhere / "dziennik.jsonl", *([] if content is None else [self.elsewhere / "raport.jsonl"])):
+                    self.refused(target)
+
+    def test_a_symbolic_link_to_the_journal(self):
+        Path(str(self.db) + "-wal").write_bytes(b"ostatnie zmiany")
+        self.link(lambda: (self.elsewhere / "raport.jsonl").symlink_to(str(self.db) + "-wal"))
+        self.refused(self.elsewhere / "raport.jsonl")
+
+    def test_another_database(self):
+        self.refused(self.copy)
+
+    def test_a_file_that_cannot_be_read_is_not_replaced(self):
+        with mock.patch.object(Path, "open", side_effect=PermissionError):      # os.replace nie potrzebuje prawa do tego pliku
+            self.assertTrue(replaces_database(self.copy, self.db))
+
+    @only_windows
+    def test_names_that_windows_treats_as_the_same_file(self):
+        self.refused(str(self.db).upper())
+        self.refused(str(self.db).upper() + "-WAL")
+        self.refused(str(self.db).replace("\\", "/"))
+        self.refused("\\\\?\\" + str(self.db))
+        self.refused(str(self.db) + "::$DATA")
+        Path(str(self.db) + "-wal").write_bytes(b"ostatnie zmiany")
+        self.refused(str(self.db) + "-wal::$DATA")
+        short = ctypes.create_unicode_buffer(1024)
+        if ctypes.windll.kernel32.GetShortPathNameW(str(self.db), short, 1024) and short.value != str(self.db):
+            self.refused(short.value)
+
+    def test_ordinary_reports_are_written_and_replaced(self):
+        for command in ("audit-export", "coverage", "live_check"):
+            for name in ("raport.json", "notatki-wal", DB_NAME + ".jsonl", "nowa-journal"):
+                for content in (None, b"wczorajszy raport"):
+                    with self.subTest(command=command, name=name, content=content):
+                        target = self.elsewhere / name
+                        target.unlink(missing_ok=True)
+                        if content is not None:
+                            target.write_bytes(content)
+                        code, said = self.write(command, target)
+                        self.assertEqual((code, said), (1 if command == "live_check" else 0, ""))
+                        self.assertNotEqual(target.read_bytes() if target.is_file() else None, content)
 
 
 @only_windows
