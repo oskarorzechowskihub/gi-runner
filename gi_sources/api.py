@@ -1085,7 +1085,7 @@ def last_success_rejected(db: Any, state: Mapping[str, Any]) -> int | None:
     records left for the next run, and a complete run may refuse some too. None = that run is not kept (retention removes an
     old PARTIAL run and may leave an older successful one: its number is about other data)."""
     run = db.execute("SELECT rejected FROM runs WHERE source_id=? AND finished_at=? AND status IN ('OK','OK_NO_CHANGE','PARTIAL') "
-                     "ORDER BY started_at DESC LIMIT 1", (state.get("source_id"), state.get("last_success_at"))).fetchone()
+                     "ORDER BY rowid DESC LIMIT 1", (state.get("source_id"), state.get("last_success_at"))).fetchone()
     return run[0] if run else None
 
 
