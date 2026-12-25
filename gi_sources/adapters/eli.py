@@ -22,7 +22,7 @@ from urllib.parse import quote
 from ..adapter import (NOT_KEPT, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, capped, clean_text, date_text,
                        optional, require, warsaw_local_to_utc)
 from ..store import Link, Record
-from .sejm import asked_since, local_stamp, other_statement, tid, wall_ceiling
+from .sejm import PRINTS_KEPT, asked_since, local_stamp, other_statement, tid, wall_ceiling
 
 API = "https://api.sejm.gov.pl/eli"
 PUBLISHERS = ("DU", "MP")
@@ -119,7 +119,7 @@ def act_record(item: Any, response_sha256: str, where: str) -> tuple[Record, lis
         "has_pdf": item.get("textPDF") is True, "has_html": item.get("textHTML") is True,
         "pdf_url": base + "/text.pdf" if item.get("textPDF") is True else None,
         # DU/2026/1324 and DU/2026/1421 (consolidated texts) list 25 and 38 directives (API, 20 XII 2026); 20 were stored.
-        "prints": prints[:10], "references": references, "directives": capped(directives, 200, "directives", cut),
+        "prints": prints[:PRINTS_KEPT], "references": references, "directives": capped(directives, 200, "directives", cut),
     }
     if cut:
         payload["lists_cut"] = cut

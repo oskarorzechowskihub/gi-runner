@@ -611,6 +611,8 @@ class SejmProceedings(_SejmBase):
 # -------------------------------------------------------------------------- legislation
 
 STAGES_LIMIT, STAGES_DEPTH = 160, 4
+PRINTS_KEPT = 10
+_RCL = re.compile(r"^[A-Z]{1,8}(-\d{1,6}){3}$")
 
 
 def flatten_stages(term: int, stages: Any, where: str, depth: int = 0, out: list | None = None) -> list[dict[str, Any]]:
@@ -722,14 +724,16 @@ def process_record(term: int, item: Any, response_sha256: str, where: str, *,
 
 def stated_process_links(record: Record, links: list[Link]) -> dict[str, frozenset[str]]:
     """GI-I38 for a process record: {relation: ids at the other end} for the relations it states in full. ELI and rclNum
-    hold one value: a new one replaces the old, a record without the field says nothing. The votings count when the
-    stages are there, are not cut and each of their votings was understood."""
+    hold one value: a new one replaces the old, a record without the field or with another text says nothing. The votings
+    count when the stages are there, are not cut, no voting stage lacks its voting and each voting was understood."""
     ends = {relation: frozenset(link.to_id for link in links if link.relation == relation)
             for relation in ("PUBLISHED_AS", "HAS_GOVERNMENT_STAGE", "DECIDED_IN_VOTING")}
     stages = record.payload["stages"]
     if not stages or len(stages) >= STAGES_LIMIT or any(
-            stage.get("voting", stage) is None or stage["depth"] >= STAGES_DEPTH for stage in stages):
+            stage["depth"] >= STAGES_DEPTH or not stage.get("voting", stage["type"] != "Voting") for stage in stages):
         del ends["DECIDED_IN_VOTING"]
+    if not _RCL.match(record.payload["rcl_number"] or ""):
+        del ends["HAS_GOVERNMENT_STAGE"]
     return {relation: ids for relation, ids in ends.items() if ids or relation == "DECIDED_IN_VOTING"}
 
 
@@ -741,7 +745,8 @@ def other_statement(ctx: RunContext, anchor: str, side: str) -> Callable[[str], 
         if other is None:
             return None
         if side == "from":
-            states = any(entry.get("process_id") == anchor for entry in other["payload"].get("prints") or [])
+            prints = other["payload"].get("prints") or []      # an act record keeps the first PRINTS_KEPT of them
+            states = len(prints) >= PRINTS_KEPT or any(entry.get("process_id") == anchor for entry in prints)
         else:
             states = "eli:%s" % other["payload"].get("eli") == anchor
         return other["source_id"] if states else None
@@ -866,7 +871,8 @@ class SejmLegislation(_SejmBase):
                         if ctx.put_record(record) not in NOT_KEPT:
                             for link in links:
                                 ctx.put_link(link)
-                            for relation, keep in stated_process_links(record, links).items():
+                            # an answer known to be out of date says what it adds, not what the source withdrew since
+                            for relation, keep in ({} if stale else stated_process_links(record, links)).items():
                                 ctx.settle_links(record.canonical_id, "from", relation, keep,
                                                  {"basis": "Sejm process record", "relation": relation,
                                                   "response_sha256": response.sha256},
@@ -1015,7 +1021,9 @@ class SejmLegislation(_SejmBase):
                         if isinstance(name, str) and re.match(r"^[0-9A-Za-z._-]{1,80}$", name)},
                        key=lambda name: (name.lower() != number.lower() + ".pdf", not name.lower().endswith(".pdf"), name))
         attachments = [{"name": name, "url": base + "/" + quote(name, safe="")} for name in names[:20]]
-        process_prints = [value for value in item.get("processPrint") or [] if isinstance(value, str) and _NUMBER.match(value)][:10]
+        stated = item.get("processPrint")
+        process_prints = [value for value in (stated if isinstance(stated, list) else ())      # a text is no list of its letters
+                          if isinstance(value, str) and _NUMBER.match(value)][:10]
         payload = {"term": term, "number": number, "document_date": date_text(item.get("documentDate"), where),
                    "delivery_date": delivery, "attachments": attachments, "process_prints": process_prints,
                    "additional_prints": [entry.get("number") for entry in item.get("additionalPrints") or []

@@ -33,17 +33,17 @@ EMPTY = {"count": 0, "items": [], "offset": 0, "totalCount": 0}
 
 
 def vote(number: int, **changes) -> dict:
-    return {"stageName": "III czytanie", "date": "2026-11-20", "voting": {
+    return {"stageName": "III czytanie", "stageType": "Voting", "date": "2026-11-20", "voting": {
         "sitting": 5, "votingNumber": number, "yes": 230, "no": 200, "abstain": 1, "majorityVotes": 216, **changes}}
 
 
 class ProcessEdges(review.StoreCase):
     minute = 0
 
-    def law(self, detail: dict | None = None, prints: list | None = None) -> str:
+    def law(self, detail: dict | None = None, prints: list | None = None, status: str = "", mark: str = "") -> str:
         """One run of the legislation source: process 123 with `detail`, or the list of `prints` (every 6 hours)."""
         self.minute += 1
-        mark = "2026-11-25T08:%02d:00" % self.minute
+        mark = mark or "2026-11-25T08:%02d:00" % self.minute
         process = {"number": "123", "title": "Projekt fikcyjny", "changeDate": mark, "processStartDate": "2026-11-03",
                    "documentDate": "2026-11-03", **(detail or {})}
         self.source.on(API + r"/term$", reply([{"num": 10, "current": True, "from": "2023-11-13"}]))
@@ -51,7 +51,7 @@ class ProcessEdges(review.StoreCase):
         self.source.on(API + r"/term10/processes/123$", reply(process))
         self.source.on(API + r"/term10/prints$", reply(prints or []))
         result = self.run_adapter(SejmLegislation())
-        self.assertIn(result.status, ("OK", "OK_NO_CHANGE"), self.notes(LAW))
+        self.assertIn(result.status, (status,) if status else ("OK", "OK_NO_CHANGE"), self.notes(LAW))
         moment = self.now_text()
         self.clock.advance(7 * 3600)
         return moment
@@ -78,11 +78,11 @@ class ProcessEdges(review.StoreCase):
     # ------------------------------------------------------------------ process
 
     def test_corrected_process_has_only_the_new_links(self) -> None:
-        first = self.law({"ELI": "DU/2026/100", "rclNum": "RCL1", "stages": [vote(1), vote(2)]})
+        first = self.law({"ELI": "DU/2026/100", "rclNum": "RM-0610-1-26", "stages": [vote(1), vote(2)]})
         self.assertEqual(self.ends("DECIDED_IN_VOTING"), ["sejm:10:voting:5:1", "sejm:10:voting:5:2"])
-        second = self.law({"ELI": "DU/2026/101", "rclNum": "RCL2", "stages": [vote(2), vote(3)]})
+        second = self.law({"ELI": "DU/2026/101", "rclNum": "RM-0610-2-26", "stages": [vote(2), vote(3)]})
         expected = {"PUBLISHED_AS": (["eli:DU/2026/100"], ["eli:DU/2026/101"]),
-                    "HAS_GOVERNMENT_STAGE": (["rcl:project:RCL1"], ["rcl:project:RCL2"]),
+                    "HAS_GOVERNMENT_STAGE": (["rcl:project:RM-0610-1-26"], ["rcl:project:RM-0610-2-26"]),
                     "DECIDED_IN_VOTING": (["sejm:10:voting:5:1", "sejm:10:voting:5:2"], ["sejm:10:voting:5:2", "sejm:10:voting:5:3"]),
                     "INITIATED_BY_PRINT": (["sejm:10:print:123"], ["sejm:10:print:123"])}
         for relation, (before, after) in expected.items():
@@ -98,21 +98,42 @@ class ProcessEdges(review.StoreCase):
         self.assertEqual(self.ends("DECIDED_IN_VOTING"), [])
 
     def test_incomplete_process_withdraws_nothing(self) -> None:
-        full = {"ELI": "DU/2026/100", "rclNum": "RCL1", "stages": [vote(1), vote(2)]}
+        full = {"ELI": "DU/2026/100", "rclNum": "RM-0610-1-26", "stages": [vote(1), vote(2)]}
         self.law(full)
         deep = {"stageName": "poziom 5"}
         for level in range(4, -1, -1):
             deep = {"stageName": "poziom %d" % level, "children": [deep]}
         for name, stages in (("brak etapów", None), ("pusta lista", []),
                              ("głosowanie bez liczby głosów", [vote(1), vote(2, yes="?")]),
+                             ("etap głosowania bez głosowania", [vote(1), {"stageName": "III czytanie", "stageType": "Voting"}]),
+                             ("etap głosowania z pustym polem", [vote(1), {"stageName": "III czytanie", "stageType": "Voting", "voting": None}]),
                              ("głosowanie innego typu", [vote(1), {"stageName": "III czytanie", "voting": "5/2"}]),
                              ("lista ucięta", [vote(1)] + [{"stageName": "etap %d" % n} for n in range(160)]),
                              ("etapy ucięte w głąb", [vote(1), deep])):
             with self.subTest(name):
                 self.law({"stages": stages})                                          # bez pól ELI i rclNum
                 self.assertEqual(self.ends("PUBLISHED_AS"), ["eli:DU/2026/100"])
-                self.assertEqual(self.ends("HAS_GOVERNMENT_STAGE"), ["rcl:project:RCL1"])
+                self.assertEqual(self.ends("HAS_GOVERNMENT_STAGE"), ["rcl:project:RM-0610-1-26"])
                 self.assertEqual(self.ends("DECIDED_IN_VOTING"), ["sejm:10:voting:5:1", "sejm:10:voting:5:2"])
+
+    def test_a_text_that_is_no_rcl_number_does_not_replace_one(self) -> None:
+        self.law({"rclNum": "RM-0610-1-26"})
+        for text in ("brak", "?", "RM-0610-1-26, RM-0610-2-26"):
+            self.law({"rclNum": text})
+            self.assertIn("rcl:project:RM-0610-1-26", self.ends("HAS_GOVERNMENT_STAGE"))
+
+    def test_an_answer_out_of_date_withdraws_nothing(self) -> None:
+        """Lista zmian podaje świeży znacznik, a szczegół pochodzi ze starszej kopii: nieznanej GI albo już zapisanej."""
+        self.law({"stages": [vote(1)]})                                               # 08:01
+        self.minute += 1
+        self.law({"stages": [vote(1), vote(2)]})                                      # 08:03
+        both = ["sejm:10:voting:5:1", "sejm:10:voting:5:2"]
+        for mark in ("2026-11-25T08:02:00", "2026-11-25T08:01:00"):
+            with self.subTest(mark):
+                self.law({"stages": [vote(1)], "changeDate": mark}, status="PARTIAL")
+                self.assertEqual(self.ends("DECIDED_IN_VOTING"), both)
+        self.law({"stages": [vote(1)]}, mark="2026-11-25T08:01:00")                   # stara kopia listy i szczegółu
+        self.assertEqual(self.ends("DECIDED_IN_VOTING"), both)
 
     # ------------------------------------------------------------------ prints
 
@@ -121,7 +142,7 @@ class ProcessEdges(review.StoreCase):
         first = self.law(prints=[{**item, "processPrint": ["123", "124"]}])
         both = ["sejm:10:process:123", "sejm:10:process:124"]
         self.assertEqual(self.ends("PART_OF_PROCESS", PRINT), both)
-        for incomplete in ({}, {"processPrint": None}, {"processPrint": ["124", 5]}, {"processPrint": ["124", "?"]}):
+        for incomplete in ({}, {"processPrint": None}, {"processPrint": "1"}, {"processPrint": {}}, {"processPrint": ["124", 5]}, {"processPrint": ["124", "?"]}):
             with self.subTest(incomplete):
                 self.law(prints=[{**item, **incomplete}])
                 self.assertEqual(self.ends("PART_OF_PROCESS", PRINT), both)
@@ -130,6 +151,14 @@ class ProcessEdges(review.StoreCase):
         self.assertEqual(self.ends("PART_OF_PROCESS", PRINT, at=first), both)
         self.law(prints=[{**item, "processPrint": []}])
         self.assertEqual(self.ends("PART_OF_PROCESS", PRINT), [])
+
+    def test_an_older_copy_of_a_print_withdraws_nothing(self) -> None:
+        item = {"number": "123-A", "title": "Druk fikcyjny", "deliveryDate": "2026-11-20", "attachments": []}
+        old = {**item, "changeDate": "2026-11-25T08:00:00", "processPrint": ["123"]}
+        self.law(prints=[old])
+        self.law(prints=[{**item, "changeDate": "2026-11-25T08:30:00", "processPrint": ["123", "124"]}])
+        self.law(prints=[old])
+        self.assertEqual(self.ends("PART_OF_PROCESS", PRINT), ["sejm:10:process:123", "sejm:10:process:124"])
 
     # ------------------------------------------------------------------ one link, two sources
 
@@ -148,6 +177,8 @@ class ProcessEdges(review.StoreCase):
                 self.before_the_table()
                 self.assertEqual(self.ends("PUBLISHED_AS"), [ACT])
                 withdraw()
+                source = ELI_SOURCE if "wycofuje ELI" in name else LAW
+                self.assertEqual(json.loads(self.store.runs(source, 1)[0]["notes_json"]).get("links_retracted"), 1)
                 self.assertIn(ACT, self.ends("PUBLISHED_AS"))                         # drugie źródło nadal je podaje
                 self.assertIn(ACT, self.ends("PUBLISHED_AS", at=moment))
                 restate()                                                             # teraz wycofało je i drugie
@@ -166,6 +197,24 @@ class ProcessEdges(review.StoreCase):
         self.law({"ELI": "DU/2026/100"})
         self.law({"ELI": "DU/2026/999"})
         self.assertEqual(self.ends("PUBLISHED_AS"), ["eli:DU/2026/999"])
+
+    def test_an_act_with_more_prints_than_kept_may_state_the_link(self) -> None:
+        self.law({"ELI": "DU/2026/100"})
+        self.eli([{"term": 10, "number": str(number)} for number in (*range(200, 211), 123)])
+        self.assertNotIn("sejm:10:process:123", json.dumps(self.store.record(ACT)["payload"]["prints"]))
+        self.before_the_table()
+        self.law({"ELI": "DU/2026/999"})
+        self.assertEqual(self.ends("PUBLISHED_AS"), [ACT, "eli:DU/2026/999"])
+
+    def test_a_second_withdrawal_leaves_the_first_period_as_it_was(self) -> None:
+        link = Link(PROCESS, "PUBLISHED_AS", ACT, {})
+        for day in (1, 3):
+            self.store.put_link(link, source_id=LAW, now="2026-11-%02dT08:00:00Z" % day)
+            self.store.retract_links(LAW, anchor=PROCESS, side="from", relation="PUBLISHED_AS", keep=set(),
+                                     now="2026-11-%02dT08:00:00Z" % (day + 1), run_id="r%d" % day)
+        self.assertEqual([tuple(row) for row in self.store.db.execute(
+            "SELECT valid_from, valid_to, closed_run_id FROM link_periods ORDER BY 1")],
+            [("2026-11-01T08:00:00Z", "2026-11-02T08:00:00Z", "r1"), ("2026-11-03T08:00:00Z", "2026-11-04T08:00:00Z", "r3")])
 
     def test_the_second_of_a_change_belongs_to_the_later_state(self) -> None:
         link, times = Link(PROCESS, "PUBLISHED_AS", ACT, {}), ["2026-11-0%dT08:00:00Z" % day for day in (1, 2, 3)]
