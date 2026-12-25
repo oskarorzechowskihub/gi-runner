@@ -221,9 +221,9 @@ class CurrentEdges(review.StoreCase):
                                         "b" * 64, "process")
         self.store.put_record(record, run_id="fixture", now=self.now_text(), parser_version="1", rights_ref="fixture")
         self.eli(act())
-        self.assertIn("DU/2026/100", json.dumps(process_lifecycle(self.store, self.store.record(PROCESS_ID))))
+        self.assertIn("DU/2026/100", json.dumps(process_lifecycle(self.store, self.store.record(PROCESS_ID), today=self.clock.now().date())))
         self.eli(act(prints=[], changeDate="2026-11-25T10:00:00"))
-        self.assertNotIn("DU/2026/100", json.dumps(process_lifecycle(self.store, self.store.record(PROCESS_ID))))
+        self.assertNotIn("DU/2026/100", json.dumps(process_lifecycle(self.store, self.store.record(PROCESS_ID), today=self.clock.now().date())))
 
     def test_newsroom_groups_by_the_links_valid_then(self) -> None:
         self.eli(act())                                                          # 25 XI 09:00 (Warszawa)
