@@ -85,6 +85,8 @@ class Worker(threading.Thread):
                     source_id, correlation = self.requests.get(timeout=self.tick_seconds if self.auto else 2.0)
                 except queue.Empty:
                     source_id = None
+                if self.stop_event.is_set():
+                    break
                 try:
                     if source_id:
                         with self.lock:
@@ -342,13 +344,20 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self, handler: Any) -> None:
         self.close_connection = True
         try:
+            self._dispatch(handler)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The client can also disconnect while we send an error response.
+            pass
+
+    def _dispatch(self, handler: Any) -> None:
+        try:
             handler()
         except HttpError as error:
             self.respond(error.status, {"error": error.code, "message": error.message})
         except StoreError as error:
             self.respond(503, {"error": error.code, "message": "Magazyn danych jest chwilowo niedostępny."})
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            raise
         except Exception as error:  # noqa: BLE001
             print(json.dumps({"failureType": type(error).__name__}), file=sys.stderr, flush=True)
             self.respond(500, {"error": "INTERNAL_ERROR", "message": "Nie udało się obsłużyć żądania."})
