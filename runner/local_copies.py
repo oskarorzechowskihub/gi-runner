@@ -433,6 +433,11 @@ def _schema_problem(copy):
     with _reading(copy), _open(copy / DB_NAME) as db, _open(copy / LEDGER) as ledger:
         if (version := ledger.execute("PRAGMA user_version").fetchone()[0]) != LEDGER_VERSION:
             return f"dziennik kwadransów ma wersję {version}, obsługiwana {LEDGER_VERSION}"
+        # run_slot zapisuje siedem wartości pozycyjnie. Sam SELECT po nazwach
+        # nie wykrywa dodatkowej kolumny ani zmiany kolejności.
+        columns = [row[1] for row in ledger.execute("PRAGMA table_info(slots)")]
+        if columns != ["slot", "started_at", "finished_at", "status", "missed_slots", "counts", "error"]:
+            return "układ kolumn dziennika kwadransów nie pasuje do zapisu slots"
         return schema_problem(db)
 
 
