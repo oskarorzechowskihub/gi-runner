@@ -13,6 +13,8 @@ Oczekiwanie (zapisane przed poprawką; dane fikcyjne, zegar od 25 XI 2026 09:00 
   nie wycofuje; grupa odwołań jawnie pusta wycofuje swoje krawędzie;
 - posłowie: klub A, potem B — aktualnie tylko B, wcześniej A; rekord bez pola `club` nie wycofuje B;
 - krawędź podana także przez niezależne źródło (proces Sejmu z polem ELI) zostaje aktualna, gdy ELI ją wycofa;
+- stara kopia odpowiedzi po stronie źródła (OLDER_VERSION, V51 R36) nie jest aktualnym rekordem, więc ani nie wycofuje
+  krawędzi, ani jej nie przywraca (odbiór 25 XII 2026: bez tego akt z drukiem 456 zostawał przy dawnym druku 123);
 - cykl legislacyjny (api.process_lifecycle) i grupowanie spraw w pakiecie redakcyjnym po korekcie; wydanie sprzed korekty
   nadal grupuje tak, jak wtedy;
 - magazyn sprzed poprawki (bez tabeli okresów) otwiera się bez zmiany wersji schematu, wszystkie dawne krawędzie aktualne,
@@ -27,12 +29,14 @@ import sys
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import test_claude_review_sources_20261218 as review  # noqa: E402
+from gi_sources.adapter import RunContext  # noqa: E402
 from gi_sources.adapters.eli import EliLegalActs  # noqa: E402
 from gi_sources.adapters.sejm import SejmMembers, process_record  # noqa: E402
 from gi_sources.api import process_lifecycle  # noqa: E402
@@ -71,13 +75,13 @@ def mp(club=DROPPED) -> dict:
 
 
 class CurrentEdges(review.StoreCase):
-    def eli(self, item: dict) -> str:
+    def eli(self, item: dict, status: str = "OK") -> str:
         """One ELI run whose DU listing gives `item` (MP listing and the change feed are empty)."""
         self.source.on(r"/eli/acts/search\?publisher=DU", reply(page([item])))
         self.source.on(r"/eli/acts/search\?publisher=MP", reply(EMPTY))
         self.source.on(r"/eli/changes/acts\?", reply(EMPTY))
         result = self.run_adapter(EliLegalActs())
-        self.assertEqual(result.status, "OK", self.notes(ELI_SOURCE))
+        self.assertEqual(result.status, status, self.notes(ELI_SOURCE))
         moment = self.now_text()
         self.clock.advance(3600)
         return moment
@@ -138,7 +142,7 @@ class CurrentEdges(review.StoreCase):
                          ["eli:DU/2019/1"])
 
     def test_link_kept_by_an_independent_source_stays_current(self) -> None:
-        self.eli(act())
+        first = self.eli(act())
         # proces Sejmu podaje to samo powiązanie w swoim rekordze (pole ELI)
         record, links = process_record(10, {"number": "123", "title": "Projekt fikcyjny", "changeDate": "2026-11-25T10:00:00",
                                             "processStartDate": "2026-11-03", "documentDate": "2026-11-03",
@@ -148,6 +152,44 @@ class CurrentEdges(review.StoreCase):
             self.store.put_link(link, source_id=PROCESS_SOURCE, now=self.now_text())
         self.eli(act(prints=[], changeDate="2026-11-25T10:00:00"))
         self.assertEqual(self.published(), [PROCESS_ID])                         # nadal potwierdzone przez proces
+        self.assertEqual(self.published(at=first), [PROCESS_ID])                 # a wtedy: przez samo ELI
+
+    def test_link_first_stated_by_another_source_is_not_retracted(self) -> None:
+        """Krawędź zapisana najpierw przez proces Sejmu: akt ELI z pustą listą druków jej nie podał, więc jej nie wycofuje."""
+        self.store.put_link(Link(PROCESS_ID, "PUBLISHED_AS", ACT_ID, {}), source_id=PROCESS_SOURCE, now=self.now_text())
+        self.eli(act(prints=[]))
+        self.assertEqual(self.published(), [PROCESS_ID])
+        self.assertEqual(self.count("SELECT COUNT(*) FROM link_periods"), 0)
+
+    def test_stale_copy_of_the_answer_neither_retracts_nor_restores(self) -> None:
+        older = act(references={"Akty zmienione": [{"id": "DU/2020/5"}]})
+        newer = act(prints=[{"term": 10, "number": "456"}], references={"Akty zmienione": [{"id": "DU/2020/6"}]},
+                    changeDate="2026-11-25T08:30:00")
+        expected = (["sejm:10:process:456"], ["eli:DU/2020/6"])
+        self.eli(older)
+        self.eli(newer)
+        self.assertEqual((self.published(), self.amends()), expected)
+        self.eli(older, "OK_NO_CHANGE")                                          # stara kopia u źródła
+        self.assertIn("456", json.dumps(self.store.record(ACT_ID)["payload"]["prints"]))
+        self.assertEqual((self.published(), self.amends()), expected)
+        self.eli(newer, "OK_NO_CHANGE")
+        self.assertEqual((self.published(), self.amends()), expected)
+
+    def test_retraction_of_a_failed_unit_leaves_no_trace(self) -> None:
+        self.eli(act())
+        put_record = RunContext.put_record
+
+        def broken(ctx, record):
+            if record.canonical_id.endswith("/101"):
+                raise sqlite3.OperationalError("disk I/O error")
+            return put_record(ctx, record)
+        items = [act(prints=[], changeDate="2026-11-25T08:30:00"), act(ELI="DU/2026/101", address="WDU20260000101", prints=[])]
+        self.source.on(r"/eli/acts/search\?publisher=DU", reply(page(items)))
+        with mock.patch.object(RunContext, "put_record", broken):
+            self.assertTrue(self.run_adapter(EliLegalActs()).status.startswith("FAILED"))
+        self.assertEqual(self.published(), [PROCESS_ID])
+        self.assertEqual(self.count("SELECT COUNT(*) FROM link_periods WHERE valid_to IS NOT NULL"), 0)
+        self.assertNotIn("links_retracted", self.store.runs(ELI_SOURCE, 1)[0]["notes_json"] or "")
 
     # ------------------------------------------------------------------ Sejm members
 
@@ -160,6 +202,15 @@ class CurrentEdges(review.StoreCase):
         self.assertEqual(self.clubs(at=first), ["sejm:10:club:A"])
         self.assertEqual(self.clubs(at=second), ["sejm:10:club:B"])
         self.members(mp())                                                       # rekord bez pola club
+        self.assertEqual(self.clubs(), ["sejm:10:club:B"])
+
+    def test_leftover_club_of_an_unchanged_record_is_a_change_of_the_run(self) -> None:
+        """Tak wygląda pierwszy odczyt po migracji: rekord bez zmian, a z dawnych czasów zostały dwa kluby."""
+        self.members(mp("B"))
+        self.store.put_link(Link("sejm:10:mp:17", "MEMBER_OF_CLUB", "sejm:10:club:A", {}), source_id="sejm-members",
+                            now="2026-11-01T08:00:00Z")
+        self.assertEqual(self.clubs(), ["sejm:10:club:A", "sejm:10:club:B"])
+        self.members(mp("B"))                                                    # status OK, nie OK_NO_CHANGE
         self.assertEqual(self.clubs(), ["sejm:10:club:B"])
 
     # ------------------------------------------------------------------ consumers
@@ -185,6 +236,24 @@ class CurrentEdges(review.StoreCase):
             return [case["case_id"] for case in feed["cases"] if ACT_ID in case["items"]]
         self.assertEqual(cases(date(2026, 11, 25)), ["gi-case:" + PROCESS_ID])     # wydanie sprzed korekty: jak wtedy
         self.assertEqual(cases(date(2026, 11, 26)), ["gi-case:" + ACT_ID])         # po korekcie: akt bez sprawy procesu
+
+    def test_newsroom_case_of_the_process_names_only_valid_links(self) -> None:
+        """Drugi akt tego samego procesu trzyma sprawę procesu; akt, któremu źródło odebrało druk, nie jest jej częścią ani historią."""
+        other_id = "eli:DU/2026/101"
+        self.eli(act())
+        self.clock.advance(20 * 3600)
+        self.eli(act(ELI="DU/2026/101", address="WDU20260000101", changeDate="2026-11-26T08:00:00", promulgation="2026-11-26"))
+
+        def case() -> dict:
+            feed = build_feed(self.store, {ELI_SOURCE: EliLegalActs()}, edition=date(2026, 11, 26), now=self.clock.now())
+            return next(case for case in feed["cases"] if other_id in case["items"])
+        before = case()
+        self.assertEqual((before["case_id"], sorted(before["linked_records"])), ("gi-case:" + PROCESS_ID, [ACT_ID, other_id]))
+        self.assertIn(ACT_ID, json.dumps(before["related_earlier"]))
+        self.eli(act(prints=[], changeDate="2026-11-26T08:30:00"))
+        after = case()
+        self.assertEqual((after["case_id"], after["linked_records"]), ("gi-case:" + PROCESS_ID, [other_id]))
+        self.assertNotIn(ACT_ID, json.dumps(after["related_earlier"]))
 
     def test_package_names_the_sources_of_the_links_valid_then(self) -> None:
         """Pakiet dnia bierze źródło powiązania dla rekordu, którego baza nie ma (tu: procesu). Po korekcie już go nie wymienia."""
@@ -247,8 +316,9 @@ class StoreBeforeTheFix(unittest.TestCase):
             self.assertEqual(store.retract_links("sejm-members", anchor="sejm:10:mp:17", side="from", relation="MEMBER_OF_CLUB",
                                                  keep={"sejm:10:club:B"}, now="2026-11-26T08:00:00Z", run_id="r"), 1)
             self.assertEqual([link["to_id"] for link in store.links_from("sejm:10:mp:17")], ["sejm:10:club:B"])
-            with self.assertRaises(sqlite3.DatabaseError):
-                store.db.execute("DELETE FROM link_periods")                       # historia ważności tylko dopisywana
+            for change in ("DELETE FROM link_periods", "UPDATE link_periods SET valid_from='2020-01-01T00:00:00Z'"):
+                with self.assertRaises(sqlite3.DatabaseError):                     # historia ważności tylko dopisywana
+                    store.db.execute(change)
         with SourceStore(self.path) as again:                                       # drugie otwarcie: bez zmian
             self.assertEqual([link["to_id"] for link in again.links_from("sejm:10:mp:17")], ["sejm:10:club:B"])
         report = dbstore.check_gi_db(self.path.read_bytes(), nature="TEST_FIXTURE")

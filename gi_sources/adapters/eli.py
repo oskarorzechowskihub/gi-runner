@@ -19,7 +19,7 @@ from datetime import date, timedelta
 from typing import Any, Mapping
 from urllib.parse import quote
 
-from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, capped, clean_text, date_text,
+from ..adapter import (NOT_KEPT, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, capped, clean_text, date_text,
                        optional, require, warsaw_local_to_utc)
 from ..store import Link, Record
 from .sejm import asked_since, local_stamp, tid, wall_ceiling
@@ -301,7 +301,7 @@ class EliLegalActs(SourceAdapter):
                 if not (tracked or recent):
                     skipped += 1
                     continue
-            if ctx.put_record(record) == "REJECTED":
+            if ctx.put_record(record) in NOT_KEPT:
                 continue                                       # links of a version that was not kept
             for link in links:
                 ctx.put_link(link)

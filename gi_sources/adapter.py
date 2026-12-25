@@ -146,6 +146,11 @@ class Counters:
         return dict(self.__dict__)
 
 
+# Outcomes of put_record after which the store does not hold this version of the record as the current one: a second, different
+# copy in the same answer, or a stale copy at the source. The links such a copy states (or no longer states) prove nothing.
+NOT_KEPT = frozenset({"REJECTED", "OLDER_VERSION"})
+
+
 class RunContext:
     """Everything an adapter may do during one run."""
 

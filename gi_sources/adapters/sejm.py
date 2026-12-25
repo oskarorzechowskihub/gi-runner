@@ -17,7 +17,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping
 from urllib.parse import quote
 
-from ..adapter import (_LOCAL_DATETIME, WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter,
+from ..adapter import (_LOCAL_DATETIME, NOT_KEPT, WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter,
                        capped, clean_text, date_text, html_agenda, html_to_lines, https_url, optional, require, warsaw_local_to_utc)
 from ..lifecycle import latest_stage
 from ..store import Link, Record, SourceStore, parse_utc, utc_text
@@ -830,9 +830,9 @@ class SejmLegislation(_SejmBase):
                     except SchemaError as error:
                         ctx.reject("process/" + number, error.code)
                     else:
-                        ctx.put_record(record)
-                        for link in links:
-                            ctx.put_link(link)
+                        if ctx.put_record(record) not in NOT_KEPT:
+                            for link in links:
+                                ctx.put_link(link)
                 if not stale:
                     self._settle(ctx, number)
             if stale:
@@ -953,7 +953,7 @@ class SejmLegislation(_SejmBase):
                 except SchemaError as error:
                     ctx.reject(where, error.code)
                     continue
-                if ctx.put_record(record) == "REJECTED":
+                if ctx.put_record(record) in NOT_KEPT:
                     continue                                   # links of a version that was not kept
                 for link in links:
                     ctx.put_link(link)
@@ -1027,7 +1027,7 @@ class SejmMembers(_SejmBase):
                     source_record_id="%d/%d" % (term, mp_id), payload=payload, response_sha256=response.sha256,
                     title=name, document_url=api_url, api_url=api_url,
                     status={True: "ACTIVE", False: "INACTIVE"}.get(payload["active"], "UNKNOWN")))
-                if payload["club"] and kept != "REJECTED":
+                if payload["club"] and kept not in NOT_KEPT:
                     ctx.put_link(Link(tid(term, "mp", mp_id), "MEMBER_OF_CLUB", tid(term, "club", payload["club"]),
                                       {"basis": "club field of the MP record", "value": payload["club"]}))
                     # GI-I38: the record names the MP's one club now; an earlier club is no current membership. A record
