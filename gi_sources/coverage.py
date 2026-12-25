@@ -158,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
     if replaces_database(args.out, store_path(args.data_dir)):
-        parser.error("--out would replace a SQLite database or its side file")
+        parser.error("--out would replace a SQLite database, its side file or a file that cannot be read to check it")
     store = SourceStore(store_path(args.data_dir))
     try:
         result = coverage_matrix(store)
