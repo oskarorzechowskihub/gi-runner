@@ -307,7 +307,21 @@ class SejmVotings(_SejmBase):
             targets = sorted(sitting for sitting, per_day in days.items()
                              if any(known.get("%d|%s" % (sitting, day)) != count for day, count in per_day.items()))
         ctx.notes["sittings_refreshed"] = targets
+        for name in ("short_listings", "short_listings_read"):           # R70-01: nothing is kept of a list no longer awaited
+            kept = {key: value for key, value in (ctx.checkpoint(name) or {}).items() if int(key) in targets}
+            if kept != (ctx.checkpoint(name) or {}):
+                ctx.set_checkpoint(name, kept)
+        # V51 R70-01: a run that comes back early for the details of votings leaves a short sitting list until its own time;
+        # otherwise a failing detail or a long queue uses up the attempts of the list within minutes.
+        for_details = bool(ctx.checkpoint("priority_details") or ctx.checkpoint("pending_details"))
+        waits: list[int] = []
         for sitting in targets:
+            wait = self._list_wait(ctx, sitting, days[sitting]) if for_details else 0
+            if wait:
+                waits.append(wait)
+                ctx.notes.setdefault("sitting_list_waits", []).append(sitting)
+                ctx.mark_partial("SITTING_LIST_SHORT", retry_early=False, retry_after=min(waits))
+                continue
             if not ctx.can_fetch(reserve=1):
                 ctx.mark_partial("REQUEST_BUDGET")
                 break
@@ -318,8 +332,15 @@ class SejmVotings(_SejmBase):
                 pending = ctx.checkpoint("pending_details") or []
                 queued = {tuple(entry) for entry in pending}
                 fresh: list[list[int]] = []
+                listed: set[int] = set()                 # numbers of this sitting's votings on the list, each once
                 for position, item in enumerate(data):
                     where = "votings/%d[%d]" % (sitting, position)
+                    stated, number = (item.get("sitting"), item.get("votingNumber")) if isinstance(item, dict) else (None, None)
+                    if type(stated) is int and stated != sitting:
+                        ctx.reject(where, "OTHER_SITTING")
+                        continue
+                    if type(stated) is int and type(number) is int and number > 0:
+                        listed.add(number)               # a rejected item with its number is on the list, not missing (R54-01)
                     try:
                         record = voting_record(term, item, response.sha256, where)
                     except SchemaError as error:
@@ -337,24 +358,38 @@ class SejmVotings(_SejmBase):
                 ctx.set_checkpoint("pending_details", merged[: self.max_pending])
                 # V51 R54-01: a sitting list shorter than the index read just before is not the whole sitting. Its day
                 # counts are not taken as read, so the sitting is read again; after max_detail_attempts it is given up.
+                # R70-01: an entry repeated, without a number or of another sitting does not stand for a missing voting.
                 short = ctx.checkpoint("short_listings") or {}
+                read_at = ctx.checkpoint("short_listings_read") or {}
                 expected = sum(days[sitting].values())
-                if len(data) < expected:
-                    attempts = int(short.get(str(sitting)) or 0) + 1
+                if len(listed) < expected:
+                    same = (read_at.get(str(sitting)) or {}).get("days", days[sitting]) == days[sitting]
+                    attempts = (int(short.get(str(sitting)) or 0) if same else 0) + 1      # another index: another list to wait for
                     if attempts < self.max_detail_attempts:
                         ctx.set_checkpoint("short_listings", {**short, str(sitting): attempts})
+                        ctx.set_checkpoint("short_listings_read", {**read_at, str(sitting): {"at": ctx.now_text(), "days": days[sitting]}})
                         ctx.notes.setdefault("sitting_list_short", []).append(
-                            {"sitting": sitting, "listed": len(data), "index": expected, "attempt": attempts})
-                        ctx.mark_partial("SITTING_LIST_SHORT")
+                            {"sitting": sitting, "listed": len(listed), "index": expected, "attempt": attempts})
+                        ctx.mark_partial("SITTING_LIST_SHORT", retry_early=False, retry_after=min(waits, default=None))
                         continue
                     ctx.reject("votings/%d" % sitting, "SITTING_LIST_SHORT:GIVEN_UP")
                 if str(sitting) in short:
                     ctx.set_checkpoint("short_listings", {key: value for key, value in short.items() if key != str(sitting)})
+                    ctx.set_checkpoint("short_listings_read", {key: value for key, value in read_at.items() if key != str(sitting)})
                 known = ctx.checkpoint("day_counts") or {}
                 for day, count in days[sitting].items():
                     known["%d|%s" % (sitting, day)] = count
                 ctx.set_checkpoint("day_counts", known)
         self._details(ctx, term)
+
+    def _list_wait(self, ctx: RunContext, sitting: int, days: dict[str, int]) -> int:
+        """Seconds until a short sitting list is due again: an ordinary interval after it was read. 0 when it is due, was
+        not short, or the index has changed since."""
+        read = (ctx.checkpoint("short_listings_read") or {}).get(str(sitting))
+        if not read or read["days"] != days:
+            return 0
+        passed = (ctx.now() - parse_utc(read["at"])).total_seconds()
+        return max(1, int(self.schedule.interval_seconds - passed)) if 0 <= passed < self.schedule.interval_seconds else 0
 
     def _details(self, ctx: RunContext, term: int) -> None:
         done = 0
