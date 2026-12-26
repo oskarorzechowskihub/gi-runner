@@ -125,9 +125,17 @@ class FederalRegisterDocuments(SourceAdapter):
         today = day_now.isoformat()
         since = (day_now - timedelta(days=self.DAYS)).isoformat()
         floor = (day_now - timedelta(days=self.CATCH_UP_DAYS)).isoformat()
-        resume = ctx.checkpoint("next_page_url")
+        # Before R61 even a completed pass stored next_page_url = null, with no dates.
+        # A missing row is a new installation and must keep the normal two-day window.
+        missing = object()
+        cursor = ctx.checkpoint("next_page_url", missing)
+        resume = None if cursor is missing else cursor
         window = self._window_start(resume) if self._page_url(resume) else ""
         read, gap = ctx.checkpoint("read_through"), None
+        if cursor is None and read is None and ctx.checkpoint("pass_started") is None and ctx.checkpoint("pending_from") is None:
+            # Recover the bounded range once, without inventing a last successful day.
+            since = floor
+            ctx.notes["legacy_window_recovery_from"] = floor
         # A first pass cut by the page budget has no completed day. Account for the whole
         # pending window. Never follow a future/impossible window or subtract from date.min.
         if resume is not None and (not window or window > today):
@@ -183,7 +191,7 @@ class FederalRegisterDocuments(SourceAdapter):
         if url == self.API + "?" + urlencode(params):
             ctx.set_checkpoint("pass_started", today)                # a new pass: what it reads ends at today's issue
             if gap:
-                notice = gap
+                notice = self._pending_gaps(notice, gap)
         # R52-GI-173: even when page one or the whole pass is already committed,
         # an interrupted run may never have logged the hole in the time range.
         if notice:
@@ -245,6 +253,27 @@ class FederalRegisterDocuments(SourceAdapter):
             with ctx.unit():
                 ctx.set_checkpoint("read_through", ctx.checkpoint("pass_started") or today)
                 ctx.set_checkpoint("pending_from", None)
+
+    @classmethod
+    def _pending_gaps(cls, notice: object, gap: dict[str, str]) -> dict:
+        """Keep disjoint unacknowledged gaps when read_through advanced before a failed run end."""
+        spans = [(gap["read_through"], gap["restarted_from"])]
+        if isinstance(notice, dict):
+            earlier = notice.get("earlier")
+            for item in [notice] + (earlier if isinstance(earlier, list) else []):
+                if isinstance(item, dict):
+                    start, end = item.get("read_through"), item.get("restarted_from")
+                    if cls._valid_day(start) and cls._valid_day(end) and start < end:
+                        spans.append((start, end))
+        merged = []
+        for start, end in sorted(spans):
+            # Both endpoints are excluded. Equal endpoints leave a recovered day between gaps.
+            if merged and start < merged[-1]["restarted_from"]:
+                merged[-1]["restarted_from"] = max(end, merged[-1]["restarted_from"])
+            else:
+                merged.append({"read_through": start, "restarted_from": end})
+        # Preserve the single-gap format and the latest pair for existing readers.
+        return dict(merged[-1], earlier=merged[:-1]) if len(merged) > 1 else merged[-1]
 
     @staticmethod
     def _valid_day(value: object) -> bool:
