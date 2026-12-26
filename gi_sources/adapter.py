@@ -165,6 +165,7 @@ class RunContext:
         self._now = now
         self.counters = Counters()
         self.notes: dict[str, Any] = {}
+        self._pending_notices: dict[str, str] = {}
         self.rejections: list[dict[str, str]] = []
         self.partial_reason: str | None = None
         self.partial_retry_early = True
@@ -384,6 +385,22 @@ class RunContext:
 
     def set_checkpoint(self, name: str, value: Any) -> None:
         self.store.set_checkpoint(self.adapter.source_id, name, value, self.now_text())
+
+    def pending_notice(self, name: str) -> Any:
+        return self.checkpoint("notice:" + name)
+
+    def report_notice(self, name: str, value: Any, reason: str) -> None:
+        """Keep a warning durable while pages or completion marks advance."""
+        self.set_checkpoint("notice:" + name, value)
+        self._pending_notices[name] = reason
+        self.notes[name] = value
+        self.mark_partial(reason, retry_early=False)
+
+    def acknowledge_notices(self, status: str) -> None:
+        """Only inside the transaction that logs the matching partial result."""
+        for name, reason in self._pending_notices.items():
+            if status == "PARTIAL" and self.partial_reason == reason:
+                self.set_checkpoint("notice:" + name, None)
 
     def flush_series_changes(self) -> None:
         """One change-feed entry per series that received new observations in this run. GI-I13: the entry is derived from

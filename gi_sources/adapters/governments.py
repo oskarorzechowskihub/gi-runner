@@ -149,12 +149,11 @@ class FederalRegisterDocuments(SourceAdapter):
                 pending = window if window and window <= today else since
                 ctx.set_checkpoint("pending_from", pending)
             if pending < floor:
-                # The oldest unconfirmed day is inclusive. Older clients
-                # have no pass_started and discard their expired cursor.
-                restart = since if resume and not ctx.checkpoint("pass_started") else floor
+                # Discard an expired cursor, not the recoverable part of its
+                # range. A legacy cursor may be the only trace of a first pass.
                 gap = {"read_through": (date.fromisoformat(pending) - timedelta(days=1)).isoformat(),
-                       "restarted_from": restart}
-                since = restart
+                       "restarted_from": floor}
+                since = floor
             else:
                 since = min(since, pending)
         # After a break, re-read the last complete issue. Report any days beyond the 14-day bound.
@@ -180,11 +179,15 @@ class FederalRegisterDocuments(SourceAdapter):
                     ctx.set_checkpoint("pass_started", window)
             else:
                 ctx.notes["resume_dropped"] = True
+        notice = ctx.pending_notice("feed_window_gap")
         if url == self.API + "?" + urlencode(params):
             ctx.set_checkpoint("pass_started", today)                # a new pass: what it reads ends at today's issue
-            if gap:                                                  # V51 R63-01: told by the run that starts the pass, once
-                ctx.notes["feed_window_gap"] = gap
-                ctx.mark_partial("FEED_WINDOW_GAP", retry_early=False)
+            if gap:
+                notice = gap
+        # R52-GI-173: even when page one or the whole pass is already committed,
+        # an interrupted run may never have logged the hole in the time range.
+        if notice:
+            ctx.report_notice("feed_window_gap", notice, "FEED_WINDOW_GAP")
         cut = False
         while url and pages < self.limits.max_requests_per_run:
             data, response = ctx.get_json(url)

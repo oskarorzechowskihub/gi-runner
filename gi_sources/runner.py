@@ -287,6 +287,7 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         with store.unit():
             store.finish_run(run_id, now=finished_text, status=status, duration_ms=duration_ms, counters=counters,
                              error_code=error_code, error_detail=error_detail, notes=notes)
+            ctx.acknowledge_notices(status)
             store.update_state_after_run(source_id, status=status, now=finished_text, success=success, changed=changed,
                                          next_due_at=utc_text(finished + timedelta(seconds=delay)), backoff_until=next_backoff)
             store.log_event(now=finished_text, log_class="operational", component=COMPONENT, action="source.run.finished",
