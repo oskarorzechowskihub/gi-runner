@@ -21,8 +21,8 @@ from datetime import date, datetime, timedelta
 from urllib.parse import parse_qs, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
-from ..adapter import Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text, link_parts
-from ..store import Record, utc_text
+from ..adapter import WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text, link_parts
+from ..store import Record, parse_utc, utc_text
 from .press import note_feed_gap, rss_items
 
 SUPPLEMENT = "gi_sources/rights/SOURCE_RIGHTS_SUPPLEMENT_V1.json#"
@@ -132,10 +132,26 @@ class FederalRegisterDocuments(SourceAdapter):
         resume = None if cursor is missing else cursor
         window = self._window_start(resume) if self._page_url(resume) else ""
         read, gap = ctx.checkpoint("read_through"), None
+        legacy_gap = ctx.pending_notice("legacy_window_gap")
         if cursor is None and read is None and ctx.checkpoint("pass_started") is None and ctx.checkpoint("pending_from") is None:
             # Recover the bounded range once, without inventing a last successful day.
             since = floor
             ctx.notes["legacy_window_recovery_from"] = floor
+            # A null may also mean that an old resume point was consumed.
+            # Its write time is evidence of activity, not of complete coverage.
+            row = ctx.store.db.execute("SELECT updated_at FROM checkpoints WHERE source_id=? AND name='next_page_url'",
+                                       (self.source_id,)).fetchone()
+            stamp = row[0] if row else None
+            try:
+                written = parse_utc(stamp).astimezone(WARSAW).date()
+            except (TypeError, ValueError, OverflowError):
+                written = None
+            if written is None or written > day_now or written.isoformat() < floor:
+                legacy_gap = {"cursor_updated_at": stamp if written and written <= day_now else None,
+                              "restarted_from": floor}
+        # Persist before pending_from or the next cursor can hide the legacy state.
+        if legacy_gap:
+            ctx.report_notice("legacy_window_gap", legacy_gap, "FEED_WINDOW_GAP")
         # A first pass cut by the page budget has no completed day. Account for the whole
         # pending window. Never follow a future/impossible window or subtract from date.min.
         if resume is not None and (not window or window > today):

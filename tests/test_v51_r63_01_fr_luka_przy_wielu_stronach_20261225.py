@@ -27,6 +27,43 @@ SOURCE = r61.SOURCE
 
 
 class GapWithMorePages(r61.FederalRegisterBreak):
+    def test_pre_r61_null_older_than_window_warns_once_despite_failure_and_rollback(self):
+        stamp = self.now_text()
+        self.store.set_checkpoint(SOURCE, "next_page_url", None, stamp)
+        self.clock.advance(20 * 86400)
+        floor = (self.clock.now().date() - timedelta(days=14)).isoformat()
+        route = r"federalregister\.gov/api/v1/documents"
+        self.source.on(route, r61.reply({}, status=503))
+        self.assertTrue(self.run_once()[0].startswith("FAILED"))
+        self.clock.advance(7200)
+        self.source.on(route, self.page)
+        with patch.object(self.store, "update_state_after_run", side_effect=SystemExit(1)):
+            with self.assertRaises(SystemExit):
+                self.run_once()
+        self.clock.advance(7200)
+        status, notes = self.run_once()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "FEED_WINDOW_GAP"))
+        self.assertEqual(notes["legacy_window_gap"], {"cursor_updated_at": stamp, "restarted_from": floor})
+        self.assertNotIn("read_through", notes["legacy_window_gap"])
+        self.assertEqual(audit_events(self.store)[-1].get("next_action"), "CHECK_PROVIDER")
+        self.clock.advance(7200)
+        self.assertNotIn("legacy_window_gap", self.run_once()[1])
+
+    def test_pre_r61_null_on_lower_bound_uses_warsaw_day(self):
+        self.store.set_checkpoint(SOURCE, "next_page_url", None, "2026-11-24T23:30:00Z")
+        self.clock.advance(14 * 86400)
+        status, notes = self.run_once()
+        self.assertIn(status, ("OK", "OK_NO_CHANGE"))
+        self.assertNotIn("legacy_window_gap", notes)
+        self.assertEqual(self.asked_from(), "2026-11-25")
+
+    def test_null_with_bad_timestamp_cannot_prove_the_previous_window(self):
+        self.store.set_checkpoint(SOURCE, "next_page_url", None, "not-a-date")
+        status, notes = self.run_once()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "FEED_WINDOW_GAP"))
+        self.assertIsNone(notes["legacy_window_gap"]["cursor_updated_at"])
+        self.assertEqual(notes["legacy_window_gap"]["restarted_from"], self.asked_from())
+
     def test_completed_pre_r61_cursor_without_dates_recovers_after_ten_days(self):
         # Pre-R61 stored a JSON null after the final page. No run history,
         # pass dates or record date is needed to distinguish this from a new install.
