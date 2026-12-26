@@ -27,6 +27,87 @@ SOURCE = r61.SOURCE
 
 
 class GapWithMorePages(r61.FederalRegisterBreak):
+    def failed_legacy_resume(self, days_to_failure, days_after, expect_gap):
+        # A first pass with 510 documents, then a failed fetch that consumed
+        # the URL. Old clients left a null cursor and no other pass markers.
+        original = self.clock.now().date() - timedelta(days=2)
+        self.per_day = 170
+        self.assertEqual(self.run_once()[0], "PARTIAL")
+        self.assertEqual(len(self.stored_days()), 3)
+        self.assertEqual(self.count("SELECT COUNT(*) FROM records WHERE source_id=?", SOURCE), 500)
+        self.clock.advance(days_to_failure * 86400 + 7200)
+        route = r"federalregister\.gov/api/v1/documents"
+        self.source.on(route, r61.reply({}, status=503))
+        self.assertTrue(self.run_once()[0].startswith("FAILED"))
+        self.assertIsNone(self.store.checkpoint(SOURCE, "next_page_url"))
+        with self.store.unit():
+            self.store.db.execute("DELETE FROM checkpoints WHERE source_id=? AND name<>'next_page_url'", (SOURCE,))
+        self.clock.advance(days_after * 86400)
+        self.source.on(route, self.page)
+        floor = self.clock.now().date() - timedelta(days=14)
+        status, notes = self.run_once()
+        self.assertEqual(self.asked_from(), floor.isoformat())
+        self.assertEqual(notes.get("partial_reason"), "FEED_WINDOW_GAP" if expect_gap else "MORE_PAGES")
+        if expect_gap:
+            self.assertEqual(notes["legacy_window_gap"]["unverified_from"], original.isoformat())
+            self.assertEqual(audit_events(self.store)[-1].get("next_action"), "CHECK_PROVIDER")
+        for _ in range(6):
+            self.clock.advance(300)
+            status, notes = self.run_once()
+            self.assertNotIn("legacy_window_gap", notes)
+            if status in ("OK", "OK_NO_CHANGE"):
+                break
+        self.assertIn(status, ("OK", "OK_NO_CHANGE"))
+        stored = {r[0] for r in self.store.db.execute("SELECT source_record_id FROM records WHERE source_id=?", (SOURCE,))}
+        expected = {d["document_number"] for d in self.issues() if d["publication_date"] >= floor.isoformat()}
+        self.assertFalse(expected - stored)
+
+    def test_consumed_legacy_cursor_on_the_same_day(self):
+        self.failed_legacy_resume(0, 13, True)
+
+    def test_consumed_legacy_cursor_days_after_the_incomplete_pass(self):
+        self.failed_legacy_resume(6, 8, True)
+
+    def test_no_alarm_when_first_incomplete_window_is_still_available(self):
+        self.failed_legacy_resume(0, 12, False)
+
+    def test_pre_r61_null_older_than_window_warns_once_despite_failure_and_rollback(self):
+        stamp = self.now_text()
+        self.store.set_checkpoint(SOURCE, "next_page_url", None, stamp)
+        self.clock.advance(20 * 86400)
+        floor = (self.clock.now().date() - timedelta(days=14)).isoformat()
+        route = r"federalregister\.gov/api/v1/documents"
+        self.source.on(route, r61.reply({}, status=503))
+        self.assertTrue(self.run_once()[0].startswith("FAILED"))
+        self.clock.advance(7200)
+        self.source.on(route, self.page)
+        with patch.object(self.store, "update_state_after_run", side_effect=SystemExit(1)):
+            with self.assertRaises(SystemExit):
+                self.run_once()
+        self.clock.advance(7200)
+        status, notes = self.run_once()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "FEED_WINDOW_GAP"))
+        self.assertEqual(notes["legacy_window_gap"], {"cursor_updated_at": stamp, "restarted_from": floor})
+        self.assertNotIn("read_through", notes["legacy_window_gap"])
+        self.assertEqual(audit_events(self.store)[-1].get("next_action"), "CHECK_PROVIDER")
+        self.clock.advance(7200)
+        self.assertNotIn("legacy_window_gap", self.run_once()[1])
+
+    def test_pre_r61_null_on_lower_bound_uses_warsaw_day(self):
+        self.store.set_checkpoint(SOURCE, "next_page_url", None, "2026-11-24T23:30:00Z")
+        self.clock.advance(14 * 86400)
+        status, notes = self.run_once()
+        self.assertIn(status, ("OK", "OK_NO_CHANGE"))
+        self.assertNotIn("legacy_window_gap", notes)
+        self.assertEqual(self.asked_from(), "2026-11-25")
+
+    def test_null_with_bad_timestamp_cannot_prove_the_previous_window(self):
+        self.store.set_checkpoint(SOURCE, "next_page_url", None, "not-a-date")
+        status, notes = self.run_once()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "FEED_WINDOW_GAP"))
+        self.assertIsNone(notes["legacy_window_gap"]["cursor_updated_at"])
+        self.assertEqual(notes["legacy_window_gap"]["restarted_from"], self.asked_from())
+
     def test_completed_pre_r61_cursor_without_dates_recovers_after_ten_days(self):
         # Pre-R61 stored a JSON null after the final page. No run history,
         # pass dates or record date is needed to distinguish this from a new install.
