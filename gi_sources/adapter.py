@@ -169,6 +169,7 @@ class RunContext:
         self.rejections: list[dict[str, str]] = []
         self.partial_reason: str | None = None
         self.partial_retry_early = True
+        self.partial_retry_after: int | None = None      # R70-01: seconds to the next run, when sooner than the policy says
         self._series_updates: dict[str, tuple[str, str]] = {}
         self.observations_metadata = 0     # GI-I27: versions that only filled in or corrected metadata
         self.links_retracted = 0           # GI-I38: links a complete source record no longer states
@@ -360,12 +361,14 @@ class RunContext:
         if len(self.rejections) < 25:
             self.rejections.append({"where": where[:120], "code": code[:60]})
 
-    def mark_partial(self, reason: str, *, retry_early: bool = True) -> None:
-        """Retry pending work early. Completed responses with inconsistent totals wait for the next regular run."""
+    def mark_partial(self, reason: str, *, retry_early: bool = True, retry_after: int | None = None) -> None:
+        """Retry pending work early. Completed responses with inconsistent totals wait for the next regular run, or for
+        `retry_after` seconds when the work left has its own, nearer time."""
         if reason == "REQUEST_BUDGET" and self.budget.expired:
             reason = "TIME_BUDGET"     # can_fetch() said no because the run's time is up, not its request count
         self.partial_reason = reason
         self.partial_retry_early = retry_early
+        self.partial_retry_after = retry_after
 
     def check_values(self, parts: Mapping[str, str], since: str) -> None:
         """R52-GI-131: a part of the source (label -> GLOB of its series ids) that had values for a period from `since` on
