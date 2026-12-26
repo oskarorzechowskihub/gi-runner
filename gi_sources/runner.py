@@ -174,7 +174,7 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
                             max_response_bytes=limits.max_response_bytes, max_attempts=limits.max_attempts,
                             minimum_interval_seconds=limits.minimum_interval_seconds, observer=observe, budget=budget)
         ctx = _RunContext(store=store, adapter=adapter, run_id=run_id, client=client, budget=budget, now=now,
-                          lease=(lease_name, holder, limits.max_run_seconds))
+                          lease=(lease_name, holder, limits.max_run_seconds), trigger=trigger)
     except BaseException:
         store.release_lease(lease_name, holder)
         raise

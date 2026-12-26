@@ -5,6 +5,7 @@ Głosowania Sejmu, na 9edd4c4a, harmonogram co minutę, indeks 2 głosowania, li
 - listy [1, 1], [1, null] i [1, głosowanie innego posiedzenia] uchodziły za pełne, bo liczyła się sama długość.
 Drugie głosowanie nie wracało, dopóki indeks się nie zmienił. Samo retry_early=False nie wystarcza: gdy zostają szczegóły
 głosowań (błąd 403 albo długa kolejka), VOTE_DETAILS_PENDING wraca po 5 minutach i zużywa próby listy.
+Osobny termin musi obowiązywać w każdym przebiegu z harmonogramu, także po inne posiedzenie i przy pustej kolejce szczegółów.
 Oczekiwanie: lista jest czytana najwyżej 3 razy co zwykły odstęp źródła, a szczegóły nadal szybko. Dane TEST_FIXTURE, bez sieci.
 """
 from __future__ import annotations
@@ -153,6 +154,41 @@ class SittingListRhythm(SejmCase):
         self.assertEqual(self.reads, [0])
         for name in ("short_listings", "short_listings_read"):
             self.assertEqual(self.store.checkpoint("sejm-votings", name), {})
+
+    def two_sittings(self, first: tuple[int, int], second: tuple[int, int]) -> dict[int, list[int]]:
+        """Dwa posiedzenia po 2 głosowania; każde: (minuta wejścia do indeksu, minuta pełnej listy)."""
+        plan, reads = {69: first, 70: second}, {69: [], 70: []}
+        self.store.set_checkpoint("sejm-votings", "pending_details", [[68, number] for number in range(1, 100)], self.now_text())
+        self.source.on(SEJM + r"/term10/votings$", lambda _url, _match: reply(
+            [{"proceeding": sitting, "date": "2026-11-21", "votingsNum": 2} for sitting, (seen, _full) in plan.items() if self.minute >= seen]))
+
+        def answer(_url, match):
+            sitting = int(match.group(1))
+            reads[sitting].append(self.minute)
+            return reply([voting(sitting, number) for number in ((1, 2) if self.minute >= plan[sitting][1] else (1,))])
+        self.source.on(SEJM + r"/term10/votings/(69|70)$", answer)
+        return reads
+
+    def test_each_sitting_keeps_its_own_time_when_the_details_are_done(self) -> None:
+        """Zwrot 7e1dbedf: kolejka szczegółów pusta, a przebieg po listę 69 zużywał próby listy 70, i odwrotnie."""
+        for name, first, second in (("70 later", (0, 20), (11, 67)), ("69 later", (11, 67), (0, 20))):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                reads = self.two_sittings(first, second)
+                self.ticks(100)
+                self.assertTrue(all(self.stored(number, sitting) for sitting in (69, 70) for number in (1, 2)))
+                self.assertEqual(self.given_up(), [])
+                late, early = (70, 69) if first[0] == 0 else (69, 70)
+                self.assertEqual((reads[early], reads[late]), ([0, 31], [12, 43, 74]))
+
+    def test_attempts_of_the_former_program_do_not_count(self) -> None:
+        """Baza sprzed tej zmiany: dwie próby zużyte w 6 minut, bez zapisu, kiedy i przy jakim indeksie."""
+        self.store.set_checkpoint("sejm-votings", "short_listings", {"69": 2}, self.now_text())
+        self.listing([voting(69, 1)], 20)
+        self.ticks(40)
+        self.assertTrue(self.stored(2))
+        self.assertEqual(self.given_up(), [])
 
     def test_a_list_that_never_grows_is_read_three_times_and_reported(self) -> None:
         for name, first in {"short": [voting(69, 1)], "twice": [voting(69, 1), voting(69, 1)], "null": [voting(69, 1), None]}.items():

@@ -311,12 +311,11 @@ class SejmVotings(_SejmBase):
             kept = {key: value for key, value in (ctx.checkpoint(name) or {}).items() if int(key) in targets}
             if kept != (ctx.checkpoint(name) or {}):
                 ctx.set_checkpoint(name, kept)
-        # V51 R70-01: a run that comes back early for the details of votings leaves a short sitting list until its own time;
-        # otherwise a failing detail or a long queue uses up the attempts of the list within minutes.
-        for_details = bool(ctx.checkpoint("priority_details") or ctx.checkpoint("pending_details"))
+        # V51 R70-01: a scheduled run leaves a short sitting list until that list's own time. Otherwise a run that came for
+        # the details of votings, or for another sitting, uses up its attempts within minutes. A run asked for reads it.
         waits: list[int] = []
         for sitting in targets:
-            wait = self._list_wait(ctx, sitting, days[sitting]) if for_details else 0
+            wait = self._list_wait(ctx, sitting, days[sitting]) if ctx.trigger == "schedule" else 0
             if wait:
                 waits.append(wait)
                 ctx.notes.setdefault("sitting_list_waits", []).append(sitting)
@@ -363,7 +362,7 @@ class SejmVotings(_SejmBase):
                 read_at = ctx.checkpoint("short_listings_read") or {}
                 expected = sum(days[sitting].values())
                 if len(listed) < expected:
-                    same = (read_at.get(str(sitting)) or {}).get("days", days[sitting]) == days[sitting]
+                    same = (read_at.get(str(sitting)) or {}).get("days") == days[sitting]
                     attempts = (int(short.get(str(sitting)) or 0) if same else 0) + 1      # another index: another list to wait for
                     if attempts < self.max_detail_attempts:
                         ctx.set_checkpoint("short_listings", {**short, str(sitting): attempts})

@@ -156,10 +156,11 @@ class RunContext:
 
     def __init__(self, *, store: SourceStore, adapter: SourceAdapter, run_id: str, client: HttpClient,
                  budget: RequestBudget, now: Callable[[], datetime],
-                 lease: tuple[str, str, int] | None = None) -> None:
+                 lease: tuple[str, str, int] | None = None, trigger: str = "manual") -> None:
         self.store = store
         self.adapter = adapter
         self.run_id = run_id
+        self.trigger = trigger             # "schedule" or who asked for this run
         self.client = client
         self.budget = budget
         self._now = now
