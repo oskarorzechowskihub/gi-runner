@@ -20,12 +20,93 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 from gi_sources.audit_export import audit_events, module_status  # noqa: E402
 from gi_sources.adapters.governments import FederalRegisterDocuments  # noqa: E402
+from gi_sources.transport import TransportError  # noqa: E402
 import test_v51_r61_01_federal_register_po_przerwie_20261225 as r61  # noqa: E402
 
 SOURCE = r61.SOURCE
 
 
 class GapWithMorePages(r61.FederalRegisterBreak):
+    def test_completed_pre_r61_cursor_without_dates_recovers_after_ten_days(self):
+        # Pre-R61 stored a JSON null after the final page. No run history,
+        # pass dates or record date is needed to distinguish this from a new install.
+        self.store.set_checkpoint(SOURCE, "next_page_url", None, self.now_text())
+        self.clock.advance(10 * 86400)
+        today = self.clock.now().date()
+        floor = today - timedelta(days=14)
+        status, notes = self.run_once()
+        self.assertIn(status, ("OK", "OK_NO_CHANGE"))
+        self.assertEqual(self.asked_from(), floor.isoformat())
+        self.assertEqual(notes["legacy_window_recovery_from"], floor.isoformat())
+        self.assertLessEqual(self.weekdays(today - timedelta(days=10), today), self.stored_days())
+        self.clock.advance(7200)
+        self.assertNotIn("legacy_window_recovery_from", self.run_once()[1])
+        self.assertEqual(self.asked_from(), (today - timedelta(days=2)).isoformat())
+
+    def test_legacy_recovery_survives_failure_on_first_page(self):
+        self.store.set_checkpoint(SOURCE, "next_page_url", None, self.now_text())
+        self.clock.advance(10 * 86400)
+        floor = self.clock.now().date() - timedelta(days=14)
+        route = r"federalregister\.gov/api/v1/documents"
+        self.source.on(route, r61.reply({}, status=503))
+        self.assertTrue(self.run_once()[0].startswith("FAILED"))
+        self.assertEqual(self.store.checkpoint(SOURCE, "pending_from"), floor.isoformat())
+        self.clock.advance(7200)
+        self.source.on(route, self.page)
+        self.assertIn(self.run_once()[0], ("OK", "OK_NO_CHANGE"))
+        self.assertEqual(self.asked_from(), floor.isoformat())
+
+    def test_open_gap_bounds_preserve_a_recovered_day_and_retries_are_idempotent(self):
+        first = {"read_through": "2026-11-01", "restarted_from": "2026-11-05"}
+        next_gap = {"read_through": "2026-11-05", "restarted_from": "2026-11-09"}
+        combine = FederalRegisterDocuments._pending_gaps
+        both = dict(next_gap, earlier=[first])
+        self.assertEqual(combine(first, next_gap), both)
+        self.assertEqual(combine(both, next_gap), both)
+        self.assertEqual(combine(both, first), both)
+        self.assertEqual(combine(both, {"read_through": "2026-11-04", "restarted_from": "2026-11-07"}),
+                         {"read_through": "2026-11-01", "restarted_from": "2026-11-09"})
+
+    def test_two_interrupted_run_ends_then_another_long_break_preserve_each_gap_once(self):
+        self.run_once()
+        expected = []
+        for i in range(3):
+            start = self.clock.now().date()
+            self.clock.advance(20 * 86400)
+            expected.append({"read_through": start.isoformat(),
+                             "restarted_from": (start + timedelta(days=6)).isoformat()})
+            if i < 2:
+                with patch.object(self.store, "update_state_after_run", side_effect=SystemExit(1)):
+                    with self.assertRaises(SystemExit):
+                        self.run_once()
+                self.assertEqual(self.store.checkpoint(SOURCE, "read_through"), self.clock.now().date().isoformat())
+        status, notes = self.run_once()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "FEED_WINDOW_GAP"))
+        self.assertEqual(notes["feed_window_gap"], dict(expected[-1], earlier=expected[:-1]))
+        self.assertIsNone(self.store.checkpoint(SOURCE, "notice:feed_window_gap"))
+        self.clock.advance(7200)
+        self.assertNotIn("feed_window_gap", self.run_once()[1])
+
+    def test_budget_cut_then_expired_cursor_extends_the_same_gap(self):
+        self.run_once()
+        start = self.clock.now().date()
+        self.clock.advance(20 * 86400)
+
+        def stop(url, match):
+            raise TransportError("TIME_BUDGET_EXHAUSTED")
+
+        route = r"federalregister\.gov/api/v1/documents"
+        self.source.on(route, self.page, stop)
+        status, notes = self.run_once()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "TIME_BUDGET_EXHAUSTED"))
+        self.assertEqual(self.store.checkpoint(SOURCE, "notice:feed_window_gap"), notes["feed_window_gap"])
+        self.clock.advance(2 * 86400)
+        self.source.on(route, self.page)
+        status, notes = self.run_once()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "FEED_WINDOW_GAP"))
+        self.assertEqual(notes["feed_window_gap"], {"read_through": start.isoformat(),
+                                                   "restarted_from": (start + timedelta(days=8)).isoformat()})
+
     def test_interruption_after_page_one_reports_the_gap_once_on_resume(self):
         self.per_day = 100
         self.run_once()
