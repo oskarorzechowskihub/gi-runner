@@ -149,6 +149,13 @@ class FederalRegisterDocuments(SourceAdapter):
             if written is None or written > day_now or written.isoformat() < floor:
                 legacy_gap = {"cursor_updated_at": stamp if written and written <= day_now else None,
                               "restarted_from": floor}
+            # A failed resume also wrote null, possibly days after the first
+            # incomplete pass. Its timestamp alone hides that pass's older pages.
+            unverified = self._legacy_unverified_from(ctx, day_now)
+            if unverified and unverified < floor:
+                if not legacy_gap:
+                    legacy_gap = {"cursor_updated_at": stamp, "restarted_from": floor}
+                legacy_gap["unverified_from"] = unverified
         # Persist before pending_from or the next cursor can hide the legacy state.
         if legacy_gap:
             ctx.report_notice("legacy_window_gap", legacy_gap, "FEED_WINDOW_GAP")
@@ -269,6 +276,31 @@ class FederalRegisterDocuments(SourceAdapter):
             with ctx.unit():
                 ctx.set_checkpoint("read_through", ctx.checkpoint("pass_started") or today)
                 ctx.set_checkpoint("pending_from", None)
+
+    def _legacy_unverified_from(self, ctx: RunContext, today: date) -> str | None:
+        """Bound the final series of incomplete attempts, once on migration."""
+        first = None
+        last_full = None
+        for row in ctx.store.db.execute("SELECT status, started_at FROM runs WHERE source_id=? AND status<>'RUNNING' "
+                                        "ORDER BY rowid DESC", (self.source_id,)):
+            if row[0] in ("OK", "OK_NO_CHANGE"):
+                last_full = row[1]
+                break
+            first = row[1]
+        if first is None:
+            return None
+        try:
+            start = parse_utc(first).astimezone(WARSAW).date()
+            if start > today:
+                return None
+            lower = start - timedelta(days=self.DAYS)
+            if last_full:
+                complete = parse_utc(last_full).astimezone(WARSAW).date()
+                if complete <= start:
+                    lower = complete
+            return lower.isoformat()
+        except (TypeError, ValueError, OverflowError):
+            return None
 
     @classmethod
     def _pending_gaps(cls, notice: object, gap: dict[str, str]) -> dict:

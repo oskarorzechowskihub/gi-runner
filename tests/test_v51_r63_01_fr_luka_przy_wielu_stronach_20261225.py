@@ -27,6 +27,50 @@ SOURCE = r61.SOURCE
 
 
 class GapWithMorePages(r61.FederalRegisterBreak):
+    def failed_legacy_resume(self, days_to_failure, days_after, expect_gap):
+        # A first pass with 510 documents, then a failed fetch that consumed
+        # the URL. Old clients left a null cursor and no other pass markers.
+        original = self.clock.now().date() - timedelta(days=2)
+        self.per_day = 170
+        self.assertEqual(self.run_once()[0], "PARTIAL")
+        self.assertEqual(len(self.stored_days()), 3)
+        self.assertEqual(self.count("SELECT COUNT(*) FROM records WHERE source_id=?", SOURCE), 500)
+        self.clock.advance(days_to_failure * 86400 + 7200)
+        route = r"federalregister\.gov/api/v1/documents"
+        self.source.on(route, r61.reply({}, status=503))
+        self.assertTrue(self.run_once()[0].startswith("FAILED"))
+        self.assertIsNone(self.store.checkpoint(SOURCE, "next_page_url"))
+        with self.store.unit():
+            self.store.db.execute("DELETE FROM checkpoints WHERE source_id=? AND name<>'next_page_url'", (SOURCE,))
+        self.clock.advance(days_after * 86400)
+        self.source.on(route, self.page)
+        floor = self.clock.now().date() - timedelta(days=14)
+        status, notes = self.run_once()
+        self.assertEqual(self.asked_from(), floor.isoformat())
+        self.assertEqual(notes.get("partial_reason"), "FEED_WINDOW_GAP" if expect_gap else "MORE_PAGES")
+        if expect_gap:
+            self.assertEqual(notes["legacy_window_gap"]["unverified_from"], original.isoformat())
+            self.assertEqual(audit_events(self.store)[-1].get("next_action"), "CHECK_PROVIDER")
+        for _ in range(6):
+            self.clock.advance(300)
+            status, notes = self.run_once()
+            self.assertNotIn("legacy_window_gap", notes)
+            if status in ("OK", "OK_NO_CHANGE"):
+                break
+        self.assertIn(status, ("OK", "OK_NO_CHANGE"))
+        stored = {r[0] for r in self.store.db.execute("SELECT source_record_id FROM records WHERE source_id=?", (SOURCE,))}
+        expected = {d["document_number"] for d in self.issues() if d["publication_date"] >= floor.isoformat()}
+        self.assertFalse(expected - stored)
+
+    def test_consumed_legacy_cursor_on_the_same_day(self):
+        self.failed_legacy_resume(0, 13, True)
+
+    def test_consumed_legacy_cursor_days_after_the_incomplete_pass(self):
+        self.failed_legacy_resume(6, 8, True)
+
+    def test_no_alarm_when_first_incomplete_window_is_still_available(self):
+        self.failed_legacy_resume(0, 12, False)
+
     def test_pre_r61_null_older_than_window_warns_once_despite_failure_and_rollback(self):
         stamp = self.now_text()
         self.store.set_checkpoint(SOURCE, "next_page_url", None, stamp)
