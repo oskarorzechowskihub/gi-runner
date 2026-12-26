@@ -114,6 +114,35 @@ class FederalRegisterBreak(StoreCase):
         self.clock.advance(7200)
         self.assertNotEqual(self.run_once()[1].get("partial_reason"), "FEED_WINDOW_GAP")   # reported once, not every run
 
+    def test_an_expired_legacy_cursor_recovers_all_available_issues(self) -> None:
+        # R52-GI-175. Older clients stored page six but no pass dates. After
+        # 13 days the original two-day lookback puts the cursor outside the cap.
+        self.per_day = 170
+        self.assertEqual(self.run_once()[0], "PARTIAL")
+        self.assertTrue(self.store.checkpoint(SOURCE, "next_page_url").endswith("page=6"))
+        for key in ("pending_from", "pass_started"):
+            self.store.set_checkpoint(SOURCE, key, None, self.now_text())
+        self.clock.advance(13 * 86400)
+        today = self.clock.now().date()
+        floor = today - timedelta(days=14)
+        status, notes = self.run_once()
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "FEED_WINDOW_GAP"))
+        self.assertTrue(notes.get("resume_dropped"))
+        gap = notes["feed_window_gap"]
+        for _ in range(5):
+            if status != "PARTIAL":
+                break
+            self.clock.advance(300)
+            status, notes = self.run_once()
+            self.assertNotIn("feed_window_gap", notes)
+        self.assertIn(status, ("OK", "OK_NO_CHANGE"))
+        self.assertLessEqual(self.weekdays(floor, today), self.stored_days())
+        self.assertEqual(gap["restarted_from"], floor.isoformat())
+        self.assertEqual(self.asked_from(), floor.isoformat())
+        self.clock.advance(7200)
+        self.assertNotIn("feed_window_gap", self.run_once()[1])
+        self.assertEqual(self.asked_from(), (today - timedelta(days=2)).isoformat())
+
     def test_ordinary_runs_and_the_first_run_ask_from_today_minus_two_days(self) -> None:
         self.run_once()
         self.assertEqual(self.asked_from(), (self.clock.now().date() - timedelta(days=2)).isoformat())

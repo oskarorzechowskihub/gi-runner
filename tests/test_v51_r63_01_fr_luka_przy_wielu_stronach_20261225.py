@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -25,6 +26,65 @@ SOURCE = r61.SOURCE
 
 
 class GapWithMorePages(r61.FederalRegisterBreak):
+    def test_interruption_after_page_one_reports_the_gap_once_on_resume(self):
+        self.per_day = 100
+        self.run_once()
+        start = self.clock.now().date()
+        self.clock.advance(20 * 86400)
+        floor = self.clock.now().date() - timedelta(days=14)
+
+        def stop(url, match):
+            raise SystemExit(1)   # no finish_run, as after a process interruption
+
+        self.source.on(r"federalregister\.gov/api/v1/documents", self.page, stop, self.page)
+        with self.assertRaises(SystemExit):
+            self.run_once()
+        self.assertTrue(self.store.checkpoint(SOURCE, "next_page_url").endswith("page=2"))
+        self.clock.advance(300)
+        status, notes = self.run_once()
+        self.assertTrue(notes.get("resumed"))
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "FEED_WINDOW_GAP"))
+        self.assertEqual(notes["feed_window_gap"], {"read_through": start.isoformat(), "restarted_from": floor.isoformat()})
+        self.assertEqual(audit_events(self.store)[-1].get("next_action"), "CHECK_PROVIDER")
+        for _ in range(4):
+            self.clock.advance(300)
+            status, notes = self.run_once()
+            self.assertNotIn("feed_window_gap", notes)
+            if status in ("OK", "OK_NO_CHANGE"):
+                break
+        self.assertIn(status, ("OK", "OK_NO_CHANGE"))
+        self.assertLessEqual(self.weekdays(floor, self.clock.now().date()), self.stored_days())
+
+    def test_transport_failure_does_not_consume_a_pending_warning(self):
+        self.per_day = 100
+        self.run_once()
+        self.clock.advance(20 * 86400)
+        route = r"federalregister\.gov/api/v1/documents"
+        self.source.on(route, self.page, r61.reply({}, status=503))
+        self.assertTrue(self.run_once()[0].startswith("FAILED"))
+        self.clock.advance(7200)
+        self.source.on(route, self.page)
+        status, notes = self.run_once()
+        self.assertTrue(notes.get("resumed"))
+        self.assertEqual((status, notes.get("partial_reason")), ("PARTIAL", "FEED_WINDOW_GAP"))
+        self.clock.advance(300)
+        self.assertNotIn("feed_window_gap", self.run_once()[1])
+
+    def test_rollback_of_run_end_cannot_acknowledge_the_gap(self):
+        self.run_once()
+        self.clock.advance(20 * 86400)
+        # All pages fit. The cursor is gone and read_through has advanced,
+        # but the final transaction fails after writing the run result.
+        with patch.object(self.store, "update_state_after_run", side_effect=SystemExit(1)):
+            with self.assertRaises(SystemExit):
+                self.run_once()
+        self.assertIsNone(self.store.checkpoint(SOURCE, "next_page_url"))
+        self.assertEqual(self.store.checkpoint(SOURCE, "read_through"), self.clock.now().date().isoformat())
+        self.clock.advance(7200)
+        self.assertEqual(self.run_once()[1].get("partial_reason"), "FEED_WINDOW_GAP")
+        self.clock.advance(7200)
+        self.assertNotIn("feed_window_gap", self.run_once()[1])
+
     def first_run_after_a_long_break(self):
         self.per_day = 100                                                    # 10 weekdays x 100 = 1000 > 500 per run
         self.run_once()

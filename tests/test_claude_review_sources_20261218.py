@@ -464,7 +464,9 @@ class F6FederalRegisterResumes(StoreCase):
         self.store.set_checkpoint("us-federal-register", "next_page_url", stale, self.now_text())
         self.run_adapter(FederalRegisterDocuments())
         self.assertIsNone(re.search(r"[?&]page=", self.source.calls[0]))
-        self.assertIn("gte%5D=2026-11-23&", self.source.calls[0])
+        # A stale cursor still establishes the need for the full catch-up window.
+        self.assertIn("gte%5D=2026-11-11&", self.source.calls[0])
+        self.assertIn('"feed_window_gap"', self.notes("us-federal-register"))
         self.assertIn('"resume_dropped"', self.notes("us-federal-register"))
 
 
