@@ -57,7 +57,7 @@ class TransportError(RuntimeError):
         self.retry_after = retry_after
         self.transient = transient
         self.received = received     # bytes already read from the wire when the attempt was refused (receipts, budget)
-        self.phase = phase           # GI-183: where a TIMEOUT stopped: connect, tls, response (no headers yet) or body
+        self.phase = phase           # GI-183/196: where a TIMEOUT or NETWORK_UNAVAILABLE stopped: connect, tls, response (no headers yet), body
 
 
 @dataclass(frozen=True)
@@ -442,6 +442,10 @@ def https_sender(url: str, headers: Mapping[str, str], timeout_seconds: float, m
         if isinstance(exc, TransportError) and exc.code != "TIMEOUT":
             raise
         raise TransportError("TIMEOUT", transient=True, received=getattr(exc, "received", 0), phase=connection.phase) from exc
+    except ssl.SSLCertVerificationError:
+        raise                                 # a refusal, not a broken connection: _send_once names it
+    except (http.client.HTTPException, OSError) as exc:
+        raise TransportError("NETWORK_UNAVAILABLE", transient=True, phase=connection.phase) from exc
     finally:
         connection.close()
 
