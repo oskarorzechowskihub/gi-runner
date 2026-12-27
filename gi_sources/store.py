@@ -30,6 +30,9 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")       # ASCII lowercase hex, as hashlib writes it
 
+# GI-195: only these transport codes may accompany a gap. Never export error_detail.
+_GAP_ERRORS = frozenset({"DNS_FAILURE", "DNS_TIMEOUT", "NETWORK_UNAVAILABLE", "TIMEOUT"})
+
 SCHEMA_VERSION = 1
 
 SCHEMA = """
@@ -383,6 +386,10 @@ class SourceStore:
                 raise StoreError("STORE_SCHEMA_UNSUPPORTED")
             # A read-only store written before GI-I38 has no periods: every link is current from its first_seen_at.
             self._link_periods = self._has_link_periods()
+            # An older read-only snapshot may lack the optional reason. Never lose its visible gaps.
+            self._state_query = self._STATE_AT
+            if readonly and not any(col[1] == "error_code" for col in self.db.execute("PRAGMA table_info(runs)")):
+                self._state_query = self._STATE_AT.replace("latest.error_code AS latest_error", "NULL AS latest_error")
         except BaseException:
             self.db.close()
             raise
@@ -463,7 +470,7 @@ class SourceStore:
     # przebiegu jak w wykazie luk pakietu (Build-CloudGiPackage): finished_at malejąco, potem run_id.
     _STATE_AT = (
         "SELECT s.*, latest.run_id AS latest_run_id, latest.status AS latest_status, "
-        "latest.notes_json AS latest_notes, "
+        "latest.notes_json AS latest_notes, latest.error_code AS latest_error, "
         "EXISTS(SELECT 1 FROM runs r WHERE r.source_id=s.source_id) AS has_runs, "
         "(SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=:at "
         "AND r.status IN ('OK','OK_NO_CHANGE','PARTIAL')) AS run_success_at, "
@@ -497,16 +504,19 @@ class SourceStore:
             status, backoff = (row["last_status"], row["backoff_until"]) if known else (None, None)
         else:
             status, backoff = None, None                 # są przebiegi, ale żaden nie zakończył się do `at`
+        # Take the cause from the same completed run as its status, never from a later attempt.
+        code = row["latest_error"]
         return {"source_id": row["source_id"], "enabled": row["enabled"], "interval_seconds": row["interval_seconds"],
+                **({"error_code": code} if status == "FAILED_SOURCE_UNAVAILABLE" and code in _GAP_ERRORS else {}),
                 "last_success_at": success, "last_full_success_at": row["full_success_at"], "last_status": status,
                 "backoff_until": backoff, "last_run_id": row["latest_run_id"], "as_of": at}
 
     def source_state_at(self, source_id: str, at: str) -> dict[str, Any] | None:
-        row = self.db.execute(self._STATE_AT + " WHERE s.source_id=:source_id", {"at": at, "source_id": source_id}).fetchone()
+        row = self.db.execute(self._state_query + " WHERE s.source_id=:source_id", {"at": at, "source_id": source_id}).fetchone()
         return self._state_at(row, at) if row else None
 
     def source_states_at(self, at: str) -> list[dict[str, Any]]:
-        return [self._state_at(row, at) for row in self.db.execute(self._STATE_AT + " ORDER BY s.source_id", {"at": at})]
+        return [self._state_at(row, at) for row in self.db.execute(self._state_query + " ORDER BY s.source_id", {"at": at})]
 
     def configure_source(self, source_id: str, *, enabled: bool | None = None, interval_seconds: int | None = None) -> None:
         with self.unit():

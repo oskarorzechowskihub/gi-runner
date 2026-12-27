@@ -274,6 +274,7 @@ def main():
         if gap:
             gaps.append({'source_id': source, 'title': adapters[source].title, 'last_success_at': last,
                          'last_status': status, 'in_backoff': held,
+                         **({'error_code': state['error_code']} if 'error_code' in state else {}),
                          **({'state_missing': True} if source not in at_cutoff else {})})
     package['source_gaps'] = gaps
     if args.local_data and meta['breaks']:
