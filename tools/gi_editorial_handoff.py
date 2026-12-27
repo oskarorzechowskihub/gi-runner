@@ -170,6 +170,7 @@ def source_gaps(at_text: str | None) -> list[dict] | None:
         if age is None or age > freshness_limit(state, adapter) or in_backoff or status == "PARTIAL" \
                 or str(status or "").startswith("FAILED"):
             gaps.append({"source_id": sid, "title": adapter.title, "last_success_at": last_ok, "last_status": status,
+                         **({"error_code": state["error_code"]} if "error_code" in state else {}),
                          "in_backoff": in_backoff, **({"state_missing": True} if sid not in states else {})})
     return gaps
 
@@ -406,6 +407,19 @@ def revised_ids(pkg: dict) -> set:
     return kinds("REVISED") - kinds("NEW")
 
 
+def _gap_status(gap: dict) -> str:
+    """GI-195: describe what GI observed without blaming the source or echoing arbitrary diagnostics."""
+    status, code = gap["last_status"], gap.get("error_code")
+    if status == "FAILED_SOURCE_UNAVAILABLE":
+        if code in ("DNS_FAILURE", "DNS_TIMEOUT"):
+            return "GI nie ustaliło adresu źródła"
+        if code == "NETWORK_UNAVAILABLE":
+            return "GI nie uzyskało połączenia lub je utraciło"
+        if code == "TIMEOUT":
+            return "GI nie zakończyło odczytu w dostępnym czasie"
+    return status or ("brak wpisu w magazynie" if gap.get("state_missing") else "nieznany")
+
+
 def render(pkg: dict) -> str:
     revised = revised_ids(pkg)
     cases = {c["case_id"]: dict(c, title=marked_title(c, revised)) for c in pkg["cases"]}
@@ -455,7 +469,7 @@ def render(pkg: dict) -> str:
     elif gaps:
         lines += ["## Luki w źródłach GI w chwili cutoffu (uzupełnić researchem)", ""]
         lines += ["- %s (`%s`): ostatni sukces %s, stan %s%s" % (g["title"], g["source_id"], g["last_success_at"] or "nigdy",
-                                                                 g["last_status"] or ("brak wpisu w magazynie" if g.get("state_missing") else "nieznany"),
+                                                                 _gap_status(g),
                                                                  ", odroczone" if g["in_backoff"] else "") for g in gaps] + [""]
     breaks = pkg.get("collection_breaks")
     if breaks:          # IND-008: tylko pakiet z lokalnego harmonogramu; źródło świeże według swojego rytmu nie jest luką

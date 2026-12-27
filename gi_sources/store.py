@@ -30,6 +30,9 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")       # ASCII lowercase hex, as hashlib writes it
 
+# GI-195: only these transport codes may accompany a gap. Never export error_detail.
+_GAP_ERRORS = frozenset({"DNS_FAILURE", "DNS_TIMEOUT", "NETWORK_UNAVAILABLE", "TIMEOUT"})
+
 SCHEMA_VERSION = 1
 
 SCHEMA = """
@@ -463,7 +466,7 @@ class SourceStore:
     # przebiegu jak w wykazie luk pakietu (Build-CloudGiPackage): finished_at malejąco, potem run_id.
     _STATE_AT = (
         "SELECT s.*, latest.run_id AS latest_run_id, latest.status AS latest_status, "
-        "latest.notes_json AS latest_notes, "
+        "latest.notes_json AS latest_notes, latest.error_code AS latest_error, "
         "EXISTS(SELECT 1 FROM runs r WHERE r.source_id=s.source_id) AS has_runs, "
         "(SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=:at "
         "AND r.status IN ('OK','OK_NO_CHANGE','PARTIAL')) AS run_success_at, "
@@ -497,7 +500,10 @@ class SourceStore:
             status, backoff = (row["last_status"], row["backoff_until"]) if known else (None, None)
         else:
             status, backoff = None, None                 # są przebiegi, ale żaden nie zakończył się do `at`
+        # Take the cause from the same completed run as its status, never from a later attempt.
+        code = row["latest_error"]
         return {"source_id": row["source_id"], "enabled": row["enabled"], "interval_seconds": row["interval_seconds"],
+                **({"error_code": code} if status == "FAILED_SOURCE_UNAVAILABLE" and code in _GAP_ERRORS else {}),
                 "last_success_at": success, "last_full_success_at": row["full_success_at"], "last_status": status,
                 "backoff_until": backoff, "last_run_id": row["latest_run_id"], "as_of": at}
 
