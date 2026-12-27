@@ -47,6 +47,7 @@ przełącznika. Notatka dotyczy jednej generacji, więc udany zapis ją unieważ
 Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
 Porażka źródła w podsumowaniu (`failed_detail`): ostatnie próby z dziennika pobrań (numer, wynik, status HTTP, ms) i dobowy
 profil czasu odpowiedzi tego źródła — bez adresów; sam kod TIMEOUT nie odróżnia zawieszenia od zbyt wolnej odpowiedzi.
+`timeout_phase`: gdzie stanęła ostatnia próba — connect i tls to brak połączenia, response i body to serwer, który je przyjął i zamilkł.
 Źródło PARTIAL w podsumowaniu (`partial`): powód (np. TIME_BUDGET, PROCESS_DETAILS_DEFERRED) i liczniki z notatek przebiegu
 (odłożone szczegóły, rezygnacje) — PARTIAL nie jest porażką, ale z logu musi być widać, które źródło nadrabia i dlaczego.
 Odrzucone rekordy w podsumowaniu (`rejected`): {źródło: {rejected, seen, codes}} — przebieg, który odrzuca rekordy (np. po
@@ -63,7 +64,7 @@ wraca sama w następnych cyklach, więc nie trafia tutaj; zgłoszenie dla właś
 Telemetria w podsumowaniu (`telemetry`, 30 dni): skuteczność i świeżość każdego źródła, powroty po awariach i lista zapisanych
 cykli z dziennika w bazie (runner/telemetry.py). Kod wyjścia i statusy bez zmian: to pomiar, nie ocena cyklu.
 """
-import gzip, hashlib, json, math, os, sqlite3, subprocess, sys, tempfile, time
+import gzip, hashlib, json, math, os, re, sqlite3, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -151,6 +152,11 @@ def failure_detail(path, failed, now=None, last=4) -> dict:
             if answered:
                 profile.update(ms_p50=_rank(answered, 0.5), ms_p90=_rank(answered, 0.9), ms_max=answered[-1])
             detail[source_id] = {'last_attempts': mine[-last:], 'day': profile}
+            # GI-183: gdzie stanęła ostatnia próba (connect, tls, response, body); z error_detail tylko to jedno słowo
+            why = con.execute('SELECT error_detail FROM runs WHERE run_id=?', (run_id,)).fetchone()
+            phase = re.search(r' phase=(connect|tls|response|body)$', why[0] or '') if why else None
+            if phase:
+                detail[source_id]['timeout_phase'] = phase[1]
         return detail
     finally:
         con.close()
