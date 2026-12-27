@@ -218,6 +218,43 @@ def backoff_released(path, since: str) -> dict:
         con.close()
 
 
+def _silence_state(con, state):
+    """Only for SOURCE_SILENT: a partial run without usable data does not end an outage.
+    Preserve the saved timestamp when there is no matching journal entry (older stores).
+    """
+    last = state['last_success_at']
+    failures, code = state['consecutive_failures'], state['last_code']
+    if not last:
+        return last, failures, code
+    skipped = False
+    count = 0
+    for run in con.execute("""SELECT status, finished_at, records_seen, observations_new, observations_revised, notes_json
+                              FROM runs WHERE source_id=? AND finished_at IS NOT NULL
+                              ORDER BY started_at DESC, rowid DESC""", (state['source_id'],)):
+        if run['status'] in ('OK', 'OK_NO_CHANGE', 'PARTIAL'):
+            if not skipped and run['finished_at'] != last:
+                break  # journal and saved state disagree; do not substitute a different success
+            if run['status'] != 'PARTIAL':
+                return run['finished_at'], count if skipped else failures, code
+            try:
+                notes = json.loads(run['notes_json'])
+            except (TypeError, ValueError):
+                notes = {}
+            if not isinstance(notes, dict):
+                notes = {}
+            # Older partial runs can prove acceptance with persisted counters or a metadata update.
+            if (run['records_seen'] or run['observations_new'] or run['observations_revised']
+                    or any(type(notes.get(k)) is int and notes[k] > 0
+                           for k in ('observations_seen', 'observations_metadata_updated'))):
+                return run['finished_at'], count if skipped else failures, code
+            if count == 0:
+                reason = notes.get('partial_reason')
+                code = code or (reason if isinstance(reason, str) and re.fullmatch('[A-Z0-9_]{1,60}', reason) else 'PARTIAL')
+            skipped = True
+        count += 1
+    return (None, count, code) if skipped else (last, failures, code)
+
+
 def silent_sources(path, now=None) -> dict:
     """Włączone źródła bez udanego odczytu dłużej niż ich granica świeżości (gi_sources.runner.freshness_limit) — tylko do odczytu.
     Źródło bez żadnego sukcesu liczy się od pierwszej próby; sukces z datą z przyszłości niczego nie potwierdza (freshness: FUTURE). Źródła spoza kodu (wycofany adapter) nikt nie pyta, więc go tu nie ma."""
@@ -231,14 +268,15 @@ def silent_sources(path, now=None) -> dict:
         for state in con.execute('SELECT s.*, (SELECT MIN(r.started_at) FROM runs r WHERE r.source_id=s.source_id) AS first_try, '
                                  '(SELECT r.error_code FROM runs r WHERE r.run_id=s.last_run_id) AS last_code '
                                  'FROM source_state s WHERE s.enabled=1 ORDER BY s.source_id').fetchall():
-            adapter, since = adapters.get(state['source_id']), state['last_success_at'] or state['first_try']
+            last, failures, code = _silence_state(con, state)
+            adapter, since = adapters.get(state['source_id']), last or state['first_try']
             if adapter is None or since is None:
                 continue
             limit = freshness_limit(dict(state), adapter)
             age = (now - datetime.fromisoformat(since.replace('Z', '+00:00'))).total_seconds()
             if age > limit or age < -FUTURE_TOLERANCE_SECONDS:
-                found[state['source_id']] = {'last_success_at': state['last_success_at'], 'limit_h': round(limit / 3600),
-                                             'failures': state['consecutive_failures'], 'code': state['last_code']}
+                found[state['source_id']] = {'last_success_at': last, 'limit_h': round(limit / 3600),
+                                             'failures': failures, 'code': code}
         return found
     finally:
         con.close()
