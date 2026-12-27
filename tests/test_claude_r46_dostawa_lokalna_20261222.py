@@ -446,6 +446,21 @@ class FromLocalDatabase(Case):
             self.assertEqual(self.deliveries(), (1, [{**failed, "error": said}]))
         self.assertEqual(self.deliveries(), (0, [{"edition": last, "delivery": "READY"}]))
 
+    def test_due_dates_ignore_calendar_typos_and_ordinary_files(self):
+        day = datetime(2026, 12, 27).date()
+        for name, folder in (("2026-02-30", True), ("2026-1x-20", True), ("2026-11-30", False)):
+            with self.subTest(name=name):
+                path = self.root / name
+                if folder:
+                    path.mkdir()
+                else:
+                    path.write_text("notatka", encoding="utf-8")
+                try:
+                    self.assertEqual(local.editions(self.root, day, day), [day])
+                    self.assertEqual(local.editions(self.root, day, day - timedelta(days=1)), [day - timedelta(days=1), day])
+                finally:
+                    path.rmdir() if folder else path.unlink()
+
     def test_which_editions_are_due(self):
         day = datetime(2027, 1, 16).date()
         due = lambda first, last=day: [d.day for d in local.editions(self.root, last, first)]  # noqa: E731
