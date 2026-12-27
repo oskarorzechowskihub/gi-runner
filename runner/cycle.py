@@ -48,6 +48,7 @@ Logi bez treści rekordów (repozytorium publiczne): tylko liczby i statusy.
 Porażka źródła w podsumowaniu (`failed_detail`): ostatnie próby z dziennika pobrań (numer, wynik, status HTTP, ms) i dobowy
 profil czasu odpowiedzi tego źródła — bez adresów; sam kod TIMEOUT nie odróżnia zawieszenia od zbyt wolnej odpowiedzi.
 `timeout_phase`: gdzie stanęła ostatnia próba — connect i tls to brak połączenia, response i body to serwer, który je przyjął i zamilkł.
+`network_phase`: to samo dla NETWORK_UNAVAILABLE, czyli połączenia odrzuconego albo zerwanego; przy kilku adresach etap ostatniego z nich.
 Źródło PARTIAL w podsumowaniu (`partial`): powód (np. TIME_BUDGET, PROCESS_DETAILS_DEFERRED) i liczniki z notatek przebiegu
 (odłożone szczegóły, rezygnacje) — PARTIAL nie jest porażką, ale z logu musi być widać, które źródło nadrabia i dlaczego.
 Odrzucone rekordy w podsumowaniu (`rejected`): {źródło: {rejected, seen, codes}} — przebieg, który odrzuca rekordy (np. po
@@ -152,11 +153,12 @@ def failure_detail(path, failed, now=None, last=4) -> dict:
             if answered:
                 profile.update(ms_p50=_rank(answered, 0.5), ms_p90=_rank(answered, 0.9), ms_max=answered[-1])
             detail[source_id] = {'last_attempts': mine[-last:], 'day': profile}
-            # GI-183: gdzie stanęła ostatnia próba (connect, tls, response, body); z error_detail tylko to jedno słowo
-            why = con.execute('SELECT error_detail FROM runs WHERE run_id=?', (run_id,)).fetchone()
-            phase = re.search(r' phase=(connect|tls|response|body)$', why[0] or '') if why else None
-            if phase:
-                detail[source_id]['timeout_phase'] = phase[1]
+            # GI-183/196: gdzie stanęła ostatnia próba (connect, tls, response, body); z error_detail tylko to jedno słowo
+            code, why = con.execute('SELECT error_code, error_detail FROM runs WHERE run_id=?', (run_id,)).fetchone() or (None, None)
+            field = {'TIMEOUT': 'timeout_phase', 'NETWORK_UNAVAILABLE': 'network_phase'}.get(code)
+            phase = re.search(r' phase=(connect|tls|response|body)$', why or '')
+            if field and phase:
+                detail[source_id][field] = phase[1]
         return detail
     finally:
         con.close()

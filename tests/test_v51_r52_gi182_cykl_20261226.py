@@ -5,7 +5,7 @@ Prawdziwe są: cykl (runner.cycle.main), polecenie `gi_sources run --due`, plani
 zaczyna od pustego dysku, jak w GitHub Actions. Podstawione są tylko odpowiedzi stron i zegar źródeł. Sprawdzane po każdym cyklu:
 - ostatni dobry wykaz zostaje w zapisanej generacji, a jego ostatni udany odczyt się nie przesuwa;
 - cykl, w którym nikt nie odpowiedział, i cykl bez ani jednego zapytanego źródła nie liczą się jako sukces;
-- log mówi, na czym stanęła próba (GI-183), bez adresu i bez treści błędu;
+- log mówi, na czym stanęła próba (GI-183, GI-196), bez adresu i bez treści błędu;
 - po poprawnym odczycie seria porażek się zeruje, nowe dane wchodzą, a ostrzeżenie o ciszy znika.
 Porażki samego źródła (503, 429, ucięty plik) sprawdza tests/test_v51_r47_01_rm_przerwy_wykazu_20261225.py.
 """
@@ -28,7 +28,7 @@ for folder in (ROOT, ROOT / 'tests', ROOT / 'tools'):
     sys.path.insert(0, str(folder))
 import gi_dispatcher_watch as watch  # noqa: E402
 import test_dbstore  # noqa: E402
-from gi_sources import __main__ as cli  # noqa: E402
+from gi_sources import __main__ as cli, transport  # noqa: E402
 from gi_sources.adapters.fcdo import FcdoAdviceUpdates  # noqa: E402
 from gi_sources.adapters.govpl import RmLegislativeAgenda  # noqa: E402
 from gi_sources.runner import Scheduler  # noqa: E402
@@ -36,6 +36,7 @@ from gi_sources.transport import TransportError  # noqa: E402
 from runner import cycle, telemetry  # noqa: E402
 from test_claude_review_sources_20261218 import Clock, FakeSource, reply  # noqa: E402
 from test_v51_r47_01_rm_przerwy_wykazu_20261225 import GOOD, PAGE, register, timeout  # noqa: E402
+from test_v51_r52_gi182_adresy_20261226 import broken  # noqa: E402
 
 AGENDA, OTHER = 'gov-rm-legislative-agenda', 'fcdo-advice-updates'
 
@@ -95,6 +96,15 @@ class Cycles(test_dbstore.Base):
             packed = telemetry.measure(path, self.clock.now() + timedelta(minutes=1))['cycles']
         return meta['generation'], rows, state, ''.join(c for c in packed if c.isalpha())
 
+    def copy(self):
+        path = Path(self.tmp.name) / 'kopia.sqlite3'
+        path.write_bytes(self.snapshot()[1])
+        return path
+
+    @staticmethod
+    def phases(detail):
+        return {key: detail[key] for key in detail if key.endswith('_phase')}
+
     def test_the_last_good_register_survives_the_outage_and_comes_back(self):
         self.agenda_answers(PAGE)
         self.assertEqual(self.cycle()[0], 0)
@@ -137,6 +147,51 @@ class Cycles(test_dbstore.Base):
         self.assertEqual(marks, 'SX')                                               # dziennik nie dopisuje takiego cyklu
         self.assertEqual([watch.run_state('success', '.'), watch.run_state('failure', 'X'), watch.run_state('success', 'X')], ['EMPTY'] * 3)
         self.assertNotIn('EMPTY', watch.ENGINE_OK)
+
+    def test_a_broken_connection_is_named_from_the_socket_to_the_summary(self):
+        """GI-196: prawdziwy https_sender w całym cyklu. Zmienia się tylko `network_phase`; bez etapu z połączenia nie ma go też w podsumowaniu."""
+        def real(url, _match):
+            return transport.https_sender(url, {}, 5.0, 1 << 20)
+
+        def unknown(_url, _match):
+            raise OSError('coś innego')
+        self.agenda_answers(PAGE)
+        self.cycle()
+        good = self.saved()[1]
+        for streak, where in enumerate(('connect', 'tls', 'response', 'body', None), 1):
+            with self.subTest(where=where), broken(where) if where else contextlib.nullcontext():
+                self.agenda_answers(real if where else unknown)
+                code, summary = self.cycle(6.5)
+                self.assertEqual((code, summary['exit'], summary['failed'], summary['statuses']['FAILED_SOURCE_UNAVAILABLE']),
+                                 (1, 1, {AGENDA: 'NETWORK_UNAVAILABLE'}, 1))
+                self.assertEqual(self.phases(summary['failed_detail'][AGENDA]), {'network_phase': where} if where else {})
+                for secret in ('127.0.0.1', 'wplip', 'tajna', 'reset', 'refused', 'IncompleteRead', 'coś innego'):
+                    self.assertNotIn(secret, json.dumps(summary, ensure_ascii=False))
+                _number, rows, state, _marks = self.saved()
+                self.assertEqual((rows, state['consecutive_failures']), (good, streak))
+                path = self.copy()                                                  # dziennik w zapisanej bazie: nadal trzy próby bez odpowiedzi
+                attempts = cycle.failure_detail(path, [(AGENDA, state['last_run_id'])], self.clock.now())[AGENDA]['last_attempts']
+                self.assertEqual([row[:3] for row in attempts], [[n, 'NETWORK_UNAVAILABLE', None] for n in (1, 2, 3)])
+                with contextlib.closing(sqlite3.connect(path)) as con:
+                    self.assertEqual(con.execute('SELECT error_detail, bytes_fetched FROM runs WHERE run_id=?', (state['last_run_id'],)).fetchone(),
+                                     ('attempts=3' + (' phase=' + where if where else ''), 0))
+
+    def test_a_stage_is_never_guessed(self):
+        """Baza sprzed zmiany nie ma etapu przy NETWORK_UNAVAILABLE, a obce słowo i inny błąd go nie dają. Dawny etap TIMEOUT zostaje."""
+        self.agenda_answers(timeout)
+        self.cycle()
+        path = self.copy()
+        with contextlib.closing(sqlite3.connect(path)) as con:
+            run = con.execute('SELECT run_id FROM runs WHERE source_id=?', (AGENDA,)).fetchone()[0]
+            for code, why, expected in (('NETWORK_UNAVAILABLE', 'attempts=3', {}), ('NETWORK_UNAVAILABLE', None, {}), (None, None, {}),
+                                        ('NETWORK_UNAVAILABLE', 'attempts=3 phase=dns', {}), ('INTERNAL_ERROR', 'attempts=3 phase=tls', {}),
+                                        ('NETWORK_UNAVAILABLE', 'attempts=3 phase=tls', {'network_phase': 'tls'}),
+                                        ('TIMEOUT', 'attempts=3', {}), ('TIMEOUT', 'attempts=3 phase=tls', {'timeout_phase': 'tls'})):
+                with self.subTest(code=code, why=why):
+                    con.execute('UPDATE runs SET error_code=?, error_detail=? WHERE run_id=?', (code, why, run))
+                    con.commit()
+                    self.assertEqual(self.phases(cycle.failure_detail(path, [(AGENDA, run)], self.clock.now())[AGENDA]), expected)
+        self.assertEqual(cycle.failure_detail(path, [(AGENDA, 'nie ma takiego')], self.clock.now())[AGENDA]['last_attempts'], [])
 
 
 if __name__ == '__main__':

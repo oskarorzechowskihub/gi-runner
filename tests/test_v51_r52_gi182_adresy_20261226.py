@@ -5,9 +5,11 @@ python -m unittest tests.test_v51_r52_gi182_adresy_20261226 -v
 serwer, który milczy, ale tak samo wyglądał błąd GI: pierwszy adres hosta dostawał cały czas próby, więc gdy tylko on milczał, następnego
 nikt nie pytał, w żadnej z trzech prób. Test nie rozstrzyga, co było przyczyną; usuwa drugą możliwość.
 """
+import contextlib
 import socket
 import ssl
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -82,6 +84,37 @@ class Tls:
         return sock
 
 
+@contextlib.contextmanager
+def broken(where, attempts=3):
+    """GI-196: prawdziwy https_sender łączy się z gniazdem na tym komputerze, które zrywa połączenie w miejscu `where`: 'connect' (nikt
+    nie słucha), 'tls' (prawdziwy ssl, zerwany po powitaniu), 'response' (po zapytaniu), 'body' (w połowie treści). Daje listę połączeń."""
+    server, served = socket.create_server(('127.0.0.1', 0)), []
+
+    def serve():
+        for _ in range(attempts):
+            peer, _address = server.accept()
+            with peer:
+                heard = peer.recv(65536)
+                while where != 'tls' and not heard.endswith(b'\r\n\r\n'):
+                    heard += peer.recv(65536)
+                if where == 'body':
+                    peer.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40\r\ntajna tresc')
+                served.append(where)
+    thread = threading.Thread(target=serve, daemon=True)
+    plain = mock.Mock(wrap_socket=lambda sock, server_hostname: sock)           # za TLS: zwykłe gniazdo zamiast szyfrowanego
+    address = server.getsockname()
+    if where == 'connect':
+        server.close()
+    else:
+        thread.start()
+    with mock.patch.object(transport, '_resolve_public', lambda *a, **k: [(socket.AF_INET, address)]), \
+            contextlib.nullcontext() if where in ('connect', 'tls') else mock.patch.object(transport.ssl, 'create_default_context', lambda: plain):
+        yield served
+    if where != 'connect':
+        thread.join(5)
+        server.close()
+
+
 class Reply:
     status = 200
 
@@ -138,6 +171,26 @@ class Addresses(unittest.TestCase):
                 result, tries = self.get({FIRST: behaviour})
                 self.assertEqual((result, self.phase, [t.elapsed_ms for t in tries]), ('TIMEOUT', phase, [45000, 65000, 65000]))
 
+    def test_a_broken_connection_says_where_it_broke(self):
+        """GI-196: NETWORK_UNAVAILABLE nie mówiło, czy połączenia nie ma, czy serwer je przyjął i zerwał. Liczba prób i wynik bez zmian."""
+        for where in ('connect', 'tls', 'response', 'body'):
+            with self.subTest(where=where), broken(where) as served:
+                tries = []
+                client = HttpClient(allowed_hosts=['www.example.gov.pl'], timeout_seconds=5, max_attempts=3, sleeper=lambda seconds: None,
+                                    minimum_interval_seconds=0, observer=tries.append)
+                with self.assertRaises(TransportError) as caught:
+                    client.get(PAGE)
+                self.assertEqual((caught.exception.code, caught.exception.phase, caught.exception.attempts), ('NETWORK_UNAVAILABLE', where, 3))
+                self.assertEqual([(t.outcome, t.status, t.byte_length) for t in tries], [('NETWORK_UNAVAILABLE', None, 0)] * 3)
+            self.assertEqual(len(served), 0 if where == 'connect' else 3)
+
+    def test_a_silent_address_before_a_refusing_one(self):
+        """Czasy jak w cyklu 52072932123 (27 XII): trzy razy połowa granicy 45 s, bo następny adres odmówił od razu. Etap jest z niego."""
+        for first in ('dead', 'mute'):
+            with self.subTest(first=first):
+                result, tries = self.get({FIRST: first, SECOND: 'refused'})
+                self.assertEqual((result, self.phase, [t.elapsed_ms for t in tries]), ('NETWORK_UNAVAILABLE', 'connect', [22500] * 3))
+
     def test_many_addresses_leave_a_slow_one_enough_time(self):
         many = {'93.184.216.%d' % n: 9 for n in range(1, 21)}                 # 45 s / 20 adresów = 2,25 s: za mało dla wolnego łącza
         self.assertEqual(self.get(many, attempts=1)[0], 'OK')
@@ -146,7 +199,7 @@ class Addresses(unittest.TestCase):
     def test_a_bad_certificate_is_not_passed_over(self):
         """Odmowa bezpieczeństwa nie szuka „lepszego” adresu, a zerwane TLS jest ponawiane jak dotąd."""
         self.assertEqual(self.get({FIRST: 'badcert', SECOND: 0.05})[0], 'TLS_VERIFICATION_FAILED')
-        self.assertEqual(self.host.asked, [FIRST])
+        self.assertEqual((self.host.asked, self.phase), ([FIRST], None))
         self.assertEqual(self.get({FIRST: 'reset', SECOND: 0.05}, attempts=1)[0], 'NETWORK_UNAVAILABLE')
 
 
