@@ -216,7 +216,7 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
             if error.status is not None:
                 error_detail = "http_status=%d attempts=%d" % (error.status, error.attempts)
             else:
-                error_detail = "attempts=%d" % error.attempts
+                error_detail = "attempts=%d" % error.attempts + (" phase=%s" % error.phase if error.phase else "")
         except SchemaError as error:
             status, error_code, error_detail = "FAILED_SOURCE_FORMAT", error.code, error.where[:160]
         except (StoreError, sqlite3.Error) as error:

@@ -41,13 +41,15 @@ DNS_WORKERS = 4
 _DNS_SLOTS = threading.BoundedSemaphore(DNS_WORKERS)
 # GI-031: Content-Length dłuższy niż tyle cyfr (bez zer wiodących) i tak przekracza każdy limit odpowiedzi
 MAX_LENGTH_DIGITS = 18
+# GI-182: a host with several addresses: each gets an equal share of the time left, but not less than this
+MIN_ADDRESS_SECONDS = 10.0
 
 
 class TransportError(RuntimeError):
     """A refused or failed fetch. ``transient`` marks conditions worth retrying later."""
 
     def __init__(self, code: str, *, status: int | None = None, attempts: int = 0,
-                 retry_after: float | None = None, transient: bool = False, received: int = 0) -> None:
+                 retry_after: float | None = None, transient: bool = False, received: int = 0, phase: str | None = None) -> None:
         super().__init__(code)
         self.code = code
         self.status = status
@@ -55,6 +57,7 @@ class TransportError(RuntimeError):
         self.retry_after = retry_after
         self.transient = transient
         self.received = received     # bytes already read from the wire when the attempt was refused (receipts, budget)
+        self.phase = phase           # GI-183: where a TIMEOUT stopped: connect, tls, response (no headers yet) or body
 
 
 @dataclass(frozen=True)
@@ -285,22 +288,35 @@ class _PinnedConnection(http.client.HTTPSConnection):
         self._gi_addresses = addresses
         self._gi_context = context
         self._gi_deadline = deadline
+        self.phase = "connect"
 
     def connect(self) -> None:
         failure: OSError | None = None
-        for family, sockaddr in self._gi_addresses:
+        for index, (family, sockaddr) in enumerate(self._gi_addresses):
             left = self.timeout if self._gi_deadline is None else min(self.timeout, self._gi_deadline - time.monotonic())
             if left <= 0:
                 raise TimeoutError("attempt deadline reached before connect")
+            # GI-182: a mute address (connect or TLS) used to take the whole attempt, so the next one was never tried
+            share = min(left, max(left / (len(self._gi_addresses) - index), MIN_ADDRESS_SECONDS))
+            until = time.monotonic() + share
+            self.phase = "connect"
             sock = socket.socket(family, socket.SOCK_STREAM)
-            sock.settimeout(left)
+            sock.settimeout(share)
             try:
                 sock.connect(sockaddr)
             except OSError as exc:
                 sock.close()
                 failure = exc
                 continue
-            self.sock = self._gi_context.wrap_socket(sock, server_hostname=self.host)
+            self.phase = "tls"
+            try:
+                sock.settimeout(max(until - time.monotonic(), 0.001))     # TLS gets what the connection left, not a new limit
+                self.sock = self._gi_context.wrap_socket(sock, server_hostname=self.host)
+            except TimeoutError as exc:
+                sock.close()
+                failure = exc
+                continue
+            self.phase = "response"
             return
         raise failure or OSError("no reachable address")
 
@@ -419,8 +435,13 @@ def https_sender(url: str, headers: Mapping[str, str], timeout_seconds: float, m
         if connection.sock is not None:
             connection.sock.settimeout(max(min(timeout_seconds, deadline - time.monotonic()), 0.001))
         response = connection.getresponse()
+        connection.phase = "body"
         body = _read_capped(response, max_response_bytes, deadline, sock=connection.sock, read_timeout=timeout_seconds)
         return WireResponse(int(response.status), {k.lower(): v for k, v in response.getheaders()}, body)
+    except (TimeoutError, TransportError) as exc:
+        if isinstance(exc, TransportError) and exc.code != "TIMEOUT":
+            raise
+        raise TransportError("TIMEOUT", transient=True, received=getattr(exc, "received", 0), phase=connection.phase) from exc
     finally:
         connection.close()
 
