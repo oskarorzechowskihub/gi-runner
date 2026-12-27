@@ -388,6 +388,10 @@ def deliver(drive, folder, parts, ticket=None):
     names.append('MANIFEST.json')
     writes = {name: parts[name] for name in names}
     if ticket is not None:
+        # Nie uzupełniaj nawet brakującego manifestu, gdy zastane pokwitowanie jest uszkodzone.
+        existing = read_part(drive, folder, EDITORIAL_READY)
+        if existing is not None and existing != ticket:
+            raise ValueError('Odczyt po zapisie jest niezgodny. Nie zastępuję pliku.')
         writes[EDITORIAL_READY] = ticket
     for name, data in writes.items():
         result = drive.by_name(folder, name)
@@ -396,6 +400,9 @@ def deliver(drive, folder, parts, ticket=None):
             result = drive.put(folder, name, data)
         if result.get('parents') != [folder] or drive.media(result['id']) != data:
             raise ValueError('Odczyt po zapisie jest niezgodny. Nie zastępuję pliku.')
+        # Przy ponowieniu folder i Drive zwracają też sumę zapisującego. Nowy upload Drive zwraca tylko id i parents.
+        if not created and name == EDITORIAL_READY and result.get('appProperties', {}).get('sd_sha256') != sha(data):
+            raise ValueError('Zapisana suma kontrolna pokwitowania GI jest niezgodna.')
         receipts.append({'name': name, 'sha256': sha(data), 'verified': True, 'created': created})
     return {'pinned_parent_verified': True, 'files': receipts}
 

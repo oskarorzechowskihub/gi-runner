@@ -124,6 +124,11 @@ def _checked_delivery(path):
             ticket = (path / drive.EDITORIAL_READY).read_bytes()
         except FileNotFoundError:
             return 'MISSING', None
+        # Tylko lokalny zapisujący dodaje ukryte pliki. Starsze kopie samej treści nadal sprawdzamy jak dotychczas.
+        mark = path / f'.{drive.EDITORIAL_READY}.sha256'
+        if (path / WRITER).exists() or mark.exists():
+            if mark.read_bytes() != drive.sha(ticket).encode('ascii'):
+                return 'DAMAGED', None
         parts = drive.read_package(path)
         expected = drive.editorial_ticket(parts, date.fromisoformat(path.name), delivered=True)
         return ('OK', parts['GI_PAKIET.json']) if ticket == expected else ('DAMAGED', None)
