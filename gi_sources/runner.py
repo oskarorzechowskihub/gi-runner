@@ -247,6 +247,9 @@ def run_source(store: SourceStore, adapter: SourceAdapter, *, trigger: str,
         finished_text = utc_text(finished)
         duration_ms = int((monotonic() - clock_started) * 1000)
         notes = dict(ctx.notes)
+        if status == "PARTIAL":
+            # The journal already counts unchanged records, but not unchanged observations.
+            notes["observations_seen"] = ctx.observations_seen
         if ctx.observations_metadata:
             notes["observations_metadata_updated"] = ctx.observations_metadata   # GI-I27: not a correction, but stored
         if ctx.links_retracted:
