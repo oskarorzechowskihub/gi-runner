@@ -65,6 +65,20 @@ class GapAtCutoff(unittest.TestCase):
                 self.assertNotIn(b"private-", path.read_bytes())
         return {gap["source_id"]: gap for gap in local}
 
+    def test_read_only_snapshot_without_error_column_keeps_the_gap(self):
+        self.record("old", "NETWORK_UNAVAILABLE")
+        with SourceStore(self.db) as store:
+            store.db.execute("ALTER TABLE runs DROP COLUMN error_code")
+        with SourceStore(self.db, readonly=True) as snapshot:
+            state = snapshot.source_state_at(SOURCE, CUT)
+            self.assertEqual(state["last_status"], FAILURE)
+            self.assertNotIn("error_code", state)
+            self.assertEqual(snapshot.source_states_at(CUT), [state])
+        with mock.patch.object(handoff, "GI_CODE", self.root / "code"):
+            gap = next(g for g in handoff.source_gaps(CUT) if g["source_id"] == SOURCE)
+        self.assertEqual(gap["last_status"], FAILURE)
+        self.assertNotIn("error_code", gap)
+
     def test_only_known_transport_codes_in_private_gaps(self):
         codes = {SOURCE: "DNS_FAILURE", "sejm-members": "DNS_TIMEOUT", "sejm-votings": "TIMEOUT",
                  "sejm-proceedings": "NETWORK_UNAVAILABLE"}
