@@ -209,6 +209,10 @@ class ArchiveGaps(unittest.TestCase):
                 return mock.Mock(returncode=3)
             if name == "Deliver-GiDrive.py" and "--fetch-previous" in args:
                 return mock.Mock(stdout='{"status": "NO_PREVIOUS_DELIVERY"}')
+            if name == "Deliver-GiDrive.py" and "--package" in args:      # dostawa utrwala zbudowany pakiet w folderze wydania
+                target = Path(args[args.index("--folder") + 1]) / str(args[args.index("--date") + 1]) / "GI_PAKIET.json"
+                target.parent.mkdir(exist_ok=True)
+                target.write_bytes((Path(args[args.index("--package") + 1]) / "GI_PAKIET.json").read_bytes())
             if name == "Build-CloudGiPackage.py":
                 out = Path(args[args.index("--out") + 1])
                 out.mkdir()

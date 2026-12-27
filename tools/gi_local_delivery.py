@@ -211,10 +211,12 @@ def deliver(args, edition, last, temp, lost=None):
     tool('Build-CloudGiPackage.py', '--date', edition, '--planned-window', '--repo', TOOLS.parent, '--tools', TOOLS,
          '--local-data', args.data_dir, '--out', package, '--delivered-folder', args.folder, *build_rights, *previous, *replaces)
     tool('Deliver-GiDrive.py', *target, '--package', package, *expected)
-    built = json.loads((package / 'GI_PAKIET.json').read_bytes())
-    quality = json.loads(tool('gi_package_quality.py', '--dir', package, '--previous', before).stdout.splitlines()[0])
-    return {**report, 'delivery': 'DELIVERED', 'previous': status, **{key: built[key] for key in LOCAL_NOTES if key in built},
-            **({'replaces_lost_delivery': built['replaces_lost_delivery']} if 'replaces_lost_delivery' in built else {}), **quality}
+    # Przy wznowieniu lub równoległym zapisie gotowe wydanie może pochodzić z innego przebiegu.
+    delivered = args.folder / edition.isoformat()
+    saved = json.loads((delivered / 'GI_PAKIET.json').read_bytes())
+    quality = json.loads(tool('gi_package_quality.py', '--dir', delivered, '--previous', before).stdout.splitlines()[0])
+    return {**report, 'delivery': 'DELIVERED', 'previous': status, **{key: saved[key] for key in LOCAL_NOTES if key in saved},
+            **({'replaces_lost_delivery': saved['replaces_lost_delivery']} if 'replaces_lost_delivery' in saved else {}), **quality}
 
 
 def main(argv=None):
