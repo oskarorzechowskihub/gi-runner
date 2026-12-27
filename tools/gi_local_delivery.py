@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -97,6 +98,18 @@ def run_tool(temp, name, *args, accept=(0,)):
     return subprocess.CompletedProcess(command, process.returncode, output, errors)
 
 
+def _edition_folder(path):
+    """Tylko folder rzeczywistego dnia wyznacza początek kolejki. Niedostępny dzień nadal zgłosi próba dostawy."""
+    try:
+        if date.fromisoformat(path.name).isoformat() != path.name:
+            return False
+        return stat.S_ISDIR(path.stat().st_mode)
+    except (ValueError, FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
 def editions(folder, last, first):
     """Od najstarszego: wydania bez pokwitowania od dnia pierwszego kwadransa harmonogramu albo pierwszej dostawy w folderze
     (najwyżej z miesiąca) i ostatnie zamknięte. Gdy folderu nie da się przeczytać (np. odłączony dysk), tylko ostatnie, żeby błąd
@@ -105,7 +118,7 @@ def editions(folder, last, first):
         os.scandir(folder).close()
     except OSError:
         return [last]
-    started = {path.name: os.path.exists(path / 'REDAKCJA_READY.json') for path in folder.glob('20??-??-??')}
+    started = {path.name: os.path.exists(path / 'REDAKCJA_READY.json') for path in folder.glob('20??-??-??') if _edition_folder(path)}
     days = [last - timedelta(days=back) for back in range(LOOKBACK_DAYS, 0, -1)]
     return [day for day in days if min([*started, first.isoformat()]) <= day.isoformat() and not started.get(day.isoformat())] + [last]
 
