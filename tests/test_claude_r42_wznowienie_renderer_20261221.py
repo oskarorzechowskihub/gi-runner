@@ -109,6 +109,16 @@ class ResumeAfterRendererChange(unittest.TestCase):
         self.assertEqual(drive.files, first)
         self.assertEqual(drive.writes, ['MANIFEST.json', delivery.EDITORIAL_READY])
 
+    def test_a_damaged_ticket_checksum_blocks_retry_without_writing(self) -> None:
+        drive = self.interrupted(DamagedDrive(delivery.EDITORIAL_READY))
+        drive.files.update(delivery.recover_package(self.frozen, DAY, markdown=self.v1_md))
+        drive.files[delivery.EDITORIAL_READY] = delivery.editorial_ticket(dict(drive.files), DAY)
+        before = dict(drive.files)
+        with self.assertRaisesRegex(ValueError, 'suma kontrolna'):
+            self.resume(drive)
+        self.assertEqual(drive.files, before)
+        self.assertEqual(drive.writes, [])
+
     def test_a_damaged_markdown_still_blocks(self) -> None:
         drive = self.interrupted(DamagedDrive('GI_PAKIET.md'))
         with self.assertRaisesRegex(ValueError, 'suma kontrolna'):

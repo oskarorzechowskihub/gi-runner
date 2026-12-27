@@ -204,6 +204,38 @@ class FolderInPlaceOfDrive(Case):
         self.assertEqual(report["package_quality"]["gi_generation"], 2)
         self.assertNotIn("read_after_cutoff", report)
 
+    def test_ticket_with_missing_or_wrong_writer_checksum_is_not_ready(self):
+        self.command("--package", str(self.source))
+        mark = self.target / ".REDAKCJA_READY.json.sha256"
+        original = mark.read_bytes()
+        for bad in (None, b"0" * 64):
+            with self.subTest(missing=bad is None):
+                if bad is None:
+                    mark.unlink()
+                else:
+                    mark.write_bytes(bad)
+                before = {p.name: p.read_bytes() for p in self.target.iterdir()}
+                self.assertEqual(local.delivered_state(self.target), "DAMAGED")
+                self.assertEqual(local.archive_gaps(self.root), {DAY.isoformat(): {"archive": "DAMAGED"}})
+                for option in (("--check-existing",), ("--package", str(self.source)), ("--verify-existing-generation", "2")):
+                    with self.assertRaisesRegex(ValueError, "suma kontrolna"):
+                        self.command(*option)
+                self.assertEqual({p.name: p.read_bytes() for p in self.target.iterdir()}, before)
+        mark.write_bytes(original)
+        self.assertEqual(local.delivered_state(self.target), "OK")
+        self.assertFalse(any(f["created"] for f in self.command("--check-existing")["files"]))
+
+    def test_invalid_ticket_stops_resume_before_rebuilding_a_missing_manifest(self):
+        self.command("--package", str(self.source))
+        (self.target / ".REDAKCJA_READY.json.sha256").unlink()
+        for option in (("--check-existing",), ("--package", str(self.source))):
+            with self.subTest(option=option[0]):
+                (self.target / "MANIFEST.json").unlink(missing_ok=True)
+                before = {p.name: p.read_bytes() for p in self.target.iterdir()}
+                with self.assertRaisesRegex(ValueError, "suma kontrolna"):
+                    self.command(*option)
+                self.assertEqual({p.name: p.read_bytes() for p in self.target.iterdir()}, before)
+
     def test_a_refused_write_leaves_the_checksum_of_the_existing_file(self):
         self.command("--package", str(self.source))
         with self.assertRaises(FileExistsError):
