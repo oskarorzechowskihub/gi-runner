@@ -475,7 +475,12 @@ def render_markdown(brief: Mapping[str, Any]) -> str:
             project["canonical_id"].rsplit(":", 1)[1], project["title"], "nowy wpis" if project["change"] == "NEW" else "zmiana wpisu",
             project["responsible"] or "?", project["planned_adoption"] or "?", link(project), proof(project)))
     if not brief["government"]:
-        lines.append("- Brak zmian w wykazie prac Rady Ministrów w oknie.")
+        agenda = next((s for s in brief["sources"] if s.get("source_id") == "gov-rm-legislative-agenda"), {})
+        if agenda.get("freshness") != "FRESH" or agenda.get("coverage") != "FULL" or brief.get("truncated"):
+            lines.append("- Nie można wykluczyć zmian w wykazie prac Rady Ministrów. "
+                         "Sprawdź stan źródła i zakres pobranych danych.")
+        else:
+            lines.append("- W pobranych danych z tego okresu nie ma zmian w wykazie prac Rady Ministrów.")
     lines += ["", "## Nowe wartości wskaźników", ""]
     for indicator in brief["indicators"]:
         lines.append("- %s: **%s** %s za %s (poprzednio %s za %s)%s — %s%s%s" % (
@@ -484,7 +489,7 @@ def render_markdown(brief: Mapping[str, Any]) -> str:
             indicator["previous_value"] or "—", indicator["previous_period"] or "—",
             " — KOREKTA w oknie" if indicator["corrected_in_window"] else "", indicator["reuse"], link(indicator), proof(indicator)))
     if not brief["indicators"]:
-        lines.append("- Brak nowych wartości w oknie.")
+        lines.append("- Na tej liście nie ma nowych wartości z pobranych danych za ten okres.")
     if brief["counts"].get("other_series_updated"):
         lines.append("- Pozostałe zaktualizowane szeregi (bez listy): %d — do wglądu w aplikacji GI." % brief["counts"]["other_series_updated"])
     lines += ["", "## Zmiany względem poprzedniego wydania (korekty u źródła)", ""]
@@ -500,7 +505,7 @@ def render_markdown(brief: Mapping[str, Any]) -> str:
             fields = "; ".join("%s: %s → %s" % (item.get("field"), item.get("before"), item.get("after")) for item in changed)
         lines.append("- %s — %s%s" % (correction["title"], fields, link(correction)))
     if not brief["corrections_since_previous_edition"]:
-        lines.append("- Źródła nie zmieniły wcześniej pobranych rekordów.")
+        lines.append("- W pobranych danych nie wykryto korekt wcześniejszych rekordów.")
     lines += ["", "## Ważne terminy przed nami", ""]
     for entry in brief["dates_ahead"]:
         lines.append("- %s — %s: %s (%s)%s" % (entry["date"], entry["kind"], entry["title"], entry["certainty"], link(entry)))
