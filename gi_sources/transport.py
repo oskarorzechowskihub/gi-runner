@@ -25,6 +25,7 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urljoin, urlsplit
 
@@ -288,6 +289,7 @@ class _PinnedConnection(http.client.HTTPSConnection):
         self._gi_addresses = addresses
         self._gi_context = context
         self._gi_deadline = deadline
+        self.timed_out: set[tuple[int, tuple]] = set()
         self.phase = "connect"
 
     def connect(self) -> None:
@@ -305,6 +307,8 @@ class _PinnedConnection(http.client.HTTPSConnection):
             try:
                 sock.connect(sockaddr)
             except OSError as exc:
+                if isinstance(exc, TimeoutError):
+                    self.timed_out.add((family, sockaddr))
                 sock.close()
                 failure = exc
                 continue
@@ -313,6 +317,7 @@ class _PinnedConnection(http.client.HTTPSConnection):
                 sock.settimeout(max(until - time.monotonic(), 0.001))     # TLS gets what the connection left, not a new limit
                 self.sock = self._gi_context.wrap_socket(sock, server_hostname=self.host)
             except TimeoutError as exc:
+                self.timed_out.add((family, sockaddr))
                 sock.close()
                 failure = exc
                 continue
@@ -418,7 +423,8 @@ def _read_capped(response: http.client.HTTPResponse, limit: int, deadline: float
     return b"".join(chunks)
 
 
-def https_sender(url: str, headers: Mapping[str, str], timeout_seconds: float, max_response_bytes: int) -> WireResponse:
+def https_sender(url: str, headers: Mapping[str, str], timeout_seconds: float, max_response_bytes: int, *,
+                 _slow: dict[str, set[tuple[int, tuple]]] | None = None) -> WireResponse:
     """The only function in this package that opens an outbound socket."""
     # GI-034/035: one hard limit for the whole attempt — DNS, connect, TLS, request, headers and body — equal to the
     # attempt's timeout, the same bound runner.worst_run_seconds plans with (formerly timeout x 4 from after DNS).
@@ -426,6 +432,10 @@ def https_sender(url: str, headers: Mapping[str, str], timeout_seconds: float, m
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
     addresses = _resolve_public(host, deadline - time.monotonic())
+    # GI-197: retry fast refusals first so a slow address can use the time they leave.
+    # Only reorder this host's newly validated DNS answers, never reuse earlier addresses.
+    if _slow and host in _slow:
+        addresses.sort(key=_slow[host].__contains__)
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     connection = _PinnedConnection(host, addresses, timeout_seconds, context, deadline)
@@ -445,6 +455,8 @@ def https_sender(url: str, headers: Mapping[str, str], timeout_seconds: float, m
     except ssl.SSLCertVerificationError:
         raise                                 # a refusal, not a broken connection: _send_once names it
     except (http.client.HTTPException, OSError) as exc:
+        if _slow is not None and connection.phase == "connect" and connection.timed_out:
+            _slow[host] = connection.timed_out
         raise TransportError("NETWORK_UNAVAILABLE", transient=True, phase=connection.phase) from exc
     finally:
         connection.close()
@@ -519,7 +531,7 @@ class HttpClient:
         return min(self.timeout_seconds * attempt, self.slow_retry_ceiling_seconds)
 
     def _send_once(self, url: str, headers: Mapping[str, str], limit: int, attempt: int,
-                   timeout_seconds: float | None = None) -> tuple[str, WireResponse, float, float]:
+                   timeout_seconds: float | None = None, sender: Sender | None = None) -> tuple[str, WireResponse, float, float]:
         """One logical attempt: follows validated redirects, each hop charged and reported.
 
         GI-034: all hops of one attempt share one limit (``timeout_seconds`` from the attempt's start), so an attempt
@@ -560,7 +572,8 @@ class HttpClient:
                 return TransportError("RESPONSE_TOO_LARGE", status=status, received=received)
             try:
                 try:
-                    wire = self.sender(current, headers, min(timeout_seconds, hop_timeout), cap)
+                    send = self.sender if sender is None else sender
+                    wire = send(current, headers, min(timeout_seconds, hop_timeout), cap)
                 except TransportError as exc:
                     self._last_request = self.monotonic()
                     if exc.code == "RESPONSE_TOO_LARGE":
@@ -632,6 +645,8 @@ class HttpClient:
             if conditional.get("last_modified"):
                 headers["If-Modified-Since"] = str(conditional["last_modified"])
                 accepted.add(304)
+        # GI-197: hints belong to one logical GET, never the client or another request.
+        sender = partial(https_sender, _slow={}) if self.sender is https_sender else self.sender
         attempt = 0
         timeout_seconds = self.timeout_seconds
         while True:
@@ -639,7 +654,7 @@ class HttpClient:
             delay: float | None = None
             failure: TransportError | None = None
             try:
-                final_url, wire, requested_at, started = self._send_once(url, headers, limit, attempt, timeout_seconds)
+                final_url, wire, requested_at, started = self._send_once(url, headers, limit, attempt, timeout_seconds, sender)
             except TransportError as exc:
                 if not exc.transient:
                     exc.attempts = attempt

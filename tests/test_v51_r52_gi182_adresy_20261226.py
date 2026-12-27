@@ -6,6 +6,7 @@ serwer, który milczy, ale tak samo wyglądał błąd GI: pierwszy adres hosta d
 nikt nie pytał, w żadnej z trzech prób. Test nie rozstrzyga, co było przyczyną; usuwa drugą możliwość.
 """
 import contextlib
+import errno
 import socket
 import ssl
 import sys
@@ -57,6 +58,8 @@ class Sock:
         self.address = sockaddr[0]
         self.host.asked.append(self.address)
         how = self.host.behaviour[self.address]
+        if how == 'unreachable':
+            raise OSError(errno.ENETUNREACH, 'Network is unreachable')
         if how == 'refused':
             raise ConnectionRefusedError('odmowa')
         how = how[0] if isinstance(how, tuple) else how
@@ -123,15 +126,18 @@ class Reply:
 
 
 class Addresses(unittest.TestCase):
-    def get(self, behaviour, limit=45.0, attempts=3):
+    def get(self, behaviour, limit=45.0, attempts=3, dns=None):
         """(wynik, próby). Wynik: 'OK' albo kod błędu."""
         self.host, tries = Host(behaviour), []
         client = HttpClient(allowed_hosts=['www.example.gov.pl'], timeout_seconds=limit, max_attempts=attempts, monotonic=self.host.clock,
                             sleeper=lambda seconds: None, minimum_interval_seconds=0, observer=tries.append)
-        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (address, 443)) for address in behaviour]
+        def lookup(*args, **kwargs):
+            addresses = behaviour if dns is None else next(dns)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (address, 443)) for address in addresses]
+
         with mock.patch.object(transport.time, 'monotonic', self.host.clock), \
                 mock.patch.object(transport.socket, 'socket', lambda *a: Sock(self.host)), \
-                mock.patch.object(transport, '_getaddrinfo_bounded', lambda *a, **k: infos), \
+                mock.patch.object(transport, '_getaddrinfo_bounded', lookup), \
                 mock.patch.object(transport.ssl, 'create_default_context', lambda: Tls(self.host)), \
                 mock.patch.object(transport._PinnedConnection, 'request', lambda conn, *a, **k: conn.connect()), \
                 mock.patch.object(transport._PinnedConnection, 'getresponse', lambda conn: self.host.answers('silent') or Reply()), \
@@ -185,11 +191,35 @@ class Addresses(unittest.TestCase):
             self.assertEqual(len(served), 0 if where == 'connect' else 3)
 
     def test_a_silent_address_before_a_refusing_one(self):
-        """Czasy jak w cyklu 52072932123 (27 XII): trzy razy połowa granicy 45 s, bo następny adres odmówił od razu. Etap jest z niego."""
-        for first in ('dead', 'mute'):
+        """GI-197: pierwsza odmowa jak w cyklu 52072932123. Kolejne próby dają milczącemu adresowi resztę czasu."""
+        for first, phase in (('dead', 'connect'), ('mute', 'tls')):
             with self.subTest(first=first):
+                result, tries = self.get({FIRST: first, SECOND: 'refused'}, attempts=1)
+                self.assertEqual((result, self.phase, [t.elapsed_ms for t in tries]), ('NETWORK_UNAVAILABLE', 'connect', [22500]))
                 result, tries = self.get({FIRST: first, SECOND: 'refused'})
-                self.assertEqual((result, self.phase, [t.elapsed_ms for t in tries]), ('NETWORK_UNAVAILABLE', 'connect', [22500] * 3))
+                self.assertEqual((result, self.phase, [t.elapsed_ms for t in tries]), ('TIMEOUT', phase, [22500, 45000, 65000]))
+
+    def test_a_slow_address_before_a_fast_failure_can_answer_on_retry(self):
+        """GI-197: adres potrzebujący ponad połowy limitu nie mógł odpowiedzieć w żadnej z trzech prób."""
+        for failure in ('refused', 'unreachable'):
+            for seconds in (30, 44):
+                with self.subTest(failure=failure, seconds=seconds):
+                    result, tries = self.get({FIRST: seconds, SECOND: failure})
+                    self.assertEqual((result, [t.outcome for t in tries]), ('OK', ['NETWORK_UNAVAILABLE', 'HTTP_200']))
+                    self.assertEqual([t.elapsed_ms for t in tries], [22500, seconds * 1000])
+                    self.assertEqual(self.host.asked, [FIRST, SECOND, SECOND, FIRST])
+
+    def test_retry_uses_only_fresh_validated_addresses(self):
+        behaviour = {FIRST: 30, SECOND: 'refused', THIRD: 1}
+        self.assertEqual(self.get(behaviour, dns=iter([[FIRST, SECOND], [THIRD]]))[0], 'OK')
+        self.assertEqual(self.host.asked, [FIRST, SECOND, THIRD])
+        self.assertEqual(self.get(behaviour, dns=iter([[FIRST, SECOND], [SECOND, '127.0.0.1']]))[0], 'ADDRESS_NOT_PUBLIC')
+        self.assertEqual(self.host.asked, [FIRST, SECOND])
+
+    def test_bad_certificate_after_a_slow_connect_still_stops_the_retry(self):
+        result, tries = self.get({FIRST: (30, 'badcert'), SECOND: 'refused'})
+        self.assertEqual((result, len(tries)), ('TLS_VERIFICATION_FAILED', 2))
+        self.assertEqual(self.host.asked, [FIRST, SECOND, SECOND, FIRST])
 
     def test_many_addresses_leave_a_slow_one_enough_time(self):
         many = {'93.184.216.%d' % n: 9 for n in range(1, 21)}                 # 45 s / 20 adresów = 2,25 s: za mało dla wolnego łącza
