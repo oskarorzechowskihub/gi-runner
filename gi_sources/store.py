@@ -463,6 +463,7 @@ class SourceStore:
     # przebiegu jak w wykazie luk pakietu (Build-CloudGiPackage): finished_at malejąco, potem run_id.
     _STATE_AT = (
         "SELECT s.*, latest.run_id AS latest_run_id, latest.status AS latest_status, "
+        "latest.notes_json AS latest_notes, "
         "EXISTS(SELECT 1 FROM runs r WHERE r.source_id=s.source_id) AS has_runs, "
         "(SELECT MAX(r.finished_at) FROM runs r WHERE r.source_id=s.source_id AND r.finished_at<=:at "
         "AND r.status IN ('OK','OK_NO_CHANGE','PARTIAL')) AS run_success_at, "
@@ -479,7 +480,16 @@ class SourceStore:
         success = stored if stored and stored <= at else row["run_success_at"]
         if row["latest_run_id"] is not None:
             status = row["latest_status"]
+            # Starsze przebiegi nie zapisywały odroczenia. Nie przypisuj im harmonogramu późniejszej próby.
             backoff = row["backoff_until"] if row["last_run_id"] == row["latest_run_id"] else None
+            if status.startswith("FAILED"):
+                try:
+                    notes = json.loads(row["latest_notes"])
+                except ValueError:
+                    notes = {}
+                if isinstance(notes, dict) and isinstance(notes.get("backoff_until"), str):
+                    released = notes.get("backoff_released_at")
+                    backoff = None if isinstance(released, str) and released <= at else notes["backoff_until"]
         elif not row["has_runs"]:
             # Stan bez historii przebiegów: zapisany status tylko wtedy, gdy nie pochodzi z chwili po `at`.
             anchor = row["last_attempt_at"] or stored
@@ -581,6 +591,12 @@ class SourceStore:
                 self.db.execute(
                     "UPDATE source_state SET last_status=?,consecutive_failures=consecutive_failures+1,backoff_until=?,"
                     "next_due_at=? WHERE source_id=?", (status, backoff_until, next_due_at, source_id))
+                if backoff_until:
+                    self.db.execute(
+                        "UPDATE runs SET notes_json=json_set(notes_json,'$.backoff_until',?) "
+                        "WHERE run_id=(SELECT last_run_id FROM source_state WHERE source_id=?) "
+                        "AND source_id=? AND finished_at=? AND status=?",
+                        (backoff_until, source_id, source_id, now, status))
 
     def release_backoff(self, source_id: str, *, expected_backoff_until: str, now: str) -> bool:
         """Make a source in failure backoff due now. Only while its state is still the one read (same backoff_until, a
@@ -589,6 +605,13 @@ class SourceStore:
         with self.unit():
             cursor = self.db.execute("UPDATE source_state SET backoff_until=NULL,next_due_at=? WHERE source_id=? "
                                      "AND backoff_until=? AND consecutive_failures>0", (now, source_id, expected_backoff_until))
+            if cursor.rowcount == 1:
+                # Ostatnia rozpoczęta próba może jeszcze trwać. Zwolnienie dotyczy tej, która ustaliła harmonogram.
+                origin = self.schedule_set_by(source_id)
+                if origin and origin["status"].startswith("FAILED"):
+                    self.db.execute(
+                        "UPDATE runs SET notes_json=json_set(notes_json,'$.backoff_until',?,'$.backoff_released_at',?) "
+                        "WHERE rowid=? AND json_valid(notes_json)", (expected_backoff_until, now, origin["position"]))
         return cursor.rowcount == 1
 
     def event_since(self, action: str, subject: str, since: str, *, status: str | None = None) -> bool:
