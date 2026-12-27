@@ -177,6 +177,33 @@ class FolderInPlaceOfDrive(Case):
         self.assertEqual((second.returncode, [f["created"] for f in receipt["files"]]), (0, [False] * 4))
         self.assertEqual(self.visible(), {**other, "REDAKCJA_READY.json": delivery.editorial_ticket(other, DAY)})
 
+    def test_report_uses_the_package_that_won_the_race(self):
+        """Pierwszy proces dostarczył wersję 2, gdy drugi budował wersję 3."""
+        args = mock.Mock(folder=self.root, data_dir=self.root.parent / "data", rights_ledger=None)
+        original = local.run_tool
+
+        def run(temp, name, *argv, **kwargs):
+            if name != "Build-CloudGiPackage.py":
+                return original(temp, name, *argv, **kwargs)
+            self.command("--package", str(self.source))
+            candidate = fixture.bundle()
+            candidate["delivery_snapshot"]["gi_generation"] = 3
+            candidate["read_after_cutoff"] = True
+            path = argv[argv.index("--out") + 1]
+            path.mkdir()
+            for filename, raw in delivery.recover_package(json.dumps(candidate).encode(), DAY).items():
+                (path / filename).write_bytes(raw)
+
+        with mock.patch.object(local, "run_tool", side_effect=run), \
+                mock.patch.object(LocalRuntime, "answered", return_value=True), \
+                mock.patch.object(LocalRuntime, "collecting", return_value=False), \
+                mock.patch.object(local, "restored_before", return_value=None):
+            report = local.deliver(args, DAY, DAY, str(self.root.parent))
+        self.assertEqual(self.visible(), self.parts)
+        self.assertEqual(report["delivery"], "DELIVERED")
+        self.assertEqual(report["package_quality"]["gi_generation"], 2)
+        self.assertNotIn("read_after_cutoff", report)
+
     def test_a_refused_write_leaves_the_checksum_of_the_existing_file(self):
         self.command("--package", str(self.source))
         with self.assertRaises(FileExistsError):
