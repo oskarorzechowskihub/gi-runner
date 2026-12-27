@@ -258,6 +258,28 @@ NO_LONGER_VALID = {"WATCH_CANCELLED": "prognoza odwołana przez NOAA przed zamkn
                    "WATCH_SUPERSEDED": "prognoza zastąpiona nowszą przez NOAA przed zamknięciem wydania"}
 
 
+def committee_title(record: Mapping[str, Any], adapters: Mapping[str, SourceAdapter]) -> str | None:
+    """Complete an empty subject heading from its consecutive topic bullets, without altering the source record."""
+    title = record["title"]
+    if record.get("record_type") != "sejm_committee_sitting" or not isinstance(title, str) or not title.casefold().endswith("na temat:"):
+        return title
+    adapter = adapters.get(record["source_id"])
+    payload = record.get("payload")
+    if not adapter or adapter.rights.public_projection != "ALLOW" or not isinstance(payload, dict) or payload.get("closed") is not False:
+        return title
+    lines = payload.get("agenda")
+    if not isinstance(lines, list) or not lines or lines[0] != title:
+        return title
+    result = title
+    for line in lines[1:]:
+        if not isinstance(line, str) or not line.startswith(("– ", "— ", "- ", "• ")) or not line[2:].strip():
+            break  # e.g. Referują: introduces speakers, not topics
+        result += " " + line[2:].strip()
+        if len(result) > 500:
+            return result[:499].rstrip() + "…"
+    return result
+
+
 def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since: str, until: str, now: datetime) -> dict[str, list[dict[str, Any]]]:
     out: dict[str, list[dict[str, Any]]] = {k: [] for k in ("EVENT", "EVENT_UPDATE", "AHEAD", "BACKFILL", "STAT_RELEASE",
                                                              "STAT_BACKFILL", "STAT_REVISION", "AFTER_CUTOFF")}
@@ -344,6 +366,7 @@ def classify(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, since
                 elif when > until:
                     if entity not in ahead_ids:   # NOWY i POPRAWIONY w oknie to ten sam stan rekordu na cutoff — jeden termin
                         ahead_ids.add(entity)
+                        item["title"] = committee_title(record, adapters)
                         ahead.append((when, entity, item))
                 else:
                     out["BACKFILL"].append({**item, "reason": "posiedzenie w oknie albo wcześniej — nie jest terminem na przyszłość"})

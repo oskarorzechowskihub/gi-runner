@@ -20,7 +20,7 @@ from typing import Any, Mapping
 
 from . import APP_VERSION, comparison
 from .adapter import WARSAW, SourceAdapter
-from .newsroom import after_first_import, days_before
+from .newsroom import after_first_import, committee_title, days_before
 from .runner import coverage, freshness
 from .store import SourceStore, parse_utc, utc_text
 
@@ -38,7 +38,7 @@ REUSE = {"ALLOW": "można wykorzystać z podaniem źródła",
 
 def _item(record: Mapping[str, Any], adapters: Mapping[str, SourceAdapter], **extra: Any) -> dict[str, Any]:
     adapter = adapters.get(record["source_id"])
-    return {"canonical_id": record["canonical_id"], "title": record["title"], "status": record["status"],
+    return {"canonical_id": record["canonical_id"], "title": committee_title(record, adapters), "status": record["status"],
             "occurred_at": record["occurred_at"], "published_at": record["published_at"],
             "official_url": record["document_url"], "api_url": record["api_url"],
             "evidence": {"response_sha256": record["response_sha256"], "fetched_at": record["last_fetched_at"],
@@ -332,7 +332,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
         if not store.still_listed(record):
             continue
         ahead.append({"date": record["effective_from"], "kind": "Posiedzenie komisji " + str(record["payload"].get("committee_code")),
-                      "title": record["title"], "certainty": "w harmonogramie", "official_url": record["document_url"],
+                      "title": committee_title(record, adapters), "certainty": "w harmonogramie", "official_url": record["document_url"],
                       "canonical_id": record["canonical_id"], "_key": ("record", record["canonical_id"])})
     for record in acts_ahead:
         ahead.append({"date": record["effective_from"], "kind": "Wejście aktu w życie", "title": record["title"],
