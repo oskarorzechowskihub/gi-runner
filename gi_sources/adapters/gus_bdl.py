@@ -98,6 +98,8 @@ class GusBdlRegional(SourceAdapter):
         # Fetch and validate every response first; store only when all 8 are complete, so a cut-off answer never leaves
         # a partial picture (e.g. Poland stored but voivodeships missing).
         checked = []
+        parts = {}
+        absent = {}
         for variable in self.VARIABLES:
             for level, expected in ((0, {"PL"}), (2, {"PL-" + code for code in VOIVODESHIPS})):
                 url = API + "data/by-variable/%d?format=json&lang=pl&unit-level=%d&page-size=100" % (variable, level)
@@ -111,7 +113,23 @@ class GusBdlRegional(SourceAdapter):
                 units = {unit_geo(row.get("id"), level): row for row in rows if isinstance(row, dict)}
                 if len(rows) != len(expected) or set(units) != expected:
                     raise SchemaError("UNIT_SET", where)
+                label = "%d.L%d" % (variable, level)
+                parts[label] = "gus-bdl:%d:PL%s" % (variable, "-*" if level else "")
+                if all("values" not in row for row in units.values()):
+                    absent[label] = parts[label]
+                    continue
+                # A single malformed unit must not look like an empty list or leave a partial snapshot.
+                for geo, row in units.items():
+                    if not isinstance(row.get("values"), list):
+                        raise SchemaError("FIELD_TYPE", "%s.%s.values" % (where, geo))
                 checked.append((variable, level, where, units, response, clean_text(data.get("lastUpdate"), 30)))
+        since = "%d-01-01" % first_year
+        if absent:
+            # R52-GI-131: report only the vanished groups that used to have values.
+            # Keep the regular retry and the complete old snapshot, including other groups.
+            ctx.check_values(absent, since)
+            if not ctx.partial_reason:
+                raise SchemaError("FIELD_TYPE", "bdl.%s.values" % next(iter(absent)))
         for variable, level, where, units, response, published in checked:
             measure, unit, name, basis = self.VARIABLES[variable]
             with ctx.unit():
@@ -119,10 +137,10 @@ class GusBdlRegional(SourceAdapter):
                     place = "Polska" if level == 0 else (clean_text(row.get("name"), 60) or geo).capitalize()
                     series_id = "gus-bdl:%d:%s" % (variable, geo)
                     stored = False
-                    for index, item in enumerate(row.get("values") or []):
+                    for index, item in enumerate(row["values"]):
                         at = "%s.%s[%d]" % (where, geo, index)
                         year = item.get("year") if isinstance(item, dict) else None
-                        if not (isinstance(year, str) and len(year) == 4 and year.isdigit()) or int(year) > today.year:
+                        if not (isinstance(year, str) and len(year) == 4 and year.isascii() and year.isdigit()) or int(year) > today.year:
                             ctx.reject(at, "PERIOD")
                             continue
                         if int(year) < first_year:
@@ -138,6 +156,11 @@ class GusBdlRegional(SourceAdapter):
                         if isinstance(value, bool) or not isinstance(value, (int, float)):
                             ctx.reject(at, "FIELD_TYPE")
                             continue
+                        if absent:
+                            # Validation only. Exclude groups with usable rows from the final gap check.
+                            # Empty or entirely rejected groups must still be reported alongside absent ones.
+                            parts.pop("%d.L%d" % (variable, level), None)
+                            continue
                         if not stored:
                             stored = True
                             ctx.put_series(Series(series_id=series_id, source_id=self.source_id, source_series_key="%d/%s" % (variable, row["id"]),
@@ -150,7 +173,6 @@ class GusBdlRegional(SourceAdapter):
                         ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                         value_text=repr(value) if isinstance(value, float) else str(value),
                                                         response_sha256=response.sha256, status_flag=values[attr]))
-        ctx.check_values({"%d.L%d" % (variable, level): "gus-bdl:%d:PL%s" % (variable, "-*" if level else "")
-                          for variable, level, *_ in checked}, "%d-01-01" % first_year)
-        if ctx.counters.rejected and not ctx.processed:
+        ctx.check_values(parts, since)
+        if not absent and ctx.counters.rejected and not ctx.processed:
             ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R40-04: as WDI (R40-03) — values that all fail are not "no change"
