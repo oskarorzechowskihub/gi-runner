@@ -111,6 +111,11 @@ class GusBdlRegional(SourceAdapter):
                 units = {unit_geo(row.get("id"), level): row for row in rows if isinstance(row, dict)}
                 if len(rows) != len(expected) or set(units) != expected:
                     raise SchemaError("UNIT_SET", where)
+                # Validate even the last region before writing any of the eight responses.
+                # An empty list is valid. A different shape must not look like a successful read.
+                for geo, row in units.items():
+                    if not isinstance(row.get("values"), list):
+                        raise SchemaError("FIELD_TYPE", "%s.%s.values" % (where, geo))
                 checked.append((variable, level, where, units, response, clean_text(data.get("lastUpdate"), 30)))
         for variable, level, where, units, response, published in checked:
             measure, unit, name, basis = self.VARIABLES[variable]
@@ -119,10 +124,10 @@ class GusBdlRegional(SourceAdapter):
                     place = "Polska" if level == 0 else (clean_text(row.get("name"), 60) or geo).capitalize()
                     series_id = "gus-bdl:%d:%s" % (variable, geo)
                     stored = False
-                    for index, item in enumerate(row.get("values") or []):
+                    for index, item in enumerate(row["values"]):
                         at = "%s.%s[%d]" % (where, geo, index)
                         year = item.get("year") if isinstance(item, dict) else None
-                        if not (isinstance(year, str) and len(year) == 4 and year.isdigit()) or int(year) > today.year:
+                        if not (isinstance(year, str) and len(year) == 4 and year.isascii() and year.isdigit()) or int(year) > today.year:
                             ctx.reject(at, "PERIOD")
                             continue
                         if int(year) < first_year:
