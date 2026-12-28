@@ -8,7 +8,7 @@ from gi_sources.adapters.gus_bdl import GusBdlRegional, VOIVODESHIPS
 
 
 class BdlRows(bdl.base.review.StoreCase):
-    def respond(self, last_values, *, omit_all=False, amount=42, mixed=False):
+    def respond(self, last_values, *, omit_all=False, amount=42, mixed=False, count_override=None):
         self.source.on(r"/attributes\?", bdl.base.reply({"results": [{"id": 1, "name": "wartość", "symbol": ""}]}))
         last = list(GusBdlRegional.VARIABLES)[-1]
 
@@ -27,11 +27,47 @@ class BdlRows(bdl.base.review.StoreCase):
                         del row["values"]
                 else:
                     units[-1]["values"] = last_values
-            return bdl.base.reply({"variableId": variable, "totalRecords": len(units),
+            count = len(units)
+            if count_override is not None and (variable, level) == count_override[:2]:
+                count = count_override[2]
+            return bdl.base.reply({"variableId": variable, "totalRecords": count,
                                    "lastUpdate": "2026-11-20T07:15:00", "results": units})
 
         self.source.on(r"/data/by-variable/(\d+)\?.*unit-level=(\d)", data)
         return self.run_adapter(GusBdlRegional())
+
+    def invalid_count(self, level, count):
+        last = list(GusBdlRegional.VARIABLES)[-1]
+        good = [{"year": "2024", "val": 42, "attrId": 1}]
+        result = self.respond(good, count_override=(last, level, count))
+        self.assertEqual(result.status, "FAILED_SOURCE_FORMAT")
+        self.assertEqual(self.count("SELECT COUNT(*) FROM observations"), 0)
+
+    def test_true_is_not_a_national_record_count(self):
+        self.invalid_count(0, True)
+
+    def test_float_is_not_a_national_record_count(self):
+        self.invalid_count(0, 1.0)
+
+    def test_float_is_not_a_regional_record_count(self):
+        self.invalid_count(2, 16.0)
+
+    def test_truncated_last_page_is_still_refused(self):
+        self.invalid_count(2, 17)
+
+    def test_invalid_last_count_keeps_previous_snapshot_and_allows_recovery(self):
+        last = list(GusBdlRegional.VARIABLES)[-1]
+        good = [{"year": "2024", "val": 42, "attrId": 1}]
+        self.assertEqual(self.respond(good).status, "OK")
+        self.clock.advance(2 * 86400)
+        changed = [{"year": "2024", "val": 99, "attrId": 1}]
+        result = self.respond(changed, amount=99, count_override=(last, 2, 16.0))
+        self.assertEqual(result.status, "FAILED_SOURCE_FORMAT")
+        self.assertEqual(self.count("SELECT COUNT(*) FROM observations"), 68)
+        self.assertEqual(self.count("SELECT COUNT(*) FROM observations WHERE value_text='42' AND is_current=1"), 68)
+        self.clock.advance(2 * 86400)
+        self.assertEqual(self.respond(changed, amount=99).status, "OK")
+        self.assertEqual(self.count("SELECT COUNT(*) FROM observations WHERE value_text='99' AND is_current=1"), 68)
 
     def invalid_shape(self, values):
         result = self.respond(values)

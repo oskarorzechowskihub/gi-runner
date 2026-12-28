@@ -108,7 +108,11 @@ class GusBdlRegional(SourceAdapter):
                 rows = data.get("results") if isinstance(data, dict) else None
                 if not isinstance(rows, list) or data.get("variableId") != variable:
                     raise SchemaError("ROOT_TYPE", where)
-                if data.get("totalRecords") != len(rows):
+                # True == 1 and 16.0 == 16 in Python. Require an integer before comparing page sizes.
+                total = data.get("totalRecords")
+                if type(total) is not int:
+                    raise SchemaError("FIELD_TYPE", where + ".totalRecords")
+                if total != len(rows):
                     raise SchemaError("PAGINATION", where)              # a second page would mean units were cut off
                 units = {unit_geo(row.get("id"), level): row for row in rows if isinstance(row, dict)}
                 if len(rows) != len(expected) or set(units) != expected:
