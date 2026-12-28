@@ -98,6 +98,8 @@ class GusBdlRegional(SourceAdapter):
         # Fetch and validate every response first; store only when all 8 are complete, so a cut-off answer never leaves
         # a partial picture (e.g. Poland stored but voivodeships missing).
         checked = []
+        parts = {}
+        absent = {}
         for variable in self.VARIABLES:
             for level, expected in ((0, {"PL"}), (2, {"PL-" + code for code in VOIVODESHIPS})):
                 url = API + "data/by-variable/%d?format=json&lang=pl&unit-level=%d&page-size=100" % (variable, level)
@@ -111,12 +113,24 @@ class GusBdlRegional(SourceAdapter):
                 units = {unit_geo(row.get("id"), level): row for row in rows if isinstance(row, dict)}
                 if len(rows) != len(expected) or set(units) != expected:
                     raise SchemaError("UNIT_SET", where)
-                # Validate even the last region before writing any of the eight responses.
-                # An empty list is valid. A different shape must not look like a successful read.
+                label = "%d.L%d" % (variable, level)
+                parts[label] = "gus-bdl:%d:PL%s" % (variable, "-*" if level else "")
+                if all("values" not in row for row in units.values()):
+                    absent[label] = parts[label]
+                    continue
+                # A single malformed unit must not look like an empty list or leave a partial snapshot.
                 for geo, row in units.items():
                     if not isinstance(row.get("values"), list):
                         raise SchemaError("FIELD_TYPE", "%s.%s.values" % (where, geo))
                 checked.append((variable, level, where, units, response, clean_text(data.get("lastUpdate"), 30)))
+        since = "%d-01-01" % first_year
+        if absent:
+            # R52-GI-131: report only the vanished groups that used to have values.
+            # Keep the regular retry and the complete old snapshot, including other groups.
+            ctx.check_values(absent, since)
+            if ctx.partial_reason:
+                return
+            raise SchemaError("FIELD_TYPE", "bdl.%s.values" % next(iter(absent)))
         for variable, level, where, units, response, published in checked:
             measure, unit, name, basis = self.VARIABLES[variable]
             with ctx.unit():
@@ -155,7 +169,6 @@ class GusBdlRegional(SourceAdapter):
                         ctx.put_observation(Observation(series_id=series_id, period=year, period_start=year + "-01-01", period_end=year + "-12-31",
                                                         value_text=repr(value) if isinstance(value, float) else str(value),
                                                         response_sha256=response.sha256, status_flag=values[attr]))
-        ctx.check_values({"%d.L%d" % (variable, level): "gus-bdl:%d:PL%s" % (variable, "-*" if level else "")
-                          for variable, level, *_ in checked}, "%d-01-01" % first_year)
+        ctx.check_values(parts, since)
         if ctx.counters.rejected and not ctx.processed:
             ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R40-04: as WDI (R40-03) — values that all fail are not "no change"
