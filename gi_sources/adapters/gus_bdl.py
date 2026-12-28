@@ -128,9 +128,8 @@ class GusBdlRegional(SourceAdapter):
             # R52-GI-131: report only the vanished groups that used to have values.
             # Keep the regular retry and the complete old snapshot, including other groups.
             ctx.check_values(absent, since)
-            if ctx.partial_reason:
-                return
-            raise SchemaError("FIELD_TYPE", "bdl.%s.values" % next(iter(absent)))
+            if not ctx.partial_reason:
+                raise SchemaError("FIELD_TYPE", "bdl.%s.values" % next(iter(absent)))
         for variable, level, where, units, response, published in checked:
             measure, unit, name, basis = self.VARIABLES[variable]
             with ctx.unit():
@@ -157,6 +156,11 @@ class GusBdlRegional(SourceAdapter):
                         if isinstance(value, bool) or not isinstance(value, (int, float)):
                             ctx.reject(at, "FIELD_TYPE")
                             continue
+                        if absent:
+                            # Validation only. Exclude groups with usable rows from the final gap check.
+                            # Empty or entirely rejected groups must still be reported alongside absent ones.
+                            parts.pop("%d.L%d" % (variable, level), None)
+                            continue
                         if not stored:
                             stored = True
                             ctx.put_series(Series(series_id=series_id, source_id=self.source_id, source_series_key="%d/%s" % (variable, row["id"]),
@@ -170,5 +174,5 @@ class GusBdlRegional(SourceAdapter):
                                                         value_text=repr(value) if isinstance(value, float) else str(value),
                                                         response_sha256=response.sha256, status_flag=values[attr]))
         ctx.check_values(parts, since)
-        if ctx.counters.rejected and not ctx.processed:
+        if not absent and ctx.counters.rejected and not ctx.processed:
             ctx.mark_partial("ALL_ROWS_REJECTED", retry_early=False)   # V51 R40-04: as WDI (R40-03) — values that all fail are not "no change"

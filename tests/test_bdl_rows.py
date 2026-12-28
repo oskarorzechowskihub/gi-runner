@@ -8,7 +8,7 @@ from gi_sources.adapters.gus_bdl import GusBdlRegional, VOIVODESHIPS
 
 
 class BdlRows(bdl.base.review.StoreCase):
-    def respond(self, last_values, *, omit_all=False, amount=42):
+    def respond(self, last_values, *, omit_all=False, amount=42, mixed=False):
         self.source.on(r"/attributes\?", bdl.base.reply({"results": [{"id": 1, "name": "wartość", "symbol": ""}]}))
         last = list(GusBdlRegional.VARIABLES)[-1]
 
@@ -16,6 +16,11 @@ class BdlRows(bdl.base.review.StoreCase):
             variable, level = map(int, match.groups())
             ids = ["01%s00000000" % code for code in sorted(VOIVODESHIPS)] if level else ["000000000000"]
             units = [{"id": code, "name": "Test", "values": [{"year": "2024", "val": amount, "attrId": 1}]} for code in ids]
+            if mixed and not level and variable == 72305:
+                units[0]["values"] = []
+            if mixed and level and variable == 60270:
+                for row in units:
+                    row["values"][0]["val"] = "invalid"
             if variable == last and level:
                 if last_values is ...:
                     for row in units if omit_all else units[-1:]:
@@ -59,6 +64,18 @@ class BdlRows(bdl.base.review.StoreCase):
         self.clock.advance(2 * 86400)
         self.assertEqual(self.respond(good, amount=99).status, "OK")
         self.assertEqual(self.count("SELECT COUNT(*) FROM observations WHERE value_text='99' AND is_current=1"), 67)
+
+    def test_mixed_losses_are_all_named_without_writes(self):
+        self.assertEqual(self.respond([]).status, "OK")
+        self.clock.advance(2 * 86400)
+        result = self.respond(..., omit_all=True, amount=99, mixed=True)
+        self.assertEqual(result.status, "PARTIAL")
+        run = self.store.runs(GusBdlRegional.source_id, 1)[0]
+        notes = json.loads(run["notes_json"])
+        self.assertEqual(notes["series_without_values"], ["72305.L0", "60270.L2", "458271.L2"])
+        self.assertEqual(notes["partial_reason"], "SERIES_WITHOUT_VALUES")
+        self.assertEqual(self.count("SELECT COUNT(*) FROM observations"), 67)
+        self.assertEqual(result.counters["rejected"], 16)
 
     def test_false_not_empty(self):
         self.invalid_shape(False)
