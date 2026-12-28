@@ -39,11 +39,20 @@ def value_attributes(data: Any) -> dict[int, str | None]:
     if not isinstance(rows, list) or not rows:
         raise SchemaError("ROOT_TYPE", "bdl.attributes")
     out = {}
+    seen = set()
     for index, row in enumerate(rows):
-        if not isinstance(row, dict) or not isinstance(row.get("id"), int):
-            raise SchemaError("ROW_TYPE", "bdl.attributes[%d]" % index)
+        at = "bdl.attributes[%d]" % index
+        if not isinstance(row, dict) or type(row.get("id")) is not int:
+            raise SchemaError("ROW_TYPE", at)
+        # A second meaning for an id could turn an unpublished value into a published one.
+        if row["id"] in seen:
+            raise SchemaError("DUPLICATE_ATTRIBUTE", at)
+        seen.add(row["id"])
         if row.get("name") == "wartość":
-            out[row["id"]] = (row.get("symbol") or "").strip() or None
+            symbol = row.get("symbol")
+            if symbol is not None and not isinstance(symbol, str):
+                raise SchemaError("FIELD_TYPE", at + ".symbol")
+            out[row["id"]] = (symbol or "").strip() or None
     if 1 not in out:
         raise SchemaError("NO_PLAIN_VALUE_ATTRIBUTE", "bdl.attributes")
     return out
@@ -119,6 +128,10 @@ class GusBdlRegional(SourceAdapter):
                         if int(year) < first_year:
                             continue                                    # older history is out of scope (not an error)
                         attr = item.get("attrId")
+                        # JSON true and 1.0 would otherwise match the integer dictionary key 1.
+                        if type(attr) is not int:
+                            ctx.reject(at, "FIELD_TYPE")
+                            continue
                         if attr not in values:
                             continue                                    # no information / confidential / below format: not a value
                         value = item.get("val")
