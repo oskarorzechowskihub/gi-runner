@@ -52,7 +52,11 @@ class UsTreasuryDebtToPenny(SourceAdapter):
         meta = data.get("meta") if isinstance(data, dict) else None
         if not isinstance(rows, list) or not isinstance(meta, dict):
             raise SchemaError("ROOT_TYPE", "treasury")
-        if meta.get("total-pages") not in (0, 1) or meta.get("total-count") != len(rows):
+        pages, count = meta.get("total-pages"), meta.get("total-count")
+        page_count = meta.get("count", len(rows))
+        if (type(pages) is not int or type(count) is not int or count != len(rows)
+                or type(page_count) is not int or page_count != len(rows)
+                or pages not in (0, 1) or (rows and pages != 1)):
             raise SchemaError("PAGINATION", "treasury")                # a second page would mean rows were cut off
         if not rows:
             raise SchemaError("EMPTY_RESULT", "treasury")              # V51 R39-05: 400 days of a daily series are never empty
