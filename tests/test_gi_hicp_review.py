@@ -3,7 +3,7 @@ from copy import deepcopy
 import unittest
 
 from gi_sources.adapters.europe import EU27
-from tools.gi_hicp_review import review
+from gi_sources.hicp_review import review
 
 
 def sample(geo="PL"):

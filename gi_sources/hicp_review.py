@@ -1,7 +1,7 @@
 """Private monthly review of the EU HICP releases in one GI newsroom feed.
 
 Run from the repository root with
-    python -m tools.gi_hicp_review newsroom.json 2026-11
+    python -m gi_sources.hicp_review newsroom.json 2026-11
 Reads one file, writes JSON to stdout. Never edits the feed or publishes.
 The report only describes this edition's new releases, not the database.
 """
