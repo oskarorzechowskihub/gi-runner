@@ -55,7 +55,7 @@ def _count(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.isascii() and value.isdigit():
+    if isinstance(value, str) and len(value) <= 19 and value.isascii() and value.isdigit():
         return int(value)
     return None
 
@@ -64,10 +64,15 @@ def page_gap(header: Any, rows: Any) -> dict[str, int] | None:
     """GI-I19: the answer is complete only when it is page 1 of 1 and lists as many rows as its declared total.
 
     per_page is a request, not a guarantee; a second page or a short list is reported (PARTIAL), never a full success."""
-    header = header if isinstance(header, dict) else {}
-    pages, total, have = _count(header.get("pages")), _count(header.get("total")), len(rows) if isinstance(rows, list) else 0
-    if (pages is not None and pages > 1) or (total is not None and total > have):
-        return {"pages": pages if pages is not None else 1, "total": total if total is not None else have, "rows": have}
+    if not isinstance(header, dict) or not isinstance(rows, list):
+        raise SchemaError("ROOT_TYPE", "worldbank.page")
+    page, pages, total = (_count(header.get(key)) for key in ("page", "pages", "total"))
+    # Only the first page was requested. A contradictory envelope is not a
+    # partial first page: do not write rows from it into the current revision.
+    if page != 1 or pages is None or pages < 1 or total is None or total < len(rows):
+        raise SchemaError("PAGINATION", "worldbank.page")
+    if pages > 1 or total > len(rows):
+        return {"pages": pages, "total": total, "rows": len(rows)}
     return None
 
 
