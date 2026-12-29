@@ -59,7 +59,7 @@ def value_attributes(data: Any) -> dict[int, str | None]:
 
 
 def unit_geo(unit_id: Any, level: int) -> str | None:
-    if not (isinstance(unit_id, str) and len(unit_id) == 12 and unit_id.isdigit()):
+    if not (isinstance(unit_id, str) and len(unit_id) == 12 and unit_id.isascii() and unit_id.isdigit()):
         return None
     if level == 0:
         return "PL" if unit_id == NATIONAL_UNIT else None
@@ -106,7 +106,8 @@ class GusBdlRegional(SourceAdapter):
                 data, response = ctx.get_json(url)
                 where = "bdl.%d.L%d" % (variable, level)
                 rows = data.get("results") if isinstance(data, dict) else None
-                if not isinstance(rows, list) or data.get("variableId") != variable:
+                if (not isinstance(rows, list) or type(data.get("variableId")) is not int
+                        or data["variableId"] != variable):
                     raise SchemaError("ROOT_TYPE", where)
                 # True == 1 and 16.0 == 16 in Python. Require an integer before comparing page sizes.
                 total = data.get("totalRecords")
