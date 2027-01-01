@@ -811,8 +811,9 @@ class Api:
                          "identifier": act_id.removeprefix("eli:"), "date": act["published_at"] if act else None,
                          "record": brief(act) if act else None, "evidence": link["evidence"]})
             if act:
-                axis.append({"step": "ENTRY_INTO_FORCE", "state": "CONFIRMED" if act["effective_from"] else "NOT_STATED_IN_SOURCE",
-                             "date": act["effective_from"], "identifier": act_id.removeprefix("eli:"),
+                starts = act["effective_from"]           # R52-GI-163: announced in advance, in force only from that day
+                state = "NOT_STATED_IN_SOURCE" if not starts else "PENDING" if starts > self.today().isoformat() else "CONFIRMED"
+                axis.append({"step": "ENTRY_INTO_FORCE", "state": state, "date": starts, "identifier": act_id.removeprefix("eli:"),
                              "note": act["payload"].get("comments")})
         if not published:
             axis.append({"step": "PUBLICATION", "state": "NOT_PUBLISHED_OR_UNRESOLVED", "identifier": None, "date": None})
