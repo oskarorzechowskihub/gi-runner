@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 from ..adapter import (Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter, clean_text, date_text,
                        html_to_lines)
@@ -156,10 +156,12 @@ class GusDbwIndicators(SourceAdapter):
                     extra_windows=((43_200, 900), (604_800, 9_000)))
     indicators = INDICATORS
     history_periods = {"M": 24, "Q": 12}
-    recheck_periods = 3                    # published periods re-read each run: this is where revisions show up
+    recheck_periods = 3                    # published periods re-read each run: this is where most revisions show up
+    revision_days = 30                     # the whole window is re-read at least this often, also without a new update date
 
     def run(self, ctx: RunContext) -> None:
         dictionary = self._period_ids(ctx)
+        readable = []
         for indicator in self.indicators:
             if not ctx.can_fetch(reserve=2):
                 ctx.mark_partial("REQUEST_BUDGET")
@@ -168,6 +170,14 @@ class GusDbwIndicators(SourceAdapter):
                 self._indicator(ctx, indicator, dictionary)
             except SchemaError as error:
                 # One indicator that no longer matches its metadata must not take the others down.
+                ctx.reject("indicator/" + indicator.key, error.code + (":" + error.where if error.where else ""))
+            else:
+                readable.append(indicator)
+        # V51-RUN-01 (GIA-01): only after the newest periods of every indicator, the older ones a correction may have changed.
+        for indicator in readable:
+            try:
+                self._indicator(ctx, indicator, dictionary, older=True)
+            except SchemaError as error:
                 ctx.reject("indicator/" + indicator.key, error.code + (":" + error.where if error.where else ""))
 
     def _period_ids(self, ctx: RunContext) -> dict[str, int]:
@@ -256,7 +266,22 @@ class GusDbwIndicators(SourceAdapter):
             ctx.set_checkpoint("presentations", cache)
         return cache[str(presentation_id)]
 
-    def _indicator(self, ctx: RunContext, indicator: Indicator, dictionary: Mapping[str, int]) -> None:
+    def _revisions(self, state: Mapping[str, Any], update: str | None, window: Collection[str], today: date) -> dict[str, Any]:
+        """V51-RUN-01 (GIA-01): the published periods still to be read again after the source's last update. GUS corrects a
+        series far back (the unemployment rate after a census), and only the `recheck_periods` newest were read again: the
+        older ones stayed as they were before the correction, in a source that looked fresh. Every published period of the
+        window is due once when the variable's last update date changes, and once per `revision_days` without such a change
+        (the date may be missing). `asked`: as gaps_asked, a period whose request ended the run waits a week. A state from
+        before this rule has no mark, so its window is due at once."""
+        kept = state.get("revisions")
+        if not kept and not state["published"]:
+            kept = {"update": update, "since": today.isoformat(), "left": [], "asked": {}}     # the first load reads it all
+        if (not kept or kept["update"] != update
+                or kept["since"] <= (today - timedelta(days=self.revision_days)).isoformat()):
+            kept = {"update": update, "since": today.isoformat(), "left": state["published"], "asked": {}}
+        return {**kept, "left": sorted(set(kept["left"]) & set(window))}
+
+    def _indicator(self, ctx: RunContext, indicator: Indicator, dictionary: Mapping[str, int], *, older: bool = False) -> None:
         meta = self._meta(ctx, indicator)
         positions = self._positions(ctx, indicator)
         state_key = "periods." + indicator.key
@@ -265,11 +290,13 @@ class GusDbwIndicators(SourceAdapter):
         today = ctx.today_warsaw()
         wanted = periods_back(today, indicator.frequency, self.history_periods[indicator.frequency])
         labels = {period_bounds(indicator.frequency, year, index)[0]: (year, index) for year, index in wanted}
+        week_ago = (today - timedelta(days=7)).isoformat()
+        revisions = state["revisions"] = self._revisions(state, meta["last_update"], labels, today)
         newest_published = sorted(published)[-self.recheck_periods:] if published else []
         # A past period the API did not have is asked for again only once a week; the periods after
         # the newest published one are asked for on every run, because that is where new data appear.
         frontier = max(published) if published else ""
-        weekly = (state.get("gaps_checked") or "") <= (today - timedelta(days=7)).isoformat()
+        weekly = not older and (state.get("gaps_checked") or "") <= week_ago
         skip = set() if weekly else {label for label in state["missing"] if label < frontier}
         # A published period with measures the source left empty is read again with the weekly gap check, so a
         # value that arrives later is stored even after newer periods pushed it out of the re-read window.
@@ -280,8 +307,10 @@ class GusDbwIndicators(SourceAdapter):
         # also the one whose request ended the run, waits for the next check. Asked again each time, a period that keeps
         # failing would stop the whole source and a slow source would never get past the same first gaps.
         gaps = ({label for label in state["missing"] if label < frontier} | set(incomplete)) - set(newest_published)
-        asked = {label: day for label, day in (state.get("gaps_asked") or {}).items() if day > (today - timedelta(days=7)).isoformat()}
+        asked = {label: day for label, day in (state.get("gaps_asked") or {}).items() if day > week_ago}
         queue -= gaps & set(asked)
+        if older:
+            queue = {label for label in revisions["left"] if revisions["asked"].get(label, "") <= week_ago}
         queue = sorted(queue, reverse=True)                         # newest first: the reader sees current data early
         cut = False
         for label in queue:
@@ -295,9 +324,12 @@ class GusDbwIndicators(SourceAdapter):
                 raise SchemaError("PERIOD_SYMBOL", symbol)
             url = ("%s/variable/variable-data-section?id-zmienna=%d&id-przekroj=%d&id-rok=%d&id-okres=%d&ile-na-stronie=5000&numer-strony=0&lang=pl"
                    % (API, indicator.variable, indicator.section, year, dictionary[symbol]))
-            if label in gaps:
-                asked[label] = today.isoformat()
-                state["gaps_asked"] = asked
+            if older or label in gaps:
+                if older:
+                    revisions["asked"][label] = today.isoformat()
+                else:
+                    asked[label] = today.isoformat()
+                    state["gaps_asked"] = asked
                 with ctx.unit():
                     ctx.set_checkpoint(state_key, state)
             data, response = ctx.get_json(url, ok_statuses=(200, 404))
@@ -323,6 +355,9 @@ class GusDbwIndicators(SourceAdapter):
                         incomplete[label] = empty
                     else:
                         incomplete.pop(label, None)
+                if label in revisions["left"]:
+                    revisions["left"].remove(label)
+                revisions["asked"].pop(label, None)
                 state["published"] = sorted(published)
                 state["missing"] = sorted(set(state["missing"]) - published)[-48:]
                 state["incomplete"] = {key: incomplete[key] for key in sorted(incomplete) if key in published}
