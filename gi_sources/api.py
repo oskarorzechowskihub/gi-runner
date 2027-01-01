@@ -72,9 +72,14 @@ def matches(text: str | None, needle: str) -> bool:
 
 
 def process_lifecycle(store: SourceStore, record: Mapping[str, Any], *,
-                      today: date, permitted: Collection[str] | None = None) -> dict[str, Any]:
-    """Phases of one Sejm process from the identifiers its sources give (gi-legislative-lifecycle/1)."""
-    links = store.links_from(record["canonical_id"])
+                      today: date, permitted: Collection[str] | None = None, at: str | None = None) -> dict[str, Any]:
+    """Phases of one Sejm process from the identifiers its sources give (gi-legislative-lifecycle/1). `at`: from the links and
+    the linked records as GI knew them at that moment (a closed edition); `record` is then the process of that moment."""
+    links = store.links_from(record["canonical_id"], at=at)
+
+    def linked(canonical_id: str) -> dict[str, Any] | None:
+        return store.record(canonical_id) if at is None else store.record_at(canonical_id, at)
+
     # GI-I10: the public lifecycle must be computed from eligible inputs, including linked sources.
     # The unfiltered local API continues to use every link.
     if permitted is not None:
@@ -83,13 +88,13 @@ def process_lifecycle(store: SourceStore, record: Mapping[str, Any], *,
     government, government_ids = [], []
     for link in links:
         if link["relation"] == "HAS_GOVERNMENT_STAGE":
-            target = store.record(link["to_id"])
+            target = linked(link["to_id"])
             if target:
                 if permitted is None or target["source_id"] in permitted:
                     government.append(target)
             else:
                 government_ids.append(link["evidence"].get("value") or link["to_id"])
-    acts = [act for act in (store.record(link["to_id"]) for link in links if link["relation"] == "PUBLISHED_AS")
+    acts = [act for act in (linked(link["to_id"]) for link in links if link["relation"] == "PUBLISHED_AS")
             if act and (permitted is None or act["source_id"] in permitted)]
     votings = [{"canonical_id": link["to_id"], "stage": link["evidence"].get("stage"), "date": link["evidence"].get("date")}
                for link in links if link["relation"] == "DECIDED_IN_VOTING"]

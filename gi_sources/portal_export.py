@@ -4,7 +4,9 @@ Only sources whose rights allow public projection (ALLOW) AND that an owner deci
 GI-I10: tools/Build-CloudGiPackage.py takes it from the rights ledger, use public_display) are exported — NBP, anything
 REVIEW_REQUIRED and every source without such a decision stay out, and without any permitted source there is no export. For every
 series only the latest value and the one before it are exported (not the history), so the file stays small; the portal links to
-the official source for more. Events and cases come from the newsroom feed (VERIFIED only); the overview and the events of a
+the official source for more. An edition already closed is described as GI knew it at its cutoff (`window.until`): events, cases,
+values and phases alike; what was read later belongs to the next edition (V51-RUN-05). Only `sources` is the state at
+`generated_at`. Events and cases come from the newsroom feed (VERIFIED only); the overview and the events of a
 country are limited (newsroom.portal_projection), and `window` of index.json gives the numbers before the limit: cases_total and
 events_total (by country or area code). `legislation` lists the most recently changed Sejm processes (LEGISLATION_LIMIT); its
 `total` is the number of all of them, and `closure_date` of an item the day the Sejm closed the process (null: it did not, or
@@ -34,7 +36,7 @@ from .coverage import AREAS, country
 from .lifecycle import CONTRACT as LIFECYCLE_CONTRACT
 from .newsroom import build_feed, portal_projection, shown_time
 from .runner import coverage, freshness
-from .store import SourceStore, utc_text
+from .store import SourceStore, parse_utc, utc_text
 
 CONTRACT = "gi-portal-current/1"
 LEGISLATION_LIMIT = 40          # most recently changed Sejm processes in the portal file (index stays small)
@@ -84,10 +86,15 @@ def _build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, 
                         "freshness": freshness(state, adapter, now), "last_success_at": state.get("last_success_at"),
                         "coverage": coverage(state), "last_full_success_at": state.get("last_full_success_at"),   # V51 GI-068
                         "last_run_id": state.get("last_run_id"), "last_status": state.get("last_status")}
+    feed = build_feed(store, public, edition=edition or now.astimezone(WARSAW).date(), now=now, since_at=since_at)
+    # V51-RUN-05 (GIA-10): an export of a closed edition built again the next morning had the events of the cutoff next to
+    # values and phases read after it. None: the edition is still open, everything as of now.
+    at = feed["window"]["effective_until"] if feed["plan_status"] == "CUTOFF_REACHED" else None
+    unannounced = store.unannounced(at) if at else None
     countries: dict[str, dict[str, Any]] = {}
     marks = ",".join("?" * len(public)) or "''"
     for series in store.db.execute("SELECT * FROM series WHERE source_id IN (%s) ORDER BY series_id" % marks, tuple(public)):
-        latest = store.latest_observations(series["series_id"], 2)
+        latest = store.latest_observations(series["series_id"], 2, until=at, unannounced=unannounced)
         if not latest:
             continue
         geo = series["geo"]
@@ -114,7 +121,6 @@ def _build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, 
             target["regions"].setdefault(geo, []).append(entry)
         else:
             target["indicators"].append(entry)
-    feed = build_feed(store, public, edition=edition or now.astimezone(WARSAW).date(), now=now, since_at=since_at)
     # Only NEW events dated inside the edition window reach the portal; updates of older records stay in the editors' plan.
     events = {e["canonical_id"]: e for e in feed["events"] if e["verification"]["status"].startswith("VERIFIED") and e["source_id"] in public
               and e["change_kind"] == "NEW"}
@@ -125,7 +131,7 @@ def _build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, 
         if case["case_id"].startswith("gi-case:stat:"):
             public_cases.add(case["case_id"])
         elif any(item in events for item in case["items"]):
-            anchor = store.record(case["anchor"])
+            anchor = store.record(case["anchor"])         # only its source is read, the same at any moment
             if anchor is None or anchor["source_id"] in public:
                 public_cases.add(case["case_id"])
     # The limits and the totals count what this export may show. In the feed's own projection the lists were cut first and
@@ -146,11 +152,12 @@ def _build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, 
               "events_total": {geo: count["events"] for geo, count in projection["totals"]["countries"].items() if count["events"]}}
     legislation, processes = [], 0
     if "sejm-legislative-processes" in public:
-        processes = store.count_records("sejm_process", where="source_id=?", params=("sejm-legislative-processes",))
-        for row in store.records("sejm_process", order="COALESCE(source_updated_at, last_changed_at) DESC", limit=LEGISLATION_LIMIT):
+        processes, rows = _processes(store, at)
+        for row in rows:
             if row["source_id"] not in public:
                 continue
-            cycle = process_lifecycle(store, row, today=now.astimezone(WARSAW).date(), permitted=public.keys())
+            cycle = process_lifecycle(store, row, today=(parse_utc(at) if at else now).astimezone(WARSAW).date(),
+                                      permitted=public.keys(), at=at)
             for phase in cycle["phases"]:
                 if phase["source_id"] not in public:
                     phase["source_id"] = None
@@ -167,6 +174,21 @@ def _build_export(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, 
             "countries": {k: v for k, v in sorted(countries.items()) if k not in AREAS},
             "areas": {k: v for k, v in sorted(countries.items()) if k in AREAS},
             "companies": projection["companies"], "companies_note": projection["companies_note"]}
+
+
+def _processes(store: SourceStore, at: str | None) -> tuple[int, list[dict[str, Any]]]:
+    """(number of all Sejm processes, the LEGISLATION_LIMIT most recently changed ones); `at`: as known at that moment."""
+    source, order = "sejm-legislative-processes", "COALESCE(source_updated_at, last_changed_at) DESC"
+    if at is None:
+        return (store.count_records("sejm_process", where="source_id=?", params=(source,)),
+                store.records("sejm_process", order=order, limit=LEGISLATION_LIMIT))
+    rows = store.records("sejm_process", where="last_changed_at<=?", params=(at,), order=order, limit=LEGISLATION_LIMIT)
+    changed = store.db.execute("SELECT canonical_id FROM records WHERE record_type='sejm_process' AND last_changed_at>?", (at,))
+    earlier = [record for row in changed.fetchall() if (record := store.record_at(row[0], at))]
+    if earlier:
+        rows = sorted(rows + earlier, key=lambda row: row["source_updated_at"] or row["last_changed_at"], reverse=True)
+    return (store.count_records("sejm_process", where="source_id=? AND first_fetched_at<=?", params=(source, at)),
+            rows[:LEGISLATION_LIMIT])
 
 
 def write_export(result: dict[str, Any], out: Path, *, generation: int | None = None, snapshot: bool = False,

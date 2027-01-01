@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gi_sources import newsroom, portal_export
+from gi_sources.adapter import WARSAW
 from gi_sources.api import Api
 from gi_sources.lifecycle import SEJM_SOURCE, ELI_SOURCE
 from gi_sources.store import Link, Record, SourceStore
@@ -133,11 +134,15 @@ class LegislativeRights(Base):
         self.store.put_link(Link("sejm:10:process:1", "PUBLISHED_AS", "eli:DU/2026/1", {}), source_id=SEJM_SOURCE, now="2026-12-17T10:01:00Z")
         waiting = ("PUBLICATION", "CONFIRMED", "2026-12-16", "PENDING")
         in_force = ("IN_FORCE", "CONFIRMED", "2027-01-02", "CONFIRMED")
-        # Granicą jest północ w Polsce (23:00 UTC), a nie w Londynie.
+        # Granicą jest północ w Polsce (23:00 UTC), a nie w Londynie. V51-RUN-05 (GIA-10): eksport opisuje dzień swojego wydania,
+        # więc o dzień bieżący pyta wydanie bieżące; zamknięte wydanie z 17 XII także w styczniu mówi o stanie z 17 XII.
         for now, expected in ((datetime(2027, 1, 1, 22, 59, tzinfo=timezone.utc), waiting), (datetime(2027, 1, 1, 23, 0, tzinfo=timezone.utc), in_force),
                               (datetime(2027, 1, 9, 12, 0, tzinfo=timezone.utc), in_force)):
             with self.subTest(now=now):
-                exported = portal_export.build_export(self.store, self.adapters, now=now, edition=EDITION, permitted=self.SOURCES)["legislation"]["items"][0]
+                def export(edition):
+                    return portal_export.build_export(self.store, self.adapters, now=now, edition=edition, permitted=self.SOURCES)["legislation"]["items"][0]
+                exported, closed = export(now.astimezone(WARSAW).date()), export(EDITION)
+                self.assertEqual((closed["current_phase"], closed["phases"][-1]["state"]), ("PUBLICATION", "PENDING"))
                 api = Api(self.store.path, self.adapters, now=lambda: now)
                 listed = api.legislation_lifecycle(self.store, {})[0]["items"][0]
                 single = api.sejm_process(self.store, {}, "1")[0]["lifecycle"]
