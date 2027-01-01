@@ -1296,12 +1296,13 @@ class SejmInterpellations(_SejmBase):
             replies.append({"key": clean_text(reply.get("key"), 40),
                             "receipt_date": date_text(reply.get("receiptDate"), where + ".replies"),
                             "from": clean_text(reply.get("from"), 200),
-                            "prolongation": reply.get("prolongation") is True,
+                            # V51-RUN-11 (S2-196): no information stays None. It used to become False, that is "an answer".
+                            "prolongation": said if isinstance(said := reply.get("prolongation"), bool) else None,
                             "only_attachment": reply.get("onlyAttachment") is True,
                             "url": links_by_rel(reply).get("web-body") or links_by_rel(reply).get("body")})
-        answered = [reply for reply in replies if not reply["prolongation"]]
+        told = {reply["prolongation"] for reply in replies}
         cut: dict[str, int] = {}
-        status = "ANSWERED" if answered else ("PROLONGED" if replies else "AWAITING_REPLY")
+        status = "ANSWERED" if False in told else "UNKNOWN" if None in told else "PROLONGED" if replies else "AWAITING_REPLY"
         modified = require(item, "lastModified", str, where)
         rel = links_by_rel(item)
         api_url = "%s/term%d/interpellations/%d" % (API, term, number)

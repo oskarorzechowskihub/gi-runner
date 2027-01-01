@@ -891,7 +891,7 @@ class Api:
         limit, offset = self.page(query)
         where, params = [], []
         if query.get("status"):
-            if query["status"] not in ("ANSWERED", "PROLONGED", "AWAITING_REPLY"):
+            if query["status"] not in ("ANSWERED", "PROLONGED", "AWAITING_REPLY", "UNKNOWN"):     # UNKNOWN: S2-196
                 raise ApiError(400, "INVALID_STATUS")
             where.append("status=?")
             params.append(query["status"])
