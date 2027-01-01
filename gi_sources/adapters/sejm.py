@@ -574,11 +574,13 @@ class SejmProceedings(_SejmBase):
                         ctx.reject(where, error.code)
                         unread.append(self._committee_sitting_id(term, item))
                         continue
-                    if listed_on.setdefault(record.canonical_id, record.effective_from) != record.effective_from:
+                    if (listed_on.setdefault(record.canonical_id, record.effective_from) != record.effective_from
+                            or self._dated_before(ctx, record)):
                         # The source lists one committee number on two days at once (INF 306 on 1 and 4 XII 2026, eight
                         # runs in a row). One id for both made the record jump between the two sittings within every
                         # run (17 false revisions) and hid one of them from the schedule. The later day is kept as an
-                        # entry of its own, under the id with its date (GI-JEDEN-NUMER-DWA-DNI).
+                        # entry of its own, under the id with its date (GI-JEDEN-NUMER-DWA-DNI), also when the first day
+                        # is no longer listed.
                         record = dataclasses.replace(record, canonical_id=record.canonical_id + ":" + record.effective_from,
                                                      source_record_id=record.source_record_id + "/" + record.effective_from)
                         ctx.notes.setdefault("committee_number_on_two_days", []).append(record.canonical_id)
@@ -588,6 +590,17 @@ class SejmProceedings(_SejmBase):
                     days[day] = {"at": ctx.now_text(), **({"unread": unread} if unread else {})}
                     ctx.set_checkpoint(COMMITTEE_DAYS, days)
         self._empty_days(ctx, empty, listed)
+
+    @staticmethod
+    def _dated_before(ctx: RunContext, record: Record) -> bool:
+        """V51-RUN-04 (GIA-09): this committee number was already stored for two days, and the plain id holds another day.
+        When the first day left the window, the later sitting took the plain id over: a false correction 1 -> 4 XII, the
+        sitting of 1 XII gone from its day and the one of 4 XII stored twice. A number used once that only changes its date
+        is a sitting moved by the source, under its own id as before."""
+        plain = ctx.store.db.execute("SELECT effective_from FROM records WHERE canonical_id=?", (record.canonical_id,)).fetchone()
+        return bool(plain and plain[0] != record.effective_from and ctx.store.db.execute(
+            "SELECT 1 FROM records WHERE canonical_id>? AND canonical_id<? LIMIT 1",         # ';' follows ':' in ASCII
+            (record.canonical_id + ":", record.canonical_id + ";")).fetchone())
 
     def _empty_days(self, ctx: RunContext, empty: Mapping[str, int], listed: bool) -> None:
         """V51-RUN-02 (GIA-02): a day whose list of committee sittings became empty. Its sittings were cancelled or moved,
