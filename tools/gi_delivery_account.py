@@ -61,7 +61,7 @@ def read_edition(folder):
     window, rights = package['window'], package.get('rights_catalog_status')
     return {
         'edition': folder.name, 'generation': manifest.get('gi_generation'), 'since': window['since'], 'until': window['until'],
-        'cases': len(package['cases']), 'events': len(package['events']), 'statistics': len(package['statistics']),
+        'cases': len(package['cases']), 'events': len(package['events']), 'statistics': len(package['statistics']['releases']),
         'ready': ready is not None, 'rights': (rights or {}).get('status') if isinstance(rights, dict) else rights,
         'problems': problems, '_events': [event['canonical_id'] for event in package['events']],
         '_gaps': {gap['source_id']: gap for gap in package.get('source_gaps') or []},

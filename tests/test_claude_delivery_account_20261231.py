@@ -14,7 +14,7 @@ SPEC.loader.exec_module(tool)
 def deliver(root, day, since, until, generation=1, gaps=(), events=('a',), ready=True, published=False):
     folder = root / day
     folder.mkdir()
-    package = json.dumps({'edition_date': day, 'window': {'since': since, 'until': until}, 'cases': [], 'statistics': [],
+    package = json.dumps({'edition_date': day, 'window': {'since': since, 'until': until}, 'cases': [], 'statistics': {'releases': [{}, {}], 'revisions_not_news': [], 'older_periods_backfilled': 0},
                           'events': [{'canonical_id': item, 'title': 'TAJNY TYTUŁ'} for item in events],
                           'source_gaps': [{'source_id': item, 'last_status': 'FAILED_RATE_LIMITED', 'last_success_at': since} for item in gaps],
                           'rights_catalog_status': {'status': 'PINNED'}}).encode()
@@ -55,6 +55,7 @@ def test_ciag_bez_przerwy_i_bez_udawanego_odbioru(root):
     assert [(o['source_id'], o['editions'], o['recovered_in']) for o in result['source_outages']] == [('zrodlo-a', 2, '2026-12-12'), ('zrodlo-b', 2, None)]
     assert (result['open_outages'], result['source_gap_entries']) == (['zrodlo-b'], 4)
     assert (result['unique_events'], result['event_entries'], result['other_folders']) == (3, 5, ['NAJNOWSZY'])
+    assert [row['statistics'] for row in result['rows']] == [2, 2, 2]
     assert 'TAJNY' not in json.dumps(result, ensure_ascii=False)
 
 
