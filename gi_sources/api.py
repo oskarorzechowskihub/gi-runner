@@ -833,11 +833,14 @@ class Api:
         phase = query.get("phase")
         if phase and phase not in LIFECYCLE_LABELS:
             raise ApiError(400, "INVALID_PHASE")
-        rows = store.records("sejm_process", order="COALESCE(source_updated_at, last_changed_at) DESC", limit=400)
-        # A phase filter needs every cycle. Otherwise only expand the visible page.
-        total = len(rows)
-        if not phase:
-            rows = rows[offset:offset + limit]
+        # V51-RUN-08: the list read the newest 400 processes, so the 401st was on no page and `total` stayed at 400.
+        order = "COALESCE(source_updated_at, last_changed_at) DESC, canonical_id"
+        total = store.count_records("sejm_process")
+        if phase:       # needs every cycle: one process at a time, the whole records need not fit in memory
+            keys = store.db.execute("SELECT canonical_id FROM records WHERE record_type='sejm_process' ORDER BY " + order).fetchall()
+            rows = (record for key in keys if (record := store.record(key[0])))
+        else:           # only expand the visible page
+            rows = store.records("sejm_process", order=order, limit=limit, offset=offset)
         items = []
         for row in rows:
             cycle = process_lifecycle(store, row, today=self.today())

@@ -160,12 +160,12 @@ class ListPages(Reading):
 
         def page(offset, limit=3, **query):
             code, body = self.api.get(LIFECYCLE, dict(query, limit=str(limit), offset=str(offset)))
-            self.assertEqual((code, body["data"]["total"]), (200, 400))
+            self.assertEqual((code, body["data"]["total"]), (200, 401))      # V51-RUN-08: bez obcięcia do 400
             return body["data"]["items"]
 
         with mock.patch.object(api_module, "process_lifecycle", wraps=api_module.process_lifecycle) as expand:
-            last = page(399)
-            self.assertEqual((len(last), page(400), expand.call_count), (1, [], 1))
+            last = page(400)
+            self.assertEqual((len(last), page(401), expand.call_count), (1, [], 1))
         phase = last[0]["current_phase"]
         everything = [item for offset in (0, 200) for item in page(offset, 200, phase=phase)]
         self.assertEqual([item for offset in (0, 200) for item in page(offset, 200)], everything)
