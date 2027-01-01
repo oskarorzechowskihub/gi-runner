@@ -188,7 +188,7 @@ def _category_index(data: Any, dim: str) -> dict[str, Any] | None:
 
 class EurostatHicpEuroArea(SourceAdapter):
     source_id = "eurostat-hicp-euro-area"
-    title = "Eurostat — HICP strefy euro (ECOICOP 2)"
+    title = "Eurostat — HICP strefy euro, 20 państw (ECOICOP 2)"
     publisher = "Eurostat"
     homepage = "https://ec.europa.eu/eurostat/databrowser/view/prc_hicp_minr/default/table"
     documentation_url = "https://ec.europa.eu/eurostat/web/user-guides/data-browser/api-data-access/api-getting-started/api"
@@ -200,10 +200,13 @@ class EurostatHicpEuroArea(SourceAdapter):
                     note="Catalog V4: ALLOW for EA20/TOTAL HICP only; structured values, raw bodies not stored.")
     schedule = SchedulePolicy(interval_seconds=12 * 3600, freshness_seconds=5 * 86400)
     limits = Limits(minimum_interval_seconds=1.0, timeout_seconds=40.0, max_requests_per_run=2, max_response_bytes=2_000_000)
+    # V51-RUN-07 (GIA-12): EA20 is the euro area of 2023–2025. Bulgaria adopted the euro on 2026-01-01, so since then "the euro
+    # area" alone names a different set of countries than these numbers cover. The rights entry allows EA20 only: another
+    # aggregate (EA21, EA) needs the owner's entry first and, having another meaning, its own series_id.
     UNITS = {
-        "I25": ("INDEX", "indeks, 2025=100", "HICP strefy euro, indeks (2025=100)"),
-        "RCH_A": ("YOY_CHANGE_PCT", "% r/r", "HICP strefy euro, zmiana r/r"),
-        "RCH_M": ("MOM_CHANGE_PCT", "% m/m", "HICP strefy euro, zmiana m/m"),
+        "I25": ("INDEX", "indeks, 2025=100", "HICP strefy euro (20 państw, bez Bułgarii), indeks (2025=100)"),
+        "RCH_A": ("YOY_CHANGE_PCT", "% r/r", "HICP strefy euro (20 państw, bez Bułgarii), zmiana r/r"),
+        "RCH_M": ("MOM_CHANGE_PCT", "% m/m", "HICP strefy euro (20 państw, bez Bułgarii), zmiana m/m"),
     }
     observation_dates = "DATASET"          # GI-I36: `updated` dates the whole dataset, not each month's value
 
@@ -215,7 +218,8 @@ class EurostatHicpEuroArea(SourceAdapter):
         return Series(series_id=f"eurostat:prc_hicp_minr:EA20:TOTAL:{unit}", source_id=self.source_id,
                       source_series_key=f"prc_hicp_minr/M.{unit}.TOTAL.EA20", name=name, unit=label, frequency="M", geo="EA20",
                       measure=measure, seasonal_adjustment="NSA", price_basis="NOT_APPLICABLE", source_url=EUROSTAT_API,
-                      definition="Zharmonizowany wskaźnik cen konsumpcyjnych, klasyfikacja ECOICOP ver. 2 (od 2026), wszystkie pozycje.",
+                      definition="Zharmonizowany wskaźnik cen konsumpcyjnych, klasyfikacja ECOICOP ver. 2 (od 2026), wszystkie pozycje. "
+                                 "Strefa euro w składzie z lat 2023–2025 (EA20), bez Bułgarii, która przyjęła euro 1 stycznia 2026 r.",
                       metadata=metadata)
 
     def run(self, ctx: RunContext) -> None:

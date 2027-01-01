@@ -168,6 +168,11 @@ CREATE TRIGGER IF NOT EXISTS link_periods_fixed BEFORE UPDATE ON link_periods
  BEGIN SELECT RAISE(ABORT,'APPEND_ONLY'); END;
 """
 
+# V51-RUN-02 (GIA-02): checkpoint of sejm-proceedings, {day: {"at": UTC time of the last whole list of the day's committee
+# sittings, "unread": [ids of its rows GI could not read], "doubt": time of the first answer that may mean "no sittings"}}.
+# Written by adapters/sejm.py, read by still_listed. A store from before has none.
+COMMITTEE_DAYS = "committee_days"
+
 # 1 for a REVISED change (table changes AS c) recorded when GI read the source with another parser than before:
 # the difference is then no evidence that the source changed the document.
 # A revision is a reread when the record's previous reading came from another parser version. Since GI-ODCZYT-BEZ-ZMIAN the
@@ -1085,10 +1090,14 @@ class SourceStore:
         listed). The old record stays in the store as history, but it is not a current date. Absence is taken only from
         evidence: a later listing that did not repeat the entry (1 h margin for the order of puts within one run).
         Committee sittings are listed one request per day, so a later refresh of another sitting of the same day is that
-        evidence; a day whose listing was not fetched again keeps its entries."""
+        evidence; a day whose listing was not fetched again keeps its entries. V51-RUN-02 (GIA-02): a day that lost all its
+        sittings refreshes nothing, so the source notes when it read the list of each day (COMMITTEE_DAYS); that moment
+        comes first, and a row it could not read is an entry still listed. Without the note: the rule above alone."""
         if record["record_type"] == "sejm_committee_sitting":
-            latest = self.db.execute("SELECT MAX(last_fetched_at) FROM records WHERE record_type=? AND effective_from=?",
-                                     (record["record_type"], record["effective_from"])).fetchone()[0]
+            day = (self.checkpoint(record["source_id"], COMMITTEE_DAYS) or {}).get(record["effective_from"]) or {}
+            if any((record["canonical_id"] + ":").startswith(row + ":") for row in day.get("unread", ())):
+                return True
+            latest = day.get("at") or self.committee_day_refreshed(record["effective_from"])
         else:
             # GI-052: evidence of a whole listing = a complete run (OK, OK_NO_CHANGE). A PARTIAL run counts as a success
             # in source_state, but it may have stopped before it refreshed every entry. Stores without a run journal
@@ -1113,6 +1122,11 @@ class SourceStore:
                                         (record["record_type"], record["source_id"], since, latest)).fetchone()
             return refreshed is None
         return False
+
+    def committee_day_refreshed(self, day: str | None) -> str | None:
+        """When a listing last gave any committee sitting of this day."""
+        return self.db.execute("SELECT MAX(last_fetched_at) FROM records WHERE record_type='sejm_committee_sitting' "
+                               "AND effective_from=?", (day,)).fetchone()[0]
 
     def count_records(self, record_type: str, *, where: str = "", params: Sequence[Any] = ()) -> int:
         sql = "SELECT COUNT(*) FROM records WHERE record_type=?" + (" AND " + where if where else "")
