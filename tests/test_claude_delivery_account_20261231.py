@@ -1,10 +1,12 @@
 """Rozliczenie dostaw: całość plików, ciągłość okien, luki źródeł i brak udawanego potwierdzenia odbioru. Dane zmyślone."""
+from contextlib import redirect_stdout
 from hashlib import sha256
 import importlib.util
+import io
 import json
 from pathlib import Path
-
-import pytest
+import tempfile
+import unittest
 
 SPEC = importlib.util.spec_from_file_location('gi_delivery_account', Path(__file__).parents[1] / 'tools' / 'gi_delivery_account.py')
 tool = importlib.util.module_from_spec(SPEC)
@@ -38,59 +40,68 @@ def run(root, *args):
     return code, json.loads(target.read_text(encoding='utf-8')) if target.exists() else None
 
 
-@pytest.fixture
-def root(tmp_path):
-    (tmp_path / 'dostawy').mkdir()
-    return tmp_path / 'dostawy'
+class DeliveryAccount(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name) / 'dostawy'
+        self.root.mkdir()
+
+    def test_ciag_bez_przerwy_i_bez_udawanego_odbioru(self):
+        root = self.root
+        deliver(root, '2026-12-10', at(9), at(10), 1, gaps=['zrodlo-a'], events=('a', 'b'))
+        deliver(root, '2026-12-11', at(10), at(11), 2, gaps=['zrodlo-a', 'zrodlo-b'], events=('b', 'c'))
+        deliver(root, '2026-12-12', at(11), at(12), 3, gaps=['zrodlo-b'])
+        (root / 'NAJNOWSZY').mkdir()
+        code, result = run(root)
+        assert code == 0 and result['problems'] == []
+        assert (result['editions'], result['complete'], result['ready_receipts'], result['recipient_confirmation']) == (3, 3, 3, 'NOT_RECORDED')
+        assert [(o['source_id'], o['editions'], o['recovered_in']) for o in result['source_outages']] == [('zrodlo-a', 2, '2026-12-12'), ('zrodlo-b', 2, None)]
+        assert (result['open_outages'], result['source_gap_entries']) == (['zrodlo-b'], 4)
+        assert (result['unique_events'], result['event_entries'], result['other_folders']) == (3, 5, ['NAJNOWSZY'])
+        assert [row['statistics'] for row in result['rows']] == [2, 2, 2]
+        assert 'TAJNY' not in json.dumps(result, ensure_ascii=False)
+
+    def test_ta_sama_luka_po_powrocie_to_nowa_przerwa(self):
+        root = self.root
+        for day, gaps in ((10, ['x']), (11, []), (12, ['x'])):
+            deliver(root, f'2026-12-{day}', at(day - 1), at(day), day, gaps=gaps)
+        assert [(o['first'], o['recovered_in']) for o in run(root)[1]['source_outages']] == [('2026-12-10', '2026-12-11'), ('2026-12-12', None)]
+
+    def test_przerwa_w_czasie_jest_bledem_a_pominiety_dzien_moze_byc_pokryty(self):
+        root = self.root
+        deliver(root, '2026-12-10', at(9), at(10), 1)
+        deliver(root, '2026-12-12', at(10), at(12), 2)
+        code, result = run(root)
+        assert code == 0 and result['days_without_folder'] == [{'date': '2026-12-11', 'covered_by': '2026-12-12'}]
+        deliver(root, '2026-12-14', at(13, '09:00'), at(14), 3)
+        code, result = run(root)
+        assert code == 1 and [(b['before'], b['hours']) for b in result['time_breaks']] == [('2026-12-14', 13.25)]
+        assert result['days_without_folder'][1] == {'date': '2026-12-13', 'covered_by': None}
+        assert run(root, '--since', '2026-12-14')[0] == 0
+
+    def test_zmieniony_plik_jest_wykryty(self):
+        root = self.root
+        for name, problem in (('GI_PAKIET.json', 'FILE_CHANGED GI_PAKIET.json'), ('MANIFEST.json', 'READY_MISMATCH')):
+            with self.subTest(plik=name):
+                other = root / name.partition('.')[0]
+                other.mkdir()
+                changed = deliver(other, '2026-12-10', at(9), at(10)) / name
+                changed.write_bytes(changed.read_bytes() + b' ')
+                code, result = run(other)
+                assert code == 1 and result['problems'] == ['2026-12-10 ' + problem]
+
+    def test_publikacja_cofnieta_generacja_i_nieczytelny_folder(self):
+        root = self.root
+        deliver(root, '2026-12-10', at(9), at(10), 5)
+        deliver(root, '2026-12-11', at(10), at(11), 4, published=True)
+        assert run(root)[1]['problems'] == ['2026-12-11 NOT_PRIVATE_PROPOSAL', 'GENERATION_NOT_RISING']
+        (root / '2026-12-11' / 'GI_PAKIET.json').write_text('{')
+        with redirect_stdout(io.StringIO()) as out:
+            assert tool.main(['--dir', str(root)]) == 1
+        assert 'nie da się odczytać' in out.getvalue()
+        assert tool.main(['--dir', str(root), '--since', '2027-01-01']) == 2
 
 
-def test_ciag_bez_przerwy_i_bez_udawanego_odbioru(root):
-    deliver(root, '2026-12-10', at(9), at(10), 1, gaps=['zrodlo-a'], events=('a', 'b'))
-    deliver(root, '2026-12-11', at(10), at(11), 2, gaps=['zrodlo-a', 'zrodlo-b'], events=('b', 'c'))
-    deliver(root, '2026-12-12', at(11), at(12), 3, gaps=['zrodlo-b'])
-    (root / 'NAJNOWSZY').mkdir()
-    code, result = run(root)
-    assert code == 0 and result['problems'] == []
-    assert (result['editions'], result['complete'], result['ready_receipts'], result['recipient_confirmation']) == (3, 3, 3, 'NOT_RECORDED')
-    assert [(o['source_id'], o['editions'], o['recovered_in']) for o in result['source_outages']] == [('zrodlo-a', 2, '2026-12-12'), ('zrodlo-b', 2, None)]
-    assert (result['open_outages'], result['source_gap_entries']) == (['zrodlo-b'], 4)
-    assert (result['unique_events'], result['event_entries'], result['other_folders']) == (3, 5, ['NAJNOWSZY'])
-    assert [row['statistics'] for row in result['rows']] == [2, 2, 2]
-    assert 'TAJNY' not in json.dumps(result, ensure_ascii=False)
-
-
-def test_ta_sama_luka_po_powrocie_to_nowa_przerwa(root):
-    for day, gaps in ((10, ['x']), (11, []), (12, ['x'])):
-        deliver(root, f'2026-12-{day}', at(day - 1), at(day), day, gaps=gaps)
-    assert [(o['first'], o['recovered_in']) for o in run(root)[1]['source_outages']] == [('2026-12-10', '2026-12-11'), ('2026-12-12', None)]
-
-
-def test_przerwa_w_czasie_jest_bledem_a_pominiety_dzien_moze_byc_pokryty(root):
-    deliver(root, '2026-12-10', at(9), at(10), 1)
-    deliver(root, '2026-12-12', at(10), at(12), 2)
-    code, result = run(root)
-    assert code == 0 and result['days_without_folder'] == [{'date': '2026-12-11', 'covered_by': '2026-12-12'}]
-    deliver(root, '2026-12-14', at(13, '09:00'), at(14), 3)
-    code, result = run(root)
-    assert code == 1 and [(b['before'], b['hours']) for b in result['time_breaks']] == [('2026-12-14', 13.25)]
-    assert result['days_without_folder'][1] == {'date': '2026-12-13', 'covered_by': None}
-    assert run(root, '--since', '2026-12-14')[0] == 0
-
-
-@pytest.mark.parametrize('damage, problem', [
-    (lambda folder: (folder / 'GI_PAKIET.json').write_bytes((folder / 'GI_PAKIET.json').read_bytes() + b' '), 'FILE_CHANGED GI_PAKIET.json'),
-    (lambda folder: (folder / 'MANIFEST.json').write_bytes((folder / 'MANIFEST.json').read_bytes() + b' '), 'READY_MISMATCH'),
-])
-def test_zmieniony_plik_jest_wykryty(root, damage, problem):
-    damage(deliver(root, '2026-12-10', at(9), at(10)))
-    code, result = run(root)
-    assert code == 1 and result['problems'] == ['2026-12-10 ' + problem]
-
-
-def test_publikacja_cofnieta_generacja_i_nieczytelny_folder(root, capsys):
-    deliver(root, '2026-12-10', at(9), at(10), 5)
-    deliver(root, '2026-12-11', at(10), at(11), 4, published=True)
-    assert run(root)[1]['problems'] == ['2026-12-11 NOT_PRIVATE_PROPOSAL', 'GENERATION_NOT_RISING']
-    (root / '2026-12-11' / 'GI_PAKIET.json').write_text('{')
-    assert tool.main(['--dir', str(root)]) == 1 and 'nie da się odczytać' in capsys.readouterr().out
-    assert tool.main(['--dir', str(root), '--since', '2027-01-01']) == 2
+if __name__ == '__main__':
+    unittest.main()
