@@ -83,6 +83,11 @@ nie zatrzymuje pozostałych.
 Zgłoszenie jest publiczne, więc zawiera wyłącznie czasy, identyfikatory przebiegów, rozmiary i kody — bez adresów
 usług, sekretów i danych osobowych.
 
+Lista przebiegów z GitHuba bywa chwilowo pusta albo niepełna mimo kodu 200: 30 XII 2026 15:31Z oddał zero przebiegów cyklu
+i dostawy (54 min wcześniej i w następnym sprawdzeniu były wszystkie), co otworzyło dwa fałszywe zgłoszenia (208 i 209). Dlatego lista
+krótsza, niż zapowiada jej własne `total_count`, oraz lista pusta są pytane ponownie (LIST_WAITS), a dalej sprzeczna odpowiedź to błąd
+odczytu (ostrzeżenie w logu), nie zero przebiegów. Prawdziwy brak dostawy nadal daje alarm: potwierdza go lista bez zakresu czasu.
+
 Kod wyjścia jest zawsze 0 (także przy błędzie API): wynik przebiegu cyklu decyduje o dostawie
 (`workflow_run`), więc alarm nie może jej zablokować. Błąd samego alarmu trafia do logu jako ostrzeżenie.
 
@@ -145,6 +150,7 @@ CYCLE_CHUNK = timedelta(days=7)
 MAX_CYCLE_PAGES = 10            # GitHub oddaje najwyżej 1000 przebiegów na zapytanie; 7 dni to ok. 700
 MAX_CAUSE_LOOKUPS = 12          # logi nieudanych cykli z 24 h: zwykle 0–9, w najgorszej dobie (19 XII 2026) 21
 CONTINUITY_DEADLINE_S = 75        # od startu narzędzia: zadanie ma 2 min, a pomiar nie może doprowadzić do przerwania przebiegu
+LIST_WAITS = (2, 6)             # s; ponowienia pustej albo niepełnej listy przebiegów: najwyżej 8 s na listę, zadanie ma 2 min
 FAILED_JOB = ('failure', 'timed_out')   # 'cancelled' to ręczne przerwanie, nie awaria
 
 
@@ -841,9 +847,26 @@ class GitHub:
     def job_log(self, job_id):
         return self.fetch('GET', f'/repos/{self.repo}/actions/jobs/{int(job_id)}/logs').decode('utf-8', 'replace')
 
+    def run_page(self, workflow, query, before=0):
+        """Strona listy przebiegów zgodna z jej własnym `total_count`; `before` = ile przebiegów oddały poprzednie strony.
+        Pusta pierwsza strona wraca dopiero po ponowieniach: to, czy naprawdę nic nie ma, rozstrzyga pytający."""
+        for wait in (*LIST_WAITS, None):
+            result = self.call('GET', f'/repos/{self.repo}/actions/workflows/{workflow}/runs?branch=main{query}')
+            items, total = result.get('workflow_runs') or [], result.get('total_count')
+            short = len(items) < 100 and isinstance(total, int) and not before <= total <= before + len(items)
+            if not short and (items or before):
+                return items
+            if wait is not None:
+                clock.sleep(wait)
+        if short:
+            raise ValueError(f'Niepełna lista przebiegów: {before + len(items)} z {total}')
+        return items
+
     def runs(self):
-        result = self.call('GET', f'/repos/{self.repo}/actions/workflows/{WORKFLOW}/runs?branch=main&per_page=100')
-        return result.get('workflow_runs') or []
+        items = self.run_page(WORKFLOW, '&per_page=100')
+        if not items:       # to sprawdzenie samo jest przebiegiem gi.yml na main, więc lista bez żadnego przebiegu jest nieprawdziwa
+            raise ValueError('Pusta lista przebiegów cyklu')
+        return items
 
     def delivery_runs(self, since, until):
         """Przebiegi dostawy z zakresu czasu, wszystkie strony: każdy cykl tworzy przebieg dostawy (zwykle pominięty),
@@ -851,13 +874,19 @@ class GitHub:
         created = quote(f'{iso(since)}..{iso(until)}', safe='')
         found = []
         for page in range(1, MAX_RUN_PAGES + 1):
-            result = self.call('GET', f'/repos/{self.repo}/actions/workflows/{DELIVERY_WORKFLOW}/runs'
-                                      f'?branch=main&created={created}&per_page=100&page={page}')
-            items = result.get('workflow_runs') or []
+            items = self.run_page(DELIVERY_WORKFLOW, f'&created={created}&per_page=100&page={page}', len(found))
             found += items
             if len(items) < 100:
+                if not found:
+                    self.confirm_no_delivery_runs(since)
                 return found
         raise ValueError('Za dużo przebiegów dostawy w oknie wydania')
+
+    def confirm_no_delivery_runs(self, since):
+        """Zero przebiegów w oknie jest prawdziwe tylko wtedy, gdy najnowszy przebieg dostawy w ogóle jest sprzed okna."""
+        newest = self.run_page(DELIVERY_WORKFLOW, '&per_page=100')
+        if not newest or max(parse_time(item['created_at']) for item in newest) >= since:
+            raise ValueError('Sprzeczna lista przebiegów dostawy')
 
     def cycle_runs(self, since, until):
         """Wszystkie przebiegi z okresu: po CYCLE_CHUNK, bo GitHub oddaje najwyżej 1000 na zapytanie; części naraz, bo po kolei trwa to 40 s."""
@@ -866,14 +895,15 @@ class GitHub:
             spans.append((since, min(until, since + CYCLE_CHUNK)))
             since = spans[-1][1]
         with ThreadPoolExecutor(max_workers=len(spans) or 1) as pool:
-            return list({item['id']: item for part in pool.map(self.cycle_runs_part, spans) for item in part}.values())
+            found = list({item['id']: item for part in pool.map(self.cycle_runs_part, spans) for item in part}.values())
+        if not found:
+            raise ValueError('Pusta lista przebiegów cyklu w oknie pomiaru')
+        return found
 
     def cycle_runs_part(self, span):
         created, found = quote(f'{iso(span[0])}..{iso(span[1])}', safe=''), []
         for page in range(1, MAX_CYCLE_PAGES + 1):
-            result = self.call('GET', f'/repos/{self.repo}/actions/workflows/{WORKFLOW}/runs'
-                                      f'?branch=main&created={created}&per_page=100&page={page}')
-            items = result.get('workflow_runs') or []
+            items = self.run_page(WORKFLOW, f'&created={created}&per_page=100&page={page}', len(found))
             found += items                                  # nowy cykl w trakcie odczytu przesuwa strony: powtórzenia usuwa cycle_runs
             if len(items) < 100:
                 return found

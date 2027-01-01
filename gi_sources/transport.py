@@ -500,11 +500,14 @@ class HttpClient:
         self.answered_hosts: set[str] = set()
         self._last_request: float | None = None
 
+    def _pause(self) -> float:
+        """Seconds the next request still has to wait for the minimum interval (0 or less: none)."""
+        return 0.0 if self._last_request is None else self.minimum_interval_seconds - (self.monotonic() - self._last_request)
+
     def _pace(self) -> None:
-        if self._last_request is not None:
-            remaining = self.minimum_interval_seconds - (self.monotonic() - self._last_request)
-            if remaining > 0:
-                self.sleeper(remaining)
+        remaining = self._pause()
+        if remaining > 0:
+            self.sleeper(remaining)
 
     def _report(self, url: str, requested_at: float, attempt: int, started: float, *, status: int | None,
                 outcome: str, body: bytes | None = None, headers: Mapping[str, str] | None = None,
@@ -543,6 +546,10 @@ class HttpClient:
         current = url
         for _hop in range(self.max_redirects + 1):
             validate_url(current, self.allowed_hosts)
+            # V51-RUN-09: a hop for which the attempt has no time left is not sent, so it is not charged to the run either:
+            # runs.requests stays the number of receipts (audit_export.retry_counts reads any difference as lost evidence).
+            if attempt_deadline is not None and attempt_deadline - self.monotonic() <= max(self._pause(), 0.0):
+                raise TransportError("TIMEOUT", transient=True)
             if self.budget is not None:
                 self.budget.take(retry=attempt > 1)   # every hop of a repeated attempt is a retry
             self._pace()
@@ -550,9 +557,7 @@ class HttpClient:
                 attempt_deadline = self.monotonic() + timeout_seconds
                 hop_timeout = timeout_seconds
             else:
-                hop_timeout = attempt_deadline - self.monotonic()
-                if hop_timeout <= 0:
-                    raise TransportError("TIMEOUT", transient=True)
+                hop_timeout = max(attempt_deadline - self.monotonic(), 0.001)    # a wait that overslept: sent and reported, then TIMEOUT
             cap = limit if self.budget is None else min(limit, self.budget.bytes_left)
             requested_at = self.clock()
             started = self.monotonic()

@@ -72,9 +72,14 @@ def matches(text: str | None, needle: str) -> bool:
 
 
 def process_lifecycle(store: SourceStore, record: Mapping[str, Any], *,
-                      today: date, permitted: Collection[str] | None = None) -> dict[str, Any]:
-    """Phases of one Sejm process from the identifiers its sources give (gi-legislative-lifecycle/1)."""
-    links = store.links_from(record["canonical_id"])
+                      today: date, permitted: Collection[str] | None = None, at: str | None = None) -> dict[str, Any]:
+    """Phases of one Sejm process from the identifiers its sources give (gi-legislative-lifecycle/1). `at`: from the links and
+    the linked records as GI knew them at that moment (a closed edition); `record` is then the process of that moment."""
+    links = store.links_from(record["canonical_id"], at=at)
+
+    def linked(canonical_id: str) -> dict[str, Any] | None:
+        return store.record(canonical_id) if at is None else store.record_at(canonical_id, at)
+
     # GI-I10: the public lifecycle must be computed from eligible inputs, including linked sources.
     # The unfiltered local API continues to use every link.
     if permitted is not None:
@@ -83,13 +88,13 @@ def process_lifecycle(store: SourceStore, record: Mapping[str, Any], *,
     government, government_ids = [], []
     for link in links:
         if link["relation"] == "HAS_GOVERNMENT_STAGE":
-            target = store.record(link["to_id"])
+            target = linked(link["to_id"])
             if target:
                 if permitted is None or target["source_id"] in permitted:
                     government.append(target)
             else:
                 government_ids.append(link["evidence"].get("value") or link["to_id"])
-    acts = [act for act in (store.record(link["to_id"]) for link in links if link["relation"] == "PUBLISHED_AS")
+    acts = [act for act in (linked(link["to_id"]) for link in links if link["relation"] == "PUBLISHED_AS")
             if act and (permitted is None or act["source_id"] in permitted)]
     votings = [{"canonical_id": link["to_id"], "stage": link["evidence"].get("stage"), "date": link["evidence"].get("date")}
                for link in links if link["relation"] == "DECIDED_IN_VOTING"]
@@ -806,8 +811,9 @@ class Api:
                          "identifier": act_id.removeprefix("eli:"), "date": act["published_at"] if act else None,
                          "record": brief(act) if act else None, "evidence": link["evidence"]})
             if act:
-                axis.append({"step": "ENTRY_INTO_FORCE", "state": "CONFIRMED" if act["effective_from"] else "NOT_STATED_IN_SOURCE",
-                             "date": act["effective_from"], "identifier": act_id.removeprefix("eli:"),
+                starts = act["effective_from"]           # R52-GI-163: announced in advance, in force only from that day
+                state = "NOT_STATED_IN_SOURCE" if not starts else "PENDING" if starts > self.today().isoformat() else "CONFIRMED"
+                axis.append({"step": "ENTRY_INTO_FORCE", "state": state, "date": starts, "identifier": act_id.removeprefix("eli:"),
                              "note": act["payload"].get("comments")})
         if not published:
             axis.append({"step": "PUBLICATION", "state": "NOT_PUBLISHED_OR_UNRESOLVED", "identifier": None, "date": None})
@@ -827,11 +833,14 @@ class Api:
         phase = query.get("phase")
         if phase and phase not in LIFECYCLE_LABELS:
             raise ApiError(400, "INVALID_PHASE")
-        rows = store.records("sejm_process", order="COALESCE(source_updated_at, last_changed_at) DESC", limit=400)
-        # A phase filter needs every cycle. Otherwise only expand the visible page.
-        total = len(rows)
-        if not phase:
-            rows = rows[offset:offset + limit]
+        # V51-RUN-08: the list read the newest 400 processes, so the 401st was on no page and `total` stayed at 400.
+        order = "COALESCE(source_updated_at, last_changed_at) DESC, canonical_id"
+        total = store.count_records("sejm_process")
+        if phase:       # needs every cycle: one process at a time, the whole records need not fit in memory
+            keys = store.db.execute("SELECT canonical_id FROM records WHERE record_type='sejm_process' ORDER BY " + order).fetchall()
+            rows = (record for key in keys if (record := store.record(key[0])))
+        else:           # only expand the visible page
+            rows = store.records("sejm_process", order=order, limit=limit, offset=offset)
         items = []
         for row in rows:
             cycle = process_lifecycle(store, row, today=self.today())
@@ -882,7 +891,7 @@ class Api:
         limit, offset = self.page(query)
         where, params = [], []
         if query.get("status"):
-            if query["status"] not in ("ANSWERED", "PROLONGED", "AWAITING_REPLY"):
+            if query["status"] not in ("ANSWERED", "PROLONGED", "AWAITING_REPLY", "UNKNOWN"):     # UNKNOWN: S2-196
                 raise ApiError(400, "INVALID_STATUS")
             where.append("status=?")
             params.append(query["status"])

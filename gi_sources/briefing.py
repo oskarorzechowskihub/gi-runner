@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
@@ -77,9 +78,51 @@ def _lists(w: Mapping[str, str]) -> dict[str, tuple[str, str | None, str, tuple,
     }
 
 
-_STEPS = ("FROM records r, json_each(r.payload_json,'$.stages') s WHERE r.record_type='sejm_process' "
-          "AND json_extract(s.value,'$.date')>=? AND json_extract(s.value,'$.date')<=? AND json_extract(s.value,'$.depth')=0")
-_STEPS_ORDER = " ORDER BY day, r.canonical_id, CAST(s.key AS INTEGER)"
+# processes with a stage dated from the first to the second day, and those changed after the third parameter (the cutoff)
+_STEPS = ("SELECT r.canonical_id, r.source_id FROM records r WHERE r.record_type='sejm_process' AND (EXISTS (SELECT 1 FROM "
+          "json_each(r.payload_json,'$.stages') s WHERE json_extract(s.value,'$.date')>=? AND json_extract(s.value,'$.date')<=?) "
+          "OR r.last_changed_at>?) ORDER BY r.canonical_id")
+
+
+def _stage(stage: Mapping[str, Any]) -> tuple[Any, Any]:
+    return stage.get("name"), stage.get("date")
+
+
+def _main_stages(record: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    return [stage for stage in (record["payload"].get("stages") or [] if record else []) if stage.get("depth") == 0]
+
+
+def _steps(store: SourceStore, w: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Main stages of legislative processes that belong to the window, as read by its end.
+
+    V51-RUN-03 (GIA-03): a stage carries a date without an hour, so it follows the rule of the acts (GI-I24) and is in
+    exactly one edition. Dated after the previous edition's day: here. Dated on that day (the boundary): here only if GI
+    read it after the previous cutoff, else the previous edition carried it. Dated earlier, up to 7 days, and read only now
+    (the Sejm adds stages days later: "Prezydent podpisał ustawę"): here as well, unless the first import of the register
+    brought it. When a stage was read follows from the record's revisions: what the record held at a given moment."""
+    first_import: dict[str, str | None] = {}
+    rows = []
+    for canonical_id, source_id in store.db.execute(_STEPS, (w["recent_day"], w["today"], w["until"])).fetchall():
+        record = store.record_at(canonical_id, w["until"])
+        days = {stage["date"] for stage in _main_stages(record) if stage.get("date")}
+        if not any(w["recent_day"] <= day <= w["today"] for day in days):
+            continue
+        if source_id not in first_import:
+            first_import[source_id] = store.db.execute("SELECT MIN(finished_at) FROM runs WHERE source_id=? AND status IN "
+                                                       "('OK','OK_NO_CHANGE')", (source_id,)).fetchone()[0]
+        imported = first_import[source_id]
+        before = Counter(map(_stage, _main_stages(store.record_at(canonical_id, w["since"]))))
+        known = before if imported and imported <= w["since"] else \
+            Counter(map(_stage, _main_stages(store.record_at(canonical_id, imported)))) if imported else None
+        read: Counter = Counter()
+        for position, stage in enumerate(_main_stages(record)):
+            key, day = _stage(stage), stage.get("date") or ""
+            read[key] += 1                                    # the same stage twice on one day: each counted on its own
+            if (w["since_day"] < day <= w["today"] or day == w["since_day"] and read[key] > before[key]
+                    or w["recent_day"] <= day < w["since_day"] and known is not None and read[key] > known[key]):
+                rows.append({"canonical_id": canonical_id, "stage": stage["name"], "day": day, "decision": stage.get("decision"),
+                             "position": position, "record": record})
+    return sorted(rows, key=lambda row: (row["day"], row["canonical_id"], row["position"]))
 
 
 def _window(since: str, now: datetime, days_ahead: int) -> dict[str, str]:
@@ -100,12 +143,8 @@ def _window(since: str, now: datetime, days_ahead: int) -> dict[str, str]:
 def _list_rows(store: SourceStore, w: Mapping[str, str], name: str, *, limit: int, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
     """(rows, true total) of one capped list. Steps are rows of process stages, the rest are records."""
     if name == "process_steps":
-        total = store.db.execute("SELECT COUNT(*) " + _STEPS, (w["since_day"], w["today"])).fetchone()[0]
-        rows = [dict(row) for row in store.db.execute(
-            "SELECT r.canonical_id, json_extract(s.value,'$.name') AS stage, json_extract(s.value,'$.date') AS day,"
-            "json_extract(s.value,'$.decision') AS decision " + _STEPS + _STEPS_ORDER + " LIMIT ? OFFSET ?",
-            (w["since_day"], w["today"], limit, offset))]
-        return rows, total
+        rows = _steps(store, w)
+        return rows[offset:offset + limit], len(rows)
     _label, record_type, where, params, order, _cap = _lists(w)[name]
     if record_type is None:
         total = store.db.execute("SELECT COUNT(*) FROM records WHERE " + where, params).fetchone()[0]
@@ -132,7 +171,7 @@ def brief_list(store: SourceStore, adapters: Mapping[str, SourceAdapter], *, nam
     with _snapshot(store):
         rows, total = _list_rows(store, w, name, limit=limit, offset=offset)
         if name == "process_steps":
-            items = [_step(store.record(row["canonical_id"]), adapters, row) for row in rows]
+            items = [_step(row["record"], adapters, row) for row in rows]
         else:
             items = [_item(record, adapters, **({"still_listed": store.still_listed(record)} if name.endswith("_ahead")
                                                  and record["record_type"] != "legal_act" else {})) for record in rows]
@@ -207,7 +246,7 @@ def _build(store: SourceStore, adapters: Mapping[str, SourceAdapter], w: Mapping
         "SELECT canonical_id, json_extract(payload_json,'$.topic') FROM records WHERE " + in_votings
         + " ORDER BY occurred_at, canonical_id", (since, until)) if "całoś" in (row[1] or "").lower()]
     sittings = listed("sejm_sittings")
-    steps = [_step(store.record(row["canonical_id"]), adapters, row) for row in listed("process_steps")]
+    steps = [_step(row["record"], adapters, row) for row in listed("process_steps")]
     acts_new = listed("acts_published")
     acts_ahead = listed("acts_ahead")
 

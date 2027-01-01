@@ -84,7 +84,10 @@ class OneNumberOnTwoDays(SejmCase):
         self.run_adapter(SejmProceedings())
         on_schedule = [canonical for canonical, day in self.sittings().items()
                        if day == "2026-12-04" and self.store.still_listed(self.store.record(canonical))]
-        self.assertEqual(on_schedule, [BASE])
+        # V51-RUN-04 (GIA-09): under the id it already has; until then the sitting of 4 XII took over the id of 1 XII
+        self.assertEqual(on_schedule, [BASE + ":2026-12-04"])
+        self.assertEqual(self.sittings()[BASE], "2026-12-01")
+        self.assertEqual(self.revised(), 0)
 
     def test_a_number_listed_once_keeps_the_source_id(self) -> None:
         del self.days["2026-12-04"]

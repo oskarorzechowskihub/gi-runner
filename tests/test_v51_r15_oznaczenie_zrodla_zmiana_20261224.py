@@ -80,6 +80,8 @@ class PortalExport(review.DbwCase):
             return self.data(url, match)
         self.source.on(review.DATA_SECTION, data)
         self.run_adapter(adapter)
+        # V51-RUN-05 (GIA-10): odczyt jest wieczorny, po 20:45 w Warszawie, więc należy do wydania następnego dnia.
+        self.clock.advance(12 * 3600)
         export = build_export(self.store, {adapter.source_id: adapter}, permitted={adapter.source_id}, now=self.clock.now())
         entries = {e["series_id"]: e for e in export["countries"]["PL"]["indicators"]}
         marked = entries["gus:dbw:875:143:95"]

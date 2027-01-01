@@ -761,6 +761,13 @@ def main(argv=None):
     apply, allow_older = '--apply' in args, '--allow-older' in args
     at = args.index('--not-before') + 1 if '--not-before' in args else 0
     floor = args[at] if 0 < at < len(args) else None
+    if at:      # V51-RUN-10: literówka w progu ma dać zdanie przed pracą, a nie ślad Pythona po niej
+        try:
+            zoned = _when(floor).tzinfo is not None
+        except (AttributeError, ValueError):
+            zoned = False
+        if not zoned:
+            raise SystemExit(f'--not-before {floor or ""}: podaj chwilę ze strefą, np. 2026-12-05T19:45:00Z; nic nie zapisano')
     if apply and not (empty and os.environ.get('KV_MOCK_DIR')):
         if os.environ.get('GI_CYCLE_PAUSED') != '1':
             raise SystemExit('--apply tylko przy wstrzymanym cyklu: `gh workflow disable gi.yml`, poczekać na koniec bieżącego '
@@ -892,6 +899,8 @@ def cli():
                          'sprawdź stan: python -m runner.dbstore check') from None
     except (Inconsistent, TooLarge) as e:
         raise SystemExit(f'{e} — nic nie zapisano') from None
+    except OSError as e:                     # plik kopii podany w poleceniu albo brak programu gh; magazyn zgłasza KVError
+        raise SystemExit(f'{e.filename or "plik"}: {e.strerror or type(e).__name__}') from None
 
 
 if __name__ == '__main__':

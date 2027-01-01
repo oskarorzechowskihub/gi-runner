@@ -1,5 +1,9 @@
 """GI-I07. Zmiana produkcyjnego profilu między generacjami tego samego wydania."""
 import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import gi_package_quality as quality
 from test_v51_package_case_scope import Fixture, rights, catalog_view
 from gi_editorial_handoff import build
