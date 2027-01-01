@@ -288,7 +288,8 @@ def write_jsonl(events: Iterable[Mapping[str, Any]], path: Path) -> int:
         raise ValueError("EXPORT_INSIDE_CHECKOUT")
     path.parent.mkdir(parents=True, exist_ok=True)
     count = 0
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+    # Bez newline Windows zamienia koniec wiersza na CRLF i ten sam dziennik ma tam inne bajty oraz inną sumę.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent,
                                      suffix=".tmp", delete=False) as stream:
         pending = Path(stream.name)
         try:
