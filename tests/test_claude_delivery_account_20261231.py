@@ -1,0 +1,95 @@
+"""Rozliczenie dostaw: całość plików, ciągłość okien, luki źródeł i brak udawanego potwierdzenia odbioru. Dane zmyślone."""
+from hashlib import sha256
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+SPEC = importlib.util.spec_from_file_location('gi_delivery_account', Path(__file__).parents[1] / 'tools' / 'gi_delivery_account.py')
+tool = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(tool)
+
+
+def deliver(root, day, since, until, generation=1, gaps=(), events=('a',), ready=True, published=False):
+    folder = root / day
+    folder.mkdir()
+    package = json.dumps({'edition_date': day, 'window': {'since': since, 'until': until}, 'cases': [], 'statistics': [],
+                          'events': [{'canonical_id': item, 'title': 'TAJNY TYTUŁ'} for item in events],
+                          'source_gaps': [{'source_id': item, 'last_status': 'FAILED_RATE_LIMITED', 'last_success_at': since} for item in gaps],
+                          'rights_catalog_status': {'status': 'PINNED'}}).encode()
+    listed = [{'name': 'GI_PAKIET.json', 'bytes': len(package), 'sha256': sha256(package).hexdigest()}]
+    manifest = json.dumps({'edition_date': day, 'gi_generation': generation, 'published': published, 'approval_required': True, 'files': listed}).encode()
+    (folder / 'GI_PAKIET.json').write_bytes(package)
+    (folder / 'MANIFEST.json').write_bytes(manifest)
+    if ready:
+        (folder / 'REDAKCJA_READY.json').write_text(json.dumps({'edition_date': day, 'generation': generation, 'publication': 'HOLD',
+                                                                'manifest_sha256': sha256(manifest).hexdigest(), 'files': listed}))
+    return folder
+
+
+def at(day, hour='19:45'):
+    return f'2026-12-{day:02}T{hour}:00Z'
+
+
+def run(root, *args):
+    target = root.parent / 'wynik.json'
+    code = tool.main(['--dir', str(root), '--json', str(target), *args])
+    return code, json.loads(target.read_text(encoding='utf-8')) if target.exists() else None
+
+
+@pytest.fixture
+def root(tmp_path):
+    (tmp_path / 'dostawy').mkdir()
+    return tmp_path / 'dostawy'
+
+
+def test_ciag_bez_przerwy_i_bez_udawanego_odbioru(root):
+    deliver(root, '2026-12-10', at(9), at(10), 1, gaps=['zrodlo-a'], events=('a', 'b'))
+    deliver(root, '2026-12-11', at(10), at(11), 2, gaps=['zrodlo-a', 'zrodlo-b'], events=('b', 'c'))
+    deliver(root, '2026-12-12', at(11), at(12), 3, gaps=['zrodlo-b'])
+    (root / 'NAJNOWSZY').mkdir()
+    code, result = run(root)
+    assert code == 0 and result['problems'] == []
+    assert (result['editions'], result['complete'], result['ready_receipts'], result['recipient_confirmation']) == (3, 3, 3, 'NOT_RECORDED')
+    assert [(o['source_id'], o['editions'], o['recovered_in']) for o in result['source_outages']] == [('zrodlo-a', 2, '2026-12-12'), ('zrodlo-b', 2, None)]
+    assert (result['open_outages'], result['source_gap_entries']) == (['zrodlo-b'], 4)
+    assert (result['unique_events'], result['event_entries'], result['other_folders']) == (3, 5, ['NAJNOWSZY'])
+    assert 'TAJNY' not in json.dumps(result, ensure_ascii=False)
+
+
+def test_ta_sama_luka_po_powrocie_to_nowa_przerwa(root):
+    for day, gaps in ((10, ['x']), (11, []), (12, ['x'])):
+        deliver(root, f'2026-12-{day}', at(day - 1), at(day), day, gaps=gaps)
+    assert [(o['first'], o['recovered_in']) for o in run(root)[1]['source_outages']] == [('2026-12-10', '2026-12-11'), ('2026-12-12', None)]
+
+
+def test_przerwa_w_czasie_jest_bledem_a_pominiety_dzien_moze_byc_pokryty(root):
+    deliver(root, '2026-12-10', at(9), at(10), 1)
+    deliver(root, '2026-12-12', at(10), at(12), 2)
+    code, result = run(root)
+    assert code == 0 and result['days_without_folder'] == [{'date': '2026-12-11', 'covered_by': '2026-12-12'}]
+    deliver(root, '2026-12-14', at(13, '09:00'), at(14), 3)
+    code, result = run(root)
+    assert code == 1 and [(b['before'], b['hours']) for b in result['time_breaks']] == [('2026-12-14', 13.25)]
+    assert result['days_without_folder'][1] == {'date': '2026-12-13', 'covered_by': None}
+    assert run(root, '--since', '2026-12-14')[0] == 0
+
+
+@pytest.mark.parametrize('damage, problem', [
+    (lambda folder: (folder / 'GI_PAKIET.json').write_bytes((folder / 'GI_PAKIET.json').read_bytes() + b' '), 'FILE_CHANGED GI_PAKIET.json'),
+    (lambda folder: (folder / 'MANIFEST.json').write_bytes((folder / 'MANIFEST.json').read_bytes() + b' '), 'READY_MISMATCH'),
+])
+def test_zmieniony_plik_jest_wykryty(root, damage, problem):
+    damage(deliver(root, '2026-12-10', at(9), at(10)))
+    code, result = run(root)
+    assert code == 1 and result['problems'] == ['2026-12-10 ' + problem]
+
+
+def test_publikacja_cofnieta_generacja_i_nieczytelny_folder(root, capsys):
+    deliver(root, '2026-12-10', at(9), at(10), 5)
+    deliver(root, '2026-12-11', at(10), at(11), 4, published=True)
+    assert run(root)[1]['problems'] == ['2026-12-11 NOT_PRIVATE_PROPOSAL', 'GENERATION_NOT_RISING']
+    (root / '2026-12-11' / 'GI_PAKIET.json').write_text('{')
+    assert tool.main(['--dir', str(root)]) == 1 and 'nie da się odczytać' in capsys.readouterr().out
+    assert tool.main(['--dir', str(root), '--since', '2027-01-01']) == 2
