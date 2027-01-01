@@ -20,7 +20,7 @@ from urllib.parse import quote
 from ..adapter import (_LOCAL_DATETIME, NOT_KEPT, WARSAW, Limits, Rights, RunContext, SchedulePolicy, SchemaError, SourceAdapter,
                        capped, clean_text, date_text, html_agenda, html_to_lines, https_url, optional, require, warsaw_local_to_utc)
 from ..lifecycle import latest_stage
-from ..store import Link, Record, SourceStore, parse_utc, utc_text
+from ..store import COMMITTEE_DAYS, Link, Record, SourceStore, parse_utc, utc_text
 from ..transport import TransportError
 
 API = "https://api.sejm.gov.pl/sejm"
@@ -549,14 +549,22 @@ class SejmProceedings(_SejmBase):
                     ctx.put_record(record)
         self._committees(ctx, term)
         listed_on: dict[str, str] = {}             # committee sitting id -> the day this run first listed it on
+        empty: dict[str, int] = {}                 # day -> status of an answer without sittings (200 [] or 404)
+        listed = False
         for offset in range(self.committee_days_ahead):
             if not ctx.can_fetch():
                 ctx.mark_partial("REQUEST_BUDGET")
-                return
+                break
             day = (today + timedelta(days=offset)).isoformat()
             data, response = ctx.get_json("%s/term%d/committees/sittings/%s" % (API, term, day), ok_statuses=(200, 404))
-            if response.status != 200 or not isinstance(data, list):
+            if response.status == 200 and not isinstance(data, list):
+                ctx.reject("committees/sittings/" + day, "ROOT_TYPE")       # a damaged answer says nothing about the day
                 continue
+            if response.status != 200 or not data:
+                empty[day] = response.status
+                continue
+            listed = True
+            unread: list[str | None] = []
             with ctx.unit():
                 for position, item in enumerate(data):
                     where = "committees/sittings/%s[%d]" % (day, position)
@@ -564,6 +572,7 @@ class SejmProceedings(_SejmBase):
                         record = self._committee_sitting(term, item, response.sha256, where)
                     except SchemaError as error:
                         ctx.reject(where, error.code)
+                        unread.append(self._committee_sitting_id(term, item))
                         continue
                     if listed_on.setdefault(record.canonical_id, record.effective_from) != record.effective_from:
                         # The source lists one committee number on two days at once (INF 306 on 1 and 4 XII 2026, eight
@@ -574,6 +583,41 @@ class SejmProceedings(_SejmBase):
                                                      source_record_id=record.source_record_id + "/" + record.effective_from)
                         ctx.notes.setdefault("committee_number_on_two_days", []).append(record.canonical_id)
                     ctx.put_record(record)
+                if None not in unread:             # a row without a readable number may be any sitting of the day
+                    days = ctx.checkpoint(COMMITTEE_DAYS) or {}
+                    days[day] = {"at": ctx.now_text(), **({"unread": unread} if unread else {})}
+                    ctx.set_checkpoint(COMMITTEE_DAYS, days)
+        self._empty_days(ctx, empty, listed)
+
+    def _empty_days(self, ctx: RunContext, empty: Mapping[str, int], listed: bool) -> None:
+        """V51-RUN-02 (GIA-02): a day whose list of committee sittings became empty. Its sittings were cancelled or moved,
+        but nothing of that day was refreshed, so they stayed current (ABC 5 moved to the next day as ABC 6 was shown on both).
+        An empty list next to other days' sittings is that evidence at once. In doubt — 404, or no sittings in the whole
+        window — a later run (an hour or more) has to get such an answer again; 404 for every day says nothing at all."""
+        now, today = ctx.now(), ctx.today_warsaw().isoformat()
+        an_hour = timedelta(hours=1)
+        days = ctx.checkpoint(COMMITTEE_DAYS) or {}
+        answered = listed or 200 in empty.values()
+        for day, status in empty.items() if answered else ():
+            doubt = (days.get(day) or {}).get("doubt") or utc_text(now)
+            if status == 200 and listed or now - parse_utc(doubt) >= an_hour:
+                days[day] = {"at": utc_text(now), "doubt": doubt}
+            else:
+                days[day] = {**(days.get(day) or {}), "doubt": doubt}
+        for day in [day for day in days if day < today]:       # kept only where the records alone would say something else
+            at, refreshed = days[day].get("at"), ctx.store.committee_day_refreshed(day)
+            if not at or not refreshed or "unread" not in days[day] and abs(parse_utc(at) - parse_utc(refreshed)) < an_hour:
+                del days[day]
+        with ctx.unit():
+            ctx.set_checkpoint(COMMITTEE_DAYS, days)
+
+    @staticmethod
+    def _committee_sitting_id(term: int, item: Any) -> str | None:
+        """The id of a listed sitting the parser refused, when the row still names its committee and number."""
+        try:
+            return tid(term, "committee-sitting", require(item, "code", str, ""), non_negative(item, "num", ""))
+        except SchemaError:
+            return None
 
     @staticmethod
     def _sitting(term: int, item: Any, response_sha256: str, where: str) -> Record:
